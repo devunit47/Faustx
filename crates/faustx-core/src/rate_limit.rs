@@ -1,0 +1,215 @@
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RateLimitWindow {
+    pub limit: u64,
+    pub hits: u64,
+    pub period: Duration,
+    pub penalty_remaining: Duration,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RateLimitHeaders {
+    pub policy: Option<String>,
+    pub windows: Vec<RateLimitWindow>,
+    pub retry_after: Option<Duration>,
+}
+
+impl RateLimitHeaders {
+    #[must_use]
+    pub fn parse(headers: &BTreeMap<String, String>) -> Self {
+        let header = |name: &str| headers.get(name).map(String::as_str);
+        let mut windows = Vec::new();
+        for scope in ["ip", "account", "client"] {
+            let prefix = format!("x-rate-limit-{scope}");
+            let limits = triplets(header(&prefix));
+            let mut states = triplets(header(&format!("{prefix}-state")));
+            for (limit, period, _) in limits {
+                if let Some(index) = states.iter().position(|(_, seconds, _)| *seconds == period) {
+                    let (hits, _, penalty) = states.remove(index);
+                    windows.push(RateLimitWindow {
+                        limit,
+                        hits,
+                        period: Duration::from_secs(period),
+                        penalty_remaining: Duration::from_secs(penalty),
+                    });
+                }
+            }
+        }
+        Self {
+            policy: header("x-rate-limit-policy")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            windows,
+            retry_after: header("retry-after")
+                .and_then(|value| value.trim().parse().ok())
+                .map(Duration::from_secs),
+        }
+    }
+
+    #[must_use]
+    pub fn wait_time(&self, elapsed: Duration) -> Duration {
+        let window_wait = self
+            .windows
+            .iter()
+            .map(|window| {
+                if !window.penalty_remaining.is_zero() {
+                    window.penalty_remaining
+                } else if window.hits >= window.limit {
+                    window.period
+                } else {
+                    Duration::ZERO
+                }
+            })
+            .max()
+            .unwrap_or_default();
+        window_wait
+            .max(self.retry_after.unwrap_or_default())
+            .saturating_sub(elapsed)
+    }
+}
+
+fn triplets(header: Option<&str>) -> Vec<(u64, u64, u64)> {
+    header
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|value| {
+            let mut fields = value
+                .split(':')
+                .map(|field| field.trim().parse::<u64>().ok());
+            let triple = (fields.next()??, fields.next()??, fields.next()??);
+            (fields.next().is_none() && triple.1 > 0).then_some(triple)
+        })
+        .collect()
+}
+
+#[derive(Debug, Default)]
+pub struct RateLimiter {
+    endpoint_policies: HashMap<&'static str, String>,
+    policies: HashMap<String, (Duration, RateLimitHeaders)>,
+    cooldown: Duration,
+}
+
+impl RateLimiter {
+    /// Records a response at a time relative to the caller's monotonic clock.
+    /// Returns the indicated wait for this response.
+    pub fn observe(
+        &mut self,
+        endpoint: &'static str,
+        now: Duration,
+        status: u16,
+        headers: RateLimitHeaders,
+    ) -> Duration {
+        let mut wait = headers.wait_time(Duration::ZERO);
+        if status == 429 {
+            if wait.is_zero() && headers.retry_after.is_none() {
+                wait = Duration::from_secs(60);
+            }
+            self.cooldown = self.cooldown.max(now.saturating_add(wait));
+        } else if let Some(retry_after) = headers.retry_after {
+            self.cooldown = self.cooldown.max(now.saturating_add(retry_after));
+        }
+
+        let policy = headers
+            .policy
+            .clone()
+            .or_else(|| self.endpoint_policies.get(endpoint).cloned())
+            .or_else(|| (!headers.windows.is_empty()).then(|| endpoint.to_owned()));
+        if let Some(policy) = policy {
+            self.endpoint_policies.insert(endpoint, policy.clone());
+            if !headers.windows.is_empty() {
+                self.policies.insert(policy, (now, headers));
+            }
+        }
+        wait
+    }
+
+    /// Returns the remaining wait at a time on the same clock as `observe`.
+    #[must_use]
+    pub fn wait_time(&self, endpoint: &str, now: Duration) -> Duration {
+        let remaining = |(observed_at, headers): &(Duration, RateLimitHeaders)| {
+            headers.wait_time(now.saturating_sub(*observed_at))
+        };
+        let policy_wait = if let Some(policy) = self.endpoint_policies.get(endpoint) {
+            self.policies.get(policy).map_or(Duration::ZERO, remaining)
+        } else {
+            self.policies
+                .values()
+                .map(remaining)
+                .max()
+                .unwrap_or_default()
+        };
+        self.cooldown.saturating_sub(now).max(policy_wait)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ip_and_account_limits_and_uses_longest_wait() {
+        let headers = [
+            ("x-rate-limit-policy", "trade-fetch"),
+            ("x-rate-limit-ip", "5:5:10,broken,10:10:30,15:10:300"),
+            ("x-rate-limit-ip-state", "5:5:0,8:10:0,8:10:0"),
+            ("x-rate-limit-account", "2:10:60,30:60:300"),
+            ("x-rate-limit-account-state", "4:60:0,3:10:12"),
+            ("retry-after", "7"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let parsed = RateLimitHeaders::parse(&headers);
+        assert_eq!(parsed.policy.as_deref(), Some("trade-fetch"));
+        assert_eq!(parsed.windows.len(), 5);
+        assert_eq!(parsed.windows[3].hits, 3);
+        assert_eq!(parsed.retry_after, Some(Duration::from_secs(7)));
+        assert_eq!(parsed.wait_time(Duration::ZERO), Duration::from_secs(12));
+        assert_eq!(
+            parsed.wait_time(Duration::from_secs(5)),
+            Duration::from_secs(7)
+        );
+        assert_eq!(parsed.wait_time(Duration::from_secs(12)), Duration::ZERO);
+    }
+
+    #[test]
+    fn observes_policy_and_429_cooldown_with_synthetic_time() {
+        let mut limiter = RateLimiter::default();
+        let second = Duration::from_secs(1);
+        let full = RateLimitHeaders {
+            policy: Some("shared".to_owned()),
+            windows: vec![RateLimitWindow {
+                limit: 2,
+                hits: 2,
+                period: second * 5,
+                penalty_remaining: Duration::ZERO,
+            }],
+            retry_after: None,
+        };
+        assert_eq!(
+            limiter.observe("search", second, 200, full.clone()),
+            second * 5
+        );
+        assert_eq!(limiter.wait_time("fetch", second * 2), second * 4);
+        limiter.observe(
+            "fetch",
+            second * 6,
+            200,
+            RateLimitHeaders {
+                policy: full.policy.clone(),
+                ..RateLimitHeaders::default()
+            },
+        );
+        assert_eq!(limiter.wait_time("fetch", second * 6), Duration::ZERO);
+        limiter.observe("search", second * 6, 200, full);
+        assert_eq!(limiter.wait_time("fetch", second * 7), second * 4);
+        assert_eq!(
+            limiter.observe("leagues", second * 8, 429, RateLimitHeaders::default()),
+            second * 60
+        );
+        assert_eq!(limiter.wait_time("fetch", second * 65), second * 3);
+        assert!(limiter.wait_time("fetch", second * 68).is_zero());
+    }
+}

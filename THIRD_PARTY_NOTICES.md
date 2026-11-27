@@ -1,0 +1,17 @@
+# Third-Party Notices and Attribution
+
+Faustx is developed primarily as an original codebase. Whenever third-party crates, upstream data schemas, or reference implementations are used or adapted, their licenses and attributions are recorded here in accordance with each upstream license.
+
+## Rust Crate Dependencies
+
+Faustx relies on open-source Rust crates listed in [Cargo.toml](Cargo.toml) (including `gpui-kit` / `gpui-component` / GPUI, `tray-icon`, `global-hotkey`, `windows`, `serde`, `serde_json`, `futures`, and `raw-window-handle`). All direct dependencies are used under their respective open-source licenses (such as Apache-2.0 and MIT).
+
+- [ureq](https://crates.io/crates/ureq) (MIT OR Apache-2.0) provides synchronous HTTP and uses [native-tls](https://crates.io/crates/native-tls) (MIT OR Apache-2.0) and [schannel](https://crates.io/crates/schannel) (MIT) for TLS on Windows.
+
+## Upstream Data Sources
+
+- **Path of Exile / Path of Exile 2 Official Trade API & Static Data**: Game item, stat, and currency data belong to Grinding Gear Games. Faustx adheres to the Grinding Gear Games Developer Policy and operates strictly outside the game client.
+
+## Derived Code / Data Attributions
+
+- The built-in seed in `crates/faustx-data/src/seed.rs` contains a small selection of item and currency names, Trade identifiers, and stat templates from Grinding Gear Games. The bilingual values were checked against the [PoE1 English Trade data](https://www.pathofexile.com/api/trade/data/items), [PoE1 Japanese Trade data](https://jp.pathofexile.com/api/trade/data/items), [PoE2 English Trade data](https://www.pathofexile.com/api/trade2/data/items), and [PoE2 Japanese Trade data](https://jp.pathofexile.com/api/trade2/data/items), including their corresponding `data/stats` and `data/static` endpoints. The upstream game data belong to Grinding Gear Games.

@@ -1,0 +1,542 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use faustx_core::exchange::{
+    DIVINE_METADATA, ExchangeEngine, ExchangeError, RouteDecision, base_metadata,
+    latest_completed_hour,
+};
+use faustx_core::http::{HttpError, HttpResponse, HttpTransport, UreqTransport};
+use faustx_core::trade_client::{TradeClient, TradeClientError};
+use faustx_core::{
+    ConvertCurrencyRequest, CoreService, GameVersion, Locale, MarketScope, PriceCheckRequest,
+    SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, SyncExchangeRequest, TradeQuery,
+    TradeStatus,
+};
+use faustx_data::{Catalog, CrossLocaleIndex};
+use serde_json::{Value, json};
+
+const STANDARD: &str = "Standard";
+const REGAL: &str = "Metadata/Items/Currency/CurrencyUpgradeMagicToRare";
+const ALCH: &str = "Metadata/Items/Currency/CurrencyUpgradeToRare";
+const MIRROR: &str = "Metadata/Items/Currency/CurrencyDuplicate";
+const ESSENCE: &str = "Metadata/Items/Currency/Essence/EssenceExample";
+const EN: &str = "https://www.pathofexile.com";
+const JA: &str = "https://jp.pathofexile.com";
+
+#[derive(Debug)]
+struct Expected {
+    url: String,
+    payload: Option<Value>,
+    response: HttpResponse,
+}
+
+impl Expected {
+    fn get(url: impl Into<String>, body: &Value) -> Self {
+        Self {
+            url: url.into(),
+            payload: None,
+            response: HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: body.to_string(),
+            },
+        }
+    }
+
+    fn post(url: impl Into<String>, payload: Value, body: &Value) -> Self {
+        let mut step = Self::get(url, body);
+        step.payload = Some(payload);
+        step
+    }
+}
+
+#[derive(Debug)]
+struct Mock(Mutex<VecDeque<Expected>>);
+
+impl Mock {
+    fn new(script: impl IntoIterator<Item = Expected>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(script.into_iter().collect())))
+    }
+
+    fn call(&self, url: &str, payload: Option<&Value>) -> Result<HttpResponse, HttpError> {
+        let step = self
+            .0
+            .lock()
+            .map_err(|error| HttpError::Transport(error.to_string()))?
+            .pop_front()
+            .ok_or_else(|| HttpError::Transport(format!("unexpected HTTP request: {url}")))?;
+        assert_eq!(url, step.url);
+        assert_eq!(payload, step.payload.as_ref());
+        Ok(step.response)
+    }
+
+    fn done(&self) {
+        assert!(self.0.lock().is_ok_and(|steps| steps.is_empty()));
+    }
+}
+
+impl HttpTransport for Mock {
+    fn get(&self, url: &str) -> Result<HttpResponse, HttpError> {
+        self.call(url, None)
+    }
+
+    fn post_json(&self, url: &str, body: &Value) -> Result<HttpResponse, HttpError> {
+        self.call(url, Some(body))
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> io::Result<Self> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("faustx-{label}-{}-{stamp}", std::process::id()));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+fn close(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+}
+
+fn market(currency: &str, reference: &str, traded: u64, low: u64, high: u64) -> Value {
+    json!({
+        "league": STANDARD,
+        "market_pair": [reference, currency],
+        "volume_traded": { (currency): 1, (reference): traded },
+        "lowest_ratio": { (currency): 1, (reference): low },
+        "highest_ratio": { (currency): 1, (reference): high },
+        "lowest_stock": { (currency): 100, (reference): 100 },
+        "highest_stock": { (currency): 100, (reference): 100 },
+    })
+}
+
+fn digest(game: GameVersion, hour: u64, markets: Vec<Value>) -> Expected {
+    let realm = if game == GameVersion::Poe2 {
+        "poe2/"
+    } else {
+        ""
+    };
+    Expected::get(
+        format!("https://web.poecdn.com/api/currency-exchange/{realm}{hour}"),
+        &json!({"next_change_id": hour + 3600, "markets": Value::Array(markets)}),
+    )
+}
+
+#[test]
+fn exchange_filters_book_and_median_and_selects_routes() {
+    let game = GameVersion::Poe1;
+    let base = base_metadata(game);
+    let hours = [14_400, 10_800, 7200, 3600, 0];
+    let mock = Mock::new(hours.into_iter().enumerate().map(|(index, hour)| {
+        let (price, low, high) = [
+            (9, 9, 10),
+            (10, 9, 10),
+            (11, 10, 11),
+            (100, 100, 100),
+            (10, 1, 30),
+        ][index];
+        let mut mirror = market(MIRROR, base, 900, 900, 900);
+        mirror["lowest_stock"][base] = json!(0);
+        let mut other_league = market(REGAL, base, 900, 900, 900);
+        other_league["league"] = json!("Hardcore");
+        digest(
+            game,
+            hour,
+            vec![
+                other_league,
+                market(REGAL, base, price, low, high),
+                market(REGAL, DIVINE_METADATA, 1, 1, 1),
+                market(DIVINE_METADATA, base, 100, 100, 100),
+                market(ALCH, DIVINE_METADATA, 2, 2, 2),
+                market(ALCH, base, 1000, 90, 100),
+                mirror,
+                json!({"market_pair": ["not a pair"]}),
+            ],
+        )
+    }));
+    let engine = ExchangeEngine::new(mock.clone(), None);
+    let snapshot = engine.sync(game, STANDARD, 18_123, 5).unwrap();
+    mock.done();
+    assert_eq!(snapshot.latest_hour, 14_400);
+    assert_eq!(snapshot.hours_available, 5);
+    let regal = &snapshot.quotes[REGAL];
+    assert_eq!(regal.route, RouteDecision::ViaDivine);
+    close(regal.rate_in_base.unwrap(), 100.0);
+    close(regal.direct.rate_in_base.unwrap(), 10.0);
+    assert_eq!(regal.direct.samples, 3);
+    assert_eq!(regal.direct.rejected_order_book, 1);
+    assert_eq!(regal.direct.rejected_outliers, 1);
+    let alch = &snapshot.quotes[ALCH];
+    assert_eq!(alch.route, RouteDecision::ViaDivine);
+    close(alch.rate_in_base.unwrap(), 200.0);
+    assert_eq!(alch.direct.rejected_order_book, 5);
+    assert_eq!(snapshot.quotes[MIRROR].route, RouteDecision::Unavailable);
+    assert_eq!(snapshot.quotes[MIRROR].direct.rejected_order_book, 5);
+    assert_eq!(
+        snapshot.quotes[DIVINE_METADATA].route,
+        RouteDecision::Direct
+    );
+    assert_eq!(snapshot.quotes[base].route, RouteDecision::Base);
+    let catalog = Catalog::builtin_seed();
+    let index = CrossLocaleIndex::new(&catalog);
+    let converted = snapshot
+        .convert_amount(&catalog, &index, "ｒｅｇａｌ", "錬金術のオーブ", 6.0)
+        .unwrap();
+    close(converted.amount, 3.0);
+    close(converted.rate, 0.5);
+}
+
+#[test]
+fn exchange_supports_poe2_direct_conversion_and_disk_cache_across_instances() {
+    let directory = TempDir::new("exchange").unwrap();
+    let game = GameVersion::Poe2;
+    let base = base_metadata(game);
+    let mock = Mock::new([digest(
+        game,
+        3600,
+        vec![
+            market(REGAL, base, 10, 10, 10),
+            market(REGAL, DIVINE_METADATA, 1, 1, 1),
+            market(DIVINE_METADATA, base, 100, 100, 100),
+        ],
+    )]);
+    let engine = ExchangeEngine::new(mock.clone(), Some(directory.0.clone()));
+    let snapshot = engine.sync(game, STANDARD, 7200, 1).unwrap();
+    mock.done();
+    let offline = Mock::new([]);
+    let engine = ExchangeEngine::new(offline.clone(), Some(directory.0.clone()));
+    assert_eq!(engine.sync(game, STANDARD, 7200, 1).unwrap(), snapshot);
+    offline.done();
+    assert_eq!(snapshot.quotes[REGAL].route, RouteDecision::Direct);
+    let catalog = Catalog::builtin_seed();
+    let index = CrossLocaleIndex::new(&catalog);
+    for from in ["Regal Orb", "王者のオーブ", "regal", REGAL] {
+        let converted = snapshot
+            .convert_amount(&catalog, &index, from, "Exalted Orb", 3.0)
+            .unwrap();
+        assert_eq!(converted.to_metadata_id, base);
+        close(converted.amount, 30.0);
+    }
+    assert!(matches!(
+        snapshot.convert_amount(&catalog, &index, "reg", "exalted", 10.0),
+        Err(ExchangeError::UnknownCurrency(_))
+    ));
+}
+
+#[test]
+fn exchange_caps_window_and_rechecks_unpublished_slot() {
+    let game = GameVersion::Poe1;
+    let mut pending = digest(game, 3600, Vec::new());
+    pending.response.body = json!({"next_change_id": 3600, "markets": []}).to_string();
+    let mut missing = digest(game, 0, Vec::new());
+    missing.response.status = 404;
+    let directory = TempDir::new("missing").unwrap();
+    let mock = Mock::new([pending, missing, digest(game, 3600, Vec::new())]);
+    let engine = ExchangeEngine::new(mock.clone(), Some(directory.0.clone()));
+    assert_eq!(latest_completed_hour(7199), 0);
+    assert_eq!(latest_completed_hour(7200), 3600);
+    assert_eq!(
+        engine
+            .sync(game, STANDARD, 100, 24)
+            .unwrap()
+            .hours_available,
+        0
+    );
+    let first = engine.sync(game, STANDARD, 7200, u8::MAX).unwrap();
+    assert_eq!(first.hours_requested, 24);
+    assert_eq!(first.hours_available, 0);
+    assert_eq!(
+        engine
+            .sync(game, STANDARD, 7200, 1)
+            .unwrap()
+            .hours_available,
+        1
+    );
+    mock.done();
+}
+
+fn query(game: GameVersion) -> TradeQuery {
+    TradeQuery {
+        game,
+        item_identity: None,
+        category: None,
+        rarity: None,
+        status: TradeStatus::Available,
+        stats: Vec::new(),
+        base_type: Some("Example Base".to_owned()),
+        name: None,
+    }
+}
+
+#[test]
+fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
+    let catalog = Arc::new(Catalog::builtin_seed());
+    let game = GameVersion::Poe2;
+    let query = query(game);
+    let league = "A/B League";
+    let url = format!("{EN}/api/trade2/search/poe2/A%2FB%20League");
+    let ids: Vec<_> = (0..12).map(|i| format!("r{i}")).collect();
+    let search = Expected::post(
+        &url,
+        query.to_official_payload(&catalog),
+        &json!({"id":"test-id", "result":ids, "total":35}),
+    );
+    let fetch = Expected::get(
+        format!(
+            "{JA}/api/trade2/fetch/{}?query=test-id&realm=poe2",
+            ids[..10].join(",")
+        ),
+        &json!({"result":[
+            {"id":"r0","listing":{"price":{"amount":4,"currency":"exalted"},"account":{"name":"FixtureSeller"},"indexed":"2026-01-01T00:00:00Z"},"item":{"name":"","typeLine":"日本語アイテム"}},
+            {"id":"r1","listing":{"price":{"amount":2,"currency":"exalted"}},"item":{"name":"Unique Fixture"}},
+            {"id":"r2","listing":{"price":{"amount":1,"currency":"divine"}},"item":{"baseType":"Fallback Base"}},
+            {"id":"r3","listing":{"price":null},"item":{}},
+            null
+        ]}),
+    );
+    let mut changed = query.clone();
+    changed.status = TradeStatus::Online;
+    let changed_search = Expected::post(
+        url,
+        changed.to_official_payload(&catalog),
+        &json!({"id":"other-id", "result":[], "total":0}),
+    );
+    let mock = Mock::new([search, fetch, changed_search]);
+    let service = CoreService::with_transport((*catalog).clone(), mock.clone(), None);
+    let request = PriceCheckRequest {
+        query,
+        league: league.to_owned(),
+        result_locale: Locale::Ja,
+        max_fetch: 100,
+    };
+    let result = service.search_prices(&request).unwrap();
+    assert_eq!(result.total, Some(35));
+    assert_eq!(result.summary.count, 3);
+    let group = &result.summary.by_currency["exalted"];
+    assert_eq!(group.count, 2);
+    close(group.median, 3.0);
+    close(group.minimum, 2.0);
+    assert_eq!(
+        result.listings[0].account_name.as_deref(),
+        Some("FixtureSeller")
+    );
+    assert_eq!(
+        result.listings[0].indexed_at.as_deref(),
+        Some("2026-01-01T00:00:00Z")
+    );
+    assert_eq!(result.listings[0].item_name, "日本語アイテム");
+    assert_eq!(result.listings[1].item_name, "Unique Fixture");
+    assert_eq!(
+        result.official_trade_url,
+        format!("{JA}/trade2/search/poe2/A%2FB%20League/test-id")
+    );
+    assert_eq!(service.search_prices(&request).unwrap(), result);
+    assert_eq!(
+        service
+            .search_prices(&PriceCheckRequest {
+                query: changed,
+                ..request
+            })
+            .unwrap()
+            .summary
+            .count,
+        0
+    );
+    mock.done();
+}
+
+#[test]
+fn trade_429_is_returned_and_does_not_cache_the_error() {
+    let catalog = Arc::new(Catalog::builtin_seed());
+    let query = query(GameVersion::Poe1);
+    let url = format!("{EN}/api/trade/search/Standard");
+    let payload = query.to_official_payload(&catalog);
+    let mut limited = Expected::post(&url, payload.clone(), &json!({"error":{"code":3}}));
+    limited.response.status = 429;
+    limited
+        .response
+        .headers
+        .insert("retry-after".to_owned(), "0".to_owned());
+    let search = Expected::post(url, payload, &json!({"id":"retried","result":["r1"]}));
+    let fetch = Expected::get(
+        format!("{EN}/api/trade/fetch/r1?query=retried"),
+        &json!({"result":[]}),
+    );
+    let mock = Mock::new([limited, search, fetch]);
+    let client = TradeClient::new(mock.clone(), catalog);
+    assert!(
+        matches!(client.search_prices(&query, STANDARD, Locale::En, 1),
+        Err(TradeClientError::RateLimited { retry_after }) if retry_after.is_zero())
+    );
+    assert_eq!(
+        client
+            .search_prices(&query, STANDARD, Locale::En, 1)
+            .unwrap()
+            .search_id,
+        "retried"
+    );
+    mock.done();
+}
+
+#[test]
+fn trade_loads_league_shapes_and_uses_poe2_fallback() {
+    let poe1 = Expected::get(
+        format!("{EN}/api/leagues?type=main&realm=pc"),
+        &json!([{"id":"Standard","name":"Standard","realm":"pc"}]),
+    );
+    let url = format!("{EN}/api/trade2/data/leagues");
+    let mut unavailable = Expected::get(format!("{url}?realm=poe2"), &json!({}));
+    unavailable.response.status = 404;
+    let fallback = Expected::get(
+        url,
+        &json!({"result":[{"id":"Standard","text":"Standard","realm":"poe2"}]}),
+    );
+    let mock = Mock::new([poe1, unavailable, fallback]);
+    let client = TradeClient::new(mock.clone(), Arc::new(Catalog::builtin_seed()));
+    assert_eq!(
+        client.fetch_leagues(GameVersion::Poe1).unwrap()[0]
+            .realm
+            .as_deref(),
+        Some("pc")
+    );
+    let leagues = client.fetch_leagues(GameVersion::Poe2).unwrap();
+    assert_eq!(leagues[0].name.as_deref(), Some("Standard"));
+    assert_eq!(leagues[0].realm.as_deref(), Some("poe2"));
+    mock.done();
+}
+
+#[test]
+fn service_merges_bilingual_catalog_and_uses_observed_exchange_metadata() {
+    let game = GameVersion::Poe1;
+    let mut steps = Vec::new();
+    for (host, name) in [(EN, "Example Essence"), (JA, "例のエッセンス")] {
+        for endpoint in ["items", "stats", "static"] {
+            let body = match endpoint {
+                "static" => json!({"result":[{"id":"Currency","entries":[
+                    {"id":"example","text":name,"image":"/gen/image/Example/EssenceExample.png"}
+                ]}]}),
+                _ => json!({"result":[]}),
+            };
+            steps.push(Expected::get(
+                format!("{host}/api/trade/data/{endpoint}"),
+                &body,
+            ));
+        }
+    }
+    steps.push(digest(
+        game,
+        3600,
+        vec![market(ESSENCE, base_metadata(game), 30, 30, 30)],
+    ));
+    let mock = Mock::new(steps);
+    let mut service = CoreService::with_transport(Catalog::builtin_seed(), mock.clone(), None);
+    let scope = MarketScope {
+        game,
+        league: STANDARD.to_owned(),
+    };
+    let convert = ConvertCurrencyRequest {
+        market: scope.clone(),
+        from: "例のエッセンス".to_owned(),
+        to: "chaos".to_owned(),
+        amount: 2.0,
+    };
+    assert!(matches!(
+        service.convert_currency(&convert),
+        Err(ExchangeError::NotSynchronized)
+    ));
+    assert_eq!(service.sync_official_catalog(game).unwrap().currencies, 1);
+    service
+        .sync_exchange(&SyncExchangeRequest {
+            market: scope,
+            now_unix_secs: 7200,
+            hours: 1,
+        })
+        .unwrap();
+    let result = service.convert_currency(&convert).unwrap();
+    assert_eq!(result.from_metadata_id, ESSENCE);
+    close(result.amount, 60.0);
+    mock.done();
+}
+
+#[test]
+fn saved_trade_replaces_existing_file_and_rejects_invalid_data_before_writing() {
+    let directory = TempDir::new("saved").unwrap();
+    let path = directory.0.join("bookmarks.json");
+    let empty = SavedTradeStore::default();
+    empty.save_to_path(&path).unwrap();
+    let store = SavedTradeStore {
+        folders: vec![SavedTradeFolder {
+            id: "test".to_owned(),
+            title: "保存".to_owned(),
+            bookmarks: vec![SavedTradeBookmark {
+                id: "bookmark".to_owned(),
+                title: "価格確認".to_owned(),
+                game: GameVersion::Poe1,
+                league: STANDARD.to_owned(),
+                query: query(GameVersion::Poe1),
+                tags: vec!["テスト".to_owned()],
+                note: String::new(),
+                target_price_note: String::new(),
+            }],
+        }],
+        ..empty
+    };
+    let mut service = CoreService::default();
+    service.save_saved_trades(&path, store.clone()).unwrap();
+    assert_eq!(service.saved_trades(), &store);
+    let invalid = SavedTradeStore {
+        schema_version: 99,
+        ..store.clone()
+    };
+    assert!(service.save_saved_trades(&path, invalid).is_err());
+    assert_eq!(SavedTradeStore::load_from_path(&path).unwrap(), store);
+    assert_eq!(service.load_saved_trades(&path).unwrap(), &store);
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+#[test]
+fn ureq_returns_error_status_headers_and_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8(request)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("user-agent: faustx/0.1")
+        );
+        socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 6\r\nConnection: close\r\n\r\n\xE5\xBE\x85\xE6\xA9\x9F").unwrap();
+    });
+    let response = UreqTransport::default().get(&url).unwrap();
+    assert_eq!(response.status, 429);
+    assert_eq!(response.headers["retry-after"], "42");
+    assert_eq!(response.body, "待機");
+    server.join().unwrap();
+}
