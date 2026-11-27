@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -6,6 +7,7 @@ use faustx_data::{Catalog, CrossLocaleIndex, ImportReport};
 pub use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize};
 
+use crate::bulk::{self, BulkAssessRequest, BulkValuationReport};
 use crate::custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
 use crate::exchange::{
     ConversionRates, CurrencyConversion, ExchangeEngine, ExchangeError, ExchangeSnapshot,
@@ -15,7 +17,9 @@ use crate::history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore}
 use crate::http::{HttpTransport, UreqTransport};
 use crate::model::{GameVersion, Locale, ParsedItem, TradeQuery};
 use crate::parser::{ParseError, parse_item_text};
-use crate::query::{QueryOptions, build_trade_query, query_from_lookup_hit};
+use crate::query::{
+    QueryOptions, build_trade_query, official_trade_query_url, query_from_lookup_hit,
+};
 use crate::saved_trade::{
     BookmarkPatch, ImportSummary, SavedTradeBookmark, SavedTradeError, SavedTradeFolder,
     SavedTradeStore,
@@ -175,6 +179,19 @@ impl CoreService {
         query_from_lookup_hit(hit, &self.catalog)
     }
 
+    /// Builds the official payload and its browser link locally.
+    #[must_use]
+    pub fn trade_query_link(
+        &self,
+        query: &TradeQuery,
+        league: &str,
+        locale: Locale,
+    ) -> (serde_json::Value, String) {
+        let payload = query.to_official_payload(&self.catalog);
+        let url = official_trade_query_url(query.game, locale, league, &payload);
+        (payload, url)
+    }
+
     /// # Errors
     /// Returns an error if the exchange window fails to load.
     pub fn sync_exchange(
@@ -197,6 +214,43 @@ impl CoreService {
     #[must_use]
     pub fn exchange_snapshot(&self, market: &MarketScope) -> Option<&ExchangeSnapshot> {
         self.snapshots.get(market)
+    }
+
+    /// Loads available hourly data from disk without issuing requests.
+    ///
+    /// # Errors
+    /// Returns an error if the disk cache cannot be read.
+    pub fn load_cached_exchange(
+        &mut self,
+        request: &SyncExchangeRequest,
+    ) -> Result<(), ExchangeError> {
+        let snapshot = self.exchange.sync_cached(
+            request.market.game,
+            &request.market.league,
+            request.now_unix_secs,
+            request.hours,
+        )?;
+        if snapshot.hours_available > 0 {
+            self.snapshots.insert(request.market.clone(), snapshot);
+        }
+        Ok(())
+    }
+
+    /// Values recognized currencies in the market's base unit. Missing rates remain unvalued.
+    ///
+    /// # Errors
+    /// Returns an error if the total or a divine equivalent cannot be represented.
+    pub fn assess_bulk(
+        &self,
+        request: &BulkAssessRequest,
+    ) -> Result<BulkValuationReport, ExchangeError> {
+        let rates = ConversionRates {
+            game: request.market.game,
+            league: &request.market.league,
+            snapshot: self.exchange_snapshot(&request.market),
+            custom: Some(&self.custom_rates),
+        };
+        bulk::assess(request, &rates, &self.catalog, &self.lookup)
     }
 
     #[must_use]
@@ -281,6 +335,39 @@ impl CoreService {
     ) -> Result<&SavedTradeStore, SavedTradeError> {
         self.saved_trades = SavedTradeStore::load_from_path(path)?;
         Ok(&self.saved_trades)
+    }
+
+    /// Reloads the shared store and treats a missing file as a new store.
+    ///
+    /// # Errors
+    /// Returns an error for an unreadable or invalid file.
+    pub fn reload_saved_trades(&mut self, path: impl AsRef<Path>) -> Result<(), SavedTradeError> {
+        self.saved_trades = SavedTradeStore::load_or_default(path.as_ref())?;
+        Ok(())
+    }
+
+    /// Acquires the shared write lock, edits the latest store and persists it atomically.
+    ///
+    /// # Errors
+    /// Returns an error if locking, loading, editing or persistence fails.
+    pub fn edit_saved_trades<T>(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(&mut SavedTradeStore) -> Result<T, SavedTradeError>,
+    ) -> Result<T, SavedTradeError> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .map_err(|error| SavedTradeError::Io(error.to_string()))?;
+        lock.lock()
+            .map_err(|error| SavedTradeError::Io(error.to_string()))?;
+        let mut store = SavedTradeStore::load_or_default(path)?;
+        let result = edit(&mut store)?;
+        self.save_saved_trades(path, store)?;
+        Ok(result)
     }
 
     /// # Errors

@@ -227,6 +227,29 @@ pub fn official_trade_url(
     league: &str,
     search_id: &str,
 ) -> String {
+    format!(
+        "{}/{}",
+        trade_search_page(game, locale, league),
+        encode_segment(search_id)
+    )
+}
+
+/// Builds a browser link with the search payload embedded in its query string.
+#[must_use]
+pub fn official_trade_query_url(
+    game: GameVersion,
+    locale: Locale,
+    league: &str,
+    payload: &Value,
+) -> String {
+    format!(
+        "{}?q={}",
+        trade_search_page(game, locale, league),
+        encode_segment(&payload.to_string())
+    )
+}
+
+fn trade_search_page(game: GameVersion, locale: Locale, league: &str) -> String {
     let host = match locale {
         Locale::Ja => "jp",
         Locale::En => "www",
@@ -236,9 +259,8 @@ pub fn official_trade_url(
         GameVersion::Poe2 => "trade2/search/poe2",
     };
     format!(
-        "https://{host}.pathofexile.com/{path}/{}/{}",
-        encode_segment(league),
-        encode_segment(search_id)
+        "https://{host}.pathofexile.com/{path}/{}",
+        encode_segment(league)
     )
 }
 

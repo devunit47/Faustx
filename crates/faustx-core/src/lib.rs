@@ -1,8 +1,10 @@
 mod atomic_file;
+pub mod bulk;
 pub mod custom_rates;
 pub mod exchange;
 pub mod history;
 pub mod http;
+pub mod live_search;
 pub mod model;
 mod modifier;
 pub mod parser;
@@ -13,7 +15,11 @@ pub mod saved_trade;
 pub mod service;
 mod statistics;
 pub mod trade_client;
+pub mod whisper;
 
+pub use bulk::{
+    BulkAssessRequest, BulkLineInput, BulkValuationItem, BulkValuationReport, parse_bulk_text,
+};
 pub use custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
 pub use history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 pub use model::*;

@@ -4,6 +4,7 @@ members = [
     "crates/faustx-core",
     "crates/faustx-win32",
     "crates/faustx-app",
+    "crates/faustx-mcp",
 ]
 resolver = "3"
 

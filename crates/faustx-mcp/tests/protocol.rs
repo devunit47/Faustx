@@ -1,0 +1,525 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use faustx_core::exchange::{DIVINE_METADATA, base_metadata, latest_completed_hour};
+use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
+use faustx_core::{CoreService, CustomRateEntry, CustomRateError, GameVersion, SearchHistoryEntry};
+use faustx_mcp::McpServer;
+use serde_json::{Value, json};
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> io::Result<Self> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "faustx-mcp-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+#[derive(Default)]
+struct Official {
+    requests: AtomicUsize,
+    offline: bool,
+}
+
+impl HttpTransport for Official {
+    fn get(&self, url: &str) -> Result<HttpResponse, HttpError> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if self.offline {
+            return Err(HttpError::Timeout);
+        }
+        assert!(url.starts_with("https://web.poecdn.com/api/currency-exchange/poe2/"));
+        let currency = DIVINE_METADATA;
+        let base = base_metadata(GameVersion::Poe2);
+        let digest = json!({"markets": [{
+            "league": "Standard", "market_pair": [currency, base],
+            "volume_traded": { (currency): 4, (base): 800 },
+            "lowest_ratio": { (currency): 1, (base): 200 },
+            "highest_ratio": { (currency): 1, (base): 200 },
+            "lowest_stock": { (currency): 5, (base): 5 },
+            "highest_stock": { (currency): 5, (base): 5 }
+        }]});
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: digest.to_string(),
+        })
+    }
+
+    fn post_json(&self, _url: &str, _body: &Value) -> Result<HttpResponse, HttpError> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        Err(HttpError::Timeout)
+    }
+}
+
+fn request(server: &mut McpServer, method: &str, params: Value) -> Value {
+    let mut message = json!({"jsonrpc": "2.0", "id": "test", "method": method});
+    message["params"] = params;
+    line(server, &message.to_string())
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Assertion helper fails on a missing or invalid test response."
+)]
+fn line(server: &mut McpServer, input: &str) -> Value {
+    serde_json::from_str(&server.handle_json_line(input).unwrap()).unwrap()
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "Assertion helper checks both representations of test tool responses."
+)]
+fn call(server: &mut McpServer, name: &str, arguments: Value) -> Value {
+    let mut params = json!({"name":name});
+    params["arguments"] = arguments;
+    let response = request(server, "tools/call", params);
+    let result = &response["result"];
+    assert_eq!(result["isError"], false, "{response}");
+    assert_eq!(result["content"][0]["type"], "text");
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, result["structuredContent"]);
+    text
+}
+
+fn query() -> Value {
+    json!({"game":"poe1","status":"available","stats":[],"name":"Headhunter"})
+}
+
+fn core_with_rate() -> Result<CoreService, CustomRateError> {
+    let mut core = CoreService::default();
+    core.set_custom_rate(CustomRateEntry {
+        game: GameVersion::Poe2,
+        league: "Standard".to_owned(),
+        currency_id: "divine".to_owned(),
+        base_amount: 125.0,
+        note: String::new(),
+    })?;
+    Ok(core)
+}
+
+#[test]
+fn negotiates_initialize_and_handles_ping_and_notifications() {
+    let dir = TestDirectory::new().unwrap();
+    let mut server = McpServer::new(&dir.0).unwrap();
+    for (requested, returned) in [("2025-06-18", "2025-06-18"), ("future", "2025-11-25")] {
+        let init = request(
+            &mut server,
+            "initialize",
+            json!({
+                "protocolVersion": requested, "capabilities": {}, "clientInfo": {"name":"test","version":"1"}
+            }),
+        );
+        assert_eq!(init["jsonrpc"], "2.0");
+        assert_eq!(init["id"], "test");
+        assert_eq!(init["result"]["protocolVersion"], returned);
+        assert_eq!(init["result"]["capabilities"], json!({"tools":{}}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "faustx-mcp");
+        assert_eq!(
+            init["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    assert_eq!(request(&mut server, "ping", json!({}))["result"], json!({}));
+    for notification in [
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","method":"ping","id":null}"#,
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"save_trade_bookmark"}}"#,
+    ] {
+        assert!(server.handle_json_line(notification).is_none());
+    }
+    assert!(!dir.0.join("saved-trades.json").exists());
+}
+
+#[test]
+fn reports_json_rpc_and_tool_errors() {
+    let dir = TestDirectory::new().unwrap();
+    let mut server = McpServer::new(&dir.0).unwrap();
+    for (input, code) in [
+        ("{", -32700),
+        ("[]", -32600),
+        (r#"{"jsonrpc":"1.0","method":"ping","id":7}"#, -32600),
+        (r#"{"jsonrpc":"2.0","method":"ping","id":[]}"#, -32600),
+        (r#"{"jsonrpc":"2.0","method":"invalid","id":7}"#, -32601),
+        (
+            r#"{"jsonrpc":"2.0","method":"ping","id":7,"params":[]}"#,
+            -32602,
+        ),
+    ] {
+        assert_eq!(line(&mut server, input)["error"]["code"], code);
+    }
+    for params in [
+        json!({"name":"unknown"}),
+        json!({"name":"lookup_cross_locale","arguments":{"query":"x","game":"invalid"}}),
+        json!({"name":"assess_bulk_items","arguments":{"game":"poe1","league":"Standard","text":"x","items":[]}}),
+        json!({"name":"tools/list","arguments":false}),
+    ] {
+        assert_eq!(
+            request(&mut server, "tools/call", params)["error"]["code"],
+            -32602
+        );
+    }
+    let result = request(
+        &mut server,
+        "tools/call",
+        json!({"name":"parse_item_text","arguments":{"text":"invalid"}}),
+    );
+    assert_eq!(result["result"]["isError"], true);
+    assert!(result["result"]["content"][0]["text"].is_string());
+}
+
+#[test]
+fn discovers_all_nine_tools_with_input_schemas() {
+    let dir = TestDirectory::new().unwrap();
+    let mut server = McpServer::new(&dir.0).unwrap();
+    let reply = request(&mut server, "tools/list", json!({}));
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 9);
+    for name in [
+        "lookup_cross_locale",
+        "parse_item_text",
+        "build_trade_query",
+        "get_currency_rates",
+        "assess_bulk_items",
+        "list_saved_trades",
+        "save_trade_bookmark",
+        "export_saved_trades",
+        "list_search_history",
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert!(!tool["description"].as_str().unwrap().is_empty());
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert!(tool["inputSchema"]["properties"].is_object());
+    }
+}
+
+#[test]
+fn looks_up_both_languages_and_parses_both_games() {
+    let dir = TestDirectory::new().unwrap();
+    let mut server = McpServer::new(&dir.0).unwrap();
+    for query in ["Headhunter", "ヘッドハンター"] {
+        let lookup = call(
+            &mut server,
+            "lookup_cross_locale",
+            json!({
+                "query":query,"kind":"item","game":"poe1","limit":1
+            }),
+        );
+        let hits = lookup["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0]["text"],
+            json!({"en":"Headhunter","ja":"ヘッドハンター"})
+        );
+    }
+    for game in ["poe1", "poe2"] {
+        for (locale, text) in [
+            (
+                "en",
+                "Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 2/20",
+            ),
+            (
+                "ja",
+                "アイテムクラス: スタック可能な通貨\nレアリティ: 通貨\nカオスオーブ\n--------\nスタック数: 2/20",
+            ),
+        ] {
+            let parsed = call(
+                &mut server,
+                "parse_item_text",
+                json!({"text":text,"game_hint":game}),
+            );
+            assert_eq!(parsed["game"], game);
+            assert_eq!(parsed["source_locale"], locale);
+            assert_eq!(parsed["localized_name"]["en"], "Chaos Orb");
+        }
+    }
+}
+
+#[test]
+fn builds_official_queries_from_text_and_dictionary_hit() {
+    let dir = TestDirectory::new().unwrap();
+    let transport = Arc::new(Official::default());
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let lookup = call(
+        &mut server,
+        "lookup_cross_locale",
+        json!({
+            "query":"Headhunter","kind":"item","game":"poe1","limit":1
+        }),
+    );
+    let built = call(
+        &mut server,
+        "build_trade_query",
+        json!({
+            "hit":lookup["hits"][0],"league":"Standard","locale":"ja"
+        }),
+    );
+    assert_eq!(built["payload"]["query"]["name"], "Headhunter");
+    let url = built["official_trade_url"].as_str().unwrap();
+    assert!(url.starts_with("https://jp.pathofexile.com/trade/search/Standard?q=%7B"));
+    assert!(url.contains("%22name%22%3A%22Headhunter%22"));
+
+    let built = call(
+        &mut server,
+        "build_trade_query",
+        json!({
+            "text":"レアリティ: 通貨\nカオスオーブ","game_hint":"poe2","league":"Hardcore Standard"
+        }),
+    );
+    assert_eq!(built["payload"]["query"]["type"], "Chaos Orb");
+    let url = built["official_trade_url"].as_str().unwrap();
+    assert!(
+        url.starts_with("https://www.pathofexile.com/trade2/search/poe2/Hardcore%20Standard?q=%7B")
+    );
+    assert!(url.contains("%22type%22%3A%22Chaos%20Orb%22"));
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn returns_market_rates_conversion_and_cached_24_hour_trend() {
+    let dir = TestDirectory::new().unwrap();
+    let transport = Arc::new(Official::default());
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let args = json!({"game":"poe2","league":"Standard","from":"神のオーブ","to":"exalted","amount":2,"include_trend":true});
+    let result = call(&mut server, "get_currency_rates", args.clone());
+    assert_eq!(result["conversion"]["amount"], json!(400.0));
+    assert_eq!(result["trend"]["points"].as_array().unwrap().len(), 24);
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 24);
+
+    let mut reopened = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let cached = call(&mut reopened, "get_currency_rates", args);
+    assert_eq!(cached["trend"], result["trend"]);
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 24);
+    let result = call(
+        &mut reopened,
+        "get_currency_rates",
+        json!({"game":"poe2","league":"Standard","offline":true}),
+    );
+    assert_eq!(result["rates"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn assesses_bulk_inputs_and_uses_custom_rates_on_network_failure() {
+    let dir = TestDirectory::new().unwrap();
+    core_with_rate()
+        .unwrap()
+        .save_custom_rates(dir.0.join("custom-rates.json"))
+        .unwrap();
+    let transport = Arc::new(Official {
+        offline: true,
+        ..Official::default()
+    });
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let result = call(
+        &mut server,
+        "get_currency_rates",
+        json!({
+            "game":"poe2","league":"Standard","from":"div","amount":2
+        }),
+    );
+    assert_eq!(result["conversion"]["used_custom_rate"], true);
+    assert_eq!(result["conversion"]["amount"], json!(250.0));
+    assert!(result["refresh_error"].is_string());
+
+    let result = call(
+        &mut server,
+        "assess_bulk_items",
+        json!({
+            "game":"poe2","league":"Standard","text":"神のオーブ x 2\n3x 高貴なオーブ\nUnknown","offline":true
+        }),
+    );
+    assert_eq!(result["total_base"], json!(253.0));
+    assert_eq!(result["unvalued"].as_array().unwrap().len(), 1);
+    let result = call(
+        &mut server,
+        "assess_bulk_items",
+        json!({
+            "game":"poe2","league":"Standard","items":[{"query":"divine","quantity":2}],"offline":true
+        }),
+    );
+    assert_eq!(result["total_divine"], json!(2.0));
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn falls_back_to_partial_disk_cache_when_latest_hour_is_unreachable() {
+    let dir = TestDirectory::new().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let previous = latest_completed_hour(now) - 3600;
+    let cache = dir.0.join("exchange-cache");
+    fs::create_dir(&cache).unwrap();
+    let digest = Official::default()
+        .get("https://web.poecdn.com/api/currency-exchange/poe2/fixture")
+        .unwrap();
+    fs::write(cache.join(format!("poe2-{previous}.json")), digest.body).unwrap();
+    let mut server = McpServer::with_transport(
+        &dir.0,
+        Arc::new(Official {
+            offline: true,
+            ..Official::default()
+        }),
+    )
+    .unwrap();
+    let result = call(
+        &mut server,
+        "get_currency_rates",
+        json!({
+            "game":"poe2","league":"Standard","from":"divine","include_trend":true
+        }),
+    );
+    assert_eq!(result["conversion"]["amount"], json!(200.0));
+    assert_eq!(result["hours_available"], 1);
+    assert_eq!(result["trend"]["points"][0]["hour_unix_secs"], previous);
+    assert!(result["refresh_error"].is_string());
+}
+
+#[test]
+fn saves_lists_exports_and_reopens_bookmarks_without_lost_updates() {
+    let dir = TestDirectory::new().unwrap();
+    let first = McpServer::new(&dir.0).unwrap();
+    let second = McpServer::new(&dir.0).unwrap();
+    let save = |mut server, title| {
+        call(
+            &mut server,
+            "save_trade_bookmark",
+            json!({
+                "folder_title":"装備","title":title,"league":"Standard","query":query(),"tags":["Build"]
+            }),
+        )
+    };
+    let a = std::thread::spawn(move || save(first, "First"));
+    let b = std::thread::spawn(move || save(second, "Second"));
+    let saved = a.join().unwrap();
+    assert_eq!(saved["folder_id"], b.join().unwrap()["folder_id"]);
+    let mut server = McpServer::new(&dir.0).unwrap();
+    let list = call(
+        &mut server,
+        "list_saved_trades",
+        json!({"query":"Build","game":"poe1","league":"Standard"}),
+    );
+    assert_eq!(list["folders"][0]["title"], "装備");
+    assert_eq!(list["bookmarks"].as_array().unwrap().len(), 2);
+    for args in [json!({}), json!({"folder_id":saved["folder_id"]})] {
+        let exported = call(&mut server, "export_saved_trades", args);
+        assert_eq!(exported["schema_version"], 1);
+        assert_eq!(
+            exported["folders"][0]["bookmarks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn preserves_corrupted_saved_trade_file_on_failed_write() {
+    let dir = TestDirectory::new().unwrap();
+    let path = dir.0.join("saved-trades.json");
+    fs::write(&path, "corrupted").unwrap();
+    let mut server = McpServer::new(&dir.0).unwrap();
+    let result = request(
+        &mut server,
+        "tools/call",
+        json!({
+            "name":"save_trade_bookmark","arguments":{"title":"test","league":"Standard","query":query()}
+        }),
+    );
+    assert_eq!(result["result"]["isError"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), "corrupted");
+}
+
+#[test]
+fn lists_search_history_and_filters_favorites() {
+    let dir = TestDirectory::new().unwrap();
+    let mut core = CoreService::default();
+    for (name, pinned) in [("Favorite", true), ("Other", false)] {
+        let mut query = query();
+        query["name"] = json!(name);
+        core.record_search(SearchHistoryEntry {
+            id: String::new(),
+            title: name.to_owned(),
+            game: GameVersion::Poe1,
+            league: "Standard".to_owned(),
+            query: serde_json::from_value(query).unwrap(),
+            pinned,
+            searched_at_unix_secs: 123,
+            total_matches: None,
+            summary_label: None,
+            official_trade_url: None,
+        })
+        .unwrap();
+    }
+    core.save_search_history(dir.0.join("search-history.json"))
+        .unwrap();
+    let mut server = McpServer::new(&dir.0).unwrap();
+    let list = call(&mut server, "list_search_history", json!({}));
+    assert_eq!(list["entries"].as_array().unwrap().len(), 2);
+    let favorites = call(
+        &mut server,
+        "list_search_history",
+        json!({"pinned_only":true,"game":"poe1"}),
+    );
+    assert_eq!(favorites["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(favorites["entries"][0]["title"], "Favorite");
+}
+
+#[test]
+fn runs_real_stdio_binary_with_one_response_line_per_request() {
+    let dir = TestDirectory::new().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_faustx-mcp"))
+        .arg("--data-dir")
+        .arg(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let messages: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["id"], 1);
+    assert_eq!(messages[1]["result"], json!({}));
+}

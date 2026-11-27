@@ -224,6 +224,32 @@ impl ExchangeEngine {
         now_unix_secs: u64,
         hours: u8,
     ) -> Result<ExchangeSnapshot, ExchangeError> {
+        Self::collect_window(game, league, now_unix_secs, hours, |hour| {
+            self.load_hour(game, hour)
+        })
+    }
+
+    pub(crate) fn sync_cached(
+        &self,
+        game: GameVersion,
+        league: &str,
+        now_unix_secs: u64,
+        hours: u8,
+    ) -> Result<ExchangeSnapshot, ExchangeError> {
+        Self::collect_window(game, league, now_unix_secs, hours, |hour| {
+            self.cache
+                .as_ref()
+                .map_or(Ok(None), |cache| cache.load(game, hour))
+        })
+    }
+
+    fn collect_window(
+        game: GameVersion,
+        league: &str,
+        now_unix_secs: u64,
+        hours: u8,
+        load_hour: impl Fn(u64) -> Result<Option<HourPayload>, ExchangeError>,
+    ) -> Result<ExchangeSnapshot, ExchangeError> {
         let latest_hour = latest_completed_hour(now_unix_secs);
         let hours_requested = hours.min(MAX_HOURS);
         let completed = now_unix_secs / HOUR;
@@ -235,7 +261,7 @@ impl ExchangeEngine {
                 break;
             }
             let hour = latest_hour - u64::from(offset) * HOUR;
-            if let Some(payload) = self.load_hour(game, hour)? {
+            if let Some(payload) = load_hour(hour)? {
                 hours_available += 1;
                 observed_leagues.extend(payload.markets.iter().filter_map(|market| {
                     market
@@ -371,6 +397,21 @@ pub(crate) struct ConversionRates<'a> {
 }
 
 impl ConversionRates<'_> {
+    pub(crate) fn valuation_quote<'a>(
+        &'a self,
+        catalog: &'a Catalog,
+        index: &CrossLocaleIndex,
+        query: &str,
+    ) -> Result<(&'a str, Option<&'a CurrencyEntry>, f64, bool), ExchangeError> {
+        let (id, entry) = self.resolve(catalog, index, query)?;
+        let custom = self.custom_rate_for(id, entry);
+        let rate = self.rate(id, custom)?;
+        if !positive(rate) {
+            return Err(ExchangeError::MissingQuote(id.to_owned()));
+        }
+        Ok((id, entry, rate, custom.is_some()))
+    }
+
     pub(crate) fn convert(
         &self,
         catalog: &Catalog,

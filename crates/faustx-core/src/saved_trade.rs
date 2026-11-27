@@ -341,6 +341,14 @@ impl SavedTradeStore {
         Self::import_json(&json)
     }
 
+    pub(crate) fn load_or_default(path: &Path) -> Result<Self, SavedTradeError> {
+        match fs::read_to_string(path) {
+            Ok(json) => Self::import_json(&json),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(SavedTradeError::Io(error.to_string())),
+        }
+    }
+
     /// # Errors
     /// Returns an error if validation, serialization, or the atomic replacement fails.
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), SavedTradeError> {

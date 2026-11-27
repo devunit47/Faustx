@@ -2,6 +2,7 @@ mod exchange;
 mod history;
 mod price;
 mod saved;
+mod workflow;
 
 use faustx_data::{Catalog, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
 use faustx_win32::{Command, MemoryUsage};
@@ -15,7 +16,7 @@ use gpui_kit::{
     component::{
         Sizable,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::{Input, InputState, TextareaState},
         scroll::ScrollableElement,
     },
     div, point,
@@ -41,6 +42,7 @@ enum Tab {
     Lookup,
     Saved,
     Exchange,
+    Workflow,
 }
 
 #[derive(Clone, Copy)]
@@ -58,9 +60,12 @@ enum Field {
     RateCurrency,
     RateAmount,
     RateNote,
+    ClientLogPath,
+    BulkText,
 }
 
-const FIELDS: usize = Field::RateNote as usize + 1;
+const SINGLE_LINE_FIELDS: usize = Field::BulkText as usize;
+const FIELDS: usize = SINGLE_LINE_FIELDS + 1;
 const CONVERSION_FIELDS: [Field; 3] = [Field::From, Field::To, Field::Amount];
 
 pub struct OverlayInfo {
@@ -71,7 +76,8 @@ pub struct OverlayInfo {
 }
 
 pub struct Overlay {
-    inputs: [Entity<InputState>; FIELDS],
+    inputs: [Entity<InputState>; SINGLE_LINE_FIELDS],
+    bulk_input: Entity<TextareaState>,
     values: [SharedString; FIELDS],
     preedit: [Option<String>; FIELDS],
     original_fields: [SharedString; saved::EDIT_FIELDS.len()],
@@ -85,6 +91,7 @@ pub struct Overlay {
     commands: UnboundedSender<Command>,
     info: OverlayInfo,
     tab: Tab,
+    workflow_tab: workflow::WorkflowTab,
     league_picker_open: bool,
     visible_memory: Option<MemoryUsage>,
     _subscriptions: Vec<Subscription>,
@@ -99,6 +106,7 @@ impl Overlay {
         cx: &mut Context<Self>,
     ) -> Self {
         model.update(cx, |model, _| model.editing_bookmark = None);
+        let log_path = SharedString::from(model.read(cx).workflow.log_path.clone());
         let inputs = [
             "Headhunter, maximum Life, カオスオーブ…",
             "Divine Orb / 神のオーブ",
@@ -113,21 +121,42 @@ impl Overlay {
             "Divine Orb / 神のオーブ",
             "",
             "",
+            r"C:\…\logs\Client.txt",
         ]
         .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
+        inputs[Field::ClientLogPath as usize].update(cx, |state, cx| {
+            state.set_value(log_path.clone(), window, cx);
+        });
+        let bulk_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("Chaos Orb 20\n神のオーブ × 2")
+        });
         let mut subscriptions = vec![cx.observe(&model, |_, _, cx| cx.notify())];
         for (index, input) in inputs.iter().enumerate() {
             subscriptions.push(
                 cx.observe_in(input, window, move |overlay, input, window, cx| {
-                    overlay.input_changed(&input, index, window, cx);
+                    let value = input.read(cx).value();
+                    let marked = input.update(cx, |state, cx| state.marked_text_range(window, cx));
+                    overlay.input_changed(index, value, marked, cx);
                 }),
             );
         }
+        subscriptions.push(
+            cx.observe_in(&bulk_input, window, |overlay, input, window, cx| {
+                let value = input.read(cx).value();
+                let marked = input.update(cx, |state, cx| state.marked_text_range(window, cx));
+                overlay.input_changed(Field::BulkText as usize, value, marked, cx);
+            }),
+        );
+        let mut values: [SharedString; FIELDS] = Default::default();
+        values[Field::ClientLogPath as usize] = log_path;
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         Self {
             inputs,
-            values: Default::default(),
+            bulk_input,
+            values,
             preedit: Default::default(),
             original_fields: Default::default(),
             edit_folder: None,
@@ -140,6 +169,7 @@ impl Overlay {
             commands,
             info,
             tab: Tab::Price,
+            workflow_tab: workflow::WorkflowTab::Whispers,
             league_picker_open: false,
             visible_memory: None,
             _subscriptions: subscriptions,
@@ -148,13 +178,11 @@ impl Overlay {
 
     fn input_changed(
         &mut self,
-        input: &Entity<InputState>,
         index: usize,
-        window: &mut Window,
+        value: SharedString,
+        marked: Option<std::ops::Range<usize>>,
         cx: &mut Context<Self>,
     ) {
-        let value = input.read(cx).value();
-        let marked = input.update(cx, |state, cx| state.marked_text_range(window, cx));
         let preedit = marked.map(|range| {
             let units: Vec<_> = value
                 .encode_utf16()
@@ -190,10 +218,14 @@ impl Overlay {
 
     fn focus_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
-        for (index, preedit) in self.preedit.iter_mut().enumerate() {
+        for (input, preedit) in self.inputs.iter().zip(&mut self.preedit) {
             if preedit.take().is_some() {
-                self.inputs[index].update(cx, |state, cx| state.unmark_text(window, cx));
+                input.update(cx, |state, cx| state.unmark_text(window, cx));
             }
+        }
+        if self.preedit[Field::BulkText as usize].take().is_some() {
+            self.bulk_input
+                .update(cx, |state, cx| state.unmark_text(window, cx));
         }
     }
 
@@ -420,6 +452,11 @@ impl Overlay {
                 "exchange-tab",
                 tr(locale, "Currency Exchange 相場", "Currency Exchange"),
             ),
+            (
+                Tab::Workflow,
+                "workflow-tab",
+                tr(locale, "トレード支援", "Workflow"),
+            ),
         ] {
             let button = Button::new(id).small().label(label).on_click(cx.listener(
                 move |overlay, _, window, cx| {
@@ -599,6 +636,7 @@ impl Render for Overlay {
                 Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
                 Tab::Saved => ("saved-content", self.saved_panel(model, cx)),
                 Tab::Exchange => ("exchange-content", self.exchange_panel(model, cx)),
+                Tab::Workflow => ("workflow-content", self.workflow_panel(model, cx)),
             };
             (id, &self.scroll, content)
         };
@@ -608,6 +646,11 @@ impl Render for Overlay {
                 let composing = overlay.preedit.iter().any(Option::is_some);
                 if event.keystroke.key == "escape"
                     && !composing
+                    && !overlay
+                        .bulk_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
                     && !overlay
                         .inputs
                         .iter()

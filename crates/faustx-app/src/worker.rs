@@ -1,3 +1,5 @@
+pub mod workflow;
+
 use std::{
     fs::{self, File},
     io,
@@ -20,6 +22,7 @@ use faustx_data::{
     Catalog, CrossLocaleIndex, ImportReport, Locale, LookupKind, LookupRequest, normalize,
 };
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use workflow::{WorkflowJob, WorkflowUpdate, WorkflowWorker};
 
 pub type Dictionary = (Arc<Catalog>, Arc<CrossLocaleIndex>);
 
@@ -46,6 +49,7 @@ pub enum Job {
     Saved(SavedAction),
     History(HistoryAction),
     Rates(RateAction),
+    Workflow(WorkflowJob),
 }
 
 pub enum SavedAction {
@@ -83,6 +87,7 @@ pub enum Event {
         warnings: Vec<String>,
     },
     Complete(Result<Output, JobError>),
+    Workflow(WorkflowUpdate),
 }
 
 pub struct PricesOutput {
@@ -106,6 +111,7 @@ pub enum Output {
     Export(String),
     History(Vec<SearchHistoryEntry>),
     Rates(MarketScope, CustomRateStore),
+    Workflow(WorkflowUpdate),
 }
 
 #[derive(Debug)]
@@ -175,11 +181,34 @@ fn run(directory: Option<&Path>, jobs: &mpsc::Receiver<Job>, events: &UnboundedS
     {
         return;
     }
-    for job in jobs {
-        if events
-            .unbounded_send(Event::Complete(execute(job, directory, &mut service)))
-            .is_err()
-        {
+    let mut workflow = WorkflowWorker::default();
+    loop {
+        let job = match workflow.next_timeout() {
+            Some(timeout) => jobs.recv_timeout(timeout),
+            None => jobs
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let delivery = match job {
+            Ok(job) => {
+                let result = execute(job, directory, &mut service, &mut workflow);
+                if let Err(JobError::RateLimit(seconds)) = &result
+                    && let Some(update) = workflow.stop_for_rate_limit(*seconds)
+                    && events.unbounded_send(Event::Workflow(update)).is_err()
+                {
+                    break;
+                }
+                events.unbounded_send(Event::Complete(result))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let Some(update) = workflow.tick(&mut service) else {
+                    continue;
+                };
+                events.unbounded_send(Event::Workflow(update))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if delivery.is_err() {
             break;
         }
     }
@@ -217,6 +246,7 @@ fn execute(
     job: Job,
     directory: Option<&Path>,
     service: &mut CoreService,
+    workflow: &mut WorkflowWorker,
 ) -> Result<Output, JobError> {
     match job {
         Job::Leagues(game) => Ok(Output::Leagues(
@@ -260,9 +290,19 @@ fn execute(
             .convert_currency(&request)
             .map(Output::Convert)
             .map_err(|error| detail(&error)),
-        Job::Saved(action) => saved(service, directory, action),
+        Job::Saved(action) => {
+            let output = saved(service, directory, action)?;
+            if let Output::Saved {
+                store, edited_id, ..
+            } = &output
+            {
+                workflow.reconcile(store, edited_id.as_deref());
+            }
+            Ok(output)
+        }
         Job::History(action) => edit_history(service, directory, action),
         Job::Rates(action) => edit_rates(service, directory, action),
+        Job::Workflow(job) => workflow.execute(job, service).map(Output::Workflow),
     }
 }
 
@@ -403,6 +443,11 @@ fn saved(
     action: SavedAction,
 ) -> Result<Output, JobError> {
     if let SavedAction::Export(folder) = action {
+        if let Some(directory) = directory {
+            service
+                .reload_saved_trades(directory.join(SAVED_FILE))
+                .map_err(|error| detail(&error))?;
+        }
         let json = match folder {
             Some(folder) => service.export_folder_json(&folder),
             None => service.export_all_json(),
@@ -410,10 +455,8 @@ fn saved(
         return json.map(Output::Export).map_err(|error| detail(&error));
     }
     let path = data_path(directory, SAVED_FILE)?;
-    let mut store = service.saved_trades().clone();
-    let (imported, edited_id) = edit_saved(&mut store, action).map_err(|error| detail(&error))?;
-    service
-        .save_saved_trades(path, store)
+    let (imported, edited_id) = service
+        .edit_saved_trades(&path, |store| edit_saved(store, action))
         .map_err(|error| detail(&error))?;
     Ok(Output::Saved {
         store: service.saved_trades().clone(),

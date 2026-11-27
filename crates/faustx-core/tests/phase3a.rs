@@ -1,0 +1,384 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use faustx_core::exchange::{DIVINE_METADATA, base_metadata};
+use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
+use faustx_core::live_search::{LiveSearchEntry, LiveSearchTracker};
+use faustx_core::trade_client::{PriceCheckResult, PriceListing, PriceSummary};
+use faustx_core::whisper::{
+    AreaEvent, ClientLogEvent, ClientLogTailer, TradeWhisper, WhisperAction, WhisperDirection,
+    format_chat_command, parse_client_log_line,
+};
+use faustx_core::{
+    BulkAssessRequest, BulkLineInput, CoreService, CustomRateEntry, GameVersion, Locale,
+    MarketScope, SyncExchangeRequest, TradeQuery, TradeStatus, parse_bulk_text,
+};
+use faustx_data::Catalog;
+use serde_json::{Value, json};
+
+fn whisper(line: &str) -> Option<TradeWhisper> {
+    parse_client_log_line(line).and_then(|event| match event {
+        ClientLogEvent::TradeWhisper(whisper) => Some(whisper),
+        ClientLogEvent::Area(_) => None,
+    })
+}
+
+fn close(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+}
+
+#[test]
+fn parses_bilingual_trade_whispers_with_tab_coordinates() {
+    let en = whisper(concat!(
+        "2026/11/27 10:00:00 100 abc [INFO Client 123] ",
+        "@From <Guild> Buyer: Hi, I would like to buy your Ailment Loop listed for ",
+        "1.5 divine in Hardcore Standard (stash tab \"~price 1.5 divine\"; position: left 5, top 12)"
+    )).unwrap();
+    assert_eq!(en.direction, WhisperDirection::Incoming);
+    assert_eq!(en.player, "Buyer");
+    assert_eq!(en.item_name, "Ailment Loop");
+    close(en.price_amount.unwrap(), 1.5);
+    assert_eq!(en.price_currency.as_deref(), Some("divine"));
+    assert_eq!(en.league.as_deref(), Some("Hardcore Standard"));
+    assert_eq!(en.stash_tab.as_deref(), Some("~price 1.5 divine"));
+    assert_eq!(en.position, Some((5, 12)));
+    assert_eq!(en.locale, Locale::En);
+    assert!(en.raw_message.starts_with("Hi,"));
+
+    let ja = whisper(
+        "@To Player: こんにちは、スタンダードで3 カオスオーブで出品されているあなたの指輪を購入したいです（スタッシュタブ「倉庫」、位置：左２、上４）",
+    ).unwrap();
+    assert_eq!(ja.direction, WhisperDirection::Outgoing);
+    assert_eq!(ja.player, "Player");
+    assert_eq!(ja.item_name, "指輪");
+    close(ja.price_amount.unwrap(), 3.0);
+    assert_eq!(ja.price_currency.as_deref(), Some("カオスオーブ"));
+    assert_eq!(ja.league.as_deref(), Some("スタンダード"));
+    assert_eq!(ja.stash_tab.as_deref(), Some("倉庫"));
+    assert_eq!(ja.position, Some((2, 4)));
+    assert_eq!(ja.locale, Locale::Ja);
+}
+
+#[test]
+fn parses_unpriced_whispers_exchange_and_area_events() {
+    let exchange = whisper(
+        "@To Seller: Hi, I'd like to buy your 2 Divine Orb for my 1,000 Chaos Orb in Standard.",
+    )
+    .unwrap();
+    assert_eq!(exchange.item_name, "2 Divine Orb");
+    assert_eq!(exchange.league.as_deref(), Some("Standard"));
+    close(exchange.price_amount.unwrap(), 1_000.0);
+    assert_eq!(exchange.price_currency.as_deref(), Some("Chaos Orb"));
+    assert_eq!(exchange.position, None);
+
+    let unpriced = whisper(
+        "@From Buyer: Hi, I would like to buy your Ring in Standard (stash tab \"tab\"; position: left 1, top 2)",
+    ).unwrap();
+    assert_eq!(unpriced.price_amount, None);
+    assert_eq!(unpriced.price_currency, None);
+    assert_eq!(unpriced.item_name, "Ring");
+
+    for (text, joined) in [
+        (": Person has joined the area.", true),
+        ("Person has left the area.", false),
+        ("Personがエリアに入りました。", true),
+        ("Personがエリアから離れました", false),
+    ] {
+        assert_eq!(
+            parse_client_log_line(text),
+            Some(ClientLogEvent::Area(AreaEvent {
+                player: "Person".to_owned(),
+                joined
+            }))
+        );
+    }
+    assert!(parse_client_log_line("@From Player: Person has joined the area.").is_none());
+    assert!(
+        parse_client_log_line("#Player: @From Buyer: Hi, I would like to buy your Ring").is_none()
+    );
+}
+
+#[test]
+fn manual_commands_validate_player_and_localize_replies() {
+    for (action, prefix) in [
+        (WhisperAction::Invite, "/invite "),
+        (WhisperAction::Trade, "/tradewith "),
+        (WhisperAction::Kick, "/kick "),
+        (WhisperAction::Thanks, "@"),
+        (WhisperAction::Wait, "@"),
+        (WhisperAction::Sold, "@"),
+    ] {
+        for bad in [
+            "User\r\n/kick Other",
+            "User\t",
+            "User\0",
+            "User name",
+            "",
+            "/User",
+        ] {
+            assert!(format_chat_command(bad, action, Locale::En).is_empty());
+        }
+        assert!(
+            format_chat_command("Player_Name", action, Locale::En)
+                .starts_with(&format!("{prefix}Player_Name"))
+        );
+    }
+    assert_eq!(
+        format_chat_command("買い手", WhisperAction::Thanks, Locale::Ja),
+        "@買い手 ありがとうございました！"
+    );
+}
+
+#[test]
+fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("Faustx-{}-{nonce}.log", std::process::id()));
+    fs::write(&path, b"Old has joined the area.\r\nOld incomplete").unwrap();
+    let mut tailer = ClientLogTailer::new(&path).unwrap();
+    assert!(tailer.poll_events().unwrap().is_empty());
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    let text = " Rest has joined the area.\nBuyerがエリアに入りました\r\n";
+    let split = text.find('が').unwrap() + 1;
+    file.write_all(&text.as_bytes()[..split]).unwrap();
+    assert!(tailer.poll_events().unwrap().is_empty());
+    file.write_all(&text.as_bytes()[split..]).unwrap();
+    file.write_all(
+        b"@From Buyer: Hi, I would like to buy your Item \xff listed for 2 chaos in Standard\n",
+    )
+    .unwrap();
+    let events = tailer.poll_events().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(&events[0], ClientLogEvent::Area(event) if event.player == "Buyer" && event.joined)
+    );
+    assert!(
+        matches!(&events[1], ClientLogEvent::TradeWhisper(event) if event.item_name == "Item �")
+    );
+    assert!(tailer.poll_events().unwrap().is_empty());
+    drop(file);
+
+    fs::write(&path, b"New has left the area.\n").unwrap();
+    assert!(matches!(&tailer.poll_events().unwrap()[..],
+        [ClientLogEvent::Area(event)] if event.player == "New" && !event.joined));
+    fs::write(
+        &path,
+        b"Different has joined the area.\nDifferent has left the area.\n",
+    )
+    .unwrap();
+    assert_eq!(tailer.poll_events().unwrap().len(), 2);
+    fs::remove_file(&path).unwrap();
+    assert!(tailer.poll_events().is_err());
+    fs::write(&path, b"Retry has joined the area.\n").unwrap();
+    assert_eq!(tailer.poll_events().unwrap().len(), 1);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn parses_bulk_quantities_and_multiple_clipboard_blocks() {
+    let items = parse_bulk_text(concat!(
+        "Divine Orb x 3\r\n3x カオスオーブ\nExalted Orb 15\nChaos Orb\n",
+        "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 2/10\n",
+        "アイテムクラス：スタック可能な通貨\nレアリティ：通貨\n高貴なオーブ\n--------\nスタック数：4/20\n"
+    ));
+    let expected = [
+        ("Divine Orb", 3.0),
+        ("カオスオーブ", 3.0),
+        ("Exalted Orb", 15.0),
+        ("Chaos Orb", 1.0),
+        ("Divine Orb", 2.0),
+        ("高貴なオーブ", 4.0),
+    ];
+    assert_eq!(items.len(), expected.len());
+    for (item, (name, quantity)) in items.iter().zip(expected) {
+        assert_eq!(item.query, name);
+        close(item.quantity, quantity);
+    }
+}
+
+struct Digest;
+
+impl HttpTransport for Digest {
+    fn get(&self, _url: &str) -> Result<HttpResponse, HttpError> {
+        let currency = DIVINE_METADATA;
+        let base = base_metadata(GameVersion::Poe1);
+        Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: json!({"markets": [{
+                "league": "Standard", "market_pair": [currency, base],
+                "volume_traded": { (currency): 2, (base): 200 },
+                "lowest_ratio": { (currency): 1, (base): 100 },
+                "highest_ratio": { (currency): 1, (base): 100 },
+                "lowest_stock": { (currency): 5, (base): 5 },
+                "highest_stock": { (currency): 5, (base): 5 }
+            }]})
+            .to_string(),
+        })
+    }
+
+    fn post_json(&self, _url: &str, _body: &Value) -> Result<HttpResponse, HttpError> {
+        Err(HttpError::Timeout)
+    }
+}
+
+#[test]
+fn bulk_valuation_merges_rates_resolves_names_and_reports_missing_items() {
+    let mut core = CoreService::with_transport(Catalog::builtin_seed(), Arc::new(Digest), None);
+    let market = MarketScope {
+        game: GameVersion::Poe1,
+        league: "Standard".to_owned(),
+    };
+    core.sync_exchange(&SyncExchangeRequest {
+        market: market.clone(),
+        now_unix_secs: 7200,
+        hours: 1,
+    })
+    .unwrap();
+    core.set_custom_rate(CustomRateEntry {
+        game: market.game,
+        league: market.league.clone(),
+        currency_id: "exalted".to_owned(),
+        base_amount: 12.0,
+        note: String::new(),
+    })
+    .unwrap();
+    let request = BulkAssessRequest {
+        market,
+        items: parse_bulk_text(
+            "神のオーブ x 2\n3x Exalted Orb\nChaos Orb\nMissing item\nDivine Orb x -2",
+        ),
+    };
+    let report = core.assess_bulk(&request).unwrap();
+    assert_eq!(report.valued.len(), 3);
+    assert_eq!(report.unvalued.len(), 2);
+    close(report.divine_rate.unwrap(), 100.0);
+    close(report.total_base, 237.0);
+    close(report.total_divine.unwrap(), 2.37);
+    assert!(!report.valued[0].used_custom_rate);
+    assert!(report.valued[1].used_custom_rate);
+    assert_eq!(
+        report.valued[1].localized_name.as_ref().unwrap().ja,
+        "高貴なオーブ"
+    );
+
+    let offline = CoreService::default()
+        .assess_bulk(&BulkAssessRequest {
+            market: MarketScope {
+                game: GameVersion::Poe2,
+                league: "Offline".to_owned(),
+            },
+            items: vec![BulkLineInput {
+                query: "Exalted Orb".to_owned(),
+                quantity: 2.0,
+            }],
+        })
+        .unwrap();
+    close(offline.total_base, 2.0);
+    assert_eq!(offline.divine_rate, None);
+}
+
+fn entry() -> LiveSearchEntry {
+    let game = GameVersion::Poe2;
+    LiveSearchEntry {
+        bookmark_id: "saved-1".to_owned(),
+        title: "Example".to_owned(),
+        game,
+        league: "Standard".to_owned(),
+        query: TradeQuery {
+            game,
+            category: None,
+            item_identity: None,
+            rarity: None,
+            status: TradeStatus::Available,
+            stats: vec![],
+            base_type: Some("Ring".to_owned()),
+            name: None,
+        },
+        enabled: true,
+    }
+}
+
+fn result(ids: &[&str]) -> PriceCheckResult {
+    PriceCheckResult {
+        search_id: "search".to_owned(),
+        total: u64::try_from(ids.len()).ok(),
+        listings: ids
+            .iter()
+            .map(|id| PriceListing {
+                id: (*id).to_owned(),
+                amount: 1.0,
+                currency: "divine".to_owned(),
+                account_name: None,
+                indexed_at: None,
+                item_name: "Ring".to_owned(),
+            })
+            .collect(),
+        summary: PriceSummary {
+            count: ids.len(),
+            by_currency: BTreeMap::new(),
+        },
+        official_trade_url: "https://www.pathofexile.com/trade2/search/poe2/Standard/search"
+            .to_owned(),
+    }
+}
+
+#[test]
+fn live_search_baselines_new_queries_and_deduplicates_reappearing_results() {
+    let mut tracker = LiveSearchTracker::default();
+    let mut entry = entry();
+    assert!(
+        tracker
+            .apply_result(&entry, &result(&["a", "b"]), 1)
+            .is_none()
+    );
+    let recent = result(&["b", "c", "c", ""]);
+    let notification = tracker.apply_result(&entry, &recent, 2).unwrap();
+    assert_eq!(notification.new_listings.len(), 1);
+    assert_eq!(notification.new_listings[0].id, "c");
+    assert_eq!(notification.official_trade_url, recent.official_trade_url);
+    assert_eq!(notification.checked_at_unix_secs, 2);
+    assert!(
+        tracker
+            .apply_result(&entry, &result(&["a", "c"]), 3)
+            .is_none()
+    );
+    entry.league = "Hardcore".to_owned();
+    assert!(tracker.apply_result(&entry, &result(&["d"]), 4).is_none());
+    entry.enabled = false;
+    assert!(tracker.apply_result(&entry, &result(&["e"]), 5).is_none());
+    entry.enabled = true;
+    assert!(tracker.apply_result(&entry, &result(&["f"]), 6).is_none());
+}
+
+#[test]
+fn live_search_evicts_old_ids_and_keeps_bookmarks_independent() {
+    let mut tracker = LiveSearchTracker::default();
+    let entry = entry();
+    let mut other = entry.clone();
+    other.bookmark_id = "saved-2".to_owned();
+    assert!(
+        tracker
+            .apply_result(&entry, &result(&["oldest"]), 0)
+            .is_none()
+    );
+    let names: Vec<_> = (0..500).map(|index| index.to_string()).collect();
+    for name in &names {
+        assert!(tracker.apply_result(&entry, &result(&[name]), 1).is_some());
+    }
+    assert!(
+        tracker
+            .apply_result(&other, &result(&["oldest"]), 2)
+            .is_none()
+    );
+    assert!(
+        tracker
+            .apply_result(&entry, &result(&["oldest"]), 3)
+            .is_some()
+    );
+}

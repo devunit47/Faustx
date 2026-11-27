@@ -1,3 +1,5 @@
+mod workflow;
+
 use std::{collections::HashMap, sync::mpsc};
 
 use faustx_core::{
@@ -14,6 +16,8 @@ use crate::worker::{
     Dictionary, Event, HISTORY_FILE, Job, JobError, LocalData, Output, PricesOutput, RATES_FILE,
     SAVED_FILE, SavedAction, Search,
 };
+pub use workflow::WhisperRow;
+use workflow::WorkflowModel;
 
 pub struct Message {
     ja: String,
@@ -93,6 +97,7 @@ impl ItemSelection {
 enum PendingResult {
     Price,
     Conversion,
+    Bulk,
 }
 
 pub struct Model {
@@ -102,6 +107,7 @@ pub struct Model {
     pub item: Option<ItemSelection>,
     pub prices: Option<PriceCheckResult>,
     pub conversion: Option<CurrencyConversion>,
+    pub workflow: WorkflowModel,
     pub local: LocalData,
     pub saved_folder: Option<String>,
     pub editing_bookmark: Option<String>,
@@ -137,6 +143,7 @@ impl Model {
             item: None,
             prices: None,
             conversion: None,
+            workflow: WorkflowModel::default(),
             local: LocalData::default(),
             saved_folder: None,
             editing_bookmark: None,
@@ -183,6 +190,7 @@ impl Model {
         self.external_search = None;
         self.clear_prices();
         self.clear_conversion();
+        self.clear_bulk();
     }
 
     pub fn available_leagues(&self) -> Vec<String> {
@@ -282,6 +290,10 @@ impl Model {
         }
         let prices = matches!(job, Job::Prices(..) | Job::LookupSearch(..));
         let converts = matches!(job, Job::Convert(_));
+        let assesses = matches!(
+            job,
+            Job::Workflow(crate::worker::workflow::WorkflowJob::AssessBulk(..))
+        );
         if self
             .jobs
             .as_ref()
@@ -296,6 +308,10 @@ impl Model {
             if converts {
                 self.conversion = None;
                 self.pending_result = Some(PendingResult::Conversion);
+            }
+            if assesses {
+                self.clear_bulk();
+                self.pending_result = Some(PendingResult::Bulk);
             }
         } else {
             self.worker_stopped();
@@ -419,6 +435,7 @@ impl Model {
     pub fn worker_stopped(&mut self) {
         self.jobs = None;
         self.busy = false;
+        self.workflow.stop_monitors();
         self.status = Message::new("ワーカーの接続が終了しました", "Worker disconnected");
     }
 
@@ -452,6 +469,9 @@ impl Model {
                         format!("Operation failed · {detail}"),
                     ),
                 };
+            }
+            Event::Workflow(update) => {
+                self.apply_workflow(update);
             }
         }
     }
@@ -518,6 +538,7 @@ impl Model {
                 let league = market.league.clone();
                 if self.market == market {
                     self.clear_conversion();
+                    self.clear_bulk();
                 }
                 let hours = snapshot.hours_available;
                 self.snapshots.insert(market, snapshot);
@@ -548,9 +569,11 @@ impl Model {
                 self.clear_warning(RATES_FILE);
                 if market == self.market {
                     self.clear_conversion();
+                    self.clear_bulk();
                 }
                 Message::new("カスタムレートを更新しました", "Custom rates updated")
             }
+            Output::Workflow(update) => self.apply_workflow(update),
         }
     }
 
@@ -597,6 +620,7 @@ impl Model {
         }) {
             self.editing_bookmark = None;
         }
+        self.workflow.reconcile(&store, edited_id);
         self.local.saved = store;
         self.clear_warning(SAVED_FILE);
         imported.map_or_else(
@@ -652,8 +676,14 @@ fn conditions_changed() -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::HistoryAction;
-    use faustx_core::{CoreService, SearchHistoryEntry, trade_client::PriceSummary};
+    use crate::worker::{
+        HistoryAction,
+        workflow::{WorkflowJob, WorkflowUpdate},
+    };
+    use faustx_core::{
+        BulkAssessRequest, CoreService, SearchHistoryEntry, live_search::LiveSearchNotification,
+        parse_bulk_text, trade_client::PriceSummary, whisper::parse_client_log_line,
+    };
     use std::collections::BTreeMap;
 
     const ITEM: &str = "Item Class: Rings\nRarity: Rare\nStorm Coil\nTwo-Stone Ring\n--------\nItem Level: 84\n--------\n+80 to maximum Life\n+20 to maximum Life";
@@ -836,6 +866,139 @@ mod tests {
         assert!(model.local.history.is_empty());
         assert_eq!(model.warnings, [format!("{RATES_FILE} · invalid JSON")]);
         assert!(!model.busy);
+    }
+
+    #[test]
+    fn log_events_preserve_pending_jobs_and_track_area_by_player() {
+        let (mut model, jobs) = ready_model();
+        assert!(!model.workflow.monitoring_log);
+        model.monitor_log(r#" "C:\fixture\Client.txt" "#);
+        let Job::Workflow(WorkflowJob::MonitorLog(Some(path))) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a log path");
+        };
+        assert_eq!(path, std::path::Path::new(r"C:\fixture\Client.txt"));
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::MonitoringLog(true),
+        ))));
+        model.submit(Job::Leagues(model.market.game), searching());
+        let joined = parse_client_log_line("Buyer has joined the area.").unwrap();
+        let whisper = parse_client_log_line(
+            "@From Buyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard.",
+        )
+        .unwrap();
+        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(
+            std::iter::once(joined)
+                .chain(std::iter::repeat_n(whisper, 31))
+                .collect(),
+        )));
+        assert!(model.busy);
+        assert!(model.workflow.player_in_area("buyer"));
+        assert_eq!(model.workflow.whispers.len(), 30);
+        assert_eq!(model.workflow.whispers.front().unwrap().id, 30);
+        assert_eq!(model.workflow.whispers.back().unwrap().id, 1);
+        model.workflow.dismiss_whisper(30);
+        assert_eq!(model.workflow.whispers.front().unwrap().id, 29);
+        let left = parse_client_log_line("Buyer has left the area.").unwrap();
+        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(vec![left])));
+        assert!(!model.workflow.player_in_area("Buyer"));
+        model.receive(Event::Workflow(WorkflowUpdate::LogStopped(
+            "read failed".into(),
+        )));
+        assert!(!model.workflow.monitoring_log);
+        assert!(model.workflow.log_error.is_some());
+        assert!(model.busy);
+    }
+
+    #[test]
+    fn rate_limit_stops_periodic_checks_and_keeps_delivered_notifications() {
+        let (mut model, jobs) = ready_model();
+        assert!(!model.workflow.periodic);
+        model.watch_bookmark("watch".into());
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Workflow(WorkflowJob::WatchBookmark(_, true)))
+        ));
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::WatchingBookmark("watch".into(), true),
+        ))));
+        model.toggle_periodic_live();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Workflow(WorkflowJob::Periodic(Some(_))))
+        ));
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::Periodic(true),
+        ))));
+        model.receive(Event::Workflow(WorkflowUpdate::LiveChecked {
+            notifications: vec![LiveSearchNotification {
+                bookmark_id: "watch".into(),
+                title: "Watch".into(),
+                league: "Standard".into(),
+                official_trade_url: empty_result().official_trade_url,
+                new_listings: Vec::new(),
+                checked_at_unix_secs: 0,
+            }],
+            periodic: false,
+            error: Some(JobError::RateLimit(19)),
+        }));
+        assert!(!model.workflow.periodic);
+        assert!(model.workflow.watched.contains("watch"));
+        assert_eq!(model.workflow.notifications.len(), 1);
+        assert!(
+            model
+                .workflow
+                .live_status
+                .as_ref()
+                .unwrap()
+                .text(Locale::En)
+                .contains("19 s")
+        );
+        model.receive(Event::Complete(Ok(Output::Saved {
+            store: SavedTradeStore::default(),
+            imported: None,
+            edited_id: None,
+        })));
+        assert!(model.workflow.watched.is_empty());
+        assert!(model.workflow.notifications.is_empty());
+    }
+
+    #[test]
+    fn bulk_dispatch_uses_selected_market_and_discards_stale_results() {
+        let (mut model, jobs) = ready_model();
+        model.assess_bulk("Chaos Orb 20");
+        let Job::Workflow(WorkflowJob::AssessBulk(market, text)) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a bulk appraisal");
+        };
+        assert_eq!(market, model.market);
+        let report = CoreService::default()
+            .assess_bulk(&BulkAssessRequest {
+                market,
+                items: parse_bulk_text(&text),
+            })
+            .unwrap();
+        model.switch_game(GameVersion::Poe2);
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::BulkAssessed(report, None),
+        ))));
+        assert!(model.workflow.bulk.is_none());
+        assert!(!model.busy);
+        model.assess_bulk("Exalted Orb 4");
+        let Job::Workflow(WorkflowJob::AssessBulk(market, text)) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a bulk appraisal");
+        };
+        let report = CoreService::default()
+            .assess_bulk(&BulkAssessRequest {
+                market,
+                items: parse_bulk_text(&text),
+            })
+            .unwrap();
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::BulkAssessed(report, None),
+        ))));
+        assert_eq!(
+            model.workflow.bulk.as_ref().unwrap().game,
+            GameVersion::Poe2
+        );
     }
 
     fn empty_result() -> PriceCheckResult {
