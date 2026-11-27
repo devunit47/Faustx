@@ -4,8 +4,9 @@ use std::fmt;
 use faustx_data::{Catalog, ItemEntry, ItemKind, normalize};
 use serde::{Deserialize, Serialize};
 
+use crate::equipment::EquipmentMetrics;
 use crate::model::{GameVersion, Influence, ItemFlags, ItemRarity, Locale, ParsedItem, PseudoStat};
-use crate::modifier::{parse_modifiers, stat_value};
+use crate::modifier::{is_augment_marker, parse_modifiers, stat_value};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,10 +47,19 @@ pub fn detect_game_version(text: &str) -> Option<GameVersion> {
         field(line).is_some_and(|(label, _)| {
             matches!(
                 label,
-                "Spirit" | "スピリット" | "Rune Sockets" | "ルーンソケット"
+                "Spirit"
+                    | "スピリット"
+                    | "Rune Sockets"
+                    | "Augment Sockets"
+                    | "ルーンソケット"
+                    | "Waystone Tier"
+                    | "ウェイストーンティア"
+                    | "ウェイストーンのティア"
             )
-        }) || line.trim_end().ends_with(" (rune)")
-            || line.trim_end().ends_with(" (ルーン)")
+        }) || field(line).is_some_and(|(label, value)| {
+            matches!(label, "Item Class" | "アイテムクラス") && poe2_class(value)
+        }) || is_augment_marker(line)
+            || is_augment_heading(line)
     });
     let poe1 = text.lines().any(|line| influence(line.trim()).is_some());
     match (poe1, poe2) {
@@ -107,6 +117,8 @@ pub fn parse_item_text(
         quality: None,
         sockets: None,
         properties: BTreeMap::new(),
+        metrics: None,
+        augment_sections: 0,
         modifiers: Vec::new(),
         pseudos: Vec::new(),
         flags: ItemFlags::default(),
@@ -120,6 +132,7 @@ pub fn parse_item_text(
     for section in sections {
         parse_section(section, &mut item, catalog);
     }
+    item.metrics = EquipmentMetrics::from_item(&item);
     item.pseudos = calculate_pseudos(&item, catalog);
     Ok(item)
 }
@@ -153,20 +166,13 @@ fn parse_rarity(text: &str, class: &str) -> ItemRarity {
         "Rare" | "レア" => ItemRarity::Rare,
         "Unique" | "ユニーク" => ItemRarity::Unique,
         "Currency" | "カレンシー" => ItemRarity::Currency,
-        "Gem" | "ジェム" => ItemRarity::Gem,
+        "Gem" | "ジェム" | "Skill Gem" | "スキルジェム" => ItemRarity::Gem,
         "Divination Card" | "占いカード" => ItemRarity::DivinationCard,
         "Quest" | "Quest Item" | "クエスト" | "クエストアイテム" => ItemRarity::Quest,
-        _ => match normalize(class).as_str() {
-            "stackable currency" | "currency" | "カレンシー" | "スタック可能カレンシー" => {
-                ItemRarity::Currency
-            }
-            "skill gems"
-            | "support gems"
-            | "spirit gems"
-            | "スキルジェム"
-            | "サポートジェム"
-            | "スピリットジェム" => ItemRarity::Gem,
-            "divination cards" | "占いカード" => ItemRarity::DivinationCard,
+        _ => match category_for_class(class) {
+            Some("currency") => ItemRarity::Currency,
+            Some("gem") => ItemRarity::Gem,
+            Some("card") => ItemRarity::DivinationCard,
             _ if matches!(text, "Normal" | "ノーマル") => ItemRarity::Normal,
             _ => ItemRarity::Unknown,
         },
@@ -255,72 +261,179 @@ fn category_for_class(class: &str) -> Option<&'static str> {
         "belts" | "ベルト" => "accessory.belt",
         "rings" | "指輪" | "リング" => "accessory.ring",
         "amulets" | "アミュレット" => "accessory.amulet",
-        "body armours" | "鎧" | "鎧装備" => "armour.chest",
+        "body armours" | "body armour" | "鎧" | "鎧装備" | "胴防具" => "armour.chest",
         "helmets" | "兜" | "ヘルメット" => "armour.helmet",
         "gloves" | "手袋" | "グローブ" => "armour.gloves",
         "boots" | "ブーツ" | "靴" => "armour.boots",
         "shields" | "盾" => "armour.shield",
+        "foci" | "focuses" | "focus" | "フォーカス" => "armour.focus",
+        "bucklers" | "バックラー" => "armour.buckler",
+        "quivers" | "矢筒" => "armour.quiver",
         "bows" | "弓" => "weapon.bow",
         "wands" | "ワンド" => "weapon.wand",
         "daggers" | "短剣" | "ダガー" => "weapon.dagger",
         "staves" | "スタッフ" => "weapon.staff",
-        "one hand swords"
-        | "one hand axes"
-        | "one hand maces"
-        | "two hand swords"
-        | "two hand axes"
-        | "two hand maces"
-        | "claws"
-        | "crossbows"
-        | "sceptres"
-        | "spears"
+        "warstaves"
+        | "ウォースタッフ"
         | "quarterstaves"
-        | "クロスボウ"
-        | "セプター"
-        | "槍"
-        | "クォータースタッフ" => "weapon",
-        "jewels" | "ジュエル" => "jewel",
-        "maps" | "waystones" | "マップ" | "ウェイストーン" => "map",
-        "stackable currency" | "currency" | "カレンシー" | "スタック可能カレンシー" => {
-            "currency"
+        | "クォータースタッフ"
+        | "クオータースタッフ" => "weapon.warstaff",
+        "rune daggers" | "ルーンダガー" => "weapon.runedagger",
+        "one hand swords" | "one-handed swords" | "片手剣" | "片手ソード" => {
+            "weapon.onesword"
         }
+        "one hand axes" | "one-handed axes" | "片手斧" | "片手アックス" => "weapon.oneaxe",
+        "one hand maces" | "one-handed maces" | "片手メイス" => "weapon.onemace",
+        "two hand swords" | "two-handed swords" | "両手剣" | "両手ソード" => {
+            "weapon.twosword"
+        }
+        "two hand axes" | "two-handed axes" | "両手斧" | "両手アックス" => "weapon.twoaxe",
+        "two hand maces" | "two-handed maces" | "両手メイス" => "weapon.twomace",
+        "claws" | "鉤爪" | "クロー" => "weapon.claw",
+        "crossbows" | "クロスボウ" => "weapon.crossbow",
+        "sceptres" | "セプター" => "weapon.sceptre",
+        "spears" | "槍" | "スピア" => "weapon.spear",
+        "flails" | "フレイル" => "weapon",
+        "jewels" | "ジュエル" | "cluster jewels" | "クラスタージュエル" => "jewel",
+        "maps" | "waystones" | "マップ" | "ウェイストーン" => "map",
+        "life flasks"
+        | "mana flasks"
+        | "utility flasks"
+        | "hybrid flasks"
+        | "flasks"
+        | "ライフフラスコ"
+        | "マナフラスコ"
+        | "ユーティリティフラスコ"
+        | "複合フラスコ"
+        | "フラスコ"
+        | "charms"
+        | "チャーム" => "flask",
+        "runes"
+        | "ルーン"
+        | "soul cores"
+        | "ソウルコア"
+        | "socketables"
+        | "augment items"
+        | "装着可能アイテム"
+        | "stackable currency"
+        | "currency"
+        | "カレンシー"
+        | "スタック可能カレンシー" => "currency",
         "skill gems"
         | "support gems"
         | "spirit gems"
         | "スキルジェム"
         | "サポートジェム"
-        | "スピリットジェム" => "gem",
+        | "スピリットジェム"
+        | "uncut skill gems"
+        | "uncut support gems"
+        | "uncut spirit gems"
+        | "未加工のスキルジェム"
+        | "未加工のサポートジェム"
+        | "未加工のスピリットジェム" => "gem",
         "divination cards" | "占いカード" => "card",
         _ => return None,
     };
     Some(root)
 }
 
+fn poe2_class(class: &str) -> bool {
+    matches!(
+        normalize(class).as_str(),
+        "waystones"
+            | "ウェイストーン"
+            | "crossbows"
+            | "クロスボウ"
+            | "quarterstaves"
+            | "クォータースタッフ"
+            | "クオータースタッフ"
+            | "spears"
+            | "槍"
+            | "スピア"
+            | "flails"
+            | "フレイル"
+            | "foci"
+            | "focuses"
+            | "focus"
+            | "フォーカス"
+            | "bucklers"
+            | "バックラー"
+            | "runes"
+            | "ルーン"
+            | "soul cores"
+            | "ソウルコア"
+            | "socketables"
+            | "augment items"
+            | "装着可能アイテム"
+            | "charms"
+            | "チャーム"
+            | "spirit gems"
+            | "スピリットジェム"
+            | "uncut spirit gems"
+            | "未加工のスピリットジェム"
+    )
+}
+
 fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
     let mut mods = Vec::new();
+    let mut requirements = false;
+    let mut augment = false;
     for &line in section {
         if line.is_empty() || record_flag(line, &mut item.flags) {
             continue;
         }
-        if let Some((label, value)) = field(line)
-            && let Some(key) = property_key(label)
-        {
-            record_property(key, value, item);
+        if let Some((label, value)) = field(line) {
+            if matches!(label, "Requirements" | "要求" | "必要条件" | "要求値") {
+                requirements = true;
+                continue;
+            }
+            if let Some(key) = property_key(label) {
+                if requirements && key == "level" {
+                    record_property("required_level", value, item);
+                } else {
+                    record_property(key, value, item);
+                }
+                continue;
+            }
+        }
+        if is_augment_heading(line) {
+            augment = true;
             continue;
         }
         if !matches!(
             item.rarity,
-            ItemRarity::Currency | ItemRarity::DivinationCard | ItemRarity::Quest
-        ) && !is_instruction(line)
+            ItemRarity::Currency | ItemRarity::DivinationCard | ItemRarity::Quest | ItemRarity::Gem
+        ) && !requirements
+            && !is_instruction(line)
         {
             mods.push(line);
         }
     }
-    let parsed = parse_modifiers(&mods, item, catalog);
+    let default_kind = if augment {
+        faustx_data::StatKind::Rune
+    } else {
+        faustx_data::StatKind::Explicit
+    };
+    let parsed = parse_modifiers(&mods, item, catalog, default_kind);
+    if item.game == GameVersion::Poe2
+        && (augment
+            || parsed
+                .iter()
+                .any(|modifier| modifier.kind == faustx_data::StatKind::Rune))
+    {
+        item.augment_sections += 1;
+    }
     item.flags.fractured |= parsed
         .iter()
         .any(|modifier| modifier.kind == faustx_data::StatKind::Fractured);
     item.modifiers.extend(parsed);
+}
+
+fn is_augment_heading(line: &str) -> bool {
+    matches!(
+        normalize(line).trim_end_matches(':').trim_end(),
+        "augment" | "augments" | "socketed augments" | "装着アイテム" | "ルーン" | "ルーン効果"
+    )
 }
 
 fn is_instruction(line: &str) -> bool {
@@ -344,6 +457,14 @@ fn property_key(label: &str) -> Option<&'static str> {
     Some(match label {
         "Item Level" | "アイテムレベル" => "item_level",
         "Quality" | "品質" => "quality",
+        label
+            if label.starts_with("Quality (")
+                || label.starts_with("品質(")
+                || label.starts_with("品質 (")
+                || label.starts_with("品質（") =>
+        {
+            "quality"
+        }
         "Sockets" | "ソケット" => "sockets",
         "Armour" | "アーマー" => "armour",
         "Evasion Rating" | "Evasion" | "回避力" => "evasion",
@@ -352,7 +473,8 @@ fn property_key(label: &str) -> Option<&'static str> {
         "Elemental Damage" | "元素ダメージ" => "elemental_damage",
         "Chaos Damage" | "混沌ダメージ" => "chaos_damage",
         "Spirit" | "スピリット" => "spirit",
-        "Rune Sockets" | "ルーンソケット" => "rune_sockets",
+        "Rune Sockets" | "ルーンソケット" | "Augment Sockets" => "rune_sockets",
+        "Ward" | "Runic Ward" | "ウォード" | "ワード" | "ルーンワード" => "ward",
         "Critical Hit Chance"
         | "Critical Strike Chance"
         | "クリティカル率"
@@ -363,13 +485,22 @@ fn property_key(label: &str) -> Option<&'static str> {
         "Weapon Range" | "武器範囲" => "weapon_range",
         "Chance to Block" | "ブロック率" => "block_chance",
         "Level" | "レベル" => "level",
+        "Tier" | "ティア" => "tier",
+        "Mana Cost" | "マナコスト" => "mana_cost",
+        "Cast Time" | "キャストタイム" => "cast_time",
+        "Cooldown Time" | "クールダウン時間" => "cooldown_time",
         "Str" | "Strength" | "筋力" => "strength",
+        "Recovers" | "回復量" => "recovers",
+        "Charges" | "チャージ" => "charges",
         "Dex" | "Dexterity" | "器用さ" => "dexterity",
         "Int" | "Intelligence" | "知性" => "intelligence",
         "Stack Size" | "スタック数" | "スタックサイズ" => "stack_size",
-        "Map Tier" | "Waystone Tier" | "マップティア" | "ウェイストーンティア" => {
-            "map_tier"
-        }
+        "Map Tier"
+        | "Waystone Tier"
+        | "マップティア"
+        | "ウェイストーンティア"
+        | "マップのティア"
+        | "ウェイストーンのティア" => "map_tier",
         _ => return None,
     })
 }

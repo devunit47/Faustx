@@ -1,4 +1,6 @@
-use faustx_core::{ItemRarity, Locale, ParsedItem, trade_client::PriceCheckResult};
+use faustx_core::{
+    EquipmentMetrics, ItemRarity, Locale, ParsedItem, trade_client::PriceCheckResult,
+};
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
     base::{Disableable, StyledExt},
@@ -150,6 +152,11 @@ impl Overlay {
                                 .into_iter()
                                 .map(|flag| badge(flag, cx.theme().muted_foreground)),
                         ),
+                )
+                .children(
+                    item.metrics
+                        .as_ref()
+                        .and_then(|metrics| equipment_badges(metrics, cx)),
                 ),
         );
         // Keep the results near the search action even when the clipboard has many modifiers.
@@ -305,6 +312,50 @@ impl Overlay {
         }
         section
     }
+}
+
+fn equipment_badges(metrics: &EquipmentMetrics, cx: &Context<Overlay>) -> Option<Div> {
+    let labels = equipment_labels(metrics);
+    (!labels.is_empty()).then(|| {
+        div().flex().flex_wrap().items_center().gap_1().children(
+            labels
+                .into_iter()
+                .map(|label| badge(label, cx.theme().muted_foreground)),
+        )
+    })
+}
+
+fn equipment_labels(metrics: &EquipmentMetrics) -> Vec<String> {
+    let mut labels = Vec::new();
+    if let Some(total) = metrics.total_dps {
+        let mut detail = Vec::new();
+        if let Some(physical) = metrics.physical_dps {
+            detail.push(format!("pDPS {physical:.1}"));
+        }
+        if let Some(q20) = metrics.total_dps_at_q20 {
+            detail.push(format!("Q20 {q20:.1}"));
+        }
+        let label = if detail.is_empty() {
+            format!("DPS {total:.1}")
+        } else {
+            format!("DPS {total:.1} ({})", detail.join(" / "))
+        };
+        labels.push(label);
+    }
+    for (label, value, q20) in [
+        ("AR", metrics.armour, metrics.armour_at_q20),
+        ("EV", metrics.evasion, metrics.evasion_at_q20),
+        ("ES", metrics.energy_shield, metrics.energy_shield_at_q20),
+        ("Ward", metrics.ward, metrics.ward_at_q20),
+    ] {
+        if let Some(value) = value {
+            labels.push(q20.map_or_else(
+                || format!("{label} {value:.0}"),
+                |q20| format!("{label} {value:.0} (Q20 {q20:.0})"),
+            ));
+        }
+    }
+    labels
 }
 
 fn mod_row(cx: &Context<Overlay>, button: Button, text: String, suffix: String) -> Div {
@@ -468,5 +519,32 @@ fn rarity_name(rarity: ItemRarity, locale: Locale) -> &'static str {
         ItemRarity::DivinationCard => tr(locale, "占いカード", "Divination card"),
         ItemRarity::Quest => tr(locale, "クエストアイテム", "Quest item"),
         ItemRarity::Unknown => tr(locale, "レアリティ不明", "Unknown rarity"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_only_available_equipment_values_and_q20_estimates() {
+        let metrics = EquipmentMetrics {
+            physical_dps: Some(480.0),
+            total_dps: Some(512.4),
+            total_dps_at_q20: Some(518.4),
+            energy_shield: Some(640.0),
+            energy_shield_at_q20: Some(685.0),
+            ward: Some(120.0),
+            ..EquipmentMetrics::default()
+        };
+        assert_eq!(
+            equipment_labels(&metrics),
+            [
+                "DPS 512.4 (pDPS 480.0 / Q20 518.4)",
+                "ES 640 (Q20 685)",
+                "Ward 120"
+            ]
+        );
+        assert!(equipment_labels(&EquipmentMetrics::default()).is_empty());
     }
 }

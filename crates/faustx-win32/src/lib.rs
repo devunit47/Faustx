@@ -14,7 +14,7 @@ pub use browser::open_url_in_browser;
 #[cfg(windows)]
 pub use clipboard::{read_clipboard_text, write_clipboard_text};
 #[cfg(windows)]
-pub use resident::{Command, Resident};
+pub use resident::{Command, Resident, validate_hotkey_spec};
 #[cfg(windows)]
 pub use window::{ForegroundWindow, OverlayWindow, process_cpu_time, process_memory};
 

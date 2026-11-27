@@ -6,6 +6,7 @@ use gpui_kit::{
     component::{
         Sizable,
         button::{Button, ButtonVariants},
+        input::Input,
         theme::ActiveTheme,
     },
     div,
@@ -13,7 +14,7 @@ use gpui_kit::{
     px, rgb,
 };
 
-use super::{Overlay, SelectionButton, game_label, heading, hint, localized_memory, tr};
+use super::{Field, Overlay, SelectionButton, game_label, heading, hint, localized_memory, tr};
 use crate::{
     model::{Message, Model},
     theme,
@@ -27,9 +28,99 @@ impl Overlay {
             .flex_col()
             .gap_3()
             .child(Self::language_controls(model, cx))
+            .child(self.hotkey_controls(model, cx))
             .child(Self::theme_controls(model, cx))
             .child(Self::data_settings(model, cx))
             .child(self.system_info(model, cx))
+    }
+
+    fn hotkey_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let active = model.active_hotkey.as_deref();
+        let field = Field::Hotkey;
+        let label = tr(locale, "カスタムホットキー", "Custom hotkey");
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(heading(tr(locale, "ホットキー", "Hotkey")))
+            .child(hint(
+                cx,
+                format!(
+                    "{} · {}",
+                    tr(locale, "現在のキー", "Active shortcut"),
+                    active.unwrap_or(tr(locale, "未登録", "Unregistered")),
+                ),
+            ))
+            .child(
+                div().flex().flex_wrap().gap_2().children(
+                    [
+                        "Ctrl+Alt+Space",
+                        "Ctrl+Alt+Shift+Space",
+                        "Alt+D",
+                        "Ctrl+Shift+D",
+                    ]
+                    .map(|spec| {
+                        Button::new(spec)
+                            .small()
+                            .label(spec)
+                            .highlight_selected(active == Some(spec))
+                            .on_click(cx.listener(move |overlay, _, _, _| {
+                                drop(
+                                    overlay
+                                        .commands
+                                        .unbounded_send(Command::SetHotkey(Some(spec.into()))),
+                                );
+                            }))
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .max_w_full()
+                            .child(Input::new(self.input(field)).small().aria_label(label)),
+                    )
+                    .child(
+                        Button::new("apply-hotkey")
+                            .small()
+                            .label(tr(locale, "適用", "Apply"))
+                            .disabled(
+                                self.value(field).trim().is_empty() || self.is_composing(field),
+                            )
+                            .on_click(cx.listener(|overlay, _, _, _| {
+                                let spec = overlay.value(Field::Hotkey).to_owned();
+                                drop(
+                                    overlay
+                                        .commands
+                                        .unbounded_send(Command::SetHotkey(Some(spec))),
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-hotkey")
+                            .small()
+                            .label(tr(locale, "既定に戻す", "Restore default"))
+                            .on_click(cx.listener(|overlay, _, _, _| {
+                                drop(overlay.commands.unbounded_send(Command::SetHotkey(None)));
+                            })),
+                    ),
+            )
+            .children(
+                model
+                    .hotkey_status
+                    .as_ref()
+                    .map(|message| hint(cx, message.text(locale).to_owned())),
+            )
     }
 
     fn language_controls(model: &Model, cx: &Context<Self>) -> Div {
@@ -252,13 +343,6 @@ impl Overlay {
             .child(heading(tr(locale, "システム情報", "System information")))
             .children(
                 [
-                    (
-                        tr(locale, "切替キー", "Toggle shortcut"),
-                        self.info
-                            .hotkey
-                            .unwrap_or(tr(locale, "未登録", "Unregistered"))
-                            .to_owned(),
-                    ),
                     (
                         tr(locale, "直前検出ゲーム", "Last detected game"),
                         self.info

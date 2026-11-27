@@ -1,12 +1,14 @@
 use faustx_data::{Catalog, StatEntry, normalize};
 
-use crate::model::{ParsedItem, ParsedModifier, StatKind};
+use crate::model::{AffixKind, GameVersion, ParsedItem, ParsedModifier, StatKind};
 
 #[derive(Clone, Debug, Default)]
 struct Annotation {
     kind: StatKind,
     tier: Option<u32>,
     affix: Option<String>,
+    affix_kind: Option<AffixKind>,
+    quality_effect_percent: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +21,7 @@ pub(super) fn parse_modifiers(
     lines: &[&str],
     item: &ParsedItem,
     catalog: &Catalog,
+    default_kind: StatKind,
 ) -> Vec<ParsedModifier> {
     if lines.is_empty() {
         return Vec::new();
@@ -32,14 +35,17 @@ pub(super) fn parse_modifiers(
         .unwrap_or(1)
         .max(1);
     let mut modifiers = Vec::new();
-    let mut annotation = Annotation::default();
+    let mut annotation = Annotation {
+        kind: default_kind,
+        ..Annotation::default()
+    };
     let mut index = 0;
     while let Some(line) = lines.get(index) {
         if let Some(inner) = line
             .strip_prefix('{')
             .and_then(|line| line.strip_suffix('}'))
         {
-            annotation = parse_annotation(inner);
+            annotation = parse_annotation(inner, default_kind);
             index += 1;
             continue;
         }
@@ -73,6 +79,13 @@ pub(super) fn parse_modifiers(
             values: numbers.iter().map(|number| number.value).collect(),
             tier: annotation.tier,
             affix: annotation.affix.clone(),
+            affix_kind: annotation.affix_kind,
+            quality_effect_percent: annotation.quality_effect_percent,
+            roll_ranges: if roll_min.is_some() {
+                numbers.iter().map(|number| number.roll).collect()
+            } else {
+                Vec::new()
+            },
             roll_min,
             roll_max,
             stat_id: stat.map(|entry| entry.stat_id.clone()),
@@ -84,7 +97,7 @@ pub(super) fn parse_modifiers(
     modifiers
 }
 
-fn parse_annotation(text: &str) -> Annotation {
+fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {
     let lower = normalize(text);
     let tier = lower
         .split_once("tier:")
@@ -109,16 +122,34 @@ fn parse_annotation(text: &str) -> Annotation {
         let (name, _) = rest.split_once(close)?;
         Some(name.to_owned())
     });
+    let header = lower
+        .split(['"', '「', '“', '『'])
+        .next()
+        .unwrap_or_default();
+    let contains = |labels: &[&str]| labels.iter().any(|label| header.contains(label));
+    let affix_kind = if contains(&["prefix", "プレフィックス", "接頭"]) {
+        Some(AffixKind::Prefix)
+    } else if contains(&["suffix", "サフィックス", "接尾"]) {
+        Some(AffixKind::Suffix)
+    } else {
+        None
+    };
+    let quality_effect_percent = lower.split(['(', '—']).find_map(|chunk| {
+        if !chunk.contains("quality") && !chunk.contains("品質") {
+            return None;
+        }
+        let (value, _) = chunk.split_once('%')?;
+        let number = value
+            .rsplit_once(|ch: char| !ch.is_ascii_digit() && !matches!(ch, '.' | '+' | '-' | '−'))
+            .map_or(value, |(_, number)| number);
+        take_decimal(number).map(|(value, _)| value)
+    });
     Annotation {
-        kind: kind_marker(
-            lower
-                .split(['"', '「', '“', '『'])
-                .next()
-                .unwrap_or_default(),
-        )
-        .unwrap_or_default(),
+        kind: kind_marker(header).unwrap_or(default_kind),
         tier,
         affix,
+        affix_kind,
+        quality_effect_percent,
     }
 }
 
@@ -133,9 +164,12 @@ fn kind_marker(text: &str) -> Option<StatKind> {
         (StatKind::Enchant, &["enchant", "エンチャント"][..]),
         (
             StatKind::Rune,
-            &["rune", "augment", "ルーン", "ソケット可能"][..],
+            &["rune", "augment", "ルーン", "装着", "ソケット可能"][..],
         ),
-        (StatKind::Other, &["desecrated", "scourge", "冒涜"][..]),
+        (
+            StatKind::Other,
+            &["desecrated", "scourge", "mutated", "冒涜", "変異"][..],
+        ),
     ]
     .into_iter()
     .find_map(|(kind, markers)| {
@@ -153,17 +187,41 @@ fn kind_marker(text: &str) -> Option<StatKind> {
     })
 }
 
-fn modifier_text(line: &str, default: StatKind) -> (&str, StatKind) {
-    for (start, end) in [('(', ')'), ('（', '）')] {
-        if let Some((text, marker)) = line
-            .strip_suffix(end)
-            .and_then(|line| line.rsplit_once(start))
-            && let Some(kind) = kind_marker(&normalize(marker))
-        {
-            return (text.trim_end(), kind);
+fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKind) {
+    let mut kind = None;
+    while let Some((text, marker)) = trailing_tag(line) {
+        // Keep the underlying fractured or rune ID when another tag marks its origin.
+        if kind.is_none() || kind == Some(StatKind::Crafted) {
+            kind = Some(marker);
         }
+        line = text;
     }
-    (line, default)
+    (line, kind.unwrap_or(default))
+}
+
+fn trailing_tag(line: &str) -> Option<(&str, StatKind)> {
+    let (text, marker) = [('(', ')'), ('（', '）')]
+        .into_iter()
+        .find_map(|(start, end)| line.strip_suffix(end)?.rsplit_once(start))?;
+    let marker = normalize(marker);
+    let kind = match marker.as_str() {
+        "implicit" | "暗黙" | "暗黙モッド" | "インプリシット" => StatKind::Implicit,
+        "crafted" | "クラフト" => StatKind::Crafted,
+        "fractured" | "フラクチャー" => StatKind::Fractured,
+        "enchant" | "エンチャント" => StatKind::Enchant,
+        "rune" | "augment" | "ルーン" => StatKind::Rune,
+        "desecrated" | "scourge" | "mutated" | "冒涜" | "変異" => StatKind::Other,
+        _ => return None,
+    };
+    Some((text.trim_end(), kind))
+}
+
+pub(super) fn is_augment_marker(line: &str) -> bool {
+    let line = line.trim();
+    modifier_text(line, StatKind::Explicit).1 == StatKind::Rune
+        || line.strip_prefix('{').is_some_and(|header| {
+            parse_annotation(header, StatKind::Explicit).kind == StatKind::Rune
+        })
 }
 
 type Resolved<'a> = Option<(&'a StatEntry, Vec<Number>)>;
@@ -178,7 +236,7 @@ fn resolve<'a>(
         return (None, 1);
     };
     let first = normalize(first);
-    let marked_local = strip_local(&first) != first;
+    let marked = locality_marker(&first).map(|(_, local)| local);
     let mut best = None;
     let mut best_score = (0, 0);
     let mut ambiguous = false;
@@ -192,13 +250,13 @@ fn resolve<'a>(
         let Some(local) = stat_locality(entry, item) else {
             continue;
         };
-        if marked_local && !local {
+        if marked.is_some_and(|marked| marked != local) {
             continue;
         }
-        let priority = match (local, entry.local_categories.is_empty()) {
-            (true, false) => 2,
-            (false, _) => 1,
-            (true, true) => 0,
+        let priority = match (local, item.category.is_some(), marked) {
+            (true, true, _) | (true, _, Some(true)) => 2,
+            (false, _, _) => 1,
+            (true, false, _) => 0,
         };
         let score = (count, priority);
         if count == 0 || count > lines.len() || score < best_score {
@@ -218,8 +276,8 @@ fn resolve<'a>(
             &additional
         };
         let template = normalize(template);
-        let template = strip_local(&template).replace("+#", "#");
-        if let Some(values) = match_template(strip_local(text), &template) {
+        let template = without_locality_marker(&template).replace("+#", "#");
+        if let Some(values) = match_template(without_locality_marker(text), &template) {
             if score > best_score {
                 best = Some((entry, values));
                 best_score = score;
@@ -239,32 +297,75 @@ fn resolve<'a>(
     }
 }
 
-fn strip_local(text: &str) -> &str {
-    text.strip_suffix(" (local)")
-        .or_else(|| text.strip_suffix(" (ローカル)"))
-        .unwrap_or(text)
+fn locality_marker(text: &str) -> Option<(&str, bool)> {
+    [
+        ("(local)", true),
+        ("(ローカル)", true),
+        ("(global)", false),
+        ("(グローバル)", false),
+    ]
+    .into_iter()
+    .find_map(|(suffix, local)| Some((text.strip_suffix(suffix)?.trim_end(), local)))
+}
+
+fn without_locality_marker(text: &str) -> &str {
+    locality_marker(text).map_or(text, |(text, _)| text)
 }
 
 fn stat_locality(entry: &StatEntry, item: &ParsedItem) -> Option<bool> {
     let local_suffix = entry
         .template
         .en
-        .rsplit_once(' ')
-        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("(local)"))
-        || entry.template.ja.ends_with("(ローカル)");
-    if entry.local_categories.is_empty() {
+        .trim_end()
+        .to_ascii_lowercase()
+        .ends_with("(local)")
+        || entry.template.ja.trim_end().ends_with("(ローカル)");
+    let stat = entry
+        .stat_id
+        .split_once(".stat_")
+        .map_or("", |(_, stat)| stat);
+    let (family, local_only) = match (item.game, stat) {
+        (_, "210067635")
+        | (
+            GameVersion::Poe1,
+            "2375316951" | "1940865751" | "709508406" | "3336890334" | "1037193709" | "2223678961",
+        )
+        | (GameVersion::Poe2, "518292764") => ("weapon", true),
+        (_, "1509134228")
+        | (
+            GameVersion::Poe2,
+            "1940865751" | "709508406" | "3336890334" | "1037193709" | "2223678961",
+        ) => ("weapon", false),
+        (_, "124859000" | "53045048" | "1062208444" | "3484657501" | "4052037485") => {
+            ("armour", true)
+        }
+        (
+            _,
+            "4015621042" | "1999113824" | "3321629045" | "2451402625" | "3523867985" | "830161081"
+            | "774059442",
+        ) => ("armour", false),
+        _ => ("", false),
+    };
+    let Some(category) = item.category.as_deref() else {
+        return Some(local_suffix || local_only);
+    };
+    let is_category = |prefix: &str| {
+        category == prefix
+            || category
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with('.'))
+    };
+    let local = if !entry.local_categories.is_empty() {
+        entry
+            .local_categories
+            .iter()
+            .any(|local| is_category(local))
+    } else if family.is_empty() {
         return Some(local_suffix);
-    }
-    let local = item.category.as_deref().is_some_and(|category| {
-        entry.local_categories.iter().any(|local| {
-            category == local
-                || category
-                    .strip_prefix(local)
-                    .is_some_and(|tail| tail.starts_with('.'))
-        })
-    });
-    // A stat without a separate global ID can affect both weapon and non-weapon items.
-    (local || !local_suffix).then_some(local)
+    } else {
+        is_category(family) && category != "armour.quiver"
+    };
+    (local || !(local_only || local_suffix)).then_some(local)
 }
 
 fn match_template(mut text: &str, template: &str) -> Option<Vec<Number>> {
@@ -311,7 +412,7 @@ fn parse_range(text: &str) -> Option<(f64, f64, &str)> {
     (min <= max).then_some((min, max, rest))
 }
 
-fn take_decimal(text: &str) -> Option<(f64, &str)> {
+pub(super) fn take_decimal(text: &str) -> Option<(f64, &str)> {
     let digits = text.strip_prefix(['+', '-', '−']).unwrap_or(text);
     let integer = digits.bytes().take_while(u8::is_ascii_digit).count();
     let fraction = digits[integer..].strip_prefix('.').map_or(0, |tail| {

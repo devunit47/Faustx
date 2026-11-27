@@ -1,6 +1,7 @@
 pub mod atomic_file;
 pub mod bulk;
 pub mod custom_rates;
+pub mod equipment;
 pub mod exchange;
 pub mod history;
 pub mod http;
@@ -21,6 +22,7 @@ pub use bulk::{
     BulkAssessRequest, BulkLineInput, BulkValuationItem, BulkValuationReport, parse_bulk_text,
 };
 pub use custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
+pub use equipment::EquipmentMetrics;
 pub use history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 pub use model::*;
 pub use parser::{ParseError, detect_game_version, detect_locale, parse_item_text};

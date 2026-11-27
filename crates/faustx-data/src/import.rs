@@ -99,9 +99,8 @@ impl Catalog {
     /// Merges a pair of same-revision official Trade data snapshots into this catalog.
     ///
     /// English entries define the canonical IDs. Stats and static entries join by ID.
-    /// Item groups without IDs join by position when both snapshots have the same
-    /// group size and entry layout. Unpaired entries retain English names and any
-    /// translations already in the catalog.
+    /// Items use shared IDs, static translations and structurally aligned runs.
+    /// Unpaired entries retain English names and any existing translations.
     ///
     /// # Errors
     /// Returns an error if any response is malformed. The catalog is then unchanged.
@@ -113,7 +112,7 @@ impl Catalog {
     ) -> serde_json::Result<ImportReport> {
         let en = Snapshot::read(en)?;
         let ja = Snapshot::read(ja)?;
-        let (items, unpaired_items) = import_items(game, &en.items, &ja.items);
+        let (items, unpaired_items) = import_items(game, &en, &ja);
         let stats = import_stats(game, &en.stats, &ja.stats);
         let currencies = import_currencies(game, &en.static_data, &ja.static_data, &items);
         let report = ImportReport {
@@ -160,34 +159,19 @@ pub(crate) fn item_id(
     )
 }
 
-fn import_items(
-    game: GameVersion,
-    en: &Response<TradeItem>,
-    ja: &Response<TradeItem>,
-) -> (Vec<ItemEntry>, usize) {
-    let ja_groups: HashMap<_, _> = ja.result.iter().map(|group| (&group.id, group)).collect();
+fn import_items(game: GameVersion, en: &Snapshot, ja: &Snapshot) -> (Vec<ItemEntry>, usize) {
+    let ja_groups = unique_values(ja.items.result.iter().map(|group| (&group.id, group)));
+    let static_names = static_translations(&en.static_data, &ja.static_data);
     let mut items = Vec::new();
     let mut unpaired = 0;
-    for group in &en.result {
+    for group in &en.items.result {
         let translated = ja_groups
             .get(&group.id)
+            .copied()
+            .flatten()
             .map_or(&[][..], |group| &group.entries);
-        let by_id: HashMap<_, _> = translated
-            .iter()
-            .filter_map(|entry| Some((entry.id.as_deref()?, entry)))
-            .collect();
-        let positional = group.entries.len() == translated.len()
-            && group
-                .entries
-                .iter()
-                .zip(translated)
-                .all(|(en, ja)| en.same_shape(ja));
-        for (index, entry) in group.entries.iter().enumerate() {
-            let ja = if let Some(id) = &entry.id {
-                by_id.get(id.as_str()).copied()
-            } else {
-                translated.get(index).filter(|_| positional)
-            };
+        let pairs = pair_group(&group.entries, translated, &static_names);
+        for (entry, ja) in group.entries.iter().zip(pairs) {
             unpaired += usize::from(ja.is_none());
             let base = entry.is_unique().then_some(entry.base.as_str());
             items.push(ItemEntry {
@@ -206,6 +190,252 @@ fn import_items(
         }
     }
     (items, unpaired)
+}
+
+fn unique_values<K: Eq + Hash, V>(rows: impl Iterator<Item = (K, V)>) -> HashMap<K, Option<V>> {
+    let mut values = HashMap::new();
+    for (key, value) in rows {
+        values
+            .entry(key)
+            .and_modify(|value| *value = None)
+            .or_insert(Some(value));
+    }
+    values
+}
+
+type NameMap<'a> = HashMap<&'a str, Option<&'a str>>;
+
+fn static_translations<'a>(
+    en: &'a Response<StaticEntry>,
+    ja: &'a Response<StaticEntry>,
+) -> NameMap<'a> {
+    fn labels(data: &Response<StaticEntry>) -> impl Iterator<Item = ((&str, &str), &str)> {
+        data.result.iter().flat_map(|group| {
+            group.entries.iter().filter_map(|entry| {
+                let id = entry
+                    .id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && *id != "sep")?;
+                let text = entry.text.as_deref().filter(|text| !text.is_empty())?;
+                Some(((group.id.as_str(), id), text))
+            })
+        })
+    }
+    let ja = unique_values(labels(ja));
+    let en = unique_values(labels(en));
+    bijective_names(
+        en.into_iter()
+            .filter_map(|(id, en)| Some((en?, ja.get(&id).copied().flatten()?))),
+    )
+}
+
+// Identical evidence can occur on several variants. Conflicting evidence is unusable.
+fn bijective_names<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> NameMap<'a> {
+    let pairs: HashSet<_> = pairs.collect();
+    let reverse = unique_values(pairs.iter().map(|&(en, ja)| (ja, en)));
+    let mut forward = unique_values(pairs.into_iter());
+    for ja in forward.values_mut() {
+        if ja.is_some_and(|name| reverse.get(name) == Some(&None)) {
+            *ja = None;
+        }
+    }
+    forward
+}
+
+fn pair_group<'a>(
+    en: &[TradeItem],
+    ja: &'a [TradeItem],
+    static_names: &NameMap<'_>,
+) -> Vec<Option<&'a TradeItem>> {
+    let mut pairs = vec![None; en.len()];
+    let en_ids = unique_values(en.iter().enumerate().filter_map(item_id_index));
+    let ja_ids = unique_values(ja.iter().enumerate().filter_map(item_id_index));
+    for (id, index) in en_ids {
+        if let (Some(i), Some(j)) = (index, ja_ids.get(&id).copied().flatten())
+            && en[i].same_shape(&ja[j])
+        {
+            pairs[i] = Some(j);
+        }
+    }
+    let indices = |entries: &[TradeItem], unique| {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.is_unique() == unique && item.id.is_none())
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let en_unique = indices(en, true);
+    let ja_unique = indices(ja, true);
+    let en_base = indices(en, false);
+    let ja_base = indices(ja, false);
+    // Existing positional imports require the same complete layout. A shifted base
+    // section can still leave an intact unique sequence with repeated-name landmarks.
+    let same_layout = en.len() == ja.len() && en.iter().zip(ja).all(|(en, ja)| en.same_shape(ja));
+    let repeated_names = |indices: &[usize], entries: &[TradeItem]| {
+        let mut first = HashMap::new();
+        indices
+            .iter()
+            .enumerate()
+            .map(|(i, &index)| *first.entry(entries[index].name()).or_insert(i))
+            .collect::<Vec<_>>()
+    };
+    let unique_shape = repeated_names(&en_unique, en);
+    if (same_layout
+        || unique_shape
+            .iter()
+            .enumerate()
+            .any(|(i, &first)| i != first))
+        && unique_shape == repeated_names(&ja_unique, ja)
+    {
+        align_run(en, ja, &en_unique, &ja_unique, &mut pairs);
+    }
+    let known_bases = bijective_names(en.iter().zip(&pairs).filter_map(|(en, ja_index)| {
+        let translated = &ja[(*ja_index)?];
+        en.is_unique()
+            .then_some((en.base.as_str(), translated.base.as_str()))
+    }));
+    pair_bases(
+        en,
+        ja,
+        &en_base,
+        &ja_base,
+        static_names,
+        &known_bases,
+        &mut pairs,
+    );
+    pairs
+        .into_iter()
+        .map(|index| index.map(|i| &ja[i]))
+        .collect()
+}
+
+fn item_id_index((index, entry): (usize, &TradeItem)) -> Option<(&str, usize)> {
+    Some((entry.id.as_deref().filter(|id| !id.is_empty())?, index))
+}
+
+fn align_run(
+    en: &[TradeItem],
+    ja: &[TradeItem],
+    left: &[usize],
+    right: &[usize],
+    pairs: &mut [Option<usize>],
+) {
+    // Shared literals inside a run are additional anchors. A reorder invalidates the run.
+    let right_names: HashSet<_> = right.iter().map(|&j| ja[j].name()).collect();
+    let left_names: HashSet<_> = left.iter().map(|&i| en[i].name()).collect();
+    if left.len() == right.len()
+        && left.iter().zip(right).all(|(&i, &j)| {
+            let (en, ja) = (&en[i], &ja[j]);
+            en.same_shape(ja)
+                && (en.name() == ja.name()
+                    || (!right_names.contains(en.name()) && !left_names.contains(ja.name())))
+        })
+    {
+        for (&i, &j) in left.iter().zip(right) {
+            pairs[i] = Some(j);
+        }
+    }
+}
+
+fn pair_bases(
+    en: &[TradeItem],
+    ja: &[TradeItem],
+    left: &[usize],
+    right: &[usize],
+    static_names: &NameMap<'_>,
+    known_bases: &NameMap<'_>,
+    pairs: &mut [Option<usize>],
+) {
+    let en_positions = unique_values(base_keys(en, left));
+    let ja_positions = unique_values(base_keys(ja, right));
+    let mut candidates = Vec::new();
+    let mut blocked = HashSet::new();
+    for &i in left {
+        let entry = &en[i];
+        let disc = entry.disc.as_deref();
+        let name = entry.base.as_str();
+        let via_static = static_names.get(name);
+        let via_unique = known_bases.get(name);
+        let target = via_static.or(via_unique).copied().unwrap_or(Some(name));
+        let position = target.and_then(|name| ja_positions.get(&(name, disc)).copied().flatten());
+        if let Some(j) = position
+            && en_positions.get(&(name, disc)) == Some(&Some(i))
+        {
+            let inferred = via_static.is_none() && name != ja[j].base;
+            candidates.push((i, j, inferred));
+        } else if via_static.is_some() || via_unique.is_some() {
+            // A known translation absent from this snapshot must not slide to another row.
+            blocked.insert(i);
+        }
+    }
+    let targets = unique_values(candidates.iter().map(|&(i, j, _)| (j, i)));
+    let mut inferred = HashSet::new();
+    for (i, j, via_unique) in candidates {
+        if targets.get(&j) == Some(&Some(i)) {
+            pairs[i] = Some(j);
+            if via_unique {
+                inferred.insert(i);
+            }
+        } else {
+            blocked.insert(i);
+        }
+    }
+    let mut anchors: Vec<_> = left
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &i)| Some((index, right.binary_search(&pairs[i]?).ok()?)))
+        .collect();
+    let mut rejected_target = None;
+    if let Some(crossing) = anchors.windows(2).position(|rows| rows[0].1 >= rows[1].1) {
+        // An individual unique can change its base between snapshots. Discard an
+        // inferred anchor only if it is the sole explanation for the order conflict.
+        let mut outliers = [crossing, crossing + 1].into_iter().filter(|&skip| {
+            let (i, _) = anchors[skip];
+            inferred.contains(&left[i])
+                && anchors
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != skip)
+                    .map(|(_, &(_, j))| j)
+                    .is_sorted()
+        });
+        let outlier = outliers.next().filter(|_| outliers.next().is_none());
+        let Some(outlier) = outlier else {
+            for i in inferred {
+                pairs[i] = None;
+            }
+            return;
+        };
+        let (i, j) = anchors.remove(outlier);
+        rejected_target = Some(j);
+        pairs[left[i]] = None;
+        blocked.insert(left[i]);
+    }
+    if anchors.is_empty()
+        && (en.len() != ja.len() || !en.iter().zip(ja).all(|(en, ja)| en.same_shape(ja)))
+    {
+        return;
+    }
+    let mut start = (0, 0);
+    for end in anchors.into_iter().chain([(left.len(), right.len())]) {
+        let left = &left[start.0..end.0];
+        if left.iter().all(|i| !blocked.contains(i))
+            && rejected_target.is_none_or(|j| !(start.1..end.1).contains(&j))
+        {
+            align_run(en, ja, left, &right[start.1..end.1], pairs);
+        }
+        start = (end.0 + 1, end.1 + 1);
+    }
+}
+
+fn base_keys<'a>(
+    entries: &'a [TradeItem],
+    indices: &'a [usize],
+) -> impl Iterator<Item = ((&'a str, Option<&'a str>), usize)> {
+    indices
+        .iter()
+        .map(|&i| ((entries[i].base.as_str(), entries[i].disc.as_deref()), i))
 }
 
 fn trade_category(game: GameVersion, group: &str) -> &str {
@@ -439,6 +669,84 @@ mod tests {
                 .iter()
                 .any(|item| item.category == "accessory.belt" && item.name.en == "Headhunter")
         );
+    }
+
+    fn join_items(en: &str, ja: &str, en_static: &str, ja_static: &str) -> (Catalog, usize) {
+        let mut catalog = Catalog::default();
+        let report = catalog
+            .merge_trade_data(
+                GameVersion::Poe1,
+                TradeData {
+                    items: en,
+                    static_data: en_static,
+                    stats: EMPTY,
+                },
+                TradeData {
+                    items: ja,
+                    static_data: ja_static,
+                    stats: EMPTY,
+                },
+            )
+            .unwrap();
+        (catalog, report.unpaired_items)
+    }
+
+    const EMPTY: &str = r#"{"result":[]}"#;
+
+    #[test]
+    fn matches_static_ids_without_sliding_over_missing_or_reordered_cards() {
+        let en = r#"{"result":[{"id":"card","entries":[{"type":"First"},{"type":"Second"},{"type":"Missing"},{"type":"Mystery"}]}]}"#;
+        let ja = r#"{"result":[{"id":"card","entries":[{"type":"二番目"},{"type":"最初"},{"type":"別のカード"}]}]}"#;
+        let en_static = r#"{"result":[{"id":"Cards","entries":[{"id":"1","text":"First"},{"id":"2","text":"Second"},{"id":"3","text":"Missing"}]}]}"#;
+        let ja_static = r#"{"result":[{"id":"Cards","entries":[{"id":"3","text":"欠落"},{"id":"2","text":"二番目"},{"id":"1","text":"最初"}]}]}"#;
+        let (catalog, missed) = join_items(en, ja, en_static, ja_static);
+        assert_eq!(missed, 2);
+        assert_eq!(
+            catalog
+                .items
+                .iter()
+                .map(|row| row.name.ja.as_str())
+                .collect::<Vec<_>>(),
+            ["最初", "二番目", "", ""],
+        );
+    }
+
+    #[test]
+    fn recovers_unique_variants_and_aligned_base_runs_across_a_gap() {
+        let en = r#"{"result":[{"id":"armour","entries":[{"type":"Head"},{"type":"Gloves"},{"type":"Body"},{"type":"Extra"},{"type":"Shield"},{"type":"Head","name":"A"},{"type":"Body","name":"A","disc":"legacy"},{"type":"Shield","name":"B"}]}]}"#;
+        let ja = r#"{"result":[{"id":"armour","entries":[{"type":"兜"},{"type":"手袋"},{"type":"鎧"},{"type":"盾"},{"type":"兜","name":"甲"},{"type":"鎧","name":"甲","disc":"legacy"},{"type":"盾","name":"乙"}]}]}"#;
+        let (catalog, missed) = join_items(en, ja, EMPTY, EMPTY);
+        assert_eq!(missed, 1);
+        assert_eq!(
+            catalog
+                .items
+                .iter()
+                .map(|row| row.name.ja.as_str())
+                .collect::<Vec<_>>(),
+            ["兜", "手袋", "鎧", "", "盾", "甲", "甲", "乙"],
+        );
+        assert_eq!(catalog.items[6].discriminator.as_deref(), Some("legacy"));
+        assert_eq!(catalog.items[6].base_type.as_ref().unwrap().ja, "鎧");
+    }
+
+    #[test]
+    fn declines_ambiguous_ids_static_translations_and_variant_shapes() {
+        let en = r#"{"result":[{"id":"gem","entries":[{"id":"duplicate","type":"Gem"},{"type":"Other","disc":"old"}]},{"id":"card","entries":[{"type":"A"},{"type":"B"}]}]}"#;
+        let ja = r#"{"result":[{"id":"gem","entries":[{"id":"duplicate","type":"同じID"},{"id":"duplicate","type":"異なるジェム"},{"type":"その他","disc":"new"}]},{"id":"card","entries":[{"type":"甲"},{"type":"乙"}]}]}"#;
+        let en_static = r#"{"result":[{"id":"Cards","entries":[{"id":"1","text":"A"},{"id":"2","text":"A"},{"id":"3","text":"B"}]}]}"#;
+        let ja_static = r#"{"result":[{"id":"Cards","entries":[{"id":"1","text":"甲"},{"id":"2","text":"乙"},{"id":"3","text":"甲"}]}]}"#;
+        let (catalog, missed) = join_items(en, ja, en_static, ja_static);
+        assert_eq!(missed, 4);
+        assert!(catalog.items.iter().all(|row| row.name.ja.is_empty()));
+    }
+
+    #[test]
+    fn shifted_unique_name_pattern_does_not_pair_despite_matching_counts_and_discs() {
+        let en = r#"{"result":[{"id":"armour","entries":[{"type":"Helmet","name":"A"},{"type":"Gloves","name":"A"},{"type":"Body","name":"B"}]}]}"#;
+        let ja = r#"{"result":[{"id":"armour","entries":[{"type":"手袋","name":"乙"},{"type":"鎧","name":"甲"},{"type":"兜","name":"甲"}]}]}"#;
+        let (catalog, missed) = join_items(en, ja, EMPTY, EMPTY);
+        assert_eq!(missed, 3);
+        assert!(catalog.items.iter().all(|row| row.name.ja.is_empty()));
     }
 
     #[test]

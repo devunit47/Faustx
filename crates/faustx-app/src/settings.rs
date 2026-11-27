@@ -21,6 +21,8 @@ pub struct Settings {
     #[serde(default)]
     pub league_lists: BTreeMap<String, Vec<String>>,
     pub client_log_path: Option<String>,
+    #[serde(default)]
+    pub hotkey: Option<String>,
     pub window_bounds: Option<SavedWindowBounds>,
 }
 
@@ -34,6 +36,7 @@ impl Default for Settings {
             leagues: BTreeMap::new(),
             league_lists: BTreeMap::new(),
             client_log_path: None,
+            hotkey: None,
             window_bounds: None,
         }
     }
@@ -207,6 +210,7 @@ pub(crate) mod tests {
             ]
             .into(),
             client_log_path: Some("logs/Client.txt".into()),
+            hotkey: Some("Ctrl+Alt+D".into()),
             window_bounds: Some(SavedWindowBounds {
                 x: -120.,
                 y: 45.,
@@ -218,6 +222,7 @@ pub(crate) mod tests {
         settings.save(&directory.0)?;
         assert_eq!(Settings::load(Some(&directory.0)), (settings.clone(), None));
         settings.client_log_path = None;
+        settings.hotkey = None;
         settings.save(&directory.0)?;
         assert_eq!(Settings::load(Some(&directory.0)), (settings, None));
         assert_eq!(fs::read_dir(&directory.0)?.count(), 1);
@@ -233,6 +238,7 @@ pub(crate) mod tests {
         assert!(warning.is_none());
         assert_eq!(settings.league(GameVersion::Poe2), "Dawn");
         assert!(settings.league_lists.is_empty());
+        assert!(settings.hotkey.is_none());
 
         let dirty = [" Dawn ", "SSF Dawn", "Dawn", "Standard"].map(str::to_owned);
         settings.league_lists.insert("poe2".into(), dirty.to_vec());

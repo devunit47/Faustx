@@ -8,7 +8,7 @@ use std::{
 
 use faustx_win32::{
     Command, ForegroundWindow, MemoryUsage, OverlayWindow, Resident, app_data_directory,
-    process_cpu_time, process_memory,
+    process_cpu_time, process_memory, validate_hotkey_spec,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    model::Model,
+    model::{Message, Model},
     overlay::{Overlay, OverlayInfo},
     settings::SavedWindowBounds,
     theme, worker,
@@ -41,17 +41,22 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
         .run(move |cx| {
             cx.set_quit_mode(QuitMode::Explicit);
             gpui_kit::init(cx);
+            // Absence of a data directory also disables the worker's startup sync.
+            let data_dir = (!self_test).then(app_data_directory);
+            let (jobs, updates) = start_worker(data_dir.clone());
+            let mut state = Model::new(jobs, data_dir);
+            let preferred = state.settings.hotkey.as_deref();
             let (resident, commands, mut events) = if self_test {
                 Resident::start_for_self_test()
             } else {
-                Resident::start()
+                Resident::start_with_hotkey(preferred)
             };
             if resident.tray_ready {
                 println!("Faustx はトレイ常駐中です。トレイを左クリックすると表示を切り替えます。");
             } else {
                 println!("Faustx のトレイは利用できません。");
             }
-            println!("表示切替キー · {}", resident.hotkey.unwrap_or("未登録"));
+            println!("表示切替キー · {}", resident.hotkey.as_deref().unwrap_or("未登録"));
             if resident.hotkey.is_some() {
                 println!("表示切替キーで開くと、クリップボードを一度読み取って PoE アイテムを解析します。");
             }
@@ -59,10 +64,17 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
                 eprintln!("{warning}");
             }
 
-            // Absence of a data directory also disables the worker's startup sync.
-            let data_dir = (!self_test).then(app_data_directory);
-            let (jobs, updates) = start_worker(data_dir.clone());
-            let model = cx.new(|_| Model::new(jobs, data_dir));
+            if let Some(spec) = preferred
+                && !validate_hotkey_spec(spec).is_ok_and(|label| resident.hotkey.as_ref() == Some(&label))
+            {
+                let reason = resident.warnings.first().map_or(spec, String::as_str);
+                state.hotkey_status = Some(Message::new(
+                    format!("保存済みホットキーを使えません · {reason}"),
+                    format!("Saved hotkey unavailable · {reason}"),
+                ));
+            }
+            state.active_hotkey.clone_from(&resident.hotkey);
+            let model = cx.new(|_| state);
             let state = model.read(cx);
             let palette = state.themes.palette(state.selected_theme_id());
             let last_bounds = state.settings.window_bounds.and_then(SavedWindowBounds::bounds);
@@ -188,9 +200,13 @@ impl Desktop {
             Command::Toggle(previous) if self.open.is_none() => {
                 self.show(*previous, true, false, cx);
             }
+            Command::Hide if !self.resident.tray_ready && self.resident.hotkey.is_none() => {
+                return self.handle(&Command::Quit, cx);
+            }
             Command::Hotkey(_) | Command::Toggle(_) | Command::Hide => self.hide(cx),
             Command::RefreshMemory => self.refresh_memory(cx),
             Command::ResetOverlayPosition => self.reset_position(cx),
+            Command::SetHotkey(spec) => self.set_hotkey(spec.as_deref(), cx),
             Command::Quit => {
                 self.hide(cx);
                 cx.quit();
@@ -198,6 +214,40 @@ impl Desktop {
             }
         }
         false
+    }
+
+    fn set_hotkey(&mut self, spec: Option<&str>, cx: &mut App) {
+        let result = match spec {
+            Some(spec) => self.resident.set_hotkey(spec),
+            None => self.resident.reset_hotkey(),
+        };
+        self.model.update(cx, |model, cx| {
+            let message = match result {
+                Ok(label) => {
+                    model.active_hotkey = Some(label.clone());
+                    model.settings.hotkey = spec.map(|_| label.clone());
+                    model.persist_settings();
+                    if let Some(warning) = &model.settings_save_warning {
+                        Message::new(
+                            format!("ホットキーを変更しました · 保存に失敗しました ({warning})"),
+                            format!("Hotkey changed · could not save ({warning})"),
+                        )
+                    } else {
+                        Message::new(
+                            format!("ホットキーを変更しました · {label}"),
+                            format!("Hotkey updated · {label}"),
+                        )
+                    }
+                }
+                Err(error) => Message::new(
+                    format!("ホットキーを変更できませんでした · {error}"),
+                    format!("Could not change hotkey · {error}"),
+                ),
+            };
+            model.hotkey_status = Some(message.clone());
+            model.status = message;
+            cx.notify();
+        });
     }
 
     fn show(
@@ -237,7 +287,6 @@ impl Desktop {
             self.last_game = game;
         }
         let info = OverlayInfo {
-            hotkey: self.resident.hotkey,
             tray_ready: self.resident.tray_ready,
             idle_memory: self.idle_memory,
             game: self.last_game,
@@ -255,18 +304,13 @@ impl Desktop {
             cx.notify();
         });
         let commands = self.commands.clone();
-        let close = if info.tray_ready || info.hotkey.is_some() {
-            Command::Hide
-        } else {
-            Command::Quit
-        };
         let mut native = None;
         let result = gpui_kit::open_window(options, cx, |window, cx| {
             native = OverlayWindow::from_window(window);
             let close_commands = commands.clone();
             window.on_window_should_close(cx, move |_, _| {
                 // The command receiver may already be closed during shutdown.
-                drop(close_commands.unbounded_send(close));
+                drop(close_commands.unbounded_send(Command::Hide));
                 false
             });
             cx.new(|cx| Overlay::new(info, model, commands, native, window, cx))
@@ -349,9 +393,9 @@ impl Desktop {
                 Ok(()) => {
                     model.settings.window_bounds = None;
                     model.persist_settings();
-                    crate::model::Message::new("位置をリセットしました", "Window position reset")
+                    Message::new("位置をリセットしました", "Window position reset")
                 }
-                Err(error) => crate::model::Message::new(
+                Err(error) => Message::new(
                     format!("位置をリセットできませんでした · {error}"),
                     format!("Could not reset window position · {error}"),
                 ),

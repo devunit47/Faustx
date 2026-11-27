@@ -27,6 +27,7 @@ use crate::{
 pub use workflow::WhisperRow;
 use workflow::WorkflowModel;
 
+#[derive(Clone)]
 pub struct Message {
     ja: String,
     en: String,
@@ -123,6 +124,8 @@ pub struct Model {
     pub pinned_only: bool,
     pub warnings: Vec<String>,
     pub status: Message,
+    pub active_hotkey: Option<String>,
+    pub hotkey_status: Option<Message>,
     pub data_dir: Option<PathBuf>,
     pub settings: Settings,
     pub themes: Themes,
@@ -173,6 +176,8 @@ impl Model {
             pinned_only: false,
             warnings: Vec::new(),
             status,
+            active_hotkey: None,
+            hotkey_status: None,
             data_dir,
             saved_settings: settings.clone(),
             settings,

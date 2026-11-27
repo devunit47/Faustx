@@ -81,6 +81,7 @@ enum Field {
     RateAmount,
     RateNote,
     ClientLogPath,
+    Hotkey,
     BulkText,
 }
 
@@ -89,7 +90,6 @@ const FIELDS: usize = SINGLE_LINE_FIELDS + 1;
 const CONVERSION_FIELDS: [Field; 3] = [Field::From, Field::To, Field::Amount];
 
 pub struct OverlayInfo {
-    pub hotkey: Option<&'static str>,
     pub tray_ready: bool,
     pub game: Option<GameVersion>,
     pub idle_memory: Option<MemoryUsage>,
@@ -146,6 +146,7 @@ impl Overlay {
             "",
             "",
             r"C:\…\logs\Client.txt",
+            "Ctrl+Alt+D",
         ]
         .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
         inputs[Field::ClientLogPath as usize].update(cx, |state, cx| {
@@ -565,12 +566,7 @@ impl Overlay {
     }
 
     fn close(&self) {
-        let command = if self.info.tray_ready || self.info.hotkey.is_some() {
-            Command::Hide
-        } else {
-            Command::Quit
-        };
-        drop(self.commands.unbounded_send(command));
+        drop(self.commands.unbounded_send(Command::Hide));
     }
 
     fn tabs(&self, locale: Locale, palette: theme::Palette, cx: &Context<Self>) -> Div {
@@ -657,10 +653,11 @@ impl Overlay {
 
     fn footer(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let shortcut = self
-            .info
-            .hotkey
-            .unwrap_or(tr(locale, "未登録", "Unregistered"));
+        let shortcut =
+            model
+                .active_hotkey
+                .as_deref()
+                .unwrap_or(tr(locale, "未登録", "Unregistered"));
         let memory = self.visible_memory.map_or_else(
             || "WS —".to_owned(),
             |usage| format!("WS {} MB", usage.working_set_bytes / 1_000_000),

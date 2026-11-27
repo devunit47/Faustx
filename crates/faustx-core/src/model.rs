@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 pub use faustx_data::{GameVersion, Locale, LocalizedText, StatKind};
 use serde::{Deserialize, Serialize};
 
+use crate::EquipmentMetrics;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemRarity {
@@ -49,6 +51,13 @@ pub struct ItemStat {
     pub values: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AffixKind {
+    Prefix,
+    Suffix,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ParsedModifier {
     pub raw_text: String,
@@ -56,6 +65,13 @@ pub struct ParsedModifier {
     pub values: Vec<f64>,
     pub tier: Option<u32>,
     pub affix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affix_kind: Option<AffixKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_effect_percent: Option<f64>,
+    /// Each entry corresponds to the value at the same index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roll_ranges: Vec<Option<(f64, f64)>>,
     pub roll_min: Option<f64>,
     pub roll_max: Option<f64>,
     pub stat_id: Option<String>,
@@ -85,6 +101,11 @@ pub struct ParsedItem {
     pub quality: Option<u32>,
     pub sockets: Option<String>,
     pub properties: BTreeMap<String, String>,
+    #[serde(default)]
+    pub metrics: Option<EquipmentMetrics>,
+    /// Number of clipboard sections containing socketed augment effects.
+    #[serde(default)]
+    pub augment_sections: usize,
     pub modifiers: Vec<ParsedModifier>,
     pub pseudos: Vec<PseudoStat>,
     pub flags: ItemFlags,
