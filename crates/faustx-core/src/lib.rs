@@ -1,4 +1,4 @@
-mod atomic_file;
+pub mod atomic_file;
 pub mod bulk;
 pub mod custom_rates;
 pub mod exchange;

@@ -5,7 +5,8 @@ use faustx_core::{
 };
 use gpui_kit::{
     Context, Div, ParentElement, SharedString, Styled,
-    base::{Disableable, Selectable, StyledExt},
+    base::{Disableable, StyledExt},
+    component::theme::ActiveTheme,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
@@ -13,79 +14,32 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder,
-    rgb,
 };
 
-use super::{Field, LINE, Overlay, game_label, heading, hint, tr};
+use super::{Field, Overlay, SelectionButton, badge, game_label, heading, hint, tr};
 use crate::model::{Model, WhisperRow};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum WorkflowTab {
-    Whispers,
-    Live,
-    Bulk,
-}
-
 impl Overlay {
-    pub(super) fn workflow_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
-        let locale = model.locale;
-        let tabs = action_row().children(
-            [
-                (
-                    WorkflowTab::Whispers,
-                    "workflow-whispers",
-                    tr(locale, "ウィスパー支援", "Whispers"),
-                ),
-                (
-                    WorkflowTab::Live,
-                    "workflow-live",
-                    tr(locale, "ライブサーチ", "Live search"),
-                ),
-                (
-                    WorkflowTab::Bulk,
-                    "workflow-bulk",
-                    tr(locale, "バルク査定", "Bulk appraisal"),
-                ),
-            ]
-            .map(|(tab, id, label)| {
-                let button = Button::new(id).small().label(label).on_click(cx.listener(
-                    move |overlay, _, window, cx| {
-                        overlay.focus_overlay(window, cx);
-                        overlay.workflow_tab = tab;
-                        overlay.scroll_to_top();
-                        cx.notify();
-                    },
-                ));
-                if self.workflow_tab == tab {
-                    button.primary()
-                } else {
-                    button.ghost()
-                }
-            }),
-        );
-        let content = match self.workflow_tab {
-            WorkflowTab::Whispers => self.whisper_panel(model, cx),
-            WorkflowTab::Live => Self::live_panel(model, cx),
-            WorkflowTab::Bulk => self.bulk_panel(model, cx),
-        };
-        column().child(tabs).child(content)
-    }
-
-    fn whisper_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn whisper_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let active = model.workflow.monitoring_log;
         let path = Field::ClientLogPath;
         let label = tr(locale, "Client.txt ファイルパス", "Client.txt file path");
         column()
+            .child(hint(cx, label).text_xs())
             .child(
-                div().flex().flex_col().gap_1().child(label).child(
-                    Input::new(self.input(path))
-                        .aria_label(label)
-                        .disabled(active),
-                ),
-            )
-            .child(
-                action_row()
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(self.input(path))
+                                .small()
+                                .aria_label(label)
+                                .disabled(active),
+                        ),
+                    )
                     .child(
                         Button::new("monitor-client-log")
                             .small()
@@ -94,7 +48,7 @@ impl Overlay {
                             } else {
                                 tr(locale, "監視開始", "Start monitoring")
                             })
-                            .selected(active)
+                            .highlight_selected(active)
                             .disabled(
                                 !model.can_submit()
                                     || (!active
@@ -116,24 +70,30 @@ impl Overlay {
                         .disabled(model.workflow.whispers.is_empty()),
                     ),
             )
-            .child(hint(tr(
-                locale,
-                "各ボタンでコマンドをコピーし、ゲーム内チャットへ手動で貼り付けて送信します。",
-                "The buttons copy chat commands. Paste and send them manually in game chat.",
-            )))
+            .child(hint(
+                cx,
+                tr(
+                    locale,
+                    "コピーしたコマンドはゲーム内チャットへ手動で貼り付けて送信します。",
+                    "Paste and send copied commands manually in game chat.",
+                ),
+            ))
             .children(
                 model
                     .workflow
                     .log_error
                     .as_ref()
-                    .map(|message| hint(message.text(locale).to_owned())),
+                    .map(|message| hint(cx, message.text(locale).to_owned())),
             )
             .when(model.workflow.whispers.is_empty(), |panel| {
-                panel.child(hint(tr(
-                    locale,
-                    "検出したトレードウィスパーはここに表示されます。",
-                    "Detected trade whispers will appear here.",
-                )))
+                panel.child(hint(
+                    cx,
+                    tr(
+                        locale,
+                        "検出したトレードウィスパーはここに表示されます。",
+                        "Detected trade whispers will appear here.",
+                    ),
+                ))
             })
             .children(
                 model
@@ -196,140 +156,112 @@ impl Overlay {
                 tr(locale, "消去", "Dismiss"),
                 move |model| model.workflow.dismiss_whisper(id),
             ));
-        list_row()
+        list_row(cx)
             .child(
                 div()
-                    .font_semibold()
-                    .child(format!("{direction} · {}", trade.player))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(badge(direction, cx.theme().accent_foreground))
+                    .child(div().font_semibold().child(trade.player.clone()))
                     .when(joined, |title| {
-                        title.child(tr(locale, " · 入室済み", " · In area"))
+                        title.child(badge(tr(locale, "入室済み", "In area"), cx.theme().success))
                     }),
             )
             .child(div().child(trade.item_name.clone()))
-            .when(!details.is_empty(), |row| row.child(hint(details)))
+            .when(!details.is_empty(), |row| row.child(hint(cx, details)))
             .child(actions)
     }
 
-    fn live_panel(model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn live_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let state = &model.workflow;
         let count = state.watched.len();
         let can_check = model.can_submit() && count > 0;
-        column()
+        action_row()
+            .child(badge(
+                match locale {
+                    Locale::Ja => format!("監視中 {count} 件"),
+                    Locale::En => format!("{count} watched"),
+                },
+                if count == 0 {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().success
+                },
+            ))
             .child(
-                action_row()
-                    .child(
-                        Self::model_button(
-                            cx,
-                            "check-live",
-                            tr(locale, "今すぐチェック", "Check now"),
-                            Model::check_live,
-                        )
-                        .disabled(!can_check),
-                    )
-                    .child(
-                        Self::model_button(
-                            cx,
-                            "periodic-live",
-                            if state.periodic {
-                                tr(locale, "定期チェック ON", "Periodic checks ON")
-                            } else {
-                                tr(locale, "定期チェック OFF", "Periodic checks OFF")
-                            },
-                            Model::toggle_periodic_live,
-                        )
-                        .selected(state.periodic)
-                        .disabled(!can_check),
-                    )
-                    .child(hint(match locale {
-                        Locale::Ja => format!("監視中 {count} 件"),
-                        Locale::En => format!("{count} watched"),
-                    })),
-            )
-            .children(
-                state
-                    .live_status
-                    .as_ref()
-                    .map(|message| hint(message.text(locale).to_owned())),
+                Self::model_button(
+                    cx,
+                    "check-live",
+                    tr(locale, "今すぐ確認", "Check now"),
+                    Model::check_live,
+                )
+                .disabled(!can_check),
             )
             .child(
-                action_row()
-                    .child(heading(tr(locale, "新着通知", "New listings")))
-                    .child(
-                        Self::model_button(
-                            cx,
-                            "clear-live-notifications",
-                            tr(locale, "通知クリア", "Clear notifications"),
-                            |model| model.workflow.notifications.clear(),
-                        )
-                        .disabled(state.notifications.is_empty()),
-                    ),
+                Self::model_button(
+                    cx,
+                    "periodic-live",
+                    if state.periodic {
+                        tr(locale, "定期監視 ON", "Periodic ON")
+                    } else {
+                        tr(locale, "定期監視 OFF", "Periodic OFF")
+                    },
+                    Model::toggle_periodic_live,
+                )
+                .highlight_selected(state.periodic)
+                .disabled(!can_check),
             )
-            .when(state.notifications.is_empty(), |panel| {
-                panel.child(hint(tr(
-                    locale,
-                    "新着通知はありません。",
-                    "No new listings.",
-                )))
-            })
-            .children(
-                state
-                    .notifications
-                    .iter()
-                    .enumerate()
-                    .map(|(i, notice)| Self::notification_row(notice, i, locale, cx)),
-            )
-            .child(heading(tr(locale, "保存トレード", "Saved trades")))
-            .child(Self::watched_bookmarks(model, cx))
     }
 
-    fn watched_bookmarks(model: &Model, cx: &Context<Self>) -> Div {
-        let locale = model.locale;
+    pub(super) fn live_notifications(model: &Model, cx: &Context<Self>) -> Div {
         let state = &model.workflow;
+        let locale = model.locale;
         div()
-            .when(
-                model
-                    .local
-                    .saved
-                    .folders
-                    .iter()
-                    .all(|folder| folder.bookmarks.is_empty()),
-                |panel| {
-                    panel.child(hint(tr(
-                        locale,
-                        "保存した検索がここに表示されます。",
-                        "Save a search to watch it here.",
-                    )))
-                },
-            )
-            .children(model.local.saved.folders.iter().flat_map(|folder| {
-                folder.bookmarks.iter().map(move |bookmark| {
-                    let watched = state.watched.contains(&bookmark.id);
-                    let id = bookmark.id.clone();
-                    list_row()
-                        .child(div().font_semibold().child(bookmark.title.clone()))
-                        .child(hint(format!(
-                            "{} · {} · {}",
-                            folder.title,
-                            game_label(bookmark.game),
-                            bookmark.league
-                        )))
-                        .child(
-                            Self::model_button(
-                                cx,
-                                SharedString::from(format!("watch-{id}")),
-                                if watched {
-                                    tr(locale, "監視 ON", "Watch ON")
-                                } else {
-                                    tr(locale, "監視 OFF", "Watch OFF")
-                                },
-                                move |model| model.watch_bookmark(id.clone()),
-                            )
-                            .selected(watched)
-                            .disabled(!model.can_submit()),
-                        )
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(state.live_status.as_ref().map(|message| {
+                let text = message.text(locale);
+                hint(cx, text.to_owned()).when(text.contains("429"), |line| {
+                    line.text_color(cx.theme().warning)
                 })
             }))
+            .when(!state.notifications.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            action_row()
+                                .justify_between()
+                                .child(badge(
+                                    tr(locale, "新着通知", "New listings"),
+                                    cx.theme().accent_foreground,
+                                ))
+                                .child(Self::model_button(
+                                    cx,
+                                    "clear-live-notifications",
+                                    tr(locale, "通知クリア", "Clear notifications"),
+                                    |model| model.workflow.notifications.clear(),
+                                )),
+                        )
+                        .children(
+                            state
+                                .notifications
+                                .iter()
+                                .enumerate()
+                                .map(|(i, notice)| Self::notification_row(notice, i, locale, cx)),
+                        ),
+                )
+            })
     }
 
     fn notification_row(
@@ -340,16 +272,19 @@ impl Overlay {
     ) -> Div {
         let count = notice.new_listings.len();
         let url = notice.official_trade_url.clone();
-        list_row()
+        list_row(cx)
             .child(
                 div()
                     .font_semibold()
                     .child(format!("{} · {}", notice.title, notice.league)),
             )
-            .child(hint(match locale {
-                Locale::Ja => format!("新着 {count} 件"),
-                Locale::En => format!("{count} new listings"),
-            }))
+            .child(hint(
+                cx,
+                match locale {
+                    Locale::Ja => format!("新着 {count} 件"),
+                    Locale::En => format!("{count} new listings"),
+                },
+            ))
             .children(notice.new_listings.iter().map(|listing| {
                 div().child(format!(
                     "{} · {} {} · {}",
@@ -367,7 +302,7 @@ impl Overlay {
             ))
     }
 
-    fn bulk_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn bulk_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let label = tr(
             locale,
@@ -375,11 +310,14 @@ impl Overlay {
             "Enter one currency and quantity per line",
         );
         column()
-            .child(hint(format!(
-                "{} · {}",
-                game_label(model.market.game),
-                model.market.league
-            )))
+            .child(hint(
+                cx,
+                format!(
+                    "{} · {}",
+                    game_label(model.market.game),
+                    model.market.league
+                ),
+            ))
             .child(
                 div()
                     .flex()
@@ -416,25 +354,28 @@ impl Overlay {
                     ),
             )
             .children(model.workflow.bulk_cache_warning.as_ref().map(|error| {
-                hint(format!(
-                    "{} · {error}",
-                    tr(
-                        locale,
-                        "相場キャッシュの読み込みに失敗しました",
-                        "Could not load cached rates"
-                    )
-                ))
+                hint(
+                    cx,
+                    format!(
+                        "{} · {error}",
+                        tr(
+                            locale,
+                            "相場キャッシュの読み込みに失敗しました",
+                            "Could not load cached rates"
+                        )
+                    ),
+                )
             }))
             .children(
                 model
                     .workflow
                     .bulk
                     .as_ref()
-                    .map(|report| Self::bulk_result(report, locale)),
+                    .map(|report| Self::bulk_result(report, locale, cx)),
             )
     }
 
-    fn bulk_result(report: &BulkValuationReport, locale: Locale) -> Div {
+    fn bulk_result(report: &BulkValuationReport, locale: Locale, cx: &Context<Self>) -> Div {
         let base = match report.game {
             GameVersion::Poe1 => tr(locale, "カオス", "Chaos"),
             GameVersion::Poe2 => tr(locale, "高貴", "Exalted"),
@@ -451,7 +392,7 @@ impl Overlay {
                     else if name.en.trim().is_empty() || name.en == name.ja { name.ja.clone() }
                     else { format!("{} / {}", name.get(locale), name.get(other_locale(locale))) },
                 );
-                list_row().child(div().font_semibold().child(name)).child(hint(format!(
+                list_row(cx).child(div().font_semibold().child(name)).child(hint(cx, format!(
                     "{} × {:.4} {base} = {:.4} {base}{}",
                     item.quantity, item.unit_base_price, item.subtotal_base_price,
                     if item.used_custom_rate { tr(locale, " · カスタムレート", " · Custom rate") } else { "" }
@@ -460,9 +401,9 @@ impl Overlay {
             .when(!report.unvalued.is_empty(), |panel| panel
                 .child(heading(tr(locale, "未査定", "Unvalued")))
                 .children(report.unvalued.iter().map(|item| div().child(format!("{} × {}", item.query, item.quantity)))))
-            .when(report.divine_rate.is_none() || !report.unvalued.is_empty(), |panel| panel.child(hint(tr(
+            .when(report.divine_rate.is_none() || !report.unvalued.is_empty(), |panel| panel.child(hint(cx, tr(
                 locale,
-                "レートがない通貨は「Currency Exchange 相場」で相場更新、またはカスタムレート設定後に再査定してください。",
+                "レートがない通貨は「相場・査定」で相場更新、またはカスタムレート設定後に再査定してください。",
                 "For currencies with missing rates, update Currency Exchange or set a custom rate, then appraise again.",
             ))))
     }
@@ -473,14 +414,14 @@ fn row_id(action: &str, index: usize) -> SharedString {
 }
 
 fn column() -> Div {
-    div().flex().flex_col().gap_3()
+    div().flex().flex_col().gap_2()
 }
 
 fn action_row() -> Div {
     div().flex().flex_wrap().items_center().gap_2()
 }
 
-fn list_row() -> Div {
+fn list_row(cx: &Context<Overlay>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -488,7 +429,7 @@ fn list_row() -> Div {
         .gap_1()
         .py_2()
         .border_b_1()
-        .border_color(rgb(LINE))
+        .border_color(cx.theme().border)
 }
 
 fn other_locale(locale: Locale) -> Locale {

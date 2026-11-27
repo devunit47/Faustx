@@ -19,7 +19,8 @@ use gpui_kit::{
 use crate::{
     model::Model,
     overlay::{Overlay, OverlayInfo},
-    worker,
+    settings::SavedWindowBounds,
+    theme, worker,
 };
 
 pub fn run(self_test: bool, show: bool) -> ExitCode {
@@ -40,7 +41,11 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
         .run(move |cx| {
             cx.set_quit_mode(QuitMode::Explicit);
             gpui_kit::init(cx);
-            let (resident, commands, mut events) = Resident::start();
+            let (resident, commands, mut events) = if self_test {
+                Resident::start_for_self_test()
+            } else {
+                Resident::start()
+            };
             if resident.tray_ready {
                 println!("Faustx はトレイ常駐中です。トレイを左クリックすると表示を切り替えます。");
             } else {
@@ -54,35 +59,24 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
                 eprintln!("{warning}");
             }
 
-            let (jobs, updates) = start_worker(self_test);
-            let model = cx.new(|_| Model::new(jobs));
-            if let Some(mut updates) = updates {
-                let model = model.downgrade();
-                cx.spawn(async move |cx| {
-                    while let Some(event) = updates.next().await {
-                        if model
-                            .update(cx, |model, cx| {
-                                model.receive(event);
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    drop(model.update(cx, |model, cx| {
-                        model.worker_stopped();
-                        cx.notify();
-                    }));
-                })
-                .detach();
+            // Absence of a data directory also disables the worker's startup sync.
+            let data_dir = (!self_test).then(app_data_directory);
+            let (jobs, updates) = start_worker(data_dir.clone());
+            let model = cx.new(|_| Model::new(jobs, data_dir));
+            let state = model.read(cx);
+            let palette = state.themes.palette(state.selected_theme_id());
+            let last_bounds = state.settings.window_bounds.and_then(SavedWindowBounds::bounds);
+            theme::apply(palette, cx);
+            if let Some(updates) = updates {
+                observe_worker(&model, updates, cx);
             }
             let mut desktop = Desktop {
                 resident,
                 commands,
                 open: None,
-                last_bounds: None,
+                last_bounds: last_bounds.map(WindowBounds::Windowed),
                 last_display: None,
+                last_game: None,
                 idle_memory: process_memory().ok(),
                 model,
             };
@@ -127,18 +121,44 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
 }
 
 fn start_worker(
-    self_test: bool,
+    directory: Option<std::path::PathBuf>,
 ) -> (
     Option<mpsc::Sender<worker::Job>>,
     Option<futures::channel::mpsc::UnboundedReceiver<worker::Event>>,
 ) {
-    match worker::start((!self_test).then(app_data_directory)) {
+    match worker::start(directory) {
         Ok((jobs, updates)) => (Some(jobs), Some(updates)),
         Err(error) => {
             eprintln!("ワーカーを起動できませんでした ({error})");
             (None, None)
         }
     }
+}
+
+fn observe_worker(
+    model: &Entity<Model>,
+    mut updates: futures::channel::mpsc::UnboundedReceiver<worker::Event>,
+    cx: &mut App,
+) {
+    let model = model.downgrade();
+    cx.spawn(async move |cx| {
+        while let Some(event) = updates.next().await {
+            if model
+                .update(cx, |model, cx| {
+                    model.receive(event);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        drop(model.update(cx, |model, cx| {
+            model.worker_stopped();
+            cx.notify();
+        }));
+    })
+    .detach();
 }
 
 struct OpenOverlay {
@@ -154,6 +174,7 @@ struct Desktop {
     open: Option<OpenOverlay>,
     last_bounds: Option<WindowBounds>,
     last_display: Option<DisplayId>,
+    last_game: Option<faustx_data::GameVersion>,
     idle_memory: Option<MemoryUsage>,
     model: Entity<Model>,
 }
@@ -169,6 +190,7 @@ impl Desktop {
             }
             Command::Hotkey(_) | Command::Toggle(_) | Command::Hide => self.hide(cx),
             Command::RefreshMemory => self.refresh_memory(cx),
+            Command::ResetOverlayPosition => self.reset_position(cx),
             Command::Quit => {
                 self.hide(cx);
                 cx.quit();
@@ -186,7 +208,7 @@ impl Desktop {
         cx: &mut App,
     ) {
         self.idle_memory = process_memory().ok();
-        let preferred = size(px(720.0), px(560.0));
+        let preferred = size(px(760.0), px(560.0));
         let overlay_size = cx.primary_display().map_or(preferred, |display| {
             let work_area = display.visible_bounds().size;
             size(
@@ -211,17 +233,21 @@ impl Desktop {
         };
 
         let game = previous.and_then(ForegroundWindow::game_version);
+        if game.is_some() {
+            self.last_game = game;
+        }
         let info = OverlayInfo {
             hotkey: self.resident.hotkey,
             tray_ready: self.resident.tray_ready,
             idle_memory: self.idle_memory,
-            game,
+            game: self.last_game,
         };
         let model = self.model.clone();
         model.update(cx, |model, cx| {
             model.clear_conversion();
             if let Some(game) = game {
                 model.switch_game(game);
+                model.persist_settings();
             }
             if read_on_open {
                 model.read_clipboard(true);
@@ -243,7 +269,7 @@ impl Desktop {
                 drop(close_commands.unbounded_send(close));
                 false
             });
-            cx.new(|cx| Overlay::new(info, model, commands, window, cx))
+            cx.new(|cx| Overlay::new(info, model, commands, native, window, cx))
         });
 
         match (result, native) {
@@ -253,6 +279,9 @@ impl Desktop {
                     drop(window.update(cx, |_, window, _| window.remove_window()));
                     return;
                 }
+                let model = self.model.read(cx);
+                let palette = model.themes.palette(model.selected_theme_id());
+                native.apply_frame_appearance(palette.window_border);
                 if focus && !native.activate() {
                     eprintln!("Windows がオーバーレイのフォーカス移動を許可しませんでした。");
                 }
@@ -298,14 +327,37 @@ impl Desktop {
         // A window already removed by GPUI needs no further cleanup.
         drop(open.window.update(cx, |_, window, cx| {
             let bounds = window.window_bounds();
-            if let WindowBounds::Windowed(_) = bounds {
-                self.last_bounds = Some(bounds);
+            if let WindowBounds::Windowed(bounds) = bounds {
+                self.last_bounds = Some(WindowBounds::Windowed(bounds));
                 self.last_display = window.display(cx).map(|display| display.id());
+                self.model.update(cx, |model, cx| {
+                    model.settings.window_bounds = Some(bounds.into());
+                    model.persist_settings();
+                    cx.notify();
+                });
             }
             window.remove_window();
         }));
         // Defer sampling until GPUI releases the window and its renderer.
         cx.defer(|_| println!("idle after hide: {}", memory_label(process_memory().ok())));
+    }
+
+    fn reset_position(&self, cx: &mut App) {
+        let Some(open) = &self.open else { return };
+        self.model.update(cx, |model, cx| {
+            model.status = match open.native.center_on_primary_work_area() {
+                Ok(()) => {
+                    model.settings.window_bounds = None;
+                    model.persist_settings();
+                    crate::model::Message::new("位置をリセットしました", "Window position reset")
+                }
+                Err(error) => crate::model::Message::new(
+                    format!("位置をリセットできませんでした · {error}"),
+                    format!("Could not reset window position · {error}"),
+                ),
+            };
+            cx.notify();
+        });
     }
 
     fn refresh_memory(&mut self, cx: &mut App) {

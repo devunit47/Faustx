@@ -5,6 +5,10 @@ mod model;
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod worker;
 
 #[cfg(windows)]

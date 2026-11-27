@@ -1,42 +1,92 @@
 use faustx_core::{ItemRarity, Locale, ParsedItem, trade_client::PriceCheckResult};
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
-    base::{Disableable, Selectable, StyledExt},
-    component::button::ButtonVariants,
+    base::{Disableable, StyledExt},
+    component::theme::ActiveTheme,
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+    },
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px,
 };
 
-use super::{LINE, Overlay, heading, hint, tr};
+use super::{Overlay, SelectionButton, badge, heading, hint, tr};
 use crate::model::{ItemSelection, Model};
 
 impl Overlay {
-    pub(super) fn price_panel(model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn price_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let mut panel = div()
+        let views = div().flex().items_center().gap_1().children(
+            [
+                (
+                    false,
+                    "appraisal",
+                    tr(locale, "査定", "Appraisal").to_owned(),
+                ),
+                (
+                    true,
+                    "history",
+                    format!(
+                        "{} ({})",
+                        tr(locale, "履歴", "History"),
+                        model.local.history.len()
+                    ),
+                ),
+            ]
+            .map(|(history, id, label)| {
+                Button::new(id)
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .highlight_selected(self.history_open == history)
+                    .on_click(cx.listener(move |overlay, _, window, cx| {
+                        overlay.focus_overlay(window, cx);
+                        overlay.history_open = history;
+                        overlay.scroll_to_top();
+                        cx.notify();
+                    }))
+            }),
+        );
+        div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(Self::price_actions(model, cx));
+            .gap_2()
+            .child(
+                Self::price_actions(model, cx)
+                    .child(div().flex_1())
+                    .child(views),
+            )
+            .child(if self.history_open {
+                Self::history_panel(model, cx)
+            } else {
+                Self::appraisal_panel(model, cx)
+            })
+    }
+
+    fn appraisal_panel(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let mut panel = div().flex().flex_col().gap_3();
         let Some(selection) = &model.item else {
             if let Some(search) = &model.external_search {
                 panel = panel.child(heading(search.title.clone()));
             } else if !model.busy {
-                panel = panel.child(hint(tr(
-                    locale,
-                    "PoE でアイテムを手動コピーし、クリップボードを読み込んでください。",
-                    "Copy an item manually in PoE, then read the clipboard.",
-                )));
+                panel = panel.child(hint(
+                    cx,
+                    tr(
+                        locale,
+                        "PoE でアイテムを手動コピーし、クリップボードを読み込んでください。",
+                        "Copy an item manually in PoE, then read the clipboard.",
+                    ),
+                ));
             }
-            return panel
-                .children(
-                    model
-                        .prices
-                        .as_ref()
-                        .map(|prices| price_results(prices, locale)),
-                )
-                .child(Self::history_panel(model, cx));
+            return panel.children(
+                model
+                    .prices
+                    .as_ref()
+                    .map(|prices| price_results(prices, locale, cx)),
+            );
         };
         let item = &selection.item;
         let base_or_name = item.localized_name.as_ref().map_or_else(
@@ -72,23 +122,43 @@ impl Overlay {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .px_2()
+                .py_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
                 .child(heading(name))
-                .child(hint(format!(
-                    "{}    {} {level}    {}",
-                    rarity_name(item.rarity, locale),
-                    tr(locale, "アイテムレベル", "Item level"),
-                    flags.join(" / "),
-                ))),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(badge(
+                            rarity_name(item.rarity, locale),
+                            match item.rarity {
+                                ItemRarity::Rare => cx.theme().warning,
+                                ItemRarity::Unique => cx.theme().danger,
+                                ItemRarity::Magic => cx.theme().accent_foreground,
+                                _ => cx.theme().muted_foreground,
+                            },
+                        ))
+                        .child(hint(cx, format!("iLvl {level}")).text_xs())
+                        .children(
+                            flags
+                                .into_iter()
+                                .map(|flag| badge(flag, cx.theme().muted_foreground)),
+                        ),
+                ),
         );
         // Keep the results near the search action even when the clipboard has many modifiers.
         let panel = if let Some(prices) = &model.prices {
-            panel.child(price_results(prices, locale))
+            panel.child(price_results(prices, locale, cx))
         } else {
             panel
         };
-        panel
-            .child(Self::modifiers(selection, locale, cx))
-            .child(Self::history_panel(model, cx))
+        panel.child(Self::modifiers(selection, locale, cx))
     }
 
     fn price_actions(model: &Model, cx: &Context<Self>) -> Div {
@@ -99,35 +169,39 @@ impl Overlay {
             .items_center()
             .gap_2()
             .flex_wrap()
-            .child(Self::model_button(
-                cx,
-                "clipboard",
-                tr(locale, "クリップボード読込", "Read clipboard"),
-                |model| {
-                    model.read_clipboard(false);
-                },
-            ))
             .child(
-                Self::model_button(
-                    cx,
-                    "search-prices",
-                    tr(locale, "公式 Trade 検索", "Search official Trade"),
-                    Model::search_prices,
-                )
-                .primary()
-                .disabled(!has_search || !model.can_submit()),
+                Button::new("clipboard")
+                    .small()
+                    .label(tr(locale, "クリップボード読込", "Read clipboard"))
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.read_clipboard(false);
+                        });
+                        overlay.show_appraisal(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("search-prices")
+                    .small()
+                    .primary()
+                    .label(tr(locale, "公式 Trade 検索", "Search official Trade"))
+                    .disabled(!has_search || !model.can_submit())
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.update_model(cx, Model::search_prices);
+                        overlay.show_appraisal(window, cx);
+                    })),
             )
             .child(Self::model_button(
                 cx,
                 "browser",
-                tr(locale, "ブラウザで開く", "Open in browser"),
+                tr(locale, "ブラウザ", "Browser"),
                 Model::open_prices,
             ))
             .child(
                 Self::model_button(
                     cx,
                     "save-trade",
-                    tr(locale, "条件を保存", "Save conditions"),
+                    tr(locale, "保存", "Save"),
                     Model::save_prices,
                 )
                 .disabled(!has_search || !model.can_submit()),
@@ -143,14 +217,14 @@ impl Overlay {
                 .items_center()
                 .gap_2()
                 .border_b_1()
-                .border_color(rgb(LINE))
+                .border_color(cx.theme().border)
                 .pb_2()
                 .child(heading(tr(locale, "Mod 条件", "Modifier filters")))
                 .child(div().flex_1())
-                .child(hint(format!(
-                    "{} {margin}%",
-                    tr(locale, "下限マージン", "Minimum margin")
-                )))
+                .child(hint(
+                    cx,
+                    format!("{} {margin}%", tr(locale, "下限マージン", "Minimum margin")),
+                ))
                 .child(
                     Self::model_button(cx, "margin-down", "−5%", |model| {
                         adjust_margin(model, false);
@@ -163,7 +237,8 @@ impl Overlay {
                 ),
         );
         if selection.item.modifiers.is_empty() && selection.item.pseudos.is_empty() {
-            section = section.child(hint(tr(locale, "Mod がありません。", "No modifiers.")).py_2());
+            section =
+                section.child(hint(cx, tr(locale, "Mod がありません。", "No modifiers.")).py_2());
         }
         let min_label = |id: Option<&str>| {
             if let Some(min) = query
@@ -197,13 +272,14 @@ impl Overlay {
                 tr(locale, "辞書未照合", "Unmatched").to_owned()
             };
             section = section.child(mod_row(
+                cx,
                 Self::model_button(
                     cx,
                     ("modifier", index),
                     if enabled { "ON" } else { "OFF" },
                     move |model| toggle(model, index, false),
                 )
-                .selected(enabled)
+                .highlight_selected(enabled)
                 .disabled(!matched),
                 text,
                 suffix,
@@ -215,13 +291,14 @@ impl Overlay {
         for (index, pseudo) in selection.item.pseudos.iter().enumerate() {
             let enabled = selection.pseudos[index];
             section = section.child(mod_row(
+                cx,
                 Self::model_button(
                     cx,
                     ("pseudo", index),
                     if enabled { "ON" } else { "OFF" },
                     move |model| toggle(model, index, true),
                 )
-                .selected(enabled),
+                .highlight_selected(enabled),
                 format!("{}  ·  {}", pseudo.label.get(locale), pseudo.value),
                 min_label(enabled.then_some(pseudo.stat_id.as_str())),
             ));
@@ -230,7 +307,7 @@ impl Overlay {
     }
 }
 
-fn mod_row(button: gpui_kit::component::button::Button, text: String, suffix: String) -> Div {
+fn mod_row(cx: &Context<Overlay>, button: Button, text: String, suffix: String) -> Div {
     div()
         .flex()
         .items_center()
@@ -238,10 +315,10 @@ fn mod_row(button: gpui_kit::component::button::Button, text: String, suffix: St
         .min_h(px(32.))
         .py_1()
         .border_b_1()
-        .border_color(rgb(LINE))
+        .border_color(cx.theme().border)
         .child(div().w(px(48.)).flex_shrink_0().child(button))
         .child(div().flex_1().min_w_0().child(text))
-        .child(hint(suffix).flex_shrink_0().text_xs())
+        .child(hint(cx, suffix).flex_shrink_0().text_xs())
 }
 
 fn toggle(model: &mut Model, index: usize, pseudo: bool) {
@@ -269,7 +346,7 @@ fn adjust_margin(model: &mut Model, increase: bool) {
     }
 }
 
-fn price_results(prices: &PriceCheckResult, locale: Locale) -> Div {
+fn price_results(prices: &PriceCheckResult, locale: Locale, cx: &Context<Overlay>) -> Div {
     let total = prices
         .total
         .map_or_else(|| "—".to_owned(), |total| total.to_string());
@@ -286,17 +363,42 @@ fn price_results(prices: &PriceCheckResult, locale: Locale) -> Div {
             ),
             prices.summary.count
         )))
-        .children(prices.summary.by_currency.iter().map(|(currency, stats)| {
-            hint(format!(
-                "{currency}    {} {}    {} {}    {} {}",
-                tr(locale, "件数", "Count"),
-                stats.count,
-                tr(locale, "最安", "Min"),
-                stats.minimum,
-                tr(locale, "中央値", "Median"),
-                stats.median
-            ))
-        }))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(prices.summary.by_currency.iter().map(|(currency, stats)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .child(div().font_semibold().child(format!(
+                            "{currency} · {} {}",
+                            stats.count,
+                            tr(locale, "件", "listings")
+                        )))
+                        .child(
+                            hint(
+                                cx,
+                                format!(
+                                    "{} {}    {} {}",
+                                    tr(locale, "最安", "Min"),
+                                    stats.minimum,
+                                    tr(locale, "中央値", "Median"),
+                                    stats.median
+                                ),
+                            )
+                            .text_xs(),
+                        )
+                })),
+        )
         .children(prices.listings.iter().map(|listing| {
             div()
                 .flex()
@@ -304,7 +406,7 @@ fn price_results(prices: &PriceCheckResult, locale: Locale) -> Div {
                 .gap_2()
                 .py_1()
                 .border_b_1()
-                .border_color(rgb(LINE))
+                .border_color(cx.theme().border)
                 .child(
                     div()
                         .w(px(140.))
@@ -318,14 +420,17 @@ fn price_results(prices: &PriceCheckResult, locale: Locale) -> Div {
                         .min_w_0()
                         .child(listing.account_name.clone().unwrap_or_else(|| "—".into())),
                 )
-                .child(hint(listing.indexed_at.clone().unwrap_or_else(|| "—".into())).text_xs())
+                .child(hint(cx, listing.indexed_at.clone().unwrap_or_else(|| "—".into())).text_xs())
         }))
         .when(prices.listings.is_empty(), |section| {
-            section.child(hint(tr(
-                locale,
-                "価格付きの出品はありません。",
-                "No priced listings.",
-            )))
+            section.child(hint(
+                cx,
+                tr(
+                    locale,
+                    "価格付きの出品はありません。",
+                    "No priced listings.",
+                ),
+            ))
         })
 }
 

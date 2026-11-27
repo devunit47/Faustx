@@ -1,11 +1,12 @@
 use faustx_core::{Locale, SearchHistoryEntry, official_trade_url};
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
-    base::{Disableable, Selectable, StyledExt},
-    div, rgb,
+    base::{Disableable, StyledExt},
+    component::theme::ActiveTheme,
+    div,
 };
 
-use super::{LINE, Overlay, heading, hint, tr};
+use super::{Overlay, SelectionButton, heading, hint, tr};
 use crate::{
     model::{Message, Model},
     worker::{HistoryAction, Job, Search},
@@ -23,9 +24,6 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_2()
-            .pt_3()
-            .border_t_1()
-            .border_color(rgb(LINE))
             .child(heading(tr(
                 locale,
                 "検索履歴・お気に入り",
@@ -49,7 +47,7 @@ impl Overlay {
                             Self::model_button(cx, id, label, move |model| {
                                 model.pinned_only = pinned;
                             })
-                            .selected(model.pinned_only == pinned)
+                            .highlight_selected(model.pinned_only == pinned)
                         }),
                     )
                     .child(
@@ -66,11 +64,14 @@ impl Overlay {
                     ),
             );
         if entries.clone().next().is_none() {
-            panel = panel.child(hint(tr(
-                locale,
-                "表示する履歴がありません。",
-                "No history to display.",
-            )));
+            panel = panel.child(hint(
+                cx,
+                tr(
+                    locale,
+                    "表示する履歴がありません。",
+                    "No history to display.",
+                ),
+            ));
         }
         panel.children(
             entries
@@ -105,7 +106,7 @@ fn history_row(
                 if entry.pinned { "★" } else { "☆" },
                 move |model| submit(model, HistoryAction::Pin(pin_id.clone())),
             )
-            .selected(entry.pinned)
+            .highlight_selected(entry.pinned)
             .disabled(!model.can_submit()),
         )
         .child(Overlay::replay_button(
@@ -142,20 +143,23 @@ fn history_row(
         .gap_1()
         .py_2()
         .border_b_1()
-        .border_color(rgb(LINE))
+        .border_color(cx.theme().border)
         .child(div().font_semibold().child(entry.title.clone()))
-        .child(hint(format!(
-            "{} · {} · {} {total}",
-            super::game_label(entry.game),
-            entry.league,
-            tr(locale, "検索総数", "Total matches")
-        )))
-        .children(
-            entry
-                .summary_label
-                .as_ref()
-                .map(|summary| hint(format!("{} {summary}", tr(locale, "価格付き", "Priced")))),
-        )
+        .child(hint(
+            cx,
+            format!(
+                "{} · {} · {} {total}",
+                super::game_label(entry.game),
+                entry.league,
+                tr(locale, "検索総数", "Total matches")
+            ),
+        ))
+        .children(entry.summary_label.as_ref().map(|summary| {
+            hint(
+                cx,
+                format!("{} {summary}", tr(locale, "価格付き", "Priced")),
+            )
+        }))
         .child(actions)
 }
 

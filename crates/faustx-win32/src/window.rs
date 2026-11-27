@@ -4,19 +4,28 @@ use faustx_data::GameVersion;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{ERROR_SUCCESS, FILETIME, GetLastError, HWND, SetLastError},
+        Foundation::{ERROR_SUCCESS, FILETIME, GetLastError, HWND, RECT, SetLastError},
+        Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+        },
         System::{
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
             Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessTimes},
         },
-        UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextW,
-            GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW,
-            SetWindowPos, SetWindowTextW, WS_CAPTION, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+        UI::{
+            Controls::MARGINS,
+            WindowsAndMessaging::{
+                GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+                GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible,
+                SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SystemParametersInfoW, WS_CAPTION,
+                WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+            },
         },
     },
-    core::{Result, w},
+    core::{BOOL, Result, w},
 };
 
 use crate::MemoryUsage;
@@ -127,7 +136,49 @@ impl OverlayWindow {
                 0,
                 0,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            )
+            )?;
+        }
+        // Give DWM a frame to draw a shadow around, even for a captionless popup.
+        let margins = MARGINS {
+            cyTopHeight: 1,
+            ..Default::default()
+        };
+        // SAFETY: The pointer refers to an initialized MARGINS for the duration of the call.
+        // DWM validates the HWND.
+        drop(unsafe { DwmExtendFrameIntoClientArea(hwnd, &raw const margins) });
+        Ok(())
+    }
+
+    /// Requests the native dark frame, rounded corners, and theme-colored border.
+    pub fn apply_frame_appearance(self, border_rgb: u32) {
+        // All three DWM attributes take four-byte values (BOOL, enum, and COLORREF).
+        const SIZE: u32 = 4;
+        let hwnd = self.hwnd();
+        let dark = BOOL(1);
+        let corners = DWMWCP_ROUND;
+        let border = rgb_to_colorref(border_rgb);
+        // SAFETY: Each attribute pointer refers to an initialized value of its required
+        // type and size for the duration of the call. DWM validates the HWND.
+        unsafe {
+            // Older Windows versions can reject individual attributes.
+            drop(DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark).cast(),
+                SIZE,
+            ));
+            drop(DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corners).cast(),
+                SIZE,
+            ));
+            drop(DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border).cast(),
+                SIZE,
+            ));
         }
     }
 
@@ -135,6 +186,34 @@ impl OverlayWindow {
     pub fn activate(self) -> bool {
         // SAFETY: Win32 validates the HWND when attempting to activate it.
         unsafe { SetForegroundWindow(self.hwnd()).as_bool() }
+    }
+
+    /// Centers the existing HWND on the primary work area in physical pixels.
+    ///
+    /// # Errors
+    /// Returns a Win32 error if the bounds query or move fails.
+    pub fn center_on_primary_work_area(self) -> Result<()> {
+        let mut area = RECT::default();
+        let mut bounds = RECT::default();
+        // SAFETY: Both queries receive valid writable RECTs. SetWindowPos validates the HWND.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&raw mut area).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+            )?;
+            GetWindowRect(self.hwnd(), &raw mut bounds)?;
+            SetWindowPos(
+                self.hwnd(),
+                None,
+                area.left + ((area.right - area.left) - (bounds.right - bounds.left)).max(0) / 2,
+                area.top + ((area.bottom - area.top) - (bounds.bottom - bounds.top)).max(0) / 2,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+        }
     }
 
     #[must_use]
@@ -157,6 +236,7 @@ impl OverlayWindow {
             let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             IsWindowVisible(hwnd).as_bool()
                 && style & (WS_CAPTION.0 | WS_THICKFRAME.0) == 0
+                && style & WS_POPUP.0 != 0
                 && extended & WS_EX_TOPMOST.0 != 0
         }
     }
@@ -166,6 +246,11 @@ impl OverlayWindow {
         // SAFETY: IsWindow checks the HWND value without dereferencing it as a pointer.
         unsafe { IsWindow(Some(self.hwnd())).as_bool() }
     }
+}
+
+fn rgb_to_colorref(rgb: u32) -> u32 {
+    let [blue, green, red, _] = rgb.to_le_bytes();
+    u32::from_le_bytes([red, green, blue, 0])
 }
 
 /// Reads the current process's working set and private bytes.
@@ -221,6 +306,14 @@ pub fn process_cpu_time() -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_rgb_to_colorref_byte_order() {
+        assert_eq!(rgb_to_colorref(0x12_34_56), 0x56_34_12);
+        assert_eq!(rgb_to_colorref(0xff_00_00), 0x00_00_ff);
+        assert_eq!(rgb_to_colorref(0x00_00_ff), 0xff_00_00);
+        assert_eq!(rgb_to_colorref(0xff_12_34_56), 0x56_34_12);
+    }
 
     #[test]
     fn matches_only_known_game_window_titles() {

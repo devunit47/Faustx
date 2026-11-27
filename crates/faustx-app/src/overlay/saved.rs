@@ -1,12 +1,13 @@
 use faustx_core::{BookmarkPatch, SavedTradeBookmark, SavedTradeFolder};
 use gpui_kit::{
     Context, Div, Focusable, ParentElement, Styled, Window,
-    base::{Disableable, Selectable},
+    base::Disableable,
+    component::theme::ActiveTheme,
     component::{Sizable, button::Button, input::Input},
-    div, rgb,
+    div,
 };
 
-use super::{Field, LINE, Overlay, game_label, heading, hint, preview, tr};
+use super::{Field, Overlay, SelectionButton, badge, game_label, heading, hint, preview, tr};
 use crate::{
     model::Model,
     worker::{SavedAction, Search},
@@ -22,21 +23,27 @@ pub(super) const EDIT_FIELDS: [Field; 4] = [
 impl Overlay {
     pub(super) fn saved_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let selected = model.saved_folder.as_deref();
         let matches: Vec<_> = model
-            .local
-            .saved
-            .filter_bookmarks(None, None, self.value(Field::BookmarkFilter))
-            .into_iter()
-            .filter(|(folder, _)| selected.is_none_or(|id| folder.id == id))
+            .saved_bookmarks(self.value(Field::BookmarkFilter))
             .collect();
         let mut panel = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(Self::folder_filter(model, cx))
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(Self::folder_filter(model, cx))
+                    .child(Self::live_controls(model, cx)),
+            )
+            .child(Self::live_notifications(model, cx))
             .child(self.folder_controls(model, cx))
             .child(self.labeled_input(
+                cx,
                 Field::BookmarkFilter,
                 tr(locale, "ブックマークを絞り込み", "Filter bookmarks"),
             ))
@@ -49,11 +56,7 @@ impl Overlay {
                         Self::model_button(
                             cx,
                             "export-bookmarks",
-                            tr(
-                                locale,
-                                "JSON をコピー（エクスポート）",
-                                "Copy JSON (export)",
-                            ),
+                            tr(locale, "JSON コピー", "Copy JSON"),
                             |model| {
                                 model.save_action(SavedAction::Export(model.saved_folder.clone()));
                             },
@@ -64,22 +67,21 @@ impl Overlay {
                         Self::model_button(
                             cx,
                             "import-bookmarks",
-                            tr(
-                                locale,
-                                "クリップボードからインポート",
-                                "Import from clipboard",
-                            ),
+                            tr(locale, "インポート", "Import"),
                             Model::import_clipboard,
                         )
                         .disabled(!model.can_submit()),
                     ),
             );
         if matches.is_empty() {
-            panel = panel.child(hint(tr(
-                locale,
-                "対象のブックマークがありません。",
-                "No matching bookmarks.",
-            )));
+            panel = panel.child(hint(
+                cx,
+                tr(
+                    locale,
+                    "対象のブックマークがありません。",
+                    "No matching bookmarks.",
+                ),
+            ));
         }
         panel.children(
             matches
@@ -101,7 +103,7 @@ impl Overlay {
                 Self::model_button(cx, "all-folders", tr(locale, "すべて", "All"), |model| {
                     model.saved_folder = None;
                 })
-                .selected(model.saved_folder.is_none()),
+                .highlight_selected(model.saved_folder.is_none()),
             )
             .children(
                 model
@@ -119,7 +121,7 @@ impl Overlay {
                             preview(&folder.title, 30),
                             move |model| model.saved_folder = Some(id.clone()),
                         )
-                        .selected(selected)
+                        .highlight_selected(selected)
                     }),
             )
     }
@@ -144,6 +146,7 @@ impl Overlay {
                 .items_end()
                 .gap_2()
                 .child(self.labeled_input(
+                    cx,
                     Field::FolderTitle,
                     tr(locale, "新規フォルダ名", "New folder name"),
                 ))
@@ -207,23 +210,40 @@ impl Overlay {
             league: bookmark.league.clone(),
             title: bookmark.title.clone(),
         };
-        let row = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .py_2()
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .child(heading(bookmark.title.clone()))
-            .child(hint(format!(
-                "{} · {} · {}",
-                game_label(bookmark.game),
-                bookmark.league,
-                folder.title
-            )));
+        let row =
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .py_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(heading(bookmark.title.clone()))
+                        .children(
+                            model.workflow.watched.contains(&bookmark.id).then(|| {
+                                badge(tr(locale, "監視中", "Watching"), cx.theme().success)
+                            }),
+                        ),
+                )
+                .child(hint(
+                    cx,
+                    format!(
+                        "{} · {} · {}",
+                        game_label(bookmark.game),
+                        bookmark.league,
+                        folder.title
+                    ),
+                ));
         if model.editing_bookmark.as_ref() == Some(&bookmark.id) {
             return row.child(self.bookmark_editor(model, bookmark, cx));
         }
+        let watched = model.workflow.watched.contains(&bookmark.id);
+        let watch_id = bookmark.id.clone();
         let edit = bookmark.clone();
         let folder_id = folder.id.clone();
         row.children(
@@ -237,13 +257,27 @@ impl Overlay {
             ]
             .into_iter()
             .filter(|(_, value)| !value.is_empty())
-            .map(|(label, value)| hint(format!("{label} · {value}"))),
+            .map(|(label, value)| hint(cx, format!("{label} · {value}"))),
         )
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
+                .child(
+                    Self::model_button(
+                        cx,
+                        ("watch-bookmark", index),
+                        if watched {
+                            tr(locale, "監視 ON", "Watch ON")
+                        } else {
+                            tr(locale, "監視 OFF", "Watch OFF")
+                        },
+                        move |model| model.watch_bookmark(watch_id.clone()),
+                    )
+                    .highlight_selected(watched)
+                    .disabled(!model.can_submit()),
+                )
                 .child(Self::replay_button(
                     cx,
                     ("search-bookmark", index),
@@ -342,9 +376,9 @@ impl Overlay {
                         tr(locale, "メモ", "Note"),
                         tr(locale, "目標価格メモ", "Target price note"),
                     ])
-                    .map(|(field, label)| self.labeled_input(field, label)),
+                    .map(|(field, label)| self.labeled_input(cx, field, label)),
             )
-            .child(hint(tr(locale, "保存先フォルダ", "Destination folder")))
+            .child(hint(cx, tr(locale, "保存先フォルダ", "Destination folder")))
             .child(
                 div().flex().flex_wrap().gap_2().children(
                     model
@@ -358,7 +392,7 @@ impl Overlay {
                             Button::new(("move-bookmark-to", index))
                                 .small()
                                 .label(preview(&folder.title, 30))
-                                .selected(self.edit_folder.as_ref() == Some(&id))
+                                .highlight_selected(self.edit_folder.as_ref() == Some(&id))
                                 .on_click(cx.listener(move |overlay, _, _, cx| {
                                     overlay.edit_folder = Some(id.clone());
                                     cx.notify();
@@ -399,13 +433,14 @@ impl Overlay {
 
     pub(super) fn labeled_input(
         &self,
+        cx: &Context<Self>,
         field: Field,
         label: impl Into<gpui_kit::SharedString>,
     ) -> Div {
         div()
             .flex_1()
             .min_w_0()
-            .child(hint(label))
+            .child(hint(cx, label))
             .child(Input::new(self.input(field)).small())
     }
 }

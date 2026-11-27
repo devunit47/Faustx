@@ -13,12 +13,14 @@ use tray_icon::{
 use crate::ForegroundWindow;
 
 const HOTKEYS: [&str; 2] = ["Ctrl+Alt+Space", "Ctrl+Alt+Shift+Space"];
+const SELF_TEST_HOTKEY: &str = "Ctrl+Alt+Shift+F11";
 
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
     Hotkey(Option<ForegroundWindow>),
     Toggle(Option<ForegroundWindow>),
     RefreshMemory,
+    ResetOverlayPosition,
     Hide,
     Quit,
 }
@@ -45,9 +47,21 @@ impl fmt::Debug for Resident {
 impl Resident {
     #[must_use]
     pub fn start() -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
+        Self::start_with_hotkeys(HOTKEYS)
+    }
+
+    /// Starts a resident instance with an extra hotkey candidate for concurrent self-tests.
+    #[must_use]
+    pub fn start_for_self_test() -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
+        Self::start_with_hotkeys(HOTKEYS.into_iter().chain([SELF_TEST_HOTKEY]))
+    }
+
+    fn start_with_hotkeys(
+        candidates: impl IntoIterator<Item = &'static str>,
+    ) -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
         let (sender, events) = unbounded();
         let mut warnings = Vec::new();
-        let (hotkeys, hotkey) = register_hotkey(&sender, &mut warnings);
+        let (hotkeys, hotkey) = register_hotkey(candidates, &sender, &mut warnings);
         let tray = match create_tray(&sender, hotkey) {
             Ok(tray) => Some(tray),
             Err(error) => {
@@ -71,6 +85,7 @@ impl Resident {
 }
 
 fn register_hotkey(
+    candidates: impl IntoIterator<Item = &'static str>,
     sender: &UnboundedSender<Command>,
     warnings: &mut Vec<String>,
 ) -> (Option<GlobalHotKeyManager>, Option<&'static str>) {
@@ -82,7 +97,7 @@ fn register_hotkey(
         }
     };
 
-    for text in HOTKEYS {
+    for text in candidates {
         let result = text
             .parse::<HotKey>()
             .map_err(|error| error.to_string())

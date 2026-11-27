@@ -5,15 +5,18 @@ use faustx_core::{
 use faustx_data::Catalog;
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
-    base::{Disableable, Selectable},
+    base::Disableable,
+    component::theme::ActiveTheme,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
     },
-    div, px, rgb,
+    div, px,
 };
 
-use super::{CONVERSION_FIELDS, Field, LINE, Overlay, heading, hint, tr};
+use super::{
+    CONVERSION_FIELDS, ExchangeView, Field, Overlay, SelectionButton, badge, heading, hint, tr,
+};
 use crate::{
     model::{Message, Model},
     worker::{Job, RateAction, TREND_HOURS},
@@ -22,6 +25,48 @@ use crate::{
 impl Overlay {
     pub(super) fn exchange_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let tabs = div().flex().flex_wrap().gap_1().children(
+            [
+                (
+                    ExchangeView::Trend,
+                    "trend",
+                    tr(locale, "相場・推移", "Rates & trend"),
+                ),
+                (
+                    ExchangeView::Conversion,
+                    "conversion",
+                    tr(locale, "換算・カスタム", "Conversion & custom rates"),
+                ),
+                (
+                    ExchangeView::Bulk,
+                    "bulk",
+                    tr(locale, "バルク査定", "Bulk appraisal"),
+                ),
+            ]
+            .map(|(view, id, label)| {
+                Button::new(id)
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .highlight_selected(self.exchange_view == view)
+                    .on_click(cx.listener(move |overlay, _, window, cx| {
+                        overlay.focus_overlay(window, cx);
+                        overlay.exchange_view = view;
+                        overlay.scroll_to_top();
+                        cx.notify();
+                    }))
+            }),
+        );
+        let content = match self.exchange_view {
+            ExchangeView::Trend => self.trend_panel(model, cx),
+            ExchangeView::Conversion => self.conversion_panel(model, cx),
+            ExchangeView::Bulk => self.bulk_panel(model, cx),
+        };
+        div().flex().flex_col().gap_2().child(tabs).child(content)
+    }
+
+    fn trend_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
         let snapshot = model.snapshot();
         let catalog = model
             .dictionary
@@ -29,38 +74,79 @@ impl Overlay {
             .map(|(catalog, _)| catalog.as_ref());
         let base = base_metadata(model.market.game);
         let unit = currency_name(catalog, model.market.game, base, locale);
+        let panel = div().flex().flex_col().gap_3().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(heading(format!(
+                    "{}  ·  {unit}",
+                    tr(locale, "相場の基準通貨", "Exchange base")
+                )))
+                .child(
+                    Self::model_button(
+                        cx,
+                        "refresh-exchange",
+                        tr(locale, "相場を更新", "Refresh rates"),
+                        |model| {
+                            model.submit(
+                                Job::Exchange(model.market.clone()),
+                                Message::new(
+                                    "Currency Exchange 相場を取得中…",
+                                    "Fetching Currency Exchange rates…",
+                                ),
+                            );
+                        },
+                    )
+                    .primary()
+                    .disabled(!model.can_submit()),
+                ),
+        );
+        let Some(snapshot) = snapshot else {
+            return panel.child(hint(
+                cx,
+                tr(
+                    locale,
+                    "相場を更新すると、このリーグのレートを表示します。",
+                    "Refresh rates to view this league’s exchange market.",
+                ),
+            ));
+        };
+        let selected = self
+            .trend_currency
+            .as_deref()
+            .filter(|id| {
+                snapshot.quotes.contains_key(*id)
+                    || catalog.is_some_and(|catalog| {
+                        catalog.currencies.iter().any(|currency| {
+                            currency.game == snapshot.game && currency.metadata_id == *id
+                        })
+                    })
+            })
+            .unwrap_or(DIVINE_METADATA);
+        let name = currency_name(catalog, snapshot.game, selected, locale);
+        panel
+            .child(trend_chart(snapshot, selected, name, unit, locale, cx))
+            .child(rates(snapshot, catalog, locale, unit, selected, cx))
+    }
+
+    fn conversion_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let snapshot = model.snapshot();
+        let catalog = model
+            .dictionary
+            .as_ref()
+            .map(|(catalog, _)| catalog.as_ref());
+        let unit = currency_name(
+            catalog,
+            model.market.game,
+            base_metadata(model.market.game),
+            locale,
+        );
         let mut panel = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(heading(format!(
-                        "{}  ·  {unit}",
-                        tr(locale, "相場の基準通貨", "Exchange base")
-                    )))
-                    .child(
-                        Self::model_button(
-                            cx,
-                            "refresh-exchange",
-                            tr(locale, "相場を更新", "Refresh rates"),
-                            |model| {
-                                model.submit(
-                                    Job::Exchange(model.market.clone()),
-                                    Message::new(
-                                        "Currency Exchange 相場を取得中…",
-                                        "Fetching Currency Exchange rates…",
-                                    ),
-                                );
-                            },
-                        )
-                        .primary()
-                        .disabled(!model.can_submit()),
-                    ),
-            )
             .child(self.conversion_form(model, cx));
         if let Some(conversion) = &model.conversion {
             let game = model.market.game;
@@ -77,50 +163,23 @@ impl Overlay {
                     display_amount(conversion.rate),
                 )));
             if conversion.used_custom_rate {
-                result = result.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x00e2_f3ed))
-                        .text_xs()
-                        .child(tr(locale, "カスタムレート適用", "Custom rate applied")),
-                );
+                result = result.child(badge(
+                    tr(locale, "カスタム適用", "Custom rate applied"),
+                    cx.theme().success,
+                ));
             } else if let Some(snapshot) = snapshot {
-                result = result.child(hint(conversion_route(
-                    snapshot,
-                    &conversion.from_metadata_id,
-                    &conversion.to_metadata_id,
-                )));
+                result = result.child(hint(
+                    cx,
+                    conversion_route(
+                        snapshot,
+                        &conversion.from_metadata_id,
+                        &conversion.to_metadata_id,
+                    ),
+                ));
             }
             panel = panel.child(result);
         }
-        let Some(snapshot) = snapshot else {
-            return panel
-                .child(hint(tr(
-                    locale,
-                    "相場を更新すると、このリーグのレートを表示します。",
-                    "Refresh rates to view this league’s exchange market.",
-                )))
-                .child(self.custom_rate_form(model, catalog, unit, cx));
-        };
-        let selected = self
-            .trend_currency
-            .as_deref()
-            .filter(|id| {
-                snapshot.quotes.contains_key(*id)
-                    || catalog.is_some_and(|catalog| {
-                        catalog.currencies.iter().any(|currency| {
-                            currency.game == snapshot.game && currency.metadata_id == *id
-                        })
-                    })
-            })
-            .unwrap_or(DIVINE_METADATA);
-        let name = currency_name(catalog, snapshot.game, selected, locale);
-        panel
-            .child(trend_chart(snapshot, selected, name, unit, locale))
-            .child(self.custom_rate_form(model, catalog, unit, cx))
-            .child(rates(snapshot, catalog, locale, unit, selected, cx))
+        panel.child(self.custom_rate_form(model, catalog, unit, cx))
     }
 
     fn conversion_form(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -133,13 +192,13 @@ impl Overlay {
             .flex()
             .items_end()
             .gap_2()
-            .child(self.labeled_input(Field::From, tr(locale, "元通貨", "From")))
-            .child(self.labeled_input(Field::To, tr(locale, "換算先の通貨", "To")))
-            .child(
-                div()
-                    .w(px(92.))
-                    .child(self.labeled_input(Field::Amount, tr(locale, "数量", "Amount"))),
-            )
+            .child(self.labeled_input(cx, Field::From, tr(locale, "元通貨", "From")))
+            .child(self.labeled_input(cx, Field::To, tr(locale, "換算先の通貨", "To")))
+            .child(div().w(px(92.)).child(self.labeled_input(
+                cx,
+                Field::Amount,
+                tr(locale, "数量", "Amount"),
+            )))
             .child(
                 Button::new("convert")
                     .small()
@@ -205,14 +264,16 @@ impl Overlay {
                     .items_end()
                     .gap_2()
                     .child(self.labeled_input(
+                        cx,
                         Field::RateCurrency,
                         tr(locale, "通貨名 / ID", "Currency name / ID"),
                     ))
                     .child(self.labeled_input(
+                        cx,
                         Field::RateAmount,
                         format!("{} ({unit})", tr(locale, "1 個あたり", "Rate per unit")),
                     ))
-                    .child(self.labeled_input(Field::RateNote, tr(locale, "メモ", "Note")))
+                    .child(self.labeled_input(cx, Field::RateNote, tr(locale, "メモ", "Note")))
                     .child(submit),
             )
             .children(
@@ -241,7 +302,8 @@ impl Overlay {
                                         display_amount(entry.base_amount)
                                     ))
                                     .children(
-                                        (!entry.note.is_empty()).then(|| hint(entry.note.clone())),
+                                        (!entry.note.is_empty())
+                                            .then(|| hint(cx, entry.note.clone())),
                                     ),
                             )
                             .child(
@@ -342,13 +404,13 @@ fn rates(
                 .gap_3()
                 .py_1()
                 .border_b_1()
-                .border_color(rgb(LINE))
+                .border_color(cx.theme().border)
                 .child(
                     div().flex_1().min_w_0().child(
                         Button::new(("trend-currency", index))
                             .small()
                             .label(name.to_owned())
-                            .selected(selected == id)
+                            .highlight_selected(selected == id)
                             .disabled(id == base)
                             .on_click(cx.listener(move |overlay, _, _, cx| {
                                 overlay.trend_currency = Some(currency_id.clone());
@@ -358,7 +420,7 @@ fn rates(
                     ),
                 )
                 .child(div().w(px(170.)).child(amount))
-                .child(hint(route).w(px(55.)).text_xs())
+                .child(hint(cx, route).w(px(55.)).text_xs())
         }))
 }
 
@@ -368,6 +430,7 @@ fn trend_chart(
     name: &str,
     unit: &str,
     locale: Locale,
+    cx: &Context<Overlay>,
 ) -> Div {
     let trend = snapshot.price_trend(id);
     let mut panel =
@@ -399,7 +462,11 @@ fn trend_chart(
                         .flex_1()
                         .h(px(height))
                         .rounded_sm()
-                        .bg(rgb(if price.is_some() { 0x002e_7873 } else { LINE }))
+                        .bg(if price.is_some() {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        })
                 }),
             ))
             .child(
@@ -407,13 +474,19 @@ fn trend_chart(
                     .flex()
                     .justify_between()
                     .text_xs()
-                    .child(hint(tr(locale, "23 時間前", "23 hours earlier")))
-                    .child(hint(tr(
-                        locale,
-                        "短い灰色の線は欠損",
-                        "Gray ticks indicate missing hours",
-                    )))
-                    .child(hint(tr(locale, "直近の完了時間", "Latest completed hour"))),
+                    .child(hint(cx, tr(locale, "23 時間前", "23 hours earlier")))
+                    .child(hint(
+                        cx,
+                        tr(
+                            locale,
+                            "短い灰色の線は欠損",
+                            "Gray ticks indicate missing hours",
+                        ),
+                    ))
+                    .child(hint(
+                        cx,
+                        tr(locale, "直近の完了時間", "Latest completed hour"),
+                    )),
             );
     if let Some(trend) = &trend {
         let mut summary = format!(
@@ -428,13 +501,12 @@ fn trend_chart(
         if let Some(change) = trend.change_percent {
             summary = format!("{summary}  ·  {change:+.2}%");
         }
-        panel = panel.child(hint(summary));
+        panel = panel.child(hint(cx, summary));
     } else {
-        panel = panel.child(hint(tr(
-            locale,
-            "観測データがありません。",
-            "No observations.",
-        )));
+        panel = panel.child(hint(
+            cx,
+            tr(locale, "観測データがありません。", "No observations."),
+        ));
     }
     panel
 }

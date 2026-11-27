@@ -1,0 +1,303 @@
+use faustx_data::Locale;
+use faustx_win32::Command;
+use gpui_kit::{
+    Context, Div, ParentElement, SharedString, Styled,
+    base::{Disableable, StyledExt},
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+        theme::ActiveTheme,
+    },
+    div,
+    prelude::FluentBuilder,
+    px, rgb,
+};
+
+use super::{Overlay, SelectionButton, game_label, heading, hint, localized_memory, tr};
+use crate::{
+    model::{Message, Model},
+    theme,
+    worker::Job,
+};
+
+impl Overlay {
+    pub(super) fn settings_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(Self::language_controls(model, cx))
+            .child(Self::theme_controls(model, cx))
+            .child(Self::data_settings(model, cx))
+            .child(self.system_info(model, cx))
+    }
+
+    fn language_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(heading(tr(locale, "言語", "Language")))
+            .child(div().flex().flex_wrap().gap_2().children(
+                [(Locale::Ja, "JA"), (Locale::En, "EN")].map(|(choice, label)| {
+                    Self::model_button(cx, label, label, move |model| {
+                        if model.locale != choice {
+                            model.locale = choice;
+                            model.clear_prices();
+                        }
+                    })
+                    .highlight_selected(locale == choice)
+                }),
+            ))
+    }
+
+    fn theme_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(heading(tr(locale, "外観・テーマ", "Appearance & themes")))
+            .child(Self::theme_cards(model, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("reload-themes")
+                            .label(tr(locale, "テーマ再読込", "Reload themes"))
+                            .small()
+                            .disabled(model.data_dir.is_none())
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                overlay.update_model(cx, |model| {
+                                    model.reload_themes();
+                                    model.status =
+                                        Message::new("テーマを再読込しました", "Themes reloaded");
+                                });
+                            })),
+                    )
+                    .child(
+                        Self::model_button(
+                            cx,
+                            "write-theme",
+                            tr(locale, "テンプレート書き出し", "Write template"),
+                            |model| {
+                                if let Some(directory) = &model.data_dir {
+                                    model.status = match theme::write_template(directory) {
+                                        Ok(()) => {
+                                            model.reload_themes();
+                                            Message::new(
+                                                "themes/custom-example.json を作成しました",
+                                                "Created themes/custom-example.json",
+                                            )
+                                        }
+                                        Err(error)
+                                            if error.kind()
+                                                == std::io::ErrorKind::AlreadyExists =>
+                                        {
+                                            Message::new(
+                                                "themes/custom-example.json は作成済みです",
+                                                "themes/custom-example.json already exists",
+                                            )
+                                        }
+                                        Err(error) => Message::new(
+                                            format!("テンプレートを書き出せませんでした · {error}"),
+                                            format!("Could not write theme template · {error}"),
+                                        ),
+                                    };
+                                }
+                            },
+                        )
+                        .disabled(model.data_dir.is_none()),
+                    ),
+            )
+    }
+
+    fn theme_cards(model: &Model, cx: &Context<Self>) -> Div {
+        let selected = model.selected_theme_id();
+        let palette = cx.theme();
+
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(model.themes.choices.iter().map(|choice| {
+                let active = selected == choice.id;
+                let id = choice.id.clone();
+                Button::new(SharedString::from(format!("theme-{id}")))
+                    .ghost()
+                    .highlight_selected(active)
+                    .accessibility_label(choice.name.clone())
+                    .h_auto()
+                    .min_w(px(160.))
+                    .border_1()
+                    .border_color(if active {
+                        palette.button_primary
+                    } else {
+                        palette.border
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_1()
+                            .py_1()
+                            .child(div().font_semibold().child(choice.name.clone()))
+                            .child(
+                                div().flex().gap_1().children(
+                                    [
+                                        choice.palette.canvas,
+                                        choice.palette.panel,
+                                        choice.palette.surface,
+                                        choice.palette.text,
+                                        choice.palette.accent,
+                                        choice.palette.success,
+                                    ]
+                                    .map(|color| {
+                                        div()
+                                            .size(px(12.))
+                                            .rounded_sm()
+                                            .border_1()
+                                            .border_color(palette.input)
+                                            .bg(rgb(color))
+                                    }),
+                                ),
+                            ),
+                    )
+                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                        overlay.update_model(cx, |model| model.select_theme(&id));
+                    }))
+            }))
+    }
+
+    fn data_settings(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let selected = model.selected_theme_id();
+        let palette = cx.theme();
+        let warnings = model
+            .settings_warning
+            .iter()
+            .chain(&model.settings_save_warning)
+            .chain(&model.themes.warnings)
+            .chain(&model.warnings);
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(palette.border)
+            .child(heading(tr(locale, "データ・辞書", "Data & dictionary")))
+            .child(
+                Self::model_button(
+                    cx,
+                    "sync-catalog",
+                    tr(locale, "公式日英辞書を同期", "Sync official dictionary"),
+                    |model| {
+                        model.submit(
+                            Job::Catalog(model.market.game),
+                            Message::new("公式日英辞書を同期中…", "Syncing official dictionary…"),
+                        );
+                    },
+                )
+                .disabled(!model.can_submit()),
+            )
+            .children(model.data_dir.as_ref().map(|path| {
+                hint(
+                    cx,
+                    format!(
+                        "{}  {}",
+                        tr(locale, "データ保存先", "Data directory"),
+                        path.display()
+                    ),
+                )
+            }))
+            .when(selected != model.settings.theme_id, |panel| {
+                panel.child(div().text_color(palette.warning).child(format!(
+                    "{} · {}",
+                    tr(locale, "テーマが見つかりません", "Theme unavailable"),
+                    model.settings.theme_id
+                )))
+            })
+            .children(
+                warnings.map(|warning| div().text_color(palette.warning).child(warning.clone())),
+            )
+    }
+
+    fn system_info(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let count: usize = model
+            .local
+            .saved
+            .folders
+            .iter()
+            .map(|folder| folder.bookmarks.len())
+            .sum();
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(heading(tr(locale, "システム情報", "System information")))
+            .children(
+                [
+                    (
+                        tr(locale, "切替キー", "Toggle shortcut"),
+                        self.info
+                            .hotkey
+                            .unwrap_or(tr(locale, "未登録", "Unregistered"))
+                            .to_owned(),
+                    ),
+                    (
+                        tr(locale, "直前検出ゲーム", "Last detected game"),
+                        self.info
+                            .game
+                            .map_or(tr(locale, "未検出", "None detected"), game_label)
+                            .to_owned(),
+                    ),
+                    (
+                        tr(locale, "保存トレード", "Saved trades"),
+                        count.to_string(),
+                    ),
+                    (
+                        tr(locale, "待機時", "Idle"),
+                        localized_memory(self.info.idle_memory, locale),
+                    ),
+                    (
+                        tr(locale, "表示時", "Visible"),
+                        localized_memory(self.visible_memory, locale),
+                    ),
+                ]
+                .map(|(label, value)| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(hint(cx, label).w(px(134.)).flex_shrink_0())
+                        .child(value)
+                }),
+            )
+            .child(
+                Button::new("reset-position")
+                    .label(tr(locale, "位置をリセット", "Reset window position"))
+                    .small()
+                    .on_click(cx.listener(|overlay, _, _, _| {
+                        drop(
+                            overlay
+                                .commands
+                                .unbounded_send(Command::ResetOverlayPosition),
+                        );
+                    })),
+            )
+    }
+}

@@ -1,0 +1,491 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::Path,
+};
+
+use gpui_kit::{
+    App,
+    component::theme::{Theme, ThemeMode},
+    px, rgb,
+};
+use serde::Deserialize;
+
+pub const DEFAULT_ID: &str = "vs-dark-plus-2026";
+const TOKYO_ID: &str = "tokyo-night";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub canvas: u32,
+    pub panel: u32,
+    pub surface: u32,
+    pub selected: u32,
+    pub border: u32,
+    pub border_strong: u32,
+    pub window_border: u32,
+    pub text: u32,
+    pub text_soft: u32,
+    pub secondary: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_text: u32,
+    pub highlight: u32,
+    pub success: u32,
+    pub warning: u32,
+    pub danger: u32,
+}
+
+impl Palette {
+    pub fn selection_accent(self) -> u32 {
+        if contrast(self.accent, self.canvas) >= 3. && contrast(self.accent, self.panel) >= 3. {
+            return self.accent;
+        }
+
+        // Use the fallback that remains most visible across both overlay surfaces.
+        let visibility = |color| contrast(color, self.canvas).min(contrast(color, self.panel));
+        if visibility(0xff_ff_ff) >= visibility(0) {
+            0xff_ff_ff
+        } else {
+            0
+        }
+    }
+}
+
+pub fn readable_text(color: u32, background: u32) -> u32 {
+    if contrast(color, background) >= 4.5 {
+        color
+    } else if contrast(0xff_ff_ff, background) >= contrast(0, background) {
+        0xff_ff_ff
+    } else {
+        0
+    }
+}
+
+fn contrast(first: u32, second: u32) -> f64 {
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let value = f64::from((color >> shift) & 0xff) / 255.;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    let first = luminance(first) + 0.05;
+    let second = luminance(second) + 0.05;
+    first.max(second) / first.min(second)
+}
+
+const VS_DARK: Palette = Palette {
+    canvas: 0x18_18_18,
+    panel: 0x1f_1f_1f,
+    surface: 0x25_25_26,
+    selected: 0x2a_2d_2e,
+    border: 0x2d_2d_30,
+    border_strong: 0x3c_3c_3c,
+    window_border: 0x4b_4b_52,
+    text: 0xe5_e5_e5,
+    text_soft: 0xcc_cc_cc,
+    secondary: 0x9d_9d_9d,
+    muted: 0x73_73_73,
+    accent: 0x00_78_d4,
+    accent_hover: 0x1a_8a_d4,
+    accent_text: 0xff_ff_ff,
+    highlight: 0x4f_c1_ff,
+    success: 0x4e_c9_b0,
+    warning: 0xd7_ba_7d,
+    danger: 0xf4_87_71,
+};
+
+const TOKYO: Palette = Palette {
+    canvas: 0x16_16_1e,
+    panel: 0x1a_1b_26,
+    surface: 0x24_28_3b,
+    selected: 0x29_2e_42,
+    border: 0x2f_35_49,
+    border_strong: 0x41_48_68,
+    window_border: 0x56_5f_89,
+    text: 0xc0_ca_f5,
+    text_soft: 0xc0_ca_f5,
+    secondary: 0x9a_a5_ce,
+    muted: 0x56_5f_89,
+    accent: 0x7a_a2_f7,
+    accent_hover: 0x89_b4_fa,
+    accent_text: 0x15_16_1e,
+    highlight: 0x7d_cf_ff,
+    success: 0x9e_ce_6a,
+    warning: 0xe0_af_68,
+    danger: 0xf7_76_8e,
+};
+
+#[derive(Debug)]
+pub struct ThemeChoice {
+    pub id: String,
+    pub name: String,
+    pub palette: Palette,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThemeFile {
+    id: String,
+    name: String,
+    base: Option<String>,
+    colors: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+pub struct Themes {
+    pub choices: Vec<ThemeChoice>,
+    pub warnings: Vec<String>,
+}
+
+impl Themes {
+    pub fn load(data_dir: Option<&Path>) -> Self {
+        let mut themes = Self {
+            choices: [
+                (DEFAULT_ID, "VS Dark+ 2026", VS_DARK),
+                (TOKYO_ID, "Tokyo Night", TOKYO),
+            ]
+            .map(|(id, name, palette)| ThemeChoice {
+                id: id.into(),
+                name: name.into(),
+                palette,
+            })
+            .into(),
+            warnings: Vec::new(),
+        };
+        if let Some(data_dir) = data_dir {
+            themes.scan(&data_dir.join("themes"));
+        }
+        themes
+    }
+
+    fn scan(&mut self, directory: &Path) {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.warnings.push(format!("themes/ · {error}"));
+                return;
+            }
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                    {
+                        paths.push(path);
+                    }
+                }
+                Err(error) => self.warnings.push(format!("themes/ · {error}")),
+            }
+        }
+        paths.sort();
+        for path in paths {
+            let parsed = fs::read_to_string(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|json| parse(&json));
+            let error = match parsed {
+                Ok(choice) if self.find(&choice.id).is_none() => {
+                    self.choices.push(choice);
+                    continue;
+                }
+                Ok(choice) => format!("duplicate theme id · {}", choice.id),
+                Err(error) => error,
+            };
+            if let Some(name) = path.file_name() {
+                self.warnings
+                    .push(format!("themes/{} · {error}", name.to_string_lossy()));
+            }
+        }
+    }
+
+    pub fn find(&self, id: &str) -> Option<&ThemeChoice> {
+        self.choices.iter().find(|choice| choice.id == id)
+    }
+
+    pub fn palette(&self, id: &str) -> Palette {
+        self.find(id).map_or(VS_DARK, |choice| choice.palette)
+    }
+}
+
+fn parse(json: &str) -> Result<ThemeChoice, String> {
+    let file: ThemeFile = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    if file.id.is_empty()
+        || !file
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("invalid theme id".into());
+    }
+    if file.name.trim().is_empty() {
+        return Err("empty theme name".into());
+    }
+    let mut palette = match file.base.as_deref().unwrap_or(DEFAULT_ID) {
+        DEFAULT_ID => VS_DARK,
+        TOKYO_ID => TOKYO,
+        other => return Err(format!("unknown base theme · {other}")),
+    };
+    let mut window_border = None;
+    let mut border_strong = None;
+    for (key, value) in file.colors {
+        let color = value
+            .strip_prefix('#')
+            .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .ok_or_else(|| format!("expected #RRGGBB for {key}"))?;
+        match key.as_str() {
+            "canvas" => palette.canvas = color,
+            "panel" => palette.panel = color,
+            "surface" => palette.surface = color,
+            "selected" => palette.selected = color,
+            "border" => palette.border = color,
+            "border_strong" => border_strong = Some(color),
+            "window_border" => window_border = Some(color),
+            "text" => palette.text = color,
+            "text_soft" => palette.text_soft = color,
+            "secondary" => palette.secondary = color,
+            "muted" => palette.muted = color,
+            "accent" => palette.accent = color,
+            "accent_hover" => palette.accent_hover = color,
+            "accent_text" => palette.accent_text = color,
+            "highlight" => palette.highlight = color,
+            "success" => palette.success = color,
+            "warning" => palette.warning = color,
+            "danger" => palette.danger = color,
+            _ => return Err(format!("unknown color · {key}")),
+        }
+    }
+    palette.window_border = window_border
+        .or(border_strong)
+        .unwrap_or(palette.window_border);
+    palette.border_strong = border_strong.unwrap_or(palette.border_strong);
+    Ok(ThemeChoice {
+        id: file.id,
+        name: file.name,
+        palette,
+    })
+}
+
+pub fn write_template(data_dir: &Path) -> io::Result<()> {
+    let directory = data_dir.join("themes");
+    fs::create_dir_all(&directory)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(directory.join("custom-example.json"))?;
+    file.write_all(TEMPLATE.as_bytes())
+}
+
+const TEMPLATE: &str = r##"{
+  "id": "custom-example",
+  "name": "Custom Example",
+  "base": "vs-dark-plus-2026",
+  "colors": {
+    "canvas": "#181818",
+    "panel": "#1F1F1F",
+    "surface": "#252526",
+    "selected": "#2A2D2E",
+    "border": "#2D2D30",
+    "border_strong": "#3C3C3C",
+    "window_border": "#4B4B52",
+    "text": "#E5E5E5",
+    "text_soft": "#CCCCCC",
+    "secondary": "#9D9D9D",
+    "muted": "#737373",
+    "accent": "#0078D4",
+    "accent_hover": "#1A8AD4",
+    "accent_text": "#FFFFFF",
+    "highlight": "#4FC1FF",
+    "success": "#4EC9B0",
+    "warning": "#D7BA7D",
+    "danger": "#F48771"
+  }
+}
+"##;
+
+pub fn apply(palette: Palette, cx: &mut App) {
+    if !Theme::global(cx).is_dark() {
+        Theme::change(ThemeMode::Dark, None, cx);
+    }
+    Theme::update(cx, |theme| {
+        theme.radius = px(4.);
+        theme.radius_lg = px(6.);
+        theme.shadow = false;
+
+        let canvas = rgb(palette.canvas).into();
+        let surface = rgb(palette.surface).into();
+        let selected = rgb(palette.selected).into();
+        let line = rgb(palette.border).into();
+        let strong = rgb(palette.border_strong).into();
+        let text = rgb(palette.text).into();
+        let soft = rgb(palette.text_soft).into();
+        let secondary = rgb(palette.secondary).into();
+        let highlight = rgb(palette.highlight).into();
+        let accent = rgb(palette.accent).into();
+        let hover = rgb(palette.accent_hover).into();
+        let accent_text = rgb(palette.accent_text).into();
+        let colors = &mut theme.colors;
+
+        colors.background = rgb(palette.panel).into();
+        colors.foreground = text;
+        colors.border = line;
+        colors.input = strong;
+        colors.ring = highlight;
+        colors.caret = highlight;
+        colors.selection = accent;
+        colors.primary = accent;
+        colors.primary_hover = hover;
+        colors.primary_active = accent;
+        colors.primary_foreground = accent_text;
+        colors.secondary = surface;
+        colors.secondary_hover = selected;
+        colors.secondary_active = selected;
+        colors.secondary_foreground = soft;
+        colors.accent = selected;
+        colors.accent_foreground = highlight;
+        colors.muted = surface;
+        // Placeholder and contextual text stay legible on the elevated surface.
+        colors.muted_foreground = secondary;
+        colors.popover = surface;
+        colors.popover_foreground = text;
+        colors.link = highlight;
+        colors.link_hover = text;
+        colors.list = colors.background;
+        colors.list_even = colors.background;
+        colors.list_head = canvas;
+        colors.list_hover = selected;
+        colors.list_active = selected;
+        colors.list_active_border = strong;
+        colors.list_highlight_foreground = highlight;
+        colors.scrollbar = colors.background;
+        colors.scrollbar_thumb = rgb(palette.muted).into();
+        colors.scrollbar_thumb_hover = secondary;
+        colors.button = surface;
+        colors.button_hover = selected;
+        colors.button_active = selected;
+        colors.button_foreground = soft;
+        let button_accent = palette.selection_accent();
+        let button_foreground = readable_text(palette.accent_text, button_accent);
+        colors.button_primary = rgb(button_accent).into();
+        colors.button_primary_hover = if button_accent == palette.accent {
+            hover
+        } else {
+            colors.button_primary
+        };
+        colors.button_primary_active = colors.button_primary;
+        colors.button_primary_foreground = rgb(button_foreground).into();
+        colors.button_secondary = surface;
+        colors.button_secondary_hover = selected;
+        colors.button_secondary_active = selected;
+        colors.button_secondary_foreground = soft;
+        colors.success = rgb(palette.success).into();
+        colors.warning = rgb(palette.warning).into();
+        colors.danger = rgb(palette.danger).into();
+        colors.success_foreground = canvas;
+        colors.warning_foreground = canvas;
+        colors.danger_foreground = canvas;
+        colors.title_bar = canvas;
+        colors.title_bar_border = line;
+        colors.status_bar = canvas;
+        colors.status_bar_border = line;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::tests::TestDirectory;
+
+    #[test]
+    fn selection_colors_keep_builtin_accents_and_correct_low_contrast_custom_colors() {
+        for palette in [VS_DARK, TOKYO] {
+            assert_eq!(palette.selection_accent(), palette.accent);
+            assert_eq!(
+                readable_text(palette.accent_text, palette.accent),
+                palette.accent_text
+            );
+        }
+
+        let custom = Palette {
+            accent: VS_DARK.canvas,
+            ..VS_DARK
+        };
+        let accent = custom.selection_accent();
+        assert!(contrast(accent, custom.canvas) >= 3.);
+        assert!(contrast(accent, custom.panel) >= 3.);
+        assert!(contrast(readable_text(custom.accent_text, accent), accent) >= 4.5);
+    }
+
+    #[test]
+    fn custom_colors_override_the_selected_base() -> Result<(), String> {
+        let custom = parse(
+            r##"{"id":"my-theme","name":"Example","base":"tokyo-night","colors":{"accent":"#12aBcD"}}"##,
+        )?;
+        assert_eq!(
+            custom.palette,
+            Palette {
+                accent: 0x12_ab_cd,
+                ..TOKYO
+            }
+        );
+        assert_eq!(parse(TEMPLATE)?.palette, VS_DARK);
+        assert!(parse(r##"{"id":"bad","name":"Bad","colors":{"accent":"#1234"}}"##).is_err());
+        assert!(parse(r#"{"id":"bad","name":"Bad","base":"missing","colors":{}}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_custom_window_border_in_priority_order() -> Result<(), String> {
+        let parse_border = |colors: &str| {
+            parse(&format!(
+                r#"{{"id":"custom","name":"Custom","base":"tokyo-night","colors":{{{colors}}}}}"#
+            ))
+            .map(|choice| choice.palette.window_border)
+        };
+        assert_eq!(parse_border("")?, 0x56_5f_89);
+        assert_eq!(parse_border(r##""border_strong":"#123456""##)?, 0x12_34_56);
+        assert_eq!(
+            parse_border(r##""border_strong":"#123456","window_border":"#789ABC""##)?,
+            0x78_9a_bc
+        );
+        assert!(parse_border(r##""window_border":"#123""##).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scans_custom_themes_and_skips_corruption_and_duplicate_ids() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        write_template(&directory.0)?;
+        assert_eq!(
+            write_template(&directory.0).err().map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        fs::write(directory.0.join("themes/broken.json"), "{")?;
+        fs::write(
+            directory.0.join("themes/duplicate.json"),
+            TEMPLATE.replace("custom-example", DEFAULT_ID),
+        )?;
+        let themes = Themes::load(Some(&directory.0));
+        assert_eq!(themes.choices.len(), 3);
+        assert_eq!(themes.warnings.len(), 2);
+        assert_eq!(
+            themes
+                .find("custom-example")
+                .map(|choice| choice.name.as_str()),
+            Some("Custom Example")
+        );
+        assert_eq!(themes.palette("not-installed"), VS_DARK);
+        Ok(())
+    }
+}

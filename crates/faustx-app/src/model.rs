@@ -1,10 +1,14 @@
 mod workflow;
 
-use std::{collections::HashMap, sync::mpsc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::mpsc,
+};
 
 use faustx_core::{
     GameVersion, ImportSummary, ItemRarity, Locale, MarketScope, ParsedItem, QueryOptions,
-    SavedTradeStore, TradeQuery, build_trade_query,
+    SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, TradeQuery, build_trade_query,
     exchange::{CurrencyConversion, ExchangeSnapshot},
     official_trade_url, parse_item_text,
     service::LookupHit,
@@ -15,6 +19,10 @@ use faustx_win32::{open_url_in_browser, read_clipboard_text, write_clipboard_tex
 use crate::worker::{
     Dictionary, Event, HISTORY_FILE, Job, JobError, LocalData, Output, PricesOutput, RATES_FILE,
     SAVED_FILE, SavedAction, Search,
+};
+use crate::{
+    settings::{Settings, game_key, trade_leagues},
+    theme::{self, Themes},
 };
 pub use workflow::WhisperRow;
 use workflow::WorkflowModel;
@@ -115,8 +123,15 @@ pub struct Model {
     pub pinned_only: bool,
     pub warnings: Vec<String>,
     pub status: Message,
+    pub data_dir: Option<PathBuf>,
+    pub settings: Settings,
+    pub themes: Themes,
+    pub settings_warning: Option<String>,
+    pub settings_save_warning: Option<String>,
+    saved_settings: Settings,
     pub busy: bool,
     leagues: HashMap<GameVersion, Vec<String>>,
+    manual_league_updates: HashSet<GameVersion>,
     snapshots: HashMap<MarketScope, ExchangeSnapshot>,
     jobs: Option<mpsc::Sender<Job>>,
     clipboard_pending: Option<(String, bool)>,
@@ -124,7 +139,14 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(jobs: Option<mpsc::Sender<Job>>) -> Self {
+    pub fn new(jobs: Option<mpsc::Sender<Job>>, data_dir: Option<PathBuf>) -> Self {
+        let (settings, settings_warning) = Settings::load(data_dir.as_deref());
+        let themes = Themes::load(data_dir.as_deref());
+        for warning in settings_warning.iter().chain(&themes.warnings) {
+            eprintln!("{warning}");
+        }
+        let mut workflow = WorkflowModel::default();
+        workflow.log_path = settings.client_log_path.clone().unwrap_or_default();
         let status = if jobs.is_some() {
             Message::new("ローカルデータを読み込み中…", "Loading local data…")
         } else {
@@ -135,15 +157,15 @@ impl Model {
         };
         Self {
             market: MarketScope {
-                game: GameVersion::Poe1,
-                league: "Standard".into(),
+                game: settings.game,
+                league: settings.resolved_league(settings.game).into(),
             },
-            locale: Locale::Ja,
+            locale: settings.locale,
             dictionary: None,
             item: None,
             prices: None,
             conversion: None,
-            workflow: WorkflowModel::default(),
+            workflow,
             local: LocalData::default(),
             saved_folder: None,
             editing_bookmark: None,
@@ -151,8 +173,15 @@ impl Model {
             pinned_only: false,
             warnings: Vec::new(),
             status,
+            data_dir,
+            saved_settings: settings.clone(),
+            settings,
+            settings_warning,
+            settings_save_warning: None,
+            themes,
             busy: false,
             leagues: HashMap::new(),
+            manual_league_updates: HashSet::new(),
             snapshots: HashMap::new(),
             jobs,
             clipboard_pending: None,
@@ -164,11 +193,63 @@ impl Model {
         if self.market.game != game {
             self.market = MarketScope {
                 game,
-                league: "Standard".into(),
+                league: self.settings.resolved_league(game).into(),
             };
             self.item = None;
             self.clipboard_pending = None;
             self.clear_market_results();
+        }
+    }
+
+    pub fn persist_settings(&mut self) {
+        self.settings.game = self.market.game;
+        self.settings.locale = self.locale;
+        if self.settings.league(self.market.game) != self.market.league {
+            self.settings.leagues.insert(
+                game_key(self.market.game).into(),
+                self.market.league.clone(),
+            );
+        }
+        self.settings.client_log_path =
+            (!self.workflow.log_path.is_empty()).then(|| self.workflow.log_path.clone());
+        if let Some(directory) = &self.data_dir
+            && self.settings != self.saved_settings
+        {
+            match self.settings.save(directory) {
+                Ok(()) => {
+                    self.saved_settings = self.settings.clone();
+                    self.settings_warning = None;
+                    self.settings_save_warning = None;
+                }
+                Err(error) => {
+                    let warning = format!("settings.json · {error}");
+                    if self.settings_save_warning.as_deref() != Some(&warning) {
+                        eprintln!("{warning}");
+                    }
+                    self.settings_save_warning = Some(warning);
+                }
+            }
+        }
+    }
+
+    pub fn reload_themes(&mut self) {
+        self.themes = Themes::load(self.data_dir.as_deref());
+        for warning in &self.themes.warnings {
+            eprintln!("{warning}");
+        }
+    }
+
+    pub fn selected_theme_id(&self) -> &str {
+        if self.themes.find(&self.settings.theme_id).is_some() {
+            &self.settings.theme_id
+        } else {
+            theme::DEFAULT_ID
+        }
+    }
+
+    pub fn select_theme(&mut self, id: &str) {
+        if self.themes.find(id).is_some() {
+            id.clone_into(&mut self.settings.theme_id);
         }
     }
 
@@ -194,22 +275,32 @@ impl Model {
     }
 
     pub fn available_leagues(&self) -> Vec<String> {
-        self.leagues
-            .get(&self.market.game)
-            .cloned()
-            .unwrap_or_else(|| {
-                if is_trade_league_name(&self.market.league) {
-                    vec![self.market.league.clone()]
-                } else {
-                    vec!["Standard".into()]
-                }
-            })
+        let official = self
+            .settings
+            .league_lists
+            .get(game_key(self.market.game))
+            .into_iter()
+            .flatten();
+        let observed = self.leagues.get(&self.market.game).into_iter().flatten();
+        let mut leagues = trade_leagues(official.chain(observed).cloned());
+        if is_trade_league_name(&self.market.league) && !leagues.contains(&self.market.league) {
+            leagues.insert(0, self.market.league.clone());
+        }
+        if leagues.is_empty() {
+            leagues.push("Standard".into());
+        }
+        leagues
     }
 
     pub fn select_league(&mut self, league: String) {
-        if league != self.market.league && self.available_leagues().contains(&league) {
-            self.market.league = league;
-            self.clear_market_results();
+        if self.available_leagues().contains(&league) {
+            self.settings
+                .leagues
+                .insert(game_key(self.market.game).into(), league.clone());
+            if league != self.market.league {
+                self.market.league = league;
+                self.clear_market_results();
+            }
         }
     }
 
@@ -403,6 +494,17 @@ impl Model {
         }
     }
 
+    pub fn saved_bookmarks(
+        &self,
+        query: &str,
+    ) -> impl Iterator<Item = (&SavedTradeFolder, &SavedTradeBookmark)> {
+        self.local
+            .saved
+            .filter_bookmarks(None, None, query)
+            .into_iter()
+            .filter(|(folder, _)| self.saved_folder.as_ref().is_none_or(|id| &folder.id == id))
+    }
+
     pub fn save_action(&mut self, action: SavedAction) {
         self.submit(
             Job::Saved(action),
@@ -470,6 +572,11 @@ impl Model {
                     ),
                 };
             }
+            Event::LeaguesSynced(game, leagues) => {
+                if !self.manual_league_updates.contains(&game) {
+                    self.apply_league_list(game, leagues, false);
+                }
+            }
             Event::Workflow(update) => {
                 self.apply_workflow(update);
             }
@@ -479,11 +586,11 @@ impl Model {
     fn apply(&mut self, output: Output) -> Message {
         match output {
             Output::Leagues(game, leagues) => {
-                if leagues.is_empty() {
-                    Message::new("リーグが見つかりませんでした", "No leagues found")
-                } else {
-                    self.update_leagues(game, leagues);
+                if self.apply_league_list(game, leagues, true) {
+                    self.manual_league_updates.insert(game);
                     Message::new("リーグ一覧を更新しました", "Leagues updated")
+                } else {
+                    Message::new("リーグが見つかりませんでした", "No leagues found")
                 }
             }
             Output::Prices(output) => self.apply_prices(*output),
@@ -649,16 +756,39 @@ impl Model {
     }
 
     fn update_leagues(&mut self, game: GameVersion, leagues: impl IntoIterator<Item = String>) {
-        let mut ids = Vec::new();
-        for league in leagues {
-            if is_trade_league_name(&league) && !ids.contains(&league) {
-                ids.push(league);
-            }
-        }
+        let mut ids = trade_leagues(leagues);
         if !ids.iter().any(|id| id == "Standard") {
             ids.push("Standard".to_owned());
         }
         self.leagues.insert(game, ids);
+    }
+
+    fn apply_league_list(&mut self, game: GameVersion, leagues: Vec<String>, manual: bool) -> bool {
+        let leagues = trade_leagues(leagues);
+        if leagues.is_empty() {
+            return false;
+        }
+        self.settings
+            .league_lists
+            .insert(game_key(game).into(), leagues);
+        self.leagues.remove(&game);
+        // Keep the market used by a foreground operation or a displayed result.
+        if game == self.market.game
+            && (manual
+                || !(self.busy
+                    || self.prices.is_some()
+                    || self.snapshot().is_some()
+                    || self.conversion.is_some()
+                    || self.workflow.bulk.is_some()))
+        {
+            let league = self.settings.resolved_league(game);
+            if self.market.league != league {
+                self.market.league = league.to_owned();
+                self.clear_market_results();
+            }
+        }
+        self.persist_settings();
+        true
     }
 }
 
@@ -690,7 +820,7 @@ mod tests {
 
     fn ready_model() -> (Model, mpsc::Receiver<Job>) {
         let (sender, jobs) = mpsc::channel();
-        let mut model = Model::new(Some(sender));
+        let mut model = Model::new(Some(sender), None);
         model.receive(Event::Ready {
             dictionary: CoreService::default().dictionary(),
             local: LocalData::default(),
@@ -723,7 +853,10 @@ mod tests {
     fn observed_exchange_leagues_extend_trade_candidates() {
         let (mut model, _) = ready_model();
         let market = model.market.clone();
-        model.apply(Output::Leagues(market.game, vec!["Current".into()]));
+        model.apply(Output::Leagues(
+            market.game,
+            ["Current", "Standard"].map(str::to_owned).to_vec(),
+        ));
         let snapshot = ExchangeSnapshot {
             game: market.game,
             league: market.league.clone(),
@@ -741,6 +874,58 @@ mod tests {
             model.available_leagues(),
             ["Current", "Standard", "Hardcore"]
         );
+    }
+
+    #[test]
+    fn startup_league_sync_persists_lists_without_interrupting_foreground_work()
+    -> std::io::Result<()> {
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let (mut model, jobs) = ready_model();
+        model.data_dir = Some(directory.0.clone());
+        model.select_league("Standard".into());
+        let game = model.market.game;
+        let message = Message::new("取得中", "Fetching");
+        model.submit(Job::Exchange(model.market.clone()), message);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Exchange(_))));
+        model.receive(Event::LeaguesSynced(
+            game,
+            ["Current", "Standard"].map(str::to_owned).to_vec(),
+        ));
+        assert!(model.busy);
+        assert_eq!(model.status.text(Locale::En), "Fetching");
+        assert_eq!(model.market.league, "Standard");
+        model.receive(Event::Complete(Err(JobError::Detail("offline".into()))));
+        model.receive(Event::LeaguesSynced(
+            GameVersion::Poe2,
+            ["Standard", "Hardcore", "Dawn"].map(str::to_owned).to_vec(),
+        ));
+        assert!(model.can_submit());
+        assert_eq!(model.status.text(Locale::En), "Operation failed · offline");
+        let restored = Model::new(None, Some(directory.0.clone()));
+        assert_eq!(restored.market.league, "Standard");
+        assert_eq!(restored.available_leagues(), ["Current", "Standard"]);
+        assert_eq!(restored.settings.resolved_league(GameVersion::Poe2), "Dawn");
+        Ok(())
+    }
+
+    #[test]
+    fn league_sync_replaces_expired_selection_and_keeps_newer_manual_list() {
+        let (mut model, _) = ready_model();
+        let game = model.market.game;
+        model
+            .settings
+            .leagues
+            .insert(game_key(game).into(), "Expired".into());
+        model.market.league = "Expired".into();
+        model.receive(Event::LeaguesSynced(game, vec!["Current".into()]));
+        assert_eq!(model.market.league, "Current");
+        model.receive(Event::Complete(Ok(Output::Leagues(
+            game,
+            vec!["New".into()],
+        ))));
+        model.receive(Event::LeaguesSynced(game, vec!["Current".into()]));
+        assert_eq!(model.available_leagues(), ["New"]);
+        assert_eq!(model.status.text(Locale::En), "Leagues updated");
     }
 
     #[test]
@@ -999,6 +1184,94 @@ mod tests {
             model.workflow.bulk.as_ref().unwrap().game,
             GameVersion::Poe2
         );
+    }
+
+    #[test]
+    fn restored_settings_keep_both_leagues_and_start_monitors_off() -> std::io::Result<()> {
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let mut model = Model::new(None, Some(directory.0.clone()));
+        model.update_leagues(GameVersion::Poe1, ["League One".into()]);
+        model.select_league("League One".into());
+        model.persist_settings();
+        model.switch_game(GameVersion::Poe2);
+        model.update_leagues(GameVersion::Poe2, ["League Two".into()]);
+        model.select_league("League Two".into());
+        model.locale = Locale::En;
+        model.workflow.log_path = "fixtures/Client.txt".into();
+        model.workflow.monitoring_log = true;
+        model.workflow.periodic = true;
+        model.select_theme("tokyo-night");
+        model.persist_settings();
+
+        let mut restored = Model::new(None, Some(directory.0.clone()));
+        assert_eq!(restored.locale, Locale::En);
+        assert_eq!(restored.selected_theme_id(), "tokyo-night");
+        assert_eq!(restored.market.game, GameVersion::Poe2);
+        assert_eq!(restored.market.league, "League Two");
+        assert_eq!(restored.workflow.log_path, "fixtures/Client.txt");
+        assert!(!restored.workflow.monitoring_log);
+        assert!(!restored.workflow.periodic);
+        restored.switch_game(GameVersion::Poe1);
+        assert_eq!(restored.market.league, "League One");
+        restored.update_leagues(GameVersion::Poe1, ["New League".into()]);
+        assert_eq!(
+            restored.available_leagues(),
+            ["League One", "New League", "Standard"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_trade_filter_preserves_watch_after_moving_the_bookmark()
+    -> Result<(), faustx_core::SavedTradeError> {
+        let (mut model, jobs) = ready_model();
+        model.parse_clipboard(ITEM.to_owned(), false);
+        let search = model.current_search().unwrap();
+        let mut store = SavedTradeStore::default();
+        let source = store.create_folder("Source")?;
+        let target = store.create_folder("Target")?;
+        let id = store.add_bookmark(
+            &source,
+            SavedTradeBookmark {
+                id: String::new(),
+                title: search.title,
+                game: search.query.game,
+                league: search.league,
+                query: search.query,
+                tags: vec!["fixture".into()],
+                note: String::new(),
+                target_price_note: "3 chaos".into(),
+            },
+        )?;
+        model.local.saved = store.clone();
+        model.saved_folder = Some(source);
+        let bookmark = model.saved_bookmarks("fixture").next().unwrap().1;
+        model.watch_bookmark(bookmark.id.clone());
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Workflow(WorkflowJob::WatchBookmark(watched, true))) if watched == id)
+        );
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::WatchingBookmark(id.clone(), true),
+        ))));
+        store.update_bookmark(
+            &id,
+            faustx_core::BookmarkPatch {
+                folder_id: Some(target.clone()),
+                ..Default::default()
+            },
+        )?;
+        model.receive(Event::Complete(Ok(Output::Saved {
+            store,
+            imported: None,
+            edited_id: Some(id.clone()),
+        })));
+        assert_eq!(model.saved_bookmarks("fixture").count(), 0);
+        model.saved_folder = Some(target);
+        let bookmark = model.saved_bookmarks("fixture").next().unwrap().1;
+        assert_eq!(bookmark.id, id);
+        assert_eq!(bookmark.target_price_note, "3 chaos");
+        assert!(model.workflow.watched.contains(&bookmark.id));
+        Ok(())
     }
 
     fn empty_result() -> PriceCheckResult {

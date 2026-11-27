@@ -3,7 +3,11 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes a sibling temporary file and atomically replaces the destination.
+///
+/// # Errors
+/// Returns an I/O error if the temporary file cannot be written or moved into place.
+pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     let (temporary, mut file) = loop {

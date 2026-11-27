@@ -16,7 +16,7 @@ use faustx_core::{
     exchange::{CurrencyConversion, ExchangeSnapshot, base_metadata},
     http::UreqTransport,
     service::LookupHit,
-    trade_client::{PriceCheckResult, TradeClientError},
+    trade_client::{PriceCheckResult, TradeClient, TradeClientError},
 };
 use faustx_data::{
     Catalog, CrossLocaleIndex, ImportReport, Locale, LookupKind, LookupRequest, normalize,
@@ -87,6 +87,7 @@ pub enum Event {
         warnings: Vec<String>,
     },
     Complete(Result<Output, JobError>),
+    LeaguesSynced(GameVersion, Vec<String>),
     Workflow(WorkflowUpdate),
 }
 
@@ -138,15 +139,31 @@ fn detail(error: &impl std::fmt::Display) -> JobError {
 pub fn start(
     directory: Option<PathBuf>,
 ) -> io::Result<(mpsc::Sender<Job>, UnboundedReceiver<Event>)> {
+    start_with_league_fetch(directory, fetch_leagues)
+}
+
+fn start_with_league_fetch(
+    directory: Option<PathBuf>,
+    fetch: impl FnMut(&TradeClient, GameVersion) -> Result<Vec<String>, TradeClientError>
+    + Send
+    + 'static,
+) -> io::Result<(mpsc::Sender<Job>, UnboundedReceiver<Event>)> {
     let (sender, jobs) = mpsc::channel();
     let (receiver_events, events) = unbounded();
     std::thread::Builder::new()
         .name("faustx-core".into())
-        .spawn(move || run(directory.as_deref(), &jobs, &receiver_events))?;
+        .spawn(move || run(directory.as_deref(), &jobs, &receiver_events, fetch))?;
     Ok((sender, events))
 }
 
-fn run(directory: Option<&Path>, jobs: &mpsc::Receiver<Job>, events: &UnboundedSender<Event>) {
+fn run(
+    directory: Option<&Path>,
+    jobs: &mpsc::Receiver<Job>,
+    events: &UnboundedSender<Event>,
+    mut fetch: impl FnMut(&TradeClient, GameVersion) -> Result<Vec<String>, TradeClientError>
+    + Send
+    + 'static,
+) {
     let mut warnings = Vec::new();
     let catalog = directory
         .and_then(|directory| load_catalog(directory, &mut warnings))
@@ -181,6 +198,31 @@ fn run(directory: Option<&Path>, jobs: &mpsc::Receiver<Job>, events: &UnboundedS
     {
         return;
     }
+    if directory.is_some() {
+        // TradeClient serializes requests. Keep startup league discovery on its own
+        // rate-limited client so it cannot hold the foreground client's request lock.
+        let client = TradeClient::new(Arc::new(UreqTransport::default()), service.dictionary().0);
+        let events = events.clone();
+        drop(
+            std::thread::Builder::new()
+                .name("faustx-leagues".into())
+                .spawn(move || {
+                    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+                        if events.is_closed() {
+                            break;
+                        }
+                        if let Ok(leagues) = fetch(&client, game)
+                            && !leagues.is_empty()
+                            && events
+                                .unbounded_send(Event::LeaguesSynced(game, leagues))
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }),
+        );
+    }
     let mut workflow = WorkflowWorker::default();
     loop {
         let job = match workflow.next_timeout() {
@@ -212,6 +254,14 @@ fn run(directory: Option<&Path>, jobs: &mpsc::Receiver<Job>, events: &UnboundedS
             break;
         }
     }
+}
+
+fn fetch_leagues(client: &TradeClient, game: GameVersion) -> Result<Vec<String>, TradeClientError> {
+    Ok(client
+        .fetch_leagues(game)?
+        .into_iter()
+        .map(|league| league.id)
+        .collect())
 }
 
 fn load_local<E: std::fmt::Display>(
@@ -614,9 +664,58 @@ fn resolve_rate_currency(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use super::*;
     use faustx_core::trade_client::PriceSummary;
+    use futures::{StreamExt, executor::block_on};
+
+    #[test]
+    fn stalled_startup_fetch_does_not_block_foreground_jobs() -> io::Result<()> {
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let (started, fetching) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let (jobs, mut events) =
+            start_with_league_fetch(Some(directory.0.clone()), move |_, game| {
+                if game == GameVersion::Poe1 {
+                    started
+                        .send(())
+                        .map_err(|_| TradeClientError::StateUnavailable)?;
+                    wait.recv()
+                        .map_err(|_| TradeClientError::StateUnavailable)?;
+                    return Err(TradeClientError::StateUnavailable);
+                }
+                Ok(vec!["Dawn".into()])
+            })?;
+        let (relay, updates) = mpsc::channel();
+        let _relay_thread = std::thread::spawn(move || {
+            block_on(async {
+                while let Some(event) = events.next().await {
+                    if relay.send(event).is_err() {
+                        break;
+                    }
+                }
+            });
+        });
+        assert!(matches!(
+            updates.recv_timeout(timeout),
+            Ok(Event::Ready { .. })
+        ));
+        fetching.recv_timeout(timeout).map_err(io::Error::other)?;
+        jobs.send(Job::Saved(SavedAction::CreateFolder("Independent".into())))
+            .map_err(io::Error::other)?;
+        assert!(matches!(
+            updates.recv_timeout(timeout),
+            Ok(Event::Complete(Ok(Output::Saved { .. })))
+        ));
+        release.send(()).map_err(io::Error::other)?;
+        assert!(matches!(
+            updates.recv_timeout(timeout),
+            Ok(Event::LeaguesSynced(GameVersion::Poe2, leagues)) if leagues == ["Dawn"]
+        ));
+        Ok(())
+    }
 
     #[test]
     fn records_searches_and_rolls_back_failed_pin_and_rate_writes() {
