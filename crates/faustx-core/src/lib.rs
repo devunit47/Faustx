@@ -1,5 +1,6 @@
 pub mod atomic_file;
 pub mod bulk;
+pub mod compare;
 pub mod custom_rates;
 pub mod equipment;
 pub mod exchange;
@@ -9,6 +10,7 @@ pub mod live_search;
 pub mod model;
 mod modifier;
 pub mod parser;
+pub mod poe_ninja;
 pub mod query;
 mod rate_limit;
 mod record_id;
@@ -21,11 +23,13 @@ pub mod whisper;
 pub use bulk::{
     BulkAssessRequest, BulkLineInput, BulkValuationItem, BulkValuationReport, parse_bulk_text,
 };
+pub use compare::{ItemComparison, MetricDelta, StatDelta, compare_items};
 pub use custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
 pub use equipment::EquipmentMetrics;
 pub use history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 pub use model::*;
 pub use parser::{ParseError, detect_game_version, detect_locale, parse_item_text};
+pub use poe_ninja::{ReferenceError, ReferencePrice, ReferenceSource, ReferenceTarget};
 pub use query::{QueryOptions, build_trade_query, official_trade_url, query_from_lookup_hit};
 pub use saved_trade::{
     BookmarkPatch, ImportSummary, SavedTradeBookmark, SavedTradeError, SavedTradeFolder,

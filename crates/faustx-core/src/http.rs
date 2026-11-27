@@ -45,6 +45,12 @@ pub trait HttpTransport: Send + Sync {
     fn get(&self, url: &str) -> Result<HttpResponse, HttpError>;
 
     /// # Errors
+    /// Returns transport or decoding errors. Transports without `ETag` support may perform a GET.
+    fn get_if_changed(&self, url: &str, _etag: &str) -> Result<HttpResponse, HttpError> {
+        self.get(url)
+    }
+
+    /// # Errors
     /// Returns encoding, transport or decoding errors. HTTP error statuses are responses.
     fn post_json(&self, url: &str, body: &Value) -> Result<HttpResponse, HttpError>;
 }
@@ -82,6 +88,16 @@ impl Default for UreqTransport {
 impl HttpTransport for UreqTransport {
     fn get(&self, url: &str) -> Result<HttpResponse, HttpError> {
         read_response(self.agent.get(url).call().map_err(request_error)?)
+    }
+
+    fn get_if_changed(&self, url: &str, etag: &str) -> Result<HttpResponse, HttpError> {
+        read_response(
+            self.agent
+                .get(url)
+                .header("If-None-Match", etag)
+                .call()
+                .map_err(request_error)?,
+        )
     }
 
     fn post_json(&self, url: &str, body: &Value) -> Result<HttpResponse, HttpError> {

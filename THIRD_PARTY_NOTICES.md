@@ -11,6 +11,7 @@ Faustx relies on open-source Rust crates listed in [Cargo.toml](Cargo.toml) (inc
 ## Upstream Data Sources
 
 - **Path of Exile / Path of Exile 2 Official Trade API & Static Data**: Game item, stat, and currency data belong to Grinding Gear Games. Faustx adheres to the Grinding Gear Games Developer Policy and operates strictly outside the game client.
+- **[poe.ninja](https://poe.ninja/) economy data** — Thanks to poe.ninja for providing public Path of Exile economy overviews. Faustx uses the public PoE 1 stash and exchange endpoints for on-demand reference prices, credits poe.ninja in results, and caches responses in memory for 10 minutes with conditional requests when an ETag is available. See the [poe.ninja API reference and usage guidelines](https://poe.ninja/docs/api).
 
 ## Derived Code / Data Attributions
 

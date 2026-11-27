@@ -1,5 +1,6 @@
 use faustx_core::{
-    EquipmentMetrics, ItemRarity, Locale, ParsedItem, trade_client::PriceCheckResult,
+    EquipmentMetrics, ItemRarity, Locale, ParsedItem, ReferenceError, ReferencePrice,
+    ReferenceSource, trade_client::PriceCheckResult,
 };
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
@@ -14,21 +15,32 @@ use gpui_kit::{
     px,
 };
 
-use super::{Overlay, SelectionButton, badge, heading, hint, tr};
+use super::{Overlay, PriceView, SelectionButton, badge, heading, hint, tr};
 use crate::model::{ItemSelection, Model};
+use crate::theme::{Palette, readable_text};
 
 impl Overlay {
-    pub(super) fn price_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn price_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let view = if self.price_view == PriceView::Comparison && model.comparison.is_none() {
+            PriceView::Appraisal
+        } else {
+            self.price_view
+        };
         let views = div().flex().items_center().gap_1().children(
             [
                 (
-                    false,
+                    PriceView::Appraisal,
                     "appraisal",
                     tr(locale, "査定", "Appraisal").to_owned(),
                 ),
                 (
-                    true,
+                    PriceView::Comparison,
+                    "comparison",
+                    tr(locale, "比較", "Compare").to_owned(),
+                ),
+                (
+                    PriceView::History,
                     "history",
                     format!(
                         "{} ({})",
@@ -37,15 +49,17 @@ impl Overlay {
                     ),
                 ),
             ]
-            .map(|(history, id, label)| {
+            .into_iter()
+            .filter(|(tab, _, _)| *tab != PriceView::Comparison || model.comparison.is_some())
+            .map(|(tab, id, label)| {
                 Button::new(id)
                     .small()
                     .ghost()
                     .label(label)
-                    .highlight_selected(self.history_open == history)
+                    .highlight_selected(view == tab)
                     .on_click(cx.listener(move |overlay, _, window, cx| {
                         overlay.focus_overlay(window, cx);
-                        overlay.history_open = history;
+                        overlay.price_view = tab;
                         overlay.scroll_to_top();
                         cx.notify();
                     }))
@@ -60,14 +74,14 @@ impl Overlay {
                     .child(div().flex_1())
                     .child(views),
             )
-            .child(if self.history_open {
-                Self::history_panel(model, cx)
-            } else {
-                Self::appraisal_panel(model, cx)
+            .child(match view {
+                PriceView::History => Self::history_panel(model, cx),
+                PriceView::Appraisal => Self::appraisal_panel(model, palette, cx),
+                PriceView::Comparison => comparison_panel(model, palette, cx),
             })
     }
 
-    fn appraisal_panel(model: &Model, cx: &Context<Self>) -> Div {
+    fn appraisal_panel(model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let mut panel = div().flex().flex_col().gap_3();
         let Some(selection) = &model.item else {
@@ -91,30 +105,6 @@ impl Overlay {
             );
         };
         let item = &selection.item;
-        let base_or_name = item.localized_name.as_ref().map_or_else(
-            || item.name.clone(),
-            |name| {
-                if name.ja.is_empty() || name.ja == name.en {
-                    name.en.clone()
-                } else {
-                    format!(
-                        "{}  /  {}",
-                        name.get(locale),
-                        name.get(if locale == Locale::Ja {
-                            Locale::En
-                        } else {
-                            Locale::Ja
-                        })
-                    )
-                }
-            },
-        );
-        let name = match &item.localized_name {
-            Some(name) if item.name != name.ja && item.name != name.en => {
-                format!("{}  ·  {base_or_name}", item.name)
-            }
-            _ => base_or_name,
-        };
         let level = item
             .item_level
             .map_or_else(|| "—".to_owned(), |level| level.to_string());
@@ -130,7 +120,7 @@ impl Overlay {
                 .border_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().secondary)
-                .child(heading(name))
+                .child(heading(display_item_name(item, locale)))
                 .child(
                     div()
                         .flex()
@@ -157,15 +147,23 @@ impl Overlay {
                     item.metrics
                         .as_ref()
                         .and_then(|metrics| equipment_badges(metrics, cx)),
+                )
+                .children(
+                    model
+                        .reference_price
+                        .as_ref()
+                        .map(|price| reference_chip(price, locale, palette, cx)),
                 ),
         );
         // Keep the results near the search action even when the clipboard has many modifiers.
-        let panel = if let Some(prices) = &model.prices {
-            panel.child(price_results(prices, locale, cx))
-        } else {
-            panel
-        };
-        panel.child(Self::modifiers(selection, locale, cx))
+        panel
+            .children(
+                model
+                    .prices
+                    .as_ref()
+                    .map(|prices| price_results(prices, locale, cx)),
+            )
+            .child(Self::modifiers(selection, locale, cx))
     }
 
     fn price_actions(model: &Model, cx: &Context<Self>) -> Div {
@@ -212,6 +210,30 @@ impl Overlay {
                     Model::save_prices,
                 )
                 .disabled(!has_search || !model.can_submit()),
+            )
+            .child(
+                Button::new("reference-price")
+                    .small()
+                    .label(tr(locale, "参考価格", "Reference price"))
+                    .disabled(model.item.is_none() || !model.can_submit())
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.update_model(cx, Model::search_reference_price);
+                        overlay.show_appraisal(window, cx);
+                    })),
+            )
+            .child(
+                Self::model_button(
+                    cx,
+                    "comparison-baseline",
+                    if model.comparison_baseline.is_some() {
+                        tr(locale, "比較解除", "Clear comparison")
+                    } else {
+                        tr(locale, "比較元に固定", "Pin baseline")
+                    },
+                    Model::toggle_comparison_baseline,
+                )
+                .highlight_selected(model.comparison_baseline.is_some())
+                .disabled(model.item.is_none() && model.comparison_baseline.is_none()),
             )
     }
 
@@ -311,6 +333,219 @@ impl Overlay {
             ));
         }
         section
+    }
+}
+
+fn display_item_name(item: &ParsedItem, locale: Locale) -> String {
+    let Some(name) = &item.localized_name else {
+        return item.name.clone();
+    };
+    let base_or_name = if name.ja.is_empty() || name.ja == name.en {
+        name.en.clone()
+    } else {
+        let other = if locale == Locale::Ja {
+            Locale::En
+        } else {
+            Locale::Ja
+        };
+        format!("{}  /  {}", name.get(locale), name.get(other))
+    };
+    if item.name == name.ja || item.name == name.en {
+        base_or_name
+    } else {
+        format!("{}  ·  {base_or_name}", item.name)
+    }
+}
+
+fn reference_chip(
+    price: &Result<ReferencePrice, ReferenceError>,
+    locale: Locale,
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Div {
+    let price = match price {
+        Ok(price) => price,
+        Err(ReferenceError::Unavailable) => {
+            return hint(
+                cx,
+                tr(
+                    locale,
+                    "このアイテム・リーグの参考価格はありません",
+                    "No reference price for this item or league",
+                ),
+            )
+            .text_xs();
+        }
+        Err(error) => return hint(cx, error.to_string()).text_xs(),
+    };
+    let source = match price.source {
+        ReferenceSource::CustomRate => tr(locale, "カスタムレート", "Custom rate"),
+        ReferenceSource::OfficialExchange => tr(locale, "公式 Exchange", "Official Exchange"),
+        ReferenceSource::PoeNinja => "poe.ninja",
+    };
+    let unit = match price.base_currency.as_str() {
+        "Chaos Orb" => "c",
+        "Exalted Orb" => "ex",
+        unit => unit,
+    };
+    let divine = price.divine_amount.map_or_else(String::new, |value| {
+        format!(" ({} div)", compact_number(value))
+    });
+    let trend = price
+        .change_7d_percent
+        .map_or_else(String::new, |change| format!(" · 7d {change:+.1}%"));
+    let text = format!(
+        "{source} · {} {unit}{divine}{trend}",
+        compact_number(price.base_amount)
+    );
+    let color = gpui_kit::rgb(readable_text(palette.highlight, palette.surface));
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .child(badge(text, color.into()))
+}
+
+fn compact_number(value: f64) -> String {
+    if value.abs() < 0.01 {
+        return value.to_string();
+    }
+    format!("{value:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+fn comparison_panel(model: &Model, palette: Palette, cx: &Context<Overlay>) -> Div {
+    let (Some(baseline), Some(candidate), Some(comparison)) =
+        (&model.comparison_baseline, &model.item, &model.comparison)
+    else {
+        return div();
+    };
+    let locale = model.locale;
+    let readable = |color| gpui_kit::rgb(readable_text(color, palette.panel)).into();
+    let colors = [
+        readable(palette.success),
+        readable(palette.danger),
+        readable(palette.secondary),
+    ];
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(heading(format!(
+            "{} → {}",
+            baseline.name, candidate.item.name
+        )))
+        .child(comparison_columns(
+            tr(locale, "項目", "Stat").into(),
+            [
+                tr(locale, "比較元", "Baseline").into(),
+                tr(locale, "比較対象", "Candidate").into(),
+                tr(locale, "増減", "Change").into(),
+            ],
+            colors[2],
+            cx,
+        ));
+    if comparison.metrics.is_empty() && comparison.stats.is_empty() {
+        panel = panel.child(hint(
+            cx,
+            tr(
+                locale,
+                "比較できる装備値・Mod はありません",
+                "No comparable equipment metrics or modifiers",
+            ),
+        ));
+    }
+    panel
+        .children(comparison.metrics.iter().map(|row| {
+            comparison_row(
+                metric_label(&row.metric, locale),
+                row.baseline,
+                row.candidate,
+                row.delta,
+                colors,
+                cx,
+            )
+        }))
+        .children(comparison.stats.iter().map(|row| {
+            let label = row.label.get(locale);
+            let label = if label.is_empty() {
+                &row.stat_id
+            } else {
+                label
+            };
+            comparison_row(
+                label.into(),
+                row.baseline_value,
+                row.candidate_value,
+                Some(row.delta),
+                colors,
+                cx,
+            )
+        }))
+}
+
+fn comparison_row(
+    label: String,
+    baseline: Option<f64>,
+    candidate: Option<f64>,
+    delta: Option<f64>,
+    [success, danger, muted]: [gpui_kit::Hsla; 3],
+    cx: &Context<Overlay>,
+) -> Div {
+    let number = |value: Option<f64>| value.map_or_else(|| "—".to_owned(), compact_number);
+    let (change, color) = match delta {
+        Some(delta) if delta > 0.0 => (format!("+{}", compact_number(delta)), success),
+        Some(delta) if delta < 0.0 => (compact_number(delta), danger),
+        Some(_) => ("0".to_owned(), muted),
+        None => ("—".to_owned(), muted),
+    };
+    comparison_columns(
+        label,
+        [number(baseline), number(candidate), change],
+        color,
+        cx,
+    )
+}
+
+fn comparison_columns(
+    label: String,
+    [baseline, candidate, delta]: [String; 3],
+    delta_color: gpui_kit::Hsla,
+    cx: &Context<Overlay>,
+) -> Div {
+    let value = |text: String| div().w(px(72.)).flex_shrink_0().text_right().child(text);
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .text_sm()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(div().flex_1().min_w_0().child(label))
+        .child(value(baseline))
+        .child(value(candidate))
+        .child(value(delta).text_color(delta_color))
+}
+
+fn metric_label(metric: &str, locale: Locale) -> String {
+    let base = metric.trim_end_matches("_at_q20");
+    let label = match base {
+        "physical_dps" => tr(locale, "物理 DPS", "Physical DPS"),
+        "total_dps" => tr(locale, "総 DPS", "Total DPS"),
+        "armour" => tr(locale, "アーマー", "Armour"),
+        "evasion" => tr(locale, "回避力", "Evasion"),
+        "energy_shield" => tr(locale, "エナジーシールド", "Energy Shield"),
+        "ward" => tr(locale, "ウォード", "Ward"),
+        _ => base,
+    };
+    if metric.ends_with("_at_q20") {
+        format!("{label} Q20")
+    } else {
+        label.into()
     }
 }
 

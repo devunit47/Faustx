@@ -7,8 +7,9 @@ use std::{
 };
 
 use faustx_core::{
-    GameVersion, ImportSummary, ItemRarity, Locale, MarketScope, ParsedItem, QueryOptions,
-    SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, TradeQuery, build_trade_query,
+    GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope, ParsedItem,
+    QueryOptions, ReferenceError, ReferencePrice, SavedTradeBookmark, SavedTradeFolder,
+    SavedTradeStore, TradeQuery, build_trade_query, compare_items,
     exchange::{CurrencyConversion, ExchangeSnapshot},
     official_trade_url, parse_item_text,
     service::LookupHit,
@@ -105,6 +106,7 @@ impl ItemSelection {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PendingResult {
     Price,
+    ReferencePrice,
     Conversion,
     Bulk,
 }
@@ -115,6 +117,9 @@ pub struct Model {
     pub dictionary: Option<Dictionary>,
     pub item: Option<ItemSelection>,
     pub prices: Option<PriceCheckResult>,
+    pub reference_price: Option<Result<ReferencePrice, ReferenceError>>,
+    pub comparison_baseline: Option<ParsedItem>,
+    pub comparison: Option<ItemComparison>,
     pub conversion: Option<CurrencyConversion>,
     pub workflow: WorkflowModel,
     pub local: LocalData,
@@ -167,6 +172,9 @@ impl Model {
             dictionary: None,
             item: None,
             prices: None,
+            reference_price: None,
+            comparison_baseline: None,
+            comparison: None,
             conversion: None,
             workflow,
             local: LocalData::default(),
@@ -201,6 +209,7 @@ impl Model {
                 league: self.settings.resolved_league(game).into(),
             };
             self.item = None;
+            self.clear_comparison();
             self.clipboard_pending = None;
             self.clear_market_results();
         }
@@ -275,8 +284,50 @@ impl Model {
     fn clear_market_results(&mut self) {
         self.external_search = None;
         self.clear_prices();
+        self.clear_market_valuations();
+    }
+
+    fn clear_market_valuations(&mut self) {
+        self.clear_reference_price();
         self.clear_conversion();
         self.clear_bulk();
+    }
+
+    fn clear_reference_price(&mut self) {
+        self.reference_price = None;
+        if self.pending_result == Some(PendingResult::ReferencePrice) {
+            self.pending_result = None;
+        }
+    }
+
+    fn set_item(&mut self, item: Option<ParsedItem>) {
+        self.item = item.map(ItemSelection::new);
+        self.clear_reference_price();
+        self.update_comparison();
+    }
+
+    pub fn toggle_comparison_baseline(&mut self) {
+        if self.comparison_baseline.is_some() {
+            self.clear_comparison();
+        } else if let Some(selection) = &self.item {
+            self.comparison_baseline = Some(selection.item.clone());
+        }
+    }
+
+    fn clear_comparison(&mut self) {
+        self.comparison_baseline = None;
+        self.comparison = None;
+    }
+
+    fn update_comparison(&mut self) {
+        self.comparison = self
+            .comparison_baseline
+            .as_ref()
+            .zip(self.item.as_ref())
+            .filter(|(baseline, selection)| {
+                baseline.game == selection.item.game && baseline.raw_text != selection.item.raw_text
+            })
+            .map(|(baseline, selection)| compare_items(baseline, &selection.item));
     }
 
     pub fn available_leagues(&self) -> Vec<String> {
@@ -359,7 +410,7 @@ impl Model {
         };
         match parse_item_text(&text, catalog, Some(self.market.game)) {
             Ok(item) => {
-                self.item = Some(ItemSelection::new(item));
+                self.set_item(Some(item));
                 self.external_search = None;
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");
@@ -385,6 +436,7 @@ impl Model {
             return;
         }
         let prices = matches!(job, Job::Prices(..) | Job::LookupSearch(..));
+        let reference_price = matches!(job, Job::ReferencePrice(..));
         let converts = matches!(job, Job::Convert(_));
         let assesses = matches!(
             job,
@@ -400,6 +452,10 @@ impl Model {
             if prices {
                 self.prices = None;
                 self.pending_result = Some(PendingResult::Price);
+            }
+            if reference_price {
+                self.reference_price = None;
+                self.pending_result = Some(PendingResult::ReferencePrice);
             }
             if converts {
                 self.conversion = None;
@@ -420,6 +476,15 @@ impl Model {
         }
     }
 
+    pub fn search_reference_price(&mut self) {
+        if let Some(selection) = &self.item {
+            self.submit(
+                Job::ReferencePrice(self.market.clone(), Box::new(selection.item.clone())),
+                Message::new("参考価格を取得中…", "Loading reference price…"),
+            );
+        }
+    }
+
     fn current_search(&self) -> Option<Search> {
         self.item.as_ref().map_or_else(
             || self.external_search.clone(),
@@ -437,11 +502,14 @@ impl Model {
         if !self.can_submit() {
             return;
         }
+        if self.market.game != search.query.game {
+            self.clear_comparison();
+        }
         self.market = MarketScope {
             game: search.query.game,
             league: search.league.clone(),
         };
-        self.item = None;
+        self.set_item(None);
         self.clipboard_pending = None;
         self.clear_market_results();
         self.external_search = Some(search);
@@ -450,7 +518,7 @@ impl Model {
 
     pub fn search_lookup(&mut self, hit: LookupHit) {
         if self.can_submit() {
-            self.item = None;
+            self.set_item(None);
             self.external_search = None;
             self.submit(
                 Job::LookupSearch(hit, self.market.league.clone(), self.locale),
@@ -599,6 +667,7 @@ impl Model {
                 }
             }
             Output::Prices(output) => self.apply_prices(*output),
+            Output::ReferencePrice(result) => self.apply_reference_price(result),
             Output::Convert(conversion)
                 if self.pending_result == Some(PendingResult::Conversion) =>
             {
@@ -611,7 +680,7 @@ impl Model {
                     let text = item.item.raw_text.clone();
                     let (catalog, _) = &dictionary;
                     if let Ok(parsed) = parse_item_text(&text, catalog, Some(self.market.game)) {
-                        self.item = Some(ItemSelection::new(parsed));
+                        self.set_item(Some(parsed));
                         self.clear_prices();
                     }
                 }
@@ -649,8 +718,7 @@ impl Model {
                 }
                 let league = market.league.clone();
                 if self.market == market {
-                    self.clear_conversion();
-                    self.clear_bulk();
+                    self.clear_market_valuations();
                 }
                 let hours = snapshot.hours_available;
                 self.snapshots.insert(market, snapshot);
@@ -680,13 +748,29 @@ impl Model {
                 self.local.rates = rates;
                 self.clear_warning(RATES_FILE);
                 if market == self.market {
-                    self.clear_conversion();
-                    self.clear_bulk();
+                    self.clear_market_valuations();
                 }
                 Message::new("カスタムレートを更新しました", "Custom rates updated")
             }
             Output::Workflow(update) => self.apply_workflow(update),
         }
+    }
+
+    fn apply_reference_price(&mut self, result: Result<ReferencePrice, ReferenceError>) -> Message {
+        if self.pending_result != Some(PendingResult::ReferencePrice) {
+            return conditions_changed();
+        }
+        self.pending_result = None;
+        let message = if result.is_ok() {
+            Message::new("参考価格を取得しました", "Reference price loaded")
+        } else {
+            Message::new(
+                "参考価格を取得できませんでした",
+                "Reference price unavailable",
+            )
+        };
+        self.reference_price = Some(result);
+        message
     }
 
     fn apply_prices(&mut self, output: PricesOutput) -> Message {
@@ -832,6 +916,59 @@ mod tests {
             warnings: Vec::new(),
         });
         (model, jobs)
+    }
+
+    #[test]
+    fn pins_baseline_compares_a_different_copy_and_clears_comparison() {
+        let (mut model, _) = ready_model();
+        assert!(model.parse_clipboard(ITEM.to_owned(), false));
+        model.toggle_comparison_baseline();
+        assert!(model.comparison_baseline.is_some());
+        assert!(model.parse_clipboard(ITEM.to_owned(), false));
+        assert!(model.comparison.is_none());
+        assert!(model.parse_clipboard(ITEM.replace("+80", "+90"), false));
+        let comparison = model.comparison.as_ref().unwrap();
+        assert!(
+            comparison
+                .stats
+                .iter()
+                .any(|row| (row.delta - 10.0).abs() < 1e-9)
+        );
+        model.toggle_comparison_baseline();
+        assert!(model.comparison_baseline.is_none() && model.comparison.is_none());
+        model.toggle_comparison_baseline();
+        model.switch_game(if model.market.game == GameVersion::Poe1 {
+            GameVersion::Poe2
+        } else {
+            GameVersion::Poe1
+        });
+        assert!(model.comparison_baseline.is_none() && model.comparison.is_none());
+    }
+
+    #[test]
+    fn discards_reference_price_completion_for_a_previous_item() {
+        let (mut model, jobs) = ready_model();
+        assert!(model.parse_clipboard(ITEM.to_owned(), false));
+        model.search_reference_price();
+        let Job::ReferencePrice(market, item) = jobs.try_recv().unwrap() else {
+            unreachable!("reference job");
+        };
+        assert_eq!(market, model.market);
+        assert_eq!(item.raw_text, ITEM);
+        assert!(model.parse_clipboard(ITEM.replace("Storm Coil", "Storm Ring"), false));
+        model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
+            ReferenceError::Unavailable,
+        )))));
+        assert!(model.reference_price.is_none());
+        model.search_reference_price();
+        assert!(matches!(jobs.try_recv(), Ok(Job::ReferencePrice(..))));
+        model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
+            ReferenceError::Unavailable,
+        )))));
+        assert_eq!(
+            model.reference_price,
+            Some(Err(ReferenceError::Unavailable))
+        );
     }
 
     #[test]

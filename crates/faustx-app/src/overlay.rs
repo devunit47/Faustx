@@ -65,6 +65,13 @@ enum ExchangeView {
     Bulk,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PriceView {
+    Appraisal,
+    Comparison,
+    History,
+}
+
 #[derive(Clone, Copy)]
 enum Field {
     Lookup,
@@ -112,7 +119,7 @@ pub struct Overlay {
     info: OverlayInfo,
     tab: Tab,
     league_picker_open: bool,
-    history_open: bool,
+    price_view: PriceView,
     lookup_kind: Option<LookupKind>,
     exchange_view: ExchangeView,
     return_tab: Tab,
@@ -195,7 +202,7 @@ impl Overlay {
             info,
             tab: Tab::Price,
             league_picker_open: false,
-            history_open: false,
+            price_view: PriceView::Appraisal,
             lookup_kind: None,
             exchange_view: ExchangeView::Trend,
             return_tab: Tab::Price,
@@ -274,7 +281,7 @@ impl Overlay {
     }
 
     fn show_appraisal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history_open = false;
+        self.price_view = PriceView::Appraisal;
         self.change_tab(Tab::Price, window, cx);
     }
 
@@ -823,7 +830,7 @@ impl Render for Overlay {
         let model = self.model.read(cx);
         let palette = model.themes.palette(model.selected_theme_id());
         let (scroll_id, content) = match self.tab {
-            Tab::Price => ("price-content", self.price_panel(model, cx)),
+            Tab::Price => ("price-content", self.price_panel(model, palette, cx)),
             Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
             Tab::Saved => ("saved-content", self.saved_panel(model, cx)),
             Tab::Exchange => ("exchange-content", self.exchange_panel(model, cx)),

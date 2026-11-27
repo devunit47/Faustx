@@ -191,18 +191,20 @@ fn reports_json_rpc_and_tool_errors() {
 }
 
 #[test]
-fn discovers_all_nine_tools_with_input_schemas() {
+fn discovers_all_eleven_tools_with_input_schemas() {
     let dir = TestDirectory::new().unwrap();
     let mut server = McpServer::new(&dir.0).unwrap();
     let reply = request(&mut server, "tools/list", json!({}));
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     for name in [
         "lookup_cross_locale",
         "parse_item_text",
         "build_trade_query",
         "get_currency_rates",
         "assess_bulk_items",
+        "get_reference_price",
+        "compare_items",
         "list_saved_trades",
         "save_trade_bookmark",
         "export_saved_trades",
@@ -213,6 +215,61 @@ fn discovers_all_nine_tools_with_input_schemas() {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["inputSchema"]["properties"].is_object());
     }
+}
+
+#[test]
+fn reference_price_accepts_names_and_copy_text_without_network_in_offline_mode() {
+    let dir = TestDirectory::new().unwrap();
+    core_with_rate()
+        .unwrap()
+        .save_custom_rates(dir.0.join("custom-rates.json"))
+        .unwrap();
+    let transport = Arc::new(Official::default());
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    for target in [
+        json!({"name":"神のオーブ"}),
+        json!({"text":"Rarity: Currency\nDivine Orb"}),
+    ] {
+        let mut args = target;
+        args["game"] = json!("poe2");
+        args["league"] = json!("Standard");
+        args["offline"] = json!(true);
+        let price = call(&mut server, "get_reference_price", args);
+        assert_eq!(price["source"], "custom_rate");
+        assert_eq!(price["base_amount"], json!(125.0));
+    }
+    let unavailable = request(
+        &mut server,
+        "tools/call",
+        json!({
+            "name":"get_reference_price",
+            "arguments":{"game":"poe1","league":"Standard","name":"Mageblood","offline":true}
+        }),
+    );
+    assert_eq!(unavailable["result"]["isError"], true);
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn compares_two_item_texts_over_mcp() {
+    let dir = TestDirectory::new().unwrap();
+    let transport = Arc::new(Official::default());
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let comparison = call(
+        &mut server,
+        "compare_items",
+        json!({
+            "game_hint":"poe1",
+            "baseline":"Item Class: Bows\nRarity: Normal\nBow\n--------\nPhysical Damage: 10-20\nAttacks per Second: 2",
+            "candidate":"Item Class: Bows\nRarity: Normal\nBow\n--------\nPhysical Damage: 20-30\nAttacks per Second: 2"
+        }),
+    );
+    let metric = &comparison["metrics"][0];
+    assert_eq!(metric["metric"], "physical_dps");
+    assert_eq!(metric["baseline"], json!(30.0));
+    assert_eq!(metric["candidate"], json!(50.0));
+    assert_eq!(metric["delta"], json!(20.0));
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
 }
 
 #[test]

@@ -3,20 +3,25 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use faustx_data::{Catalog, CrossLocaleIndex, ImportReport};
+use faustx_data::{Catalog, CrossLocaleIndex, ImportReport, ItemKind, LookupKind, normalize};
 pub use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::bulk::{self, BulkAssessRequest, BulkValuationReport};
+use crate::compare::{ItemComparison, compare_items};
 use crate::custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
 use crate::exchange::{
-    ConversionRates, CurrencyConversion, ExchangeEngine, ExchangeError, ExchangeSnapshot,
-    PriceTrend,
+    ConversionRates, CurrencyConversion, DIVINE_METADATA, ExchangeEngine, ExchangeError,
+    ExchangeSnapshot, PriceTrend,
 };
 use crate::history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 use crate::http::{HttpTransport, UreqTransport};
-use crate::model::{GameVersion, Locale, ParsedItem, TradeQuery};
+use crate::model::{GameVersion, ItemRarity, Locale, ParsedItem, TradeQuery};
 use crate::parser::{ParseError, parse_item_text};
+use crate::poe_ninja::{
+    ALL_TYPES, CURRENCY_TYPES, PoeNinjaClient, ReferenceError, ReferencePrice, ReferenceSource,
+    ReferenceTarget, positive, unique_types,
+};
 use crate::query::{
     QueryOptions, build_trade_query, official_trade_query_url, query_from_lookup_hit,
 };
@@ -97,6 +102,7 @@ pub struct CoreService {
     exchange: ExchangeEngine,
     snapshots: HashMap<MarketScope, ExchangeSnapshot>,
     trade: TradeClient,
+    poe_ninja: PoeNinjaClient,
     saved_trades: SavedTradeStore,
     search_history: SearchHistoryStore,
     custom_rates: CustomRateStore,
@@ -124,6 +130,7 @@ impl CoreService {
         let catalog = Arc::new(catalog);
         Self {
             trade: TradeClient::new(Arc::clone(&transport), Arc::clone(&catalog)),
+            poe_ninja: PoeNinjaClient::new(Arc::clone(&transport)),
             exchange: ExchangeEngine::new(transport, exchange_cache_directory),
             catalog,
             lookup,
@@ -214,6 +221,188 @@ impl CoreService {
     #[must_use]
     pub fn exchange_snapshot(&self, market: &MarketScope) -> Option<&ExchangeSnapshot> {
         self.snapshots.get(market)
+    }
+
+    #[must_use]
+    pub fn compare_items(&self, baseline: &ParsedItem, candidate: &ParsedItem) -> ItemComparison {
+        compare_items(baseline, candidate)
+    }
+
+    /// Resolves a one-unit reference quote using custom, synchronized exchange and stash data.
+    /// Offline lookups can reuse a fresh in-memory overview and never issue HTTP requests.
+    ///
+    /// # Errors
+    /// Returns an error when no quote is available or the external overview fails to load.
+    pub fn resolve_reference_price(
+        &mut self,
+        market: &MarketScope,
+        target: ReferenceTarget<'_>,
+        offline: bool,
+    ) -> Result<ReferencePrice, ReferenceError> {
+        let item = match target {
+            ReferenceTarget::Item(item) if item.game == market.game => Some(item),
+            ReferenceTarget::Item(_) => return Err(ReferenceError::Unavailable),
+            ReferenceTarget::Name(_) => None,
+        };
+        let name = match target {
+            ReferenceTarget::Item(item) => &item.name,
+            ReferenceTarget::Name(name) => name.trim(),
+        };
+        if name.is_empty() || market.league.trim().is_empty() {
+            return Err(ReferenceError::Unavailable);
+        }
+        let currency_candidate = item.is_none_or(|item| item.rarity == ItemRarity::Currency);
+        if currency_candidate && let Some(price) = self.local_reference_price(market, name) {
+            return Ok(price);
+        }
+        if market.game != GameVersion::Poe1 {
+            return Err(ReferenceError::Unavailable);
+        }
+        let (name, categories, base_type) = match item {
+            Some(item) => {
+                let categories = match item.rarity {
+                    ItemRarity::Currency => CURRENCY_TYPES,
+                    ItemRarity::Unique => {
+                        unique_types(item.category.as_deref().unwrap_or_default())
+                    }
+                    ItemRarity::Gem => &["SkillGem"],
+                    ItemRarity::DivinationCard => &["DivinationCard"],
+                    _ => return Err(ReferenceError::Unavailable),
+                };
+                let base_type = (item.rarity == ItemRarity::Unique)
+                    .then(|| {
+                        self.catalog
+                            .items
+                            .iter()
+                            .find(|entry| {
+                                entry.game == market.game
+                                    && Some(entry.id.as_str()) == item.item_identity.as_deref()
+                            })
+                            .and_then(|entry| entry.base_type.as_ref().map(|base| base.en.as_str()))
+                            .or_else(|| {
+                                (item.source_locale == Locale::En && item.name != item.base_type)
+                                    .then_some(item.base_type.as_str())
+                            })
+                    })
+                    .flatten();
+                let english = item
+                    .localized_name
+                    .as_ref()
+                    .map(|name| name.en.as_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| {
+                        if item.rarity == ItemRarity::Currency {
+                            Self::reference_name(&self.catalog, &self.lookup, market.game, name).0
+                        } else {
+                            name
+                        }
+                    });
+                (english, categories, base_type)
+            }
+            None => Self::reference_name(&self.catalog, &self.lookup, market.game, name),
+        };
+        self.poe_ninja
+            .lookup(&market.league, name, categories, base_type, item, offline)
+    }
+
+    fn local_reference_price(&self, market: &MarketScope, name: &str) -> Option<ReferencePrice> {
+        let rates = ConversionRates {
+            game: market.game,
+            league: &market.league,
+            snapshot: self
+                .exchange_snapshot(market)
+                .filter(|snapshot| snapshot.hours_available > 0),
+            custom: Some(&self.custom_rates),
+        };
+        let (id, entry, base_amount, custom) = rates
+            .valuation_quote(&self.catalog, &self.lookup, name)
+            .ok()?;
+        if !custom && rates.snapshot.is_none() {
+            return None;
+        }
+        let note = custom
+            .then(|| {
+                self.custom_rates
+                    .get_rate(market.game, &market.league, id)
+                    .or_else(|| {
+                        self.custom_rates
+                            .get_rate(market.game, &market.league, &entry?.id)
+                    })
+                    .map(|rate| rate.note.clone())
+                    .filter(|note| !note.is_empty())
+            })
+            .flatten();
+        let divine_amount = rates
+            .valuation_quote(&self.catalog, &self.lookup, DIVINE_METADATA)
+            .ok()
+            .map(|(_, _, divine, _)| base_amount / divine)
+            .filter(|value| positive(*value));
+        Some(ReferencePrice {
+            name: entry
+                .map_or(name, |entry| entry.name.en.as_str())
+                .to_owned(),
+            source: if custom {
+                ReferenceSource::CustomRate
+            } else {
+                ReferenceSource::OfficialExchange
+            },
+            base_amount,
+            base_currency: match market.game {
+                GameVersion::Poe1 => "Chaos Orb",
+                GameVersion::Poe2 => "Exalted Orb",
+            }
+            .into(),
+            divine_amount,
+            change_7d_percent: None,
+            listing_count: None,
+            note,
+        })
+    }
+
+    fn reference_name<'a>(
+        catalog: &'a Catalog,
+        lookup: &CrossLocaleIndex,
+        game: GameVersion,
+        name: &'a str,
+    ) -> (&'a str, &'static [&'static str], Option<&'a str>) {
+        let hits = lookup.lookup(&LookupRequest {
+            query: name.to_owned(),
+            game: Some(game),
+            kind: Some(LookupKind::Currency),
+            limit: Some(2),
+        });
+        let mut exact = hits.iter().filter(|hit| hit.score == 100);
+        if let Some(hit) = exact.next()
+            && exact.next().is_none()
+            && let Some(entry) = catalog
+                .currencies
+                .iter()
+                .find(|entry| entry.game == game && entry.id == hit.id)
+        {
+            return (&entry.name.en, CURRENCY_TYPES, None);
+        }
+        let normalized = normalize(name);
+        if let Some(entry) = catalog.items.iter().find(|entry| {
+            entry.game == game
+                && matches!(
+                    entry.kind,
+                    ItemKind::Unique | ItemKind::Gem | ItemKind::DivinationCard
+                )
+                && !entry.name.en.is_empty()
+                && [&entry.name.en, &entry.name.ja]
+                    .into_iter()
+                    .chain(&entry.aliases)
+                    .any(|label| normalize(label) == normalized)
+        }) {
+            let categories = match entry.kind {
+                ItemKind::Unique => unique_types(&entry.category),
+                ItemKind::Gem => &["SkillGem"],
+                ItemKind::DivinationCard => &["DivinationCard"],
+                _ => ALL_TYPES,
+            };
+            return (&entry.name.en, categories, None);
+        }
+        (name, ALL_TYPES, None)
     }
 
     /// Loads available hourly data from disk without issuing requests.

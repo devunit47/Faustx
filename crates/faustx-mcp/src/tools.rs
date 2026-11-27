@@ -5,9 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_core::exchange::{base_metadata, latest_completed_hour};
 use faustx_core::{
-    BookmarkFilter, BulkAssessRequest, BulkLineInput, ConvertCurrencyRequest, HistoryFilter,
-    Locale, MarketCurrency, MarketScope, ParseItemRequest, QueryOptions, SavedTradeBookmark,
-    SyncExchangeRequest, TradeQuery, parse_bulk_text,
+    BookmarkFilter, BulkAssessRequest, BulkLineInput, ConvertCurrencyRequest, GameVersion,
+    HistoryFilter, Locale, MarketCurrency, MarketScope, ParseItemRequest, QueryOptions,
+    ReferenceTarget, SavedTradeBookmark, SyncExchangeRequest, TradeQuery, parse_bulk_text,
 };
 use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -45,7 +45,7 @@ fn encode(value: impl Serialize) -> ToolResult {
 struct BuildArgs {
     text: Option<String>,
     hit: Option<LookupHit>,
-    game_hint: Option<faustx_core::GameVersion>,
+    game_hint: Option<GameVersion>,
     #[serde(default)]
     options: QueryOptions,
     league: String,
@@ -73,6 +73,23 @@ struct BulkArgs {
     items: Option<Vec<BulkLineInput>>,
     #[serde(default)]
     offline: bool,
+}
+
+#[derive(Deserialize)]
+struct ReferenceArgs {
+    #[serde(flatten)]
+    market: MarketScope,
+    name: Option<String>,
+    text: Option<String>,
+    #[serde(default)]
+    offline: bool,
+}
+
+#[derive(Deserialize)]
+struct CompareArgs {
+    baseline: String,
+    candidate: String,
+    game_hint: Option<GameVersion>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +131,8 @@ impl McpServer {
             "build_trade_query" => self.build_trade_query(decode(arguments)?),
             "get_currency_rates" => self.currency_rates(decode(arguments)?),
             "assess_bulk_items" => self.assess_bulk(decode(arguments)?),
+            "get_reference_price" => self.reference_price(decode(arguments)?),
+            "compare_items" => self.compare_items(decode(arguments)?),
             "list_saved_trades" => {
                 let filter = decode::<BookmarkFilter>(arguments)?;
                 self.reload_saved_trades()?;
@@ -144,6 +163,45 @@ impl McpServer {
             }
             _ => Err(ToolError::invalid("unknown tool")),
         }
+    }
+
+    fn reference_price(&mut self, args: ReferenceArgs) -> ToolResult {
+        require_league(&args.market.league)?;
+        let item;
+        let target = match (args.name.as_deref(), args.text) {
+            (Some(name), None) if !name.trim().is_empty() => ReferenceTarget::Name(name),
+            (None, Some(text)) => {
+                item = self
+                    .core
+                    .parse_clipboard_item(&ParseItemRequest {
+                        text,
+                        game_hint: Some(args.market.game),
+                    })
+                    .map_err(ToolError::execution)?;
+                ReferenceTarget::Item(&item)
+            }
+            _ => return Err(ToolError::invalid("provide exactly one of name or text")),
+        };
+        self.prepare_exchange(&args.market, 1, true)?;
+        encode(
+            self.core
+                .resolve_reference_price(&args.market, target, args.offline)
+                .map_err(ToolError::execution)?,
+        )
+    }
+
+    fn compare_items(&self, args: CompareArgs) -> ToolResult {
+        let parse = |text| {
+            self.core
+                .parse_clipboard_item(&ParseItemRequest {
+                    text,
+                    game_hint: args.game_hint,
+                })
+                .map_err(ToolError::execution)
+        };
+        let baseline = parse(args.baseline)?;
+        let candidate = parse(args.candidate)?;
+        encode(self.core.compare_items(&baseline, &candidate))
     }
 
     fn build_trade_query(&self, args: BuildArgs) -> ToolResult {
@@ -407,7 +465,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "rarity":{"type":["string","null"]}, "base_type":{"type":["string","null"]}, "name":{"type":["string","null"]}
         }
     });
-    vec![
+    let mut tools = vec![
         tool(
             "lookup_cross_locale",
             "Look up bilingual item, stat, or currency names.",
@@ -480,6 +538,29 @@ pub(super) fn definitions() -> Vec<Value> {
             "List previous searches, with an option for pinned favorites only.",
             json!({"game":game,"pinned_only":boolean,"query":string}),
             &[],
+        ),
+    ];
+    tools.extend(item_tools(&game, &string, &boolean));
+    tools
+}
+
+fn item_tools(game: &Value, string: &Value, boolean: &Value) -> [Value; 2] {
+    [
+        tool(
+            "compare_items",
+            "Compare equipment metrics, matching modifiers, and pseudo stats from two item clipboard blocks.",
+            json!({"baseline":string,"candidate":string,"game_hint":game}),
+            &["baseline", "candidate"],
+        ),
+        alternatives(
+            tool(
+                "get_reference_price",
+                "Get a one-unit reference price and its source. offline never makes HTTP requests.",
+                json!({"game":game,"league":string,"name":string,"text":string,"offline":boolean}),
+                &["game", "league"],
+            ),
+            "name",
+            "text",
         ),
     ]
 }

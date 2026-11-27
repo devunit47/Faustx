@@ -10,9 +10,9 @@ use std::{
 
 use faustx_core::{
     BookmarkPatch, ConvertCurrencyRequest, CoreService, CustomRateEntry, CustomRateStore,
-    GameVersion, HistoryFilter, ImportSummary, MarketCurrency, MarketScope, PriceCheckRequest,
-    SavedTradeBookmark, SavedTradeError, SavedTradeStore, SearchHistoryEntry, SyncExchangeRequest,
-    TradeQuery,
+    GameVersion, HistoryFilter, ImportSummary, MarketCurrency, MarketScope, ParsedItem,
+    PriceCheckRequest, ReferenceError, ReferencePrice, ReferenceTarget, SavedTradeBookmark,
+    SavedTradeError, SavedTradeStore, SearchHistoryEntry, SyncExchangeRequest, TradeQuery,
     exchange::{CurrencyConversion, ExchangeSnapshot, base_metadata},
     http::UreqTransport,
     service::LookupHit,
@@ -41,6 +41,7 @@ pub struct Search {
 pub enum Job {
     Leagues(GameVersion),
     Prices(Search, Locale),
+    ReferencePrice(MarketScope, Box<ParsedItem>),
     Catalog(GameVersion),
     Exchange(MarketScope),
     Convert(ConvertCurrencyRequest),
@@ -101,6 +102,7 @@ pub struct PricesOutput {
 pub enum Output {
     Leagues(GameVersion, Vec<String>),
     Prices(Box<PricesOutput>),
+    ReferencePrice(Result<ReferencePrice, ReferenceError>),
     Catalog(Dictionary, ImportReport, Option<String>),
     Exchange(MarketScope, ExchangeSnapshot),
     Convert(CurrencyConversion),
@@ -308,6 +310,9 @@ fn execute(
                 .collect(),
         )),
         Job::Prices(search, locale) => prices(service, directory, search, locale),
+        Job::ReferencePrice(market, item) => Ok(Output::ReferencePrice(
+            service.resolve_reference_price(&market, ReferenceTarget::Item(&item), false),
+        )),
         Job::LookupSearch(hit, league, locale) => {
             let search = lookup_search(service, &hit, league, locale)?;
             prices(service, directory, search, locale)
