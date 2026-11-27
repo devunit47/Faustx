@@ -1,13 +1,17 @@
 use std::{io, ptr::NonNull};
 
 use windows::Win32::{
-    Foundation::HGLOBAL,
+    Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
     System::{
         DataExchange::{
-            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+            CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+            OpenClipboard, SetClipboardData,
         },
-        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::CF_UNICODETEXT,
+    },
+    UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
     },
 };
 
@@ -15,9 +19,9 @@ struct Clipboard;
 
 impl Clipboard {
     #[allow(unsafe_code)]
-    fn open() -> windows::core::Result<Self> {
-        // SAFETY: A null owner opens the clipboard for reading on the calling thread.
-        unsafe { OpenClipboard(None)? };
+    fn open(owner: Option<&ClipboardOwner>) -> windows::core::Result<Self> {
+        // SAFETY: The optional owner is a live window created on the calling thread.
+        unsafe { OpenClipboard(owner.map(|owner| owner.0))? };
         Ok(Self)
     }
 
@@ -95,10 +99,110 @@ impl Drop for LockedText<'_> {
 /// # Errors
 /// Returns an error if the clipboard is busy or its Unicode data cannot be read.
 pub fn read_clipboard_text() -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let clipboard = Clipboard::open()?;
+    let clipboard = Clipboard::open(None)?;
     Ok(clipboard
         .unicode_text()?
         .as_ref()
         .map(LockedText::read)
         .transpose()?)
+}
+
+struct ClipboardOwner(HWND);
+
+impl ClipboardOwner {
+    #[allow(unsafe_code)]
+    fn new() -> windows::core::Result<Self> {
+        use windows::core::w;
+
+        // SAFETY: STATIC is a system-provided window class. This message-only
+        // window is owned and destroyed on the current thread.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .map(Self)
+        }
+    }
+}
+
+impl Drop for ClipboardOwner {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: This is the live message-only window created by this guard.
+        drop(unsafe { DestroyWindow(self.0) });
+    }
+}
+
+struct ClipboardMemory(HGLOBAL);
+
+impl ClipboardMemory {
+    #[allow(unsafe_code)]
+    fn from_units(units: &[u16]) -> windows::core::Result<Self> {
+        // SAFETY: The allocation has room for every code unit, including the terminator.
+        let memory = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of_val(units))? });
+        // SAFETY: The handle is live and exclusively owned by memory.
+        let pointer = NonNull::new(unsafe { GlobalLock(memory.0) }.cast::<u16>())
+            .ok_or_else(windows::core::Error::from_thread)?;
+        // SAFETY: The locked allocation is disjoint from units and can hold its contents.
+        unsafe {
+            pointer
+                .as_ptr()
+                .copy_from_nonoverlapping(units.as_ptr(), units.len());
+        };
+        // SAFETY: Release the one successful lock before passing the handle to Windows.
+        // GlobalUnlock also returns zero when the final lock is released successfully.
+        drop(unsafe { GlobalUnlock(memory.0) });
+        Ok(memory)
+    }
+
+    #[allow(unsafe_code)]
+    fn publish(mut self, _clipboard: &Clipboard) -> windows::core::Result<()> {
+        // SAFETY: The caller holds the clipboard open with a live owner and the
+        // moveable allocation is unlocked. SetClipboardData transfers ownership on success.
+        unsafe {
+            EmptyClipboard()?;
+            SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(self.0.0)))?;
+        }
+        self.0 = HGLOBAL::default();
+        Ok(())
+    }
+}
+
+impl Drop for ClipboardMemory {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: The guard still owns this unlocked allocation.
+            drop(unsafe { GlobalFree(Some(self.0)) });
+        }
+    }
+}
+
+/// Replaces the clipboard with NUL-terminated Unicode text.
+///
+/// # Errors
+/// Returns an error for embedded NULs or a Win32 allocation or clipboard failure.
+pub fn write_clipboard_text(text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if text.contains('\0') {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "clipboard text contains NUL").into(),
+        );
+    }
+    let units: Vec<_> = text.encode_utf16().chain([0]).collect();
+    let memory = ClipboardMemory::from_units(&units)?;
+    let owner = ClipboardOwner::new()?;
+    let clipboard = Clipboard::open(Some(&owner))?;
+    memory.publish(&clipboard)?;
+    Ok(())
 }

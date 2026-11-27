@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use faustx_data::{Catalog, ItemKind};
+use faustx_data::{Catalog, ItemKind, LookupHit, LookupKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -90,7 +90,63 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
     }
 }
 
+/// Resolves a dictionary hit by game, kind and ID so its display language
+/// does not affect the resulting official search.
+#[must_use]
+pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<TradeQuery> {
+    let mut query = TradeQuery {
+        game: hit.game,
+        item_identity: None,
+        category: None,
+        rarity: None,
+        status: TradeStatus::default(),
+        stats: Vec::new(),
+        base_type: None,
+        name: None,
+    };
+    match hit.kind {
+        LookupKind::Item => {
+            let item = catalog.items.iter().find(|entry| {
+                entry.game == hit.game && entry.id == hit.id && !entry.name.en.trim().is_empty()
+            })?;
+            query.item_identity = Some(item.id.clone());
+            query.rarity = (item.kind == ItemKind::Unique).then_some(ItemRarity::Unique);
+        }
+        LookupKind::Currency => {
+            let currency = catalog.currencies.iter().find(|entry| {
+                entry.game == hit.game && entry.id == hit.id && !entry.name.en.trim().is_empty()
+            })?;
+            query.item_identity = Some(currency.id.clone());
+        }
+        LookupKind::Stat => {
+            let stat = catalog.stats.iter().find(|entry| {
+                entry.game == hit.game
+                    && entry.stat_id == hit.id
+                    && !entry.stat_id.trim().is_empty()
+            })?;
+            query.stats.push(StatFilter {
+                stat_id: stat.stat_id.clone(),
+                min: None,
+                max: None,
+            });
+        }
+    }
+    Some(query)
+}
+
 impl TradeQuery {
+    pub(crate) fn has_valid_stat_filters(&self) -> bool {
+        self.stats.iter().all(|filter| {
+            !filter.stat_id.trim().is_empty()
+                && filter.min.is_none_or(f64::is_finite)
+                && filter.max.is_none_or(f64::is_finite)
+                && filter
+                    .min
+                    .zip(filter.max)
+                    .is_none_or(|(min, max)| min <= max)
+        })
+    }
+
     /// Builds the request body for the corresponding game's official Trade search endpoint.
     #[must_use]
     pub fn to_official_payload(&self, catalog: &Catalog) -> Value {

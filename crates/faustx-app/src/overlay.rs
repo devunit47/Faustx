@@ -1,5 +1,7 @@
 mod exchange;
+mod history;
 mod price;
+mod saved;
 
 use faustx_data::{Catalog, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
 use faustx_win32::{Command, MemoryUsage};
@@ -7,15 +9,16 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{
     AppContext, Context, Div, ElementId, Entity, EntityInputHandler, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, WindowControlArea,
-    base::{Disableable, Selectable, StyledExt},
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    WindowControlArea,
+    base::{Disableable, InteractiveElementExt, Selectable, StyledExt},
     component::{
         Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
         scroll::ScrollableElement,
     },
-    div,
+    div, point,
     prelude::FluentBuilder,
     px, rgb,
 };
@@ -23,7 +26,7 @@ use gpui_kit::{
 use crate::{
     desktop::memory_label,
     model::{Message, Model},
-    worker::Job,
+    worker::{Job, Search},
 };
 
 const INK: u32 = 0x0013_2432;
@@ -36,8 +39,29 @@ const PAPER: u32 = 0x00ff_ffff;
 enum Tab {
     Price,
     Lookup,
+    Saved,
     Exchange,
 }
+
+#[derive(Clone, Copy)]
+enum Field {
+    Lookup,
+    From,
+    To,
+    Amount,
+    FolderTitle,
+    BookmarkFilter,
+    BookmarkTitle,
+    BookmarkTags,
+    BookmarkNote,
+    BookmarkTarget,
+    RateCurrency,
+    RateAmount,
+    RateNote,
+}
+
+const FIELDS: usize = Field::RateNote as usize + 1;
+const CONVERSION_FIELDS: [Field; 3] = [Field::From, Field::To, Field::Amount];
 
 pub struct OverlayInfo {
     pub hotkey: Option<&'static str>,
@@ -47,14 +71,21 @@ pub struct OverlayInfo {
 }
 
 pub struct Overlay {
-    inputs: [Entity<InputState>; 4],
-    values: [SharedString; 4],
-    preedit: [Option<String>; 4],
+    inputs: [Entity<InputState>; FIELDS],
+    values: [SharedString; FIELDS],
+    preedit: [Option<String>; FIELDS],
+    original_fields: [SharedString; saved::EDIT_FIELDS.len()],
+    edit_folder: Option<String>,
+    confirming_folder: Option<String>,
+    trend_currency: Option<String>,
     model: Entity<Model>,
     focus: FocusHandle,
+    scroll: ScrollHandle,
+    league_scroll: ScrollHandle,
     commands: UnboundedSender<Command>,
     info: OverlayInfo,
     tab: Tab,
+    league_picker_open: bool,
     visible_memory: Option<MemoryUsage>,
     _subscriptions: Vec<Subscription>,
 }
@@ -67,11 +98,21 @@ impl Overlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        model.update(cx, |model, _| model.editing_bookmark = None);
         let inputs = [
             "Headhunter, maximum Life, カオスオーブ…",
             "Divine Orb / 神のオーブ",
             "Chaos Orb / カオスオーブ",
             "1.5",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "Divine Orb / 神のオーブ",
+            "",
+            "",
         ]
         .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
         let mut subscriptions = vec![cx.observe(&model, |_, _, cx| cx.notify())];
@@ -88,11 +129,18 @@ impl Overlay {
             inputs,
             values: Default::default(),
             preedit: Default::default(),
+            original_fields: Default::default(),
+            edit_folder: None,
+            confirming_folder: None,
+            trend_currency: None,
             model,
             focus,
+            scroll: ScrollHandle::new(),
+            league_scroll: ScrollHandle::new(),
             commands,
             info,
             tab: Tab::Price,
+            league_picker_open: false,
             visible_memory: None,
             _subscriptions: subscriptions,
         }
@@ -118,11 +166,73 @@ impl Overlay {
         if self.values[index] != value || self.preedit[index] != preedit {
             self.values[index] = value;
             self.preedit[index] = preedit;
-            if index != 0 {
+            if CONVERSION_FIELDS
+                .iter()
+                .any(|field| *field as usize == index)
+            {
                 self.update_model(cx, Model::clear_conversion);
             }
             cx.notify();
         }
+    }
+
+    fn input(&self, field: Field) -> &Entity<InputState> {
+        &self.inputs[field as usize]
+    }
+
+    fn value(&self, field: Field) -> &str {
+        &self.values[field as usize]
+    }
+
+    fn is_composing(&self, field: Field) -> bool {
+        self.preedit[field as usize].is_some()
+    }
+
+    fn focus_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        for (index, preedit) in self.preedit.iter_mut().enumerate() {
+            if preedit.take().is_some() {
+                self.inputs[index].update(cx, |state, cx| state.unmark_text(window, cx));
+            }
+        }
+    }
+
+    fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_overlay(window, cx);
+        self.league_picker_open = false;
+        self.tab = tab;
+        self.scroll_to_top();
+        self.confirming_folder = None;
+        cx.notify();
+    }
+
+    fn scroll_to_top(&self) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    fn open_league_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_overlay(window, cx);
+        if !self.league_picker_open {
+            self.league_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.league_picker_open = true;
+        cx.notify();
+    }
+
+    fn replay_button(
+        cx: &Context<Self>,
+        id: impl Into<ElementId>,
+        search: Search,
+        model: &Model,
+    ) -> Button {
+        Button::new(id)
+            .small()
+            .label(tr(model.locale, "検索", "Search"))
+            .disabled(!model.can_submit())
+            .on_click(cx.listener(move |overlay, _, window, cx| {
+                overlay.update_model(cx, |model| model.replay_search(search.clone()));
+                overlay.change_tab(Tab::Price, window, cx);
+            }))
     }
 
     fn update_model(&self, cx: &mut Context<Self>, action: impl FnOnce(&mut Model)) {
@@ -175,7 +285,13 @@ impl Overlay {
         );
         for (game, name) in [(GameVersion::Poe1, "PoE 1"), (GameVersion::Poe2, "PoE 2")] {
             header = header.child(
-                Self::model_button(cx, name, name, move |model| model.switch_game(game))
+                Button::new(name)
+                    .small()
+                    .label(name)
+                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                        overlay.league_picker_open = false;
+                        overlay.update_model(cx, |model| model.switch_game(game));
+                    }))
                     .selected(model.market.game == game),
             );
         }
@@ -192,27 +308,33 @@ impl Overlay {
         }
         header
             .child(
-                Self::model_button(
-                    cx,
-                    "league",
-                    preview(&model.market.league, 20),
-                    Model::cycle_league,
-                )
-                .disabled(!model.can_cycle_league()),
+                Button::new("league")
+                    .small()
+                    .label(format!("{} ▾", preview(&model.market.league, 20)))
+                    .selected(self.league_picker_open)
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        if overlay.league_picker_open {
+                            overlay.league_picker_open = false;
+                            cx.notify();
+                        } else {
+                            overlay.open_league_picker(window, cx);
+                        }
+                    })),
             )
             .child(
-                Self::model_button(
-                    cx,
-                    "refresh-leagues",
-                    tr(locale, "リーグ更新", "Refresh leagues"),
-                    |model| {
-                        model.submit(
-                            Job::Leagues(model.market.game),
-                            Message::new("リーグを取得中…", "Fetching leagues…"),
-                        );
-                    },
-                )
-                .disabled(!model.can_submit()),
+                Button::new("refresh-leagues")
+                    .small()
+                    .label(tr(locale, "リーグ更新", "Refresh leagues"))
+                    .disabled(!model.can_submit())
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.open_league_picker(window, cx);
+                        overlay.update_model(cx, |model| {
+                            model.submit(
+                                Job::Leagues(model.market.game),
+                                Message::new("リーグを取得中…", "Fetching leagues…"),
+                            );
+                        });
+                    })),
             )
             .child(
                 div()
@@ -248,6 +370,26 @@ impl Overlay {
         drop(self.commands.unbounded_send(command));
     }
 
+    fn league_picker(model: &Model, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(heading(tr(model.locale, "リーグを選択", "Select a league")))
+            .children(model.available_leagues().into_iter().map(|league| {
+                let selected = league == model.market.league;
+                let button = Button::new(SharedString::from(format!("league-option-{league}")))
+                    .small()
+                    .label(league.clone())
+                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                        overlay.league_picker_open = false;
+                        overlay.update_model(cx, |model| model.select_league(league.clone()));
+                    }));
+                if selected { button.primary() } else { button }
+            }))
+    }
+
     fn tabs(&self, locale: Locale, cx: &Context<Self>) -> Div {
         let mut tabs = div()
             .flex()
@@ -269,6 +411,11 @@ impl Overlay {
                 tr(locale, "英日クロス検索", "EN/JA lookup"),
             ),
             (
+                Tab::Saved,
+                "saved-tab",
+                tr(locale, "保存トレード", "Saved trades"),
+            ),
+            (
                 Tab::Exchange,
                 "exchange-tab",
                 tr(locale, "Currency Exchange 相場", "Currency Exchange"),
@@ -276,9 +423,7 @@ impl Overlay {
         ] {
             let button = Button::new(id).small().label(label).on_click(cx.listener(
                 move |overlay, _, window, cx| {
-                    overlay.focus.focus(window, cx);
-                    overlay.tab = tab;
-                    cx.notify();
+                    overlay.change_tab(tab, window, cx);
                 },
             ));
             tabs = tabs.child(if self.tab == tab {
@@ -324,14 +469,11 @@ impl Overlay {
                     .child(preview(model.status.text(locale), 150)),
             )
             .when(!model.warnings.is_empty(), |footer| {
-                footer.child(div().text_color(rgb(0x0087_3f15)).child(preview(
-                    &format!(
-                        "{} · {}",
-                        tr(locale, "ローカルデータの警告", "Local data warning"),
-                        model.warnings.join(" / ")
-                    ),
-                    150,
-                )))
+                footer.children(model.warnings.iter().map(|warning| {
+                    div()
+                        .text_color(rgb(0x0087_3f15))
+                        .child(preview(warning, 105))
+                }))
             })
             .child(format!(
                 "{} {}    {} {}    {} {}",
@@ -340,7 +482,13 @@ impl Overlay {
                 tr(locale, "直前のゲーム", "Previous game"),
                 game,
                 tr(locale, "保存トレード", "Saved trades"),
-                model.saved_count
+                model
+                    .local
+                    .saved
+                    .folders
+                    .iter()
+                    .map(|folder| folder.bookmarks.len())
+                    .sum::<usize>()
             ))
             .child(format!(
                 "{} {}    {} {}",
@@ -353,8 +501,7 @@ impl Overlay {
 
     fn lookup_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let query = &self.values[0];
-        let count = query.chars().count();
+        let query = self.value(Field::Lookup);
         let mut panel = div()
             .flex()
             .flex_col()
@@ -387,14 +534,7 @@ impl Overlay {
                         .disabled(!model.can_submit()),
                     ),
             )
-            .child(Input::new(&self.inputs[0]))
-            .child(hint(format!(
-                "{} {count}    IME {}",
-                tr(locale, "文字数", "Characters"),
-                self.preedit[0]
-                    .as_deref()
-                    .map_or_else(|| "—".to_owned(), |text| preview(text, 40)),
-            )));
+            .child(Input::new(self.input(Field::Lookup)));
         if let Some((catalog, index)) = &model.dictionary {
             let hits = index.lookup(&LookupRequest {
                 query: query.to_string(),
@@ -414,7 +554,31 @@ impl Overlay {
                 };
                 panel = panel.child(hint(empty));
             }
-            panel = panel.children(hits.iter().map(|hit| lookup_row(catalog, hit, locale)));
+            panel = panel.children(hits.into_iter().enumerate().map(|(index, hit)| {
+                let row = lookup_row(catalog, &hit, locale);
+                let search_hit = hit.clone();
+                let disabled = !model.can_submit() || self.is_composing(Field::Lookup);
+                row.child(
+                    Button::new(("lookup-search", index))
+                        .small()
+                        .label(tr(locale, "検索", "Search"))
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |overlay, _, window, cx| {
+                            overlay
+                                .update_model(cx, |model| model.search_lookup(search_hit.clone()));
+                            overlay.change_tab(Tab::Price, window, cx);
+                        })),
+                )
+                .child(
+                    Self::model_button(
+                        cx,
+                        ("lookup-save", index),
+                        tr(locale, "保存", "Save"),
+                        move |model| model.save_lookup(hit.clone()),
+                    )
+                    .disabled(disabled),
+                )
+            }));
         }
         panel
     }
@@ -423,19 +587,25 @@ impl Overlay {
 impl Render for Overlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
-        let (scroll_id, content) = match self.tab {
-            Tab::Price => ("price-content", Self::price_panel(model, cx)),
-            Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
-            Tab::Exchange => ("exchange-content", self.exchange_panel(model, cx)),
+        let (scroll_id, scroll, content) = if self.league_picker_open {
+            (
+                "league-picker",
+                &self.league_scroll,
+                Self::league_picker(model, cx),
+            )
+        } else {
+            let (id, content) = match self.tab {
+                Tab::Price => ("price-content", Self::price_panel(model, cx)),
+                Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
+                Tab::Saved => ("saved-content", self.saved_panel(model, cx)),
+                Tab::Exchange => ("exchange-content", self.exchange_panel(model, cx)),
+            };
+            (id, &self.scroll, content)
         };
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|overlay, event: &KeyDownEvent, window, cx| {
-                let composing = match overlay.tab {
-                    Tab::Price => false,
-                    Tab::Lookup => overlay.preedit[0].is_some(),
-                    Tab::Exchange => overlay.preedit[1..].iter().any(Option::is_some),
-                };
+                let composing = overlay.preedit.iter().any(Option::is_some);
                 if event.keystroke.key == "escape"
                     && !composing
                     && !overlay
@@ -443,7 +613,12 @@ impl Render for Overlay {
                         .iter()
                         .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
                 {
-                    overlay.close();
+                    if overlay.league_picker_open {
+                        overlay.league_picker_open = false;
+                        cx.notify();
+                    } else {
+                        overlay.close();
+                    }
                     cx.stop_propagation();
                 }
             }))
@@ -462,9 +637,17 @@ impl Render for Overlay {
                     .min_h_0()
                     .flex_1()
                     .bg(rgb(PAPER))
-                    .overflow_y_scrollbar()
-                    .id(scroll_id)
-                    .child(div().w_full().px_4().py_3().child(content)),
+                    .relative()
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .size_full()
+                            .track_scroll(scroll)
+                            .overflow_y_scroll()
+                            .lock_scroll_axis()
+                            .child(div().w_full().px_4().py_3().child(content)),
+                    )
+                    .vertical_scrollbar(scroll),
             )
             .child(self.footer(model))
     }
@@ -516,11 +699,11 @@ fn lookup_row(catalog: &Catalog, hit: &LookupHit, locale: Locale) -> Div {
         .child(div().flex_1().min_w_0().child(hit.text.en.clone()))
         .child(
             div()
-                .w(px(100.))
+                .w(px(72.))
                 .flex_shrink_0()
                 .text_xs()
                 .text_color(rgb(SECONDARY))
-                .child(detail.unwrap_or("").to_owned()),
+                .child(preview(detail.unwrap_or(""), 16)),
         )
 }
 
@@ -536,6 +719,13 @@ fn tr(locale: Locale, ja: &'static str, en: &'static str) -> &'static str {
     match locale {
         Locale::Ja => ja,
         Locale::En => en,
+    }
+}
+
+fn game_label(game: GameVersion) -> &'static str {
+    match game {
+        GameVersion::Poe1 => "PoE 1",
+        GameVersion::Poe2 => "PoE 2",
     }
 }
 

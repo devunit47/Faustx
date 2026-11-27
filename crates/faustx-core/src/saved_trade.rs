@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 use std::{fmt, fs, path::Path};
 
+use faustx_data::normalize;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{GameVersion, TradeQuery};
+use crate::record_id;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SavedTradeStore {
@@ -33,6 +35,23 @@ pub struct SavedTradeBookmark {
     pub target_price_note: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct BookmarkPatch {
+    pub title: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub note: Option<String>,
+    pub target_price_note: Option<String>,
+    pub folder_id: Option<String>,
+    pub league: Option<String>,
+    pub query: Option<TradeQuery>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ImportSummary {
+    pub added_folders: usize,
+    pub added_bookmarks: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum SavedTradeError {
@@ -41,6 +60,8 @@ pub enum SavedTradeError {
     UnsupportedVersion(u32),
     InvalidFolder(String),
     InvalidBookmark(String),
+    FolderNotFound(String),
+    BookmarkNotFound(String),
     DuplicateFolderId(String),
     DuplicateBookmarkId(String),
     GameMismatch(String),
@@ -63,6 +84,8 @@ impl fmt::Display for SavedTradeError {
                 formatter,
                 "missing bookmark ID, title or league for bookmark {id:?}"
             ),
+            Self::FolderNotFound(id) => write!(formatter, "folder {id:?} was not found"),
+            Self::BookmarkNotFound(id) => write!(formatter, "bookmark {id:?} was not found"),
             Self::DuplicateFolderId(id) => write!(formatter, "duplicate folder ID {id:?}"),
             Self::DuplicateBookmarkId(id) => write!(formatter, "duplicate bookmark ID {id:?}"),
             Self::GameMismatch(id) => write!(
@@ -89,6 +112,226 @@ impl Default for SavedTradeStore {
 
 impl SavedTradeStore {
     pub const SCHEMA_VERSION: u32 = 1;
+
+    /// # Errors
+    /// Returns an error if the title is blank.
+    pub fn create_folder(&mut self, title: impl Into<String>) -> Result<String, SavedTradeError> {
+        let id = record_id::next("folder", |id| self.folders.iter().any(|f| f.id == id));
+        let folder = SavedTradeFolder {
+            id: id.clone(),
+            title: title.into(),
+            bookmarks: Vec::new(),
+        };
+        folder.validate()?;
+        self.folders.push(folder);
+        Ok(id)
+    }
+
+    /// # Errors
+    /// Returns an error if the folder does not exist or the title is blank.
+    pub fn rename_folder(
+        &mut self,
+        folder_id: &str,
+        title: impl Into<String>,
+    ) -> Result<(), SavedTradeError> {
+        let index = self.folder_index(folder_id)?;
+        let title = title.into();
+        if title.trim().is_empty() {
+            return Err(SavedTradeError::InvalidFolder(folder_id.to_owned()));
+        }
+        self.folders[index].title = title;
+        Ok(())
+    }
+
+    /// Deletes the folder and all of its bookmarks.
+    ///
+    /// # Errors
+    /// Returns an error if the folder does not exist.
+    pub fn delete_folder(&mut self, folder_id: &str) -> Result<SavedTradeFolder, SavedTradeError> {
+        let index = self.folder_index(folder_id)?;
+        Ok(self.folders.remove(index))
+    }
+
+    /// Creates a bookmark with a fresh ID, replacing the input ID.
+    ///
+    /// # Errors
+    /// Returns an error if the folder does not exist or the bookmark is invalid.
+    pub fn add_bookmark(
+        &mut self,
+        folder_id: &str,
+        mut bookmark: SavedTradeBookmark,
+    ) -> Result<String, SavedTradeError> {
+        let folder = self.folder_index(folder_id)?;
+        let id = record_id::next("bookmark", |id| self.bookmark_position(id).is_some());
+        bookmark.id.clone_from(&id);
+        bookmark.validate()?;
+        self.folders[folder].bookmarks.push(bookmark);
+        Ok(id)
+    }
+
+    /// Applies the entire patch after validation. A moved bookmark keeps its ID.
+    ///
+    /// # Errors
+    /// Returns an error if either ID does not exist or the updated bookmark is invalid.
+    pub fn update_bookmark(
+        &mut self,
+        bookmark_id: &str,
+        patch: BookmarkPatch,
+    ) -> Result<(), SavedTradeError> {
+        let (folder, position) = self.require_bookmark(bookmark_id)?;
+        let destination = patch
+            .folder_id
+            .as_deref()
+            .map(|id| self.folder_index(id))
+            .transpose()?
+            .unwrap_or(folder);
+        let original = &self.folders[folder].bookmarks[position];
+        let updated = SavedTradeBookmark {
+            id: original.id.clone(),
+            game: original.game,
+            title: patch.title.unwrap_or_else(|| original.title.clone()),
+            tags: patch.tags.unwrap_or_else(|| original.tags.clone()),
+            note: patch.note.unwrap_or_else(|| original.note.clone()),
+            target_price_note: patch
+                .target_price_note
+                .unwrap_or_else(|| original.target_price_note.clone()),
+            league: patch.league.unwrap_or_else(|| original.league.clone()),
+            query: patch.query.unwrap_or_else(|| original.query.clone()),
+        };
+        updated.validate()?;
+        if destination == folder {
+            self.folders[folder].bookmarks[position] = updated;
+        } else {
+            self.folders[folder].bookmarks.remove(position);
+            self.folders[destination].bookmarks.push(updated);
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error if the bookmark does not exist.
+    pub fn delete_bookmark(
+        &mut self,
+        bookmark_id: &str,
+    ) -> Result<SavedTradeBookmark, SavedTradeError> {
+        let (folder, position) = self.require_bookmark(bookmark_id)?;
+        Ok(self.folders[folder].bookmarks.remove(position))
+    }
+
+    #[must_use]
+    pub fn filter_bookmarks(
+        &self,
+        game: Option<GameVersion>,
+        league: Option<&str>,
+        query: &str,
+    ) -> Vec<(&SavedTradeFolder, &SavedTradeBookmark)> {
+        let query = normalize(query);
+        let league = league.map(normalize);
+        let mut matches = Vec::new();
+        for folder in &self.folders {
+            let folder_matches = normalize(&folder.title).contains(&query);
+            for bookmark in &folder.bookmarks {
+                if game.is_none_or(|game| bookmark.game == game)
+                    && league
+                        .as_ref()
+                        .is_none_or(|league| normalize(&bookmark.league) == *league)
+                    && (folder_matches
+                        || [&bookmark.title, &bookmark.note]
+                            .into_iter()
+                            .chain(&bookmark.tags)
+                            .any(|field| normalize(field).contains(&query)))
+                {
+                    matches.push((folder, bookmark));
+                }
+            }
+        }
+        matches
+    }
+
+    /// # Errors
+    /// Returns an error if the folder cannot be found, validated, or serialized.
+    pub fn export_folder_json(&self, folder_id: &str) -> Result<String, SavedTradeError> {
+        let index = self.folder_index(folder_id)?;
+        Self {
+            schema_version: self.schema_version,
+            folders: vec![self.folders[index].clone()],
+        }
+        .export_json()
+    }
+
+    /// # Errors
+    /// Returns an error if the store is invalid or cannot be serialized.
+    pub fn export_all_json(&self) -> Result<String, SavedTradeError> {
+        self.export_json()
+    }
+
+    /// Appends imported folders and their bookmarks, regenerating IDs that
+    /// collide with the current store.
+    ///
+    /// # Errors
+    /// Returns an error if either store is invalid, leaving the current store intact.
+    pub fn import_json_merge(&mut self, json: &str) -> Result<ImportSummary, SavedTradeError> {
+        self.validate()?;
+        let mut incoming = Self::import_json(json)?;
+        let current_folders: HashSet<_> = self.folders.iter().map(|f| f.id.as_str()).collect();
+        let current_bookmarks: HashSet<_> = self
+            .folders
+            .iter()
+            .flat_map(|f| f.bookmarks.iter().map(|b| b.id.as_str()))
+            .collect();
+        let mut reserved_folders: HashSet<_> =
+            incoming.folders.iter().map(|f| f.id.clone()).collect();
+        let mut reserved_bookmarks: HashSet<_> = incoming
+            .folders
+            .iter()
+            .flat_map(|f| f.bookmarks.iter().map(|b| b.id.clone()))
+            .collect();
+        let mut summary = ImportSummary {
+            added_folders: incoming.folders.len(),
+            added_bookmarks: 0,
+        };
+        for folder in &mut incoming.folders {
+            if current_folders.contains(folder.id.as_str()) {
+                folder.id = record_id::next("folder", |id| {
+                    current_folders.contains(id) || reserved_folders.contains(id)
+                });
+                reserved_folders.insert(folder.id.clone());
+            }
+            summary.added_bookmarks += folder.bookmarks.len();
+            for bookmark in &mut folder.bookmarks {
+                if current_bookmarks.contains(bookmark.id.as_str()) {
+                    bookmark.id = record_id::next("bookmark", |id| {
+                        current_bookmarks.contains(id) || reserved_bookmarks.contains(id)
+                    });
+                    reserved_bookmarks.insert(bookmark.id.clone());
+                }
+            }
+        }
+        self.folders.append(&mut incoming.folders);
+        Ok(summary)
+    }
+
+    fn folder_index(&self, id: &str) -> Result<usize, SavedTradeError> {
+        self.folders
+            .iter()
+            .position(|folder| folder.id == id)
+            .ok_or_else(|| SavedTradeError::FolderNotFound(id.to_owned()))
+    }
+
+    fn bookmark_position(&self, id: &str) -> Option<(usize, usize)> {
+        self.folders.iter().enumerate().find_map(|(folder, entry)| {
+            entry
+                .bookmarks
+                .iter()
+                .position(|bookmark| bookmark.id == id)
+                .map(|position| (folder, position))
+        })
+    }
+
+    fn require_bookmark(&self, id: &str) -> Result<(usize, usize), SavedTradeError> {
+        self.bookmark_position(id)
+            .ok_or_else(|| SavedTradeError::BookmarkNotFound(id.to_owned()))
+    }
 
     /// # Errors
     /// Returns an error for unreadable files or invalid saved trade data.
@@ -131,9 +374,7 @@ impl SavedTradeStore {
         let mut folders = HashSet::new();
         let mut bookmarks = HashSet::new();
         for folder in &self.folders {
-            if folder.id.trim().is_empty() || folder.title.trim().is_empty() {
-                return Err(SavedTradeError::InvalidFolder(folder.id.clone()));
-            }
+            folder.validate()?;
             if !folders.insert(folder.id.as_str()) {
                 return Err(SavedTradeError::DuplicateFolderId(folder.id.clone()));
             }
@@ -143,6 +384,15 @@ impl SavedTradeStore {
                     return Err(SavedTradeError::DuplicateBookmarkId(bookmark.id.clone()));
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+impl SavedTradeFolder {
+    fn validate(&self) -> Result<(), SavedTradeError> {
+        if self.id.trim().is_empty() || self.title.trim().is_empty() {
+            return Err(SavedTradeError::InvalidFolder(self.id.clone()));
         }
         Ok(())
     }
@@ -159,15 +409,7 @@ impl SavedTradeBookmark {
         if self.game != self.query.game {
             return Err(SavedTradeError::GameMismatch(self.id.clone()));
         }
-        if self.query.stats.iter().any(|filter| {
-            filter.stat_id.trim().is_empty()
-                || filter.min.is_some_and(|min| !min.is_finite())
-                || filter.max.is_some_and(|max| !max.is_finite())
-                || filter
-                    .min
-                    .zip(filter.max)
-                    .is_some_and(|(min, max)| min > max)
-        }) {
+        if !self.query.has_valid_stat_filters() {
             return Err(SavedTradeError::InvalidStatFilter(self.id.clone()));
         }
         Ok(())

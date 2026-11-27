@@ -1,23 +1,22 @@
 use faustx_core::{
-    ConvertCurrencyRequest, GameVersion, Locale,
-    exchange::{DIVINE_METADATA, ExchangeSnapshot, RouteDecision, base_metadata},
+    ConvertCurrencyRequest, CustomRateEntry, GameVersion, Locale, MarketCurrency,
+    exchange::{DIVINE_METADATA, ExchangeSnapshot, PriceTrend, RouteDecision, base_metadata},
 };
 use faustx_data::Catalog;
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
-    base::Disableable,
+    base::{Disableable, Selectable},
     component::{
         Sizable,
         button::{Button, ButtonVariants},
-        input::Input,
     },
     div, px, rgb,
 };
 
-use super::{LINE, Overlay, heading, hint, tr};
+use super::{CONVERSION_FIELDS, Field, LINE, Overlay, heading, hint, tr};
 use crate::{
     model::{Message, Model},
-    worker::Job,
+    worker::{Job, RateAction, TREND_HOURS},
 };
 
 impl Overlay {
@@ -63,56 +62,83 @@ impl Overlay {
                     ),
             )
             .child(self.conversion_form(model, cx));
-        let Some(snapshot) = snapshot else {
-            return panel.child(hint(tr(
-                locale,
-                "相場を更新すると、このリーグのレートを表示します。",
-                "Refresh rates to view this league’s exchange market.",
-            )));
-        };
         if let Some(conversion) = &model.conversion {
-            let from = currency_name(catalog, snapshot.game, &conversion.from_metadata_id, locale);
-            let to = currency_name(catalog, snapshot.game, &conversion.to_metadata_id, locale);
-            let route = conversion_route(
-                snapshot,
-                &conversion.from_metadata_id,
-                &conversion.to_metadata_id,
-            );
-            panel = panel.child(heading(format!(
-                "{} {to}  ·  1 {from} = {} {to}  ·  {route}",
-                display_amount(conversion.amount),
-                display_amount(conversion.rate),
-            )));
+            let game = model.market.game;
+            let from = currency_name(catalog, game, &conversion.from_metadata_id, locale);
+            let to = currency_name(catalog, game, &conversion.to_metadata_id, locale);
+            let mut result = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(heading(format!(
+                    "{} {to}  ·  1 {from} = {} {to}",
+                    display_amount(conversion.amount),
+                    display_amount(conversion.rate),
+                )));
+            if conversion.used_custom_rate {
+                result = result.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x00e2_f3ed))
+                        .text_xs()
+                        .child(tr(locale, "カスタムレート適用", "Custom rate applied")),
+                );
+            } else if let Some(snapshot) = snapshot {
+                result = result.child(hint(conversion_route(
+                    snapshot,
+                    &conversion.from_metadata_id,
+                    &conversion.to_metadata_id,
+                )));
+            }
+            panel = panel.child(result);
         }
-        panel.child(rates(snapshot, catalog, locale, unit))
+        let Some(snapshot) = snapshot else {
+            return panel
+                .child(hint(tr(
+                    locale,
+                    "相場を更新すると、このリーグのレートを表示します。",
+                    "Refresh rates to view this league’s exchange market.",
+                )))
+                .child(self.custom_rate_form(model, catalog, unit, cx));
+        };
+        let selected = self
+            .trend_currency
+            .as_deref()
+            .filter(|id| {
+                snapshot.quotes.contains_key(*id)
+                    || catalog.is_some_and(|catalog| {
+                        catalog.currencies.iter().any(|currency| {
+                            currency.game == snapshot.game && currency.metadata_id == *id
+                        })
+                    })
+            })
+            .unwrap_or(DIVINE_METADATA);
+        let name = currency_name(catalog, snapshot.game, selected, locale);
+        panel
+            .child(trend_chart(snapshot, selected, name, unit, locale))
+            .child(self.custom_rate_form(model, catalog, unit, cx))
+            .child(rates(snapshot, catalog, locale, unit, selected, cx))
     }
 
     fn conversion_form(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let in_progress = self.preedit[1..].iter().any(Option::is_some);
+        let rates = model
+            .local
+            .rates
+            .list_for_market(model.market.game, &model.market.league);
         div()
             .flex()
             .items_end()
             .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(hint(tr(locale, "元通貨", "From")))
-                    .child(Input::new(&self.inputs[1]).small()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(hint(tr(locale, "換算先の通貨", "To")))
-                    .child(Input::new(&self.inputs[2]).small()),
-            )
+            .child(self.labeled_input(Field::From, tr(locale, "元通貨", "From")))
+            .child(self.labeled_input(Field::To, tr(locale, "換算先の通貨", "To")))
             .child(
                 div()
                     .w(px(92.))
-                    .child(hint(tr(locale, "数量", "Amount")))
-                    .child(Input::new(&self.inputs[3]).small()),
+                    .child(self.labeled_input(Field::Amount, tr(locale, "数量", "Amount"))),
             )
             .child(
                 Button::new("convert")
@@ -120,9 +146,10 @@ impl Overlay {
                     .label(tr(locale, "換算", "Convert"))
                     .disabled(
                         !model.can_submit()
-                            || model.snapshot().is_none()
-                            || in_progress
-                            || self.values[1..].iter().any(|value| value.trim().is_empty()),
+                            || (model.snapshot().is_none() && rates.is_empty())
+                            || CONVERSION_FIELDS.into_iter().any(|field| {
+                                self.is_composing(field) || self.value(field).trim().is_empty()
+                            }),
                     )
                     .on_click(cx.listener(|overlay, _, _, cx| overlay.convert(cx))),
             )
@@ -130,7 +157,7 @@ impl Overlay {
 
     fn convert(&self, cx: &mut Context<Self>) {
         self.update_model(cx, |model| {
-            let Ok(amount) = self.values[3].trim().parse::<f64>() else {
+            let Ok(amount) = self.value(Field::Amount).trim().parse::<f64>() else {
                 model.status =
                     Message::new("数量は半角数字で入力してください", "Enter a numeric amount");
                 return;
@@ -138,14 +165,126 @@ impl Overlay {
             model.submit(
                 Job::Convert(ConvertCurrencyRequest {
                     market: model.market.clone(),
-                    from: self.values[1].trim().to_owned(),
-                    to: self.values[2].trim().to_owned(),
+                    from: self.value(Field::From).trim().to_owned(),
+                    to: self.value(Field::To).trim().to_owned(),
                     amount,
                 }),
                 Message::new("換算中…", "Converting…"),
             );
         });
     }
+
+    fn custom_rate_form(
+        &self,
+        model: &Model,
+        catalog: Option<&Catalog>,
+        unit: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
+        let submit = Button::new("set-custom-rate")
+            .small()
+            .label(tr(locale, "設定", "Set"))
+            .disabled(
+                !model.can_submit()
+                    || [Field::RateCurrency, Field::RateAmount, Field::RateNote]
+                        .into_iter()
+                        .any(|field| self.is_composing(field))
+                    || self.value(Field::RateCurrency).trim().is_empty()
+                    || self.value(Field::RateAmount).trim().is_empty(),
+            )
+            .on_click(cx.listener(|overlay, _, _, cx| overlay.set_rate(cx)));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading(tr(locale, "カスタムレート設定", "Custom rates")))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .child(self.labeled_input(
+                        Field::RateCurrency,
+                        tr(locale, "通貨名 / ID", "Currency name / ID"),
+                    ))
+                    .child(self.labeled_input(
+                        Field::RateAmount,
+                        format!("{} ({unit})", tr(locale, "1 個あたり", "Rate per unit")),
+                    ))
+                    .child(self.labeled_input(Field::RateNote, tr(locale, "メモ", "Note")))
+                    .child(submit),
+            )
+            .children(
+                model
+                    .local
+                    .rates
+                    .list_for_market(model.market.game, &model.market.league)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let name = currency_name(catalog, entry.game, &entry.currency_id, locale);
+                        let request = MarketCurrency {
+                            market: model.market.clone(),
+                            currency_id: entry.currency_id.clone(),
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(format!(
+                                        "{name} · {} {unit}",
+                                        display_amount(entry.base_amount)
+                                    ))
+                                    .children(
+                                        (!entry.note.is_empty()).then(|| hint(entry.note.clone())),
+                                    ),
+                            )
+                            .child(
+                                Self::model_button(
+                                    cx,
+                                    ("remove-rate", index),
+                                    tr(locale, "解除", "Remove"),
+                                    move |model| {
+                                        submit_rate(model, RateAction::Remove(request.clone()));
+                                    },
+                                )
+                                .disabled(!model.can_submit()),
+                            )
+                    }),
+            )
+    }
+
+    fn set_rate(&self, cx: &mut Context<Self>) {
+        self.update_model(cx, |model| {
+            let Ok(base_amount) = self.value(Field::RateAmount).trim().parse::<f64>() else {
+                model.status =
+                    Message::new("レートは半角数字で入力してください", "Enter a numeric rate");
+                return;
+            };
+            submit_rate(
+                model,
+                RateAction::Set(CustomRateEntry {
+                    game: model.market.game,
+                    league: model.market.league.clone(),
+                    currency_id: self.value(Field::RateCurrency).trim().to_owned(),
+                    base_amount,
+                    note: self.value(Field::RateNote).trim().to_owned(),
+                }),
+            );
+        });
+    }
+}
+
+fn submit_rate(model: &mut Model, action: RateAction) {
+    model.submit(
+        Job::Rates(action),
+        Message::new("カスタムレートを更新中…", "Updating custom rates…"),
+    );
 }
 
 fn rates(
@@ -153,6 +292,8 @@ fn rates(
     catalog: Option<&Catalog>,
     locale: Locale,
     unit: &str,
+    selected: &str,
+    cx: &Context<Overlay>,
 ) -> Div {
     let base = base_metadata(snapshot.game);
     let major = catalog
@@ -186,7 +327,7 @@ fn rates(
             snapshot.hours_requested,
             tr(locale, "時間", "hours")
         )))
-        .children(ids.into_iter().map(|id| {
+        .children(ids.into_iter().enumerate().map(|(index, id)| {
             let name = currency_name(catalog, snapshot.game, id, locale);
             let quote = snapshot.quotes.get(id);
             let amount = quote.and_then(|quote| quote.rate_in_base).map_or_else(
@@ -194,6 +335,7 @@ fn rates(
                 |amount| format!("{} {unit}", display_amount(amount)),
             );
             let route = quote.map_or("—", |quote| route_label(quote.route));
+            let currency_id = id.to_owned();
             div()
                 .flex()
                 .items_center()
@@ -201,10 +343,111 @@ fn rates(
                 .py_1()
                 .border_b_1()
                 .border_color(rgb(LINE))
-                .child(div().flex_1().min_w_0().child(name.to_owned()))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Button::new(("trend-currency", index))
+                            .small()
+                            .label(name.to_owned())
+                            .selected(selected == id)
+                            .disabled(id == base)
+                            .on_click(cx.listener(move |overlay, _, _, cx| {
+                                overlay.trend_currency = Some(currency_id.clone());
+                                overlay.scroll_to_top();
+                                cx.notify();
+                            })),
+                    ),
+                )
                 .child(div().w(px(170.)).child(amount))
                 .child(hint(route).w(px(55.)).text_xs())
         }))
+}
+
+fn trend_chart(
+    snapshot: &ExchangeSnapshot,
+    id: &str,
+    name: &str,
+    unit: &str,
+    locale: Locale,
+) -> Div {
+    let trend = snapshot.price_trend(id);
+    let mut panel =
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading(format!(
+                "{name} · {}",
+                tr(locale, "24 時間価格推移", "24-hour price trend")
+            )))
+            .child(div().flex().items_end().gap_1().h(px(54.)).children(
+                (0..TREND_HOURS).rev().map(|offset| {
+                    let hour = snapshot.latest_hour.checked_sub(u64::from(offset) * 3600);
+                    let price = hour
+                        .and_then(|hour| {
+                            trend
+                                .as_ref()?
+                                .points
+                                .iter()
+                                .find(|point| point.hour_unix_secs == hour)
+                        })
+                        .map(|point| point.price);
+                    let height = trend
+                        .as_ref()
+                        .zip(price)
+                        .map_or(3., |(trend, price)| bar_height(trend, price));
+                    div()
+                        .flex_1()
+                        .h(px(height))
+                        .rounded_sm()
+                        .bg(rgb(if price.is_some() { 0x002e_7873 } else { LINE }))
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .child(hint(tr(locale, "23 時間前", "23 hours earlier")))
+                    .child(hint(tr(
+                        locale,
+                        "短い灰色の線は欠損",
+                        "Gray ticks indicate missing hours",
+                    )))
+                    .child(hint(tr(locale, "直近の完了時間", "Latest completed hour"))),
+            );
+    if let Some(trend) = &trend {
+        let mut summary = format!(
+            "{} {} / {} {} / {} {} {unit}",
+            tr(locale, "最安", "Low"),
+            display_amount(trend.min_price),
+            tr(locale, "最高", "High"),
+            display_amount(trend.max_price),
+            tr(locale, "最新観測", "Latest"),
+            display_amount(trend.latest_price)
+        );
+        if let Some(change) = trend.change_percent {
+            summary = format!("{summary}  ·  {change:+.2}%");
+        }
+        panel = panel.child(hint(summary));
+    } else {
+        panel = panel.child(hint(tr(
+            locale,
+            "観測データがありません。",
+            "No observations.",
+        )));
+    }
+    panel
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn bar_height(trend: &PriceTrend, price: f64) -> f32 {
+    // Only the bounded, normalized display height needs f32 precision.
+    let range = trend.max_price - trend.min_price;
+    if range > 0. {
+        (12. + 42. * ((price - trend.min_price) / range).clamp(0., 1.)) as f32
+    } else {
+        54.
+    }
 }
 
 fn currency_name<'a>(
@@ -218,7 +461,7 @@ fn currency_name<'a>(
             catalog
                 .currencies
                 .iter()
-                .find(|entry| entry.game == game && entry.metadata_id == id)
+                .find(|entry| entry.game == game && (entry.metadata_id == id || entry.id == id))
         })
         .map_or_else(
             || id.rsplit('/').next().unwrap_or(id),

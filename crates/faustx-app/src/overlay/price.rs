@@ -14,53 +14,29 @@ use crate::model::{ItemSelection, Model};
 impl Overlay {
     pub(super) fn price_panel(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let has_item = model.item.is_some();
-        let panel = div().flex().flex_col().gap_3().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .child(Self::model_button(
-                    cx,
-                    "clipboard",
-                    tr(locale, "クリップボード読込", "Read clipboard"),
-                    |model| {
-                        model.read_clipboard(false);
-                    },
-                ))
-                .child(
-                    Self::model_button(
-                        cx,
-                        "search-prices",
-                        tr(locale, "公式 Trade 検索", "Search official Trade"),
-                        Model::search_prices,
-                    )
-                    .primary()
-                    .disabled(!has_item || !model.can_submit()),
-                )
-                .child(Self::model_button(
-                    cx,
-                    "browser",
-                    tr(locale, "ブラウザで開く", "Open in browser"),
-                    Model::open_prices,
-                ))
-                .child(
-                    Self::model_button(
-                        cx,
-                        "save-trade",
-                        tr(locale, "条件を保存", "Save conditions"),
-                        Model::save_prices,
-                    )
-                    .disabled(!has_item || !model.can_submit()),
-                ),
-        );
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(Self::price_actions(model, cx));
         let Some(selection) = &model.item else {
-            return panel.child(hint(tr(
-                locale,
-                "PoE でアイテムを手動コピーし、クリップボードを読み込んでください。",
-                "Copy an item manually in PoE, then read the clipboard.",
-            )));
+            if let Some(search) = &model.external_search {
+                panel = panel.child(heading(search.title.clone()));
+            } else if !model.busy {
+                panel = panel.child(hint(tr(
+                    locale,
+                    "PoE でアイテムを手動コピーし、クリップボードを読み込んでください。",
+                    "Copy an item manually in PoE, then read the clipboard.",
+                )));
+            }
+            return panel
+                .children(
+                    model
+                        .prices
+                        .as_ref()
+                        .map(|prices| price_results(prices, locale)),
+                )
+                .child(Self::history_panel(model, cx));
         };
         let item = &selection.item;
         let base_or_name = item.localized_name.as_ref().map_or_else(
@@ -110,7 +86,52 @@ impl Overlay {
         } else {
             panel
         };
-        panel.child(Self::modifiers(selection, locale, cx))
+        panel
+            .child(Self::modifiers(selection, locale, cx))
+            .child(Self::history_panel(model, cx))
+    }
+
+    fn price_actions(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let has_search = model.item.is_some() || model.external_search.is_some();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(Self::model_button(
+                cx,
+                "clipboard",
+                tr(locale, "クリップボード読込", "Read clipboard"),
+                |model| {
+                    model.read_clipboard(false);
+                },
+            ))
+            .child(
+                Self::model_button(
+                    cx,
+                    "search-prices",
+                    tr(locale, "公式 Trade 検索", "Search official Trade"),
+                    Model::search_prices,
+                )
+                .primary()
+                .disabled(!has_search || !model.can_submit()),
+            )
+            .child(Self::model_button(
+                cx,
+                "browser",
+                tr(locale, "ブラウザで開く", "Open in browser"),
+                Model::open_prices,
+            ))
+            .child(
+                Self::model_button(
+                    cx,
+                    "save-trade",
+                    tr(locale, "条件を保存", "Save conditions"),
+                    Model::save_prices,
+                )
+                .disabled(!has_search || !model.can_submit()),
+            )
     }
 
     fn modifiers(selection: &ItemSelection, locale: Locale, cx: &Context<Self>) -> Div {

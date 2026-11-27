@@ -6,12 +6,20 @@ use faustx_data::{Catalog, CrossLocaleIndex, ImportReport};
 pub use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::exchange::{CurrencyConversion, ExchangeEngine, ExchangeError, ExchangeSnapshot};
+use crate::custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
+use crate::exchange::{
+    ConversionRates, CurrencyConversion, ExchangeEngine, ExchangeError, ExchangeSnapshot,
+    PriceTrend,
+};
+use crate::history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 use crate::http::{HttpTransport, UreqTransport};
 use crate::model::{GameVersion, Locale, ParsedItem, TradeQuery};
 use crate::parser::{ParseError, parse_item_text};
-use crate::query::{QueryOptions, build_trade_query};
-use crate::saved_trade::{SavedTradeError, SavedTradeStore};
+use crate::query::{QueryOptions, build_trade_query, query_from_lookup_hit};
+use crate::saved_trade::{
+    BookmarkPatch, ImportSummary, SavedTradeBookmark, SavedTradeError, SavedTradeFolder,
+    SavedTradeStore,
+};
 use crate::trade_client::{PriceCheckResult, TradeClient, TradeClientError, TradeLeague};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -24,6 +32,35 @@ pub struct ParseItemRequest {
 pub struct MarketScope {
     pub game: GameVersion,
     pub league: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MarketCurrency {
+    pub market: MarketScope,
+    pub currency_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BookmarkFilter {
+    pub game: Option<GameVersion>,
+    pub league: Option<String>,
+    pub query: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BookmarkMatch<'a> {
+    pub folder_id: &'a str,
+    pub folder_title: &'a str,
+    pub bookmark: &'a SavedTradeBookmark,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct HistoryFilter {
+    pub game: Option<GameVersion>,
+    pub pinned_only: bool,
+    pub query: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,6 +94,8 @@ pub struct CoreService {
     snapshots: HashMap<MarketScope, ExchangeSnapshot>,
     trade: TradeClient,
     saved_trades: SavedTradeStore,
+    search_history: SearchHistoryStore,
+    custom_rates: CustomRateStore,
 }
 
 impl Default for CoreService {
@@ -86,6 +125,8 @@ impl CoreService {
             lookup,
             snapshots: HashMap::new(),
             saved_trades: SavedTradeStore::default(),
+            search_history: SearchHistoryStore::default(),
+            custom_rates: CustomRateStore::default(),
         }
     }
 
@@ -129,6 +170,11 @@ impl CoreService {
         build_trade_query(item, options)
     }
 
+    #[must_use]
+    pub fn query_from_lookup_hit(&self, hit: &LookupHit) -> Option<TradeQuery> {
+        query_from_lookup_hit(hit, &self.catalog)
+    }
+
     /// # Errors
     /// Returns an error if the exchange window fails to load.
     pub fn sync_exchange(
@@ -153,16 +199,34 @@ impl CoreService {
         self.snapshots.get(market)
     }
 
+    #[must_use]
+    pub fn price_trend(&self, request: &MarketCurrency) -> Option<PriceTrend> {
+        let snapshot = self.exchange_snapshot(&request.market)?;
+        let rates = ConversionRates {
+            game: snapshot.game,
+            league: &snapshot.league,
+            snapshot: Some(snapshot),
+            custom: None,
+        };
+        let (id, _) = rates
+            .resolve(&self.catalog, &self.lookup, &request.currency_id)
+            .ok()?;
+        snapshot.price_trend(id)
+    }
+
     /// # Errors
     /// Returns an error for unsynchronized markets, unknown currencies or unavailable rates.
     pub fn convert_currency(
         &self,
         request: &ConvertCurrencyRequest,
     ) -> Result<CurrencyConversion, ExchangeError> {
-        let snapshot = self
-            .exchange_snapshot(&request.market)
-            .ok_or(ExchangeError::NotSynchronized)?;
-        snapshot.convert_amount(
+        ConversionRates {
+            game: request.market.game,
+            league: &request.market.league,
+            snapshot: self.exchange_snapshot(&request.market),
+            custom: Some(&self.custom_rates),
+        }
+        .convert(
             &self.catalog,
             &self.lookup,
             &request.from,
@@ -229,5 +293,225 @@ impl CoreService {
         store.save_to_path(path)?;
         self.saved_trades = store;
         Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error if the current store cannot be written.
+    pub fn persist_saved_trades(&self, path: impl AsRef<Path>) -> Result<(), SavedTradeError> {
+        self.saved_trades.save_to_path(path)
+    }
+
+    /// # Errors
+    /// Returns an error for a blank title.
+    pub fn create_folder(&mut self, title: String) -> Result<String, SavedTradeError> {
+        self.saved_trades.create_folder(title)
+    }
+
+    /// # Errors
+    /// Returns an error for a missing folder or blank title.
+    pub fn rename_folder(&mut self, folder_id: &str, title: String) -> Result<(), SavedTradeError> {
+        self.saved_trades.rename_folder(folder_id, title)
+    }
+
+    /// Deletes the folder and its bookmarks.
+    ///
+    /// # Errors
+    /// Returns an error for a missing folder.
+    pub fn delete_folder(&mut self, folder_id: &str) -> Result<SavedTradeFolder, SavedTradeError> {
+        self.saved_trades.delete_folder(folder_id)
+    }
+
+    /// # Errors
+    /// Returns an error for a missing folder or invalid bookmark.
+    pub fn add_bookmark(
+        &mut self,
+        folder_id: &str,
+        bookmark: SavedTradeBookmark,
+    ) -> Result<String, SavedTradeError> {
+        self.saved_trades.add_bookmark(folder_id, bookmark)
+    }
+
+    /// # Errors
+    /// Returns an error for an invalid patch, missing bookmark or missing destination folder.
+    pub fn update_bookmark(
+        &mut self,
+        bookmark_id: &str,
+        patch: BookmarkPatch,
+    ) -> Result<(), SavedTradeError> {
+        self.saved_trades.update_bookmark(bookmark_id, patch)
+    }
+
+    /// # Errors
+    /// Returns an error for a missing bookmark.
+    pub fn delete_bookmark(
+        &mut self,
+        bookmark_id: &str,
+    ) -> Result<SavedTradeBookmark, SavedTradeError> {
+        self.saved_trades.delete_bookmark(bookmark_id)
+    }
+
+    #[must_use]
+    pub fn filter_bookmarks(&self, filter: &BookmarkFilter) -> Vec<BookmarkMatch<'_>> {
+        self.saved_trades
+            .filter_bookmarks(filter.game, filter.league.as_deref(), &filter.query)
+            .into_iter()
+            .map(|(folder, bookmark)| BookmarkMatch {
+                folder_id: &folder.id,
+                folder_title: &folder.title,
+                bookmark,
+            })
+            .collect()
+    }
+
+    /// # Errors
+    /// Returns an error for a missing folder or invalid record.
+    pub fn export_folder_json(&self, folder_id: &str) -> Result<String, SavedTradeError> {
+        self.saved_trades.export_folder_json(folder_id)
+    }
+
+    /// # Errors
+    /// Returns an error if the store cannot be serialized.
+    pub fn export_all_json(&self) -> Result<String, SavedTradeError> {
+        self.saved_trades.export_all_json()
+    }
+
+    /// # Errors
+    /// Returns an error if either store is invalid.
+    pub fn import_json_merge(&mut self, json: &str) -> Result<ImportSummary, SavedTradeError> {
+        self.saved_trades.import_json_merge(json)
+    }
+
+    #[must_use]
+    pub fn list_history(&self, filter: &HistoryFilter) -> Vec<&SearchHistoryEntry> {
+        self.search_history
+            .list(filter.game, filter.pinned_only, &filter.query)
+    }
+
+    /// Edits history and publishes it after successful persistence.
+    ///
+    /// # Errors
+    /// Returns an error from the edit or the subsequent file write.
+    pub fn edit_search_history<T>(
+        &mut self,
+        path: impl AsRef<Path>,
+        edit: impl FnOnce(&mut Self) -> Result<T, SearchHistoryError>,
+    ) -> Result<T, SearchHistoryError> {
+        let previous = self.search_history.clone();
+        let result = edit(self).and_then(|value| {
+            self.save_search_history(path)?;
+            Ok(value)
+        });
+        if result.is_err() {
+            self.search_history = previous;
+        }
+        result
+    }
+
+    /// # Errors
+    /// Returns an error for an invalid entry.
+    pub fn record_search(
+        &mut self,
+        entry: SearchHistoryEntry,
+    ) -> Result<Option<String>, SearchHistoryError> {
+        self.search_history.record(entry)
+    }
+
+    /// # Errors
+    /// Returns an error for a missing entry.
+    pub fn toggle_history_pin(&mut self, id: &str) -> Result<bool, SearchHistoryError> {
+        self.search_history.toggle_pin(id)
+    }
+
+    /// # Errors
+    /// Returns an error for a missing entry.
+    pub fn remove_history_entry(
+        &mut self,
+        id: &str,
+    ) -> Result<SearchHistoryEntry, SearchHistoryError> {
+        self.search_history.remove(id)
+    }
+
+    pub fn clear_unpinned_history(&mut self) -> usize {
+        self.search_history.clear_unpinned()
+    }
+
+    /// # Errors
+    /// Returns an error if the file cannot be loaded, retaining the current history.
+    pub fn load_search_history(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(), SearchHistoryError> {
+        self.search_history = SearchHistoryStore::load_from_path(path)?;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error if the current history cannot be written.
+    pub fn save_search_history(&self, path: impl AsRef<Path>) -> Result<(), SearchHistoryError> {
+        self.search_history.save_to_path(path)
+    }
+
+    /// # Errors
+    /// Returns an error for an invalid rate or key.
+    pub fn set_custom_rate(&mut self, entry: CustomRateEntry) -> Result<(), CustomRateError> {
+        self.custom_rates.set_rate(entry)
+    }
+
+    #[must_use]
+    pub fn custom_rates(&self) -> &CustomRateStore {
+        &self.custom_rates
+    }
+
+    /// Edits custom rates and publishes them after successful persistence.
+    ///
+    /// # Errors
+    /// Returns an error from the edit or the subsequent file write.
+    pub fn edit_custom_rates(
+        &mut self,
+        path: impl AsRef<Path>,
+        edit: impl FnOnce(&mut Self) -> Result<(), CustomRateError>,
+    ) -> Result<(), CustomRateError> {
+        let previous = self.custom_rates.clone();
+        let result = edit(self).and_then(|()| self.save_custom_rates(path));
+        if result.is_err() {
+            self.custom_rates = previous;
+        }
+        result
+    }
+
+    #[must_use]
+    pub fn get_custom_rate(&self, request: &MarketCurrency) -> Option<&CustomRateEntry> {
+        self.custom_rates.get_rate(
+            request.market.game,
+            &request.market.league,
+            &request.currency_id,
+        )
+    }
+
+    #[must_use]
+    pub fn list_custom_rates(&self, market: &MarketScope) -> Vec<&CustomRateEntry> {
+        self.custom_rates
+            .list_for_market(market.game, &market.league)
+    }
+
+    pub fn remove_custom_rate(&mut self, request: &MarketCurrency) -> Option<CustomRateEntry> {
+        self.custom_rates.remove_rate(
+            request.market.game,
+            &request.market.league,
+            &request.currency_id,
+        )
+    }
+
+    /// # Errors
+    /// Returns an error if the file cannot be loaded, retaining the current rates.
+    pub fn load_custom_rates(&mut self, path: impl AsRef<Path>) -> Result<(), CustomRateError> {
+        self.custom_rates = CustomRateStore::load_from_path(path)?;
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error if the current rates cannot be written.
+    pub fn save_custom_rates(&self, path: impl AsRef<Path>) -> Result<(), CustomRateError> {
+        self.custom_rates.save_to_path(path)
     }
 }

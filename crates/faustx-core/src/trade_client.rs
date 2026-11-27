@@ -26,6 +26,41 @@ pub struct TradeLeague {
     pub realm: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct LeagueEntry {
+    #[serde(flatten)]
+    league: TradeLeague,
+    #[serde(default)]
+    rules: Vec<LeagueRule>,
+}
+
+#[derive(Deserialize)]
+struct LeagueRule {
+    id: String,
+}
+
+#[must_use]
+pub fn is_trade_league_name(name: &str) -> bool {
+    let mut tokens = name
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty());
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let mut previous = ("", "");
+    for token in std::iter::once(first).chain(tokens) {
+        if token.eq_ignore_ascii_case("ssf")
+            || (previous.0.eq_ignore_ascii_case("solo")
+                && previous.1.eq_ignore_ascii_case("self")
+                && token.eq_ignore_ascii_case("found"))
+        {
+            return false;
+        }
+        previous = (previous.1, token);
+    }
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PriceListing {
     pub id: String,
@@ -144,22 +179,48 @@ impl TradeClient {
     /// # Errors
     /// Returns an error if the league endpoint is unavailable or sends invalid data.
     pub fn fetch_leagues(&self, game: GameVersion) -> Result<Vec<TradeLeague>, TradeClientError> {
-        if game == GameVersion::Poe1 {
-            return self.get_json(
-                "poe1/leagues",
-                format!("{EN_HOST}/api/leagues?type=main&realm=pc"),
-            );
-        }
-        let endpoint = "poe2/leagues";
-        let url = format!("{EN_HOST}/api/trade2/data/leagues");
-        let response: Envelope<TradeLeague> =
-            match self.get_json(endpoint, format!("{url}?realm=poe2")) {
+        let (realm, endpoint, path) = match game {
+            GameVersion::Poe1 => ("pc", "poe1/leagues", "/api/trade/data/leagues"),
+            GameVersion::Poe2 => (
+                "poe2",
+                "poe2/leagues",
+                "/api/trade2/data/leagues?realm=poe2",
+            ),
+        };
+        let entries =
+            match self.get_json::<Envelope<LeagueEntry>>(endpoint, format!("{EN_HOST}{path}")) {
                 Err(TradeClientError::Api {
-                    status: 400 | 404, ..
-                }) => self.get_json(endpoint, url)?,
-                result => result?,
+                    status: 400 | 403 | 404,
+                    ..
+                }) => match game {
+                    GameVersion::Poe1 => self.get_json(
+                        endpoint,
+                        format!("{EN_HOST}/api/leagues?type=main&realm=pc"),
+                    )?,
+                    GameVersion::Poe2 => {
+                        self.get_json::<Envelope<LeagueEntry>>(
+                            endpoint,
+                            format!("{EN_HOST}/api/trade2/data/leagues"),
+                        )?
+                        .result
+                    }
+                },
+                result => result?.result,
             };
-        Ok(response.result)
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                let league = &entry.league;
+                league.realm.as_deref().is_none_or(|value| value == realm)
+                    && is_trade_league_name(&league.id)
+                    && league.name.as_deref().is_none_or(is_trade_league_name)
+                    && !entry.rules.iter().any(|rule| {
+                        rule.id.eq_ignore_ascii_case("NoParties")
+                            || rule.id.eq_ignore_ascii_case("Solo")
+                    })
+            })
+            .map(|entry| entry.league)
+            .collect())
     }
 
     /// # Errors

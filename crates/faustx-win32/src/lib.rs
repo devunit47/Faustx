@@ -12,7 +12,7 @@ mod window;
 #[cfg(windows)]
 pub use browser::open_url_in_browser;
 #[cfg(windows)]
-pub use clipboard::read_clipboard_text;
+pub use clipboard::{read_clipboard_text, write_clipboard_text};
 #[cfg(windows)]
 pub use resident::{Command, Resident};
 #[cfg(windows)]

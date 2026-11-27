@@ -396,30 +396,85 @@ fn trade_429_is_returned_and_does_not_cache_the_error() {
 }
 
 #[test]
-fn trade_loads_league_shapes_and_uses_poe2_fallback() {
+fn trade_loads_league_shapes_and_uses_fallbacks() -> Result<(), TradeClientError> {
+    let mut poe1_unavailable = Expected::get(format!("{EN}/api/trade/data/leagues"), &json!({}));
+    poe1_unavailable.response.status = 404;
     let poe1 = Expected::get(
         format!("{EN}/api/leagues?type=main&realm=pc"),
-        &json!([{"id":"Standard","name":"Standard","realm":"pc"}]),
+        &json!([
+            {"id":"Standard","name":"Standard","realm":"pc"},
+            {"id":"Event","rules":[{"id":"NoParties"}]}
+        ]),
     );
     let url = format!("{EN}/api/trade2/data/leagues");
     let mut unavailable = Expected::get(format!("{url}?realm=poe2"), &json!({}));
     unavailable.response.status = 404;
     let fallback = Expected::get(
         url,
-        &json!({"result":[{"id":"Standard","text":"Standard","realm":"poe2"}]}),
+        &json!({"result":[
+            {"id":"Standard","text":"Standard","realm":"poe2"},
+            {"id":"Hardcore SSF"}
+        ]}),
     );
-    let mock = Mock::new([poe1, unavailable, fallback]);
+    let mock = Mock::new([poe1_unavailable, poe1, unavailable, fallback]);
     let client = TradeClient::new(mock.clone(), Arc::new(Catalog::builtin_seed()));
-    assert_eq!(
-        client.fetch_leagues(GameVersion::Poe1).unwrap()[0]
-            .realm
-            .as_deref(),
-        Some("pc")
-    );
-    let leagues = client.fetch_leagues(GameVersion::Poe2).unwrap();
+    let leagues = client.fetch_leagues(GameVersion::Poe1)?;
+    assert_eq!(leagues.len(), 1);
+    assert_eq!(leagues[0].realm.as_deref(), Some("pc"));
+    let leagues = client.fetch_leagues(GameVersion::Poe2)?;
+    assert_eq!(leagues.len(), 1);
     assert_eq!(leagues[0].name.as_deref(), Some("Standard"));
     assert_eq!(leagues[0].realm.as_deref(), Some("poe2"));
     mock.done();
+    Ok(())
+}
+
+#[test]
+fn trade_filters_leagues_for_both_games() -> Result<(), TradeClientError> {
+    for (game, realm, path) in [
+        (GameVersion::Poe1, "pc", "/api/trade/data/leagues"),
+        (
+            GameVersion::Poe2,
+            "poe2",
+            "/api/trade2/data/leagues?realm=poe2",
+        ),
+    ] {
+        let body = json!({"result": [
+            {"id":"Standard","realm":realm},
+            {"id":"Hardcore","realm":realm},
+            {"id":"Current","realm":realm},
+            {"id":"Hardcore Current","realm":realm},
+            {"id":"Ruthless","rules":[{"id":"Ruthless"}]},
+            {"id":"SSF Standard","realm":realm},
+            {"id":"HC sSf Current","realm":realm},
+            {"id":"SSF Ruthless","realm":realm},
+            {"id":"Event 1","text":"Hardcore Solo Self-Found","realm":realm},
+            {"id":"Event 2","rules":[{"id":"NoParties"}],"realm":realm},
+            {"id":"Event 3","rules":[{"id":"Solo"}],"realm":realm},
+            {"id":"PlayStation","realm":"sony"},
+            {"id":"Xbox","realm":"xbox"},
+            {"id":"Other Game","realm":if game == GameVersion::Poe1 {"poe2"} else {"pc"}}
+        ]});
+        let mock = Mock::new([Expected::get(format!("{EN}{path}"), &body)]);
+        let client = TradeClient::new(mock.clone(), Arc::new(Catalog::builtin_seed()));
+        let ids: Vec<_> = client
+            .fetch_leagues(game)?
+            .into_iter()
+            .map(|league| league.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "Standard",
+                "Hardcore",
+                "Current",
+                "Hardcore Current",
+                "Ruthless"
+            ]
+        );
+        mock.done();
+    }
+    Ok(())
 }
 
 #[test]

@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use faustx_data::{Catalog, CrossLocaleIndex, CurrencyEntry, LookupKind, LookupRequest, normalize};
 use serde::{Deserialize, Serialize};
+use serde_json::Number;
 
+use crate::custom_rates::CustomRateStore;
 use crate::http::{HttpError, HttpTransport};
 use crate::model::GameVersion;
 use crate::statistics::median;
@@ -46,6 +48,28 @@ pub struct ExchangeSnapshot {
     pub observed_leagues: BTreeSet<String>,
     /// Keyed by currency metadata ID.
     pub quotes: BTreeMap<String, CurrencyQuote>,
+    /// Chronological, base-denominated observations keyed by currency metadata ID.
+    #[serde(default)]
+    pub hourly_prices: BTreeMap<String, Vec<PricePoint>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PricePoint {
+    pub hour_unix_secs: u64,
+    pub price: f64,
+    /// Number of units traded for this currency on the observed market leg.
+    pub volume: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PriceTrend {
+    pub currency_id: String,
+    pub quote_currency: String,
+    pub points: Vec<PricePoint>,
+    pub min_price: f64,
+    pub max_price: f64,
+    pub latest_price: f64,
+    pub change_percent: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -80,6 +104,8 @@ pub struct CurrencyConversion {
     pub to_metadata_id: String,
     pub rate: f64,
     pub amount: f64,
+    #[serde(default)]
+    pub used_custom_rate: bool,
 }
 
 #[derive(Debug)]
@@ -217,9 +243,16 @@ impl ExchangeEngine {
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned)
                 }));
-                collect_markets(&mut legs, payload.markets, league, base_metadata(game));
+                collect_markets(
+                    &mut legs,
+                    payload.markets,
+                    league,
+                    base_metadata(game),
+                    hour,
+                );
             }
         }
+        let (quotes, hourly_prices) = build_quotes(legs, base_metadata(game));
         Ok(ExchangeSnapshot {
             game,
             league: league.to_owned(),
@@ -227,7 +260,8 @@ impl ExchangeEngine {
             hours_requested,
             hours_available,
             observed_leagues,
-            quotes: build_quotes(legs, base_metadata(game)),
+            quotes,
+            hourly_prices,
         })
     }
 
@@ -270,6 +304,42 @@ impl ExchangeEngine {
 }
 
 impl ExchangeSnapshot {
+    /// Returns chronological observations in the last 24 completed hours of
+    /// the snapshot. Hours without supported rates are omitted.
+    #[must_use]
+    pub fn price_trend(&self, currency_id: &str) -> Option<PriceTrend> {
+        let window_start = self
+            .latest_hour
+            .saturating_sub(u64::from(MAX_HOURS - 1) * HOUR);
+        let mut points: Vec<_> = self
+            .hourly_prices
+            .get(currency_id)?
+            .iter()
+            .copied()
+            .filter(|point| {
+                (window_start..=self.latest_hour).contains(&point.hour_unix_secs)
+                    && positive(point.price)
+            })
+            .collect();
+        points.sort_by_key(|point| point.hour_unix_secs);
+        points.dedup_by_key(|point| point.hour_unix_secs);
+        let first = points.first()?.price;
+        let latest_price = points.last()?.price;
+        let (min_price, max_price) = points.iter().fold((first, first), |(min, max), point| {
+            (min.min(point.price), max.max(point.price))
+        });
+        let change = (latest_price / first - 1.0) * 100.0;
+        Some(PriceTrend {
+            currency_id: currency_id.to_owned(),
+            quote_currency: base_metadata(self.game).to_owned(),
+            min_price,
+            max_price,
+            latest_price,
+            change_percent: (points.len() > 1 && change.is_finite()).then_some(change),
+            points,
+        })
+    }
+
     /// Resolves exact names or IDs within this snapshot's game. Alias matches
     /// must also be exact and unambiguous.
     ///
@@ -283,15 +353,54 @@ impl ExchangeSnapshot {
         to: &str,
         amount: f64,
     ) -> Result<CurrencyConversion, ExchangeError> {
+        ConversionRates {
+            game: self.game,
+            league: &self.league,
+            snapshot: Some(self),
+            custom: None,
+        }
+        .convert(catalog, index, from, to, amount)
+    }
+}
+
+pub(crate) struct ConversionRates<'a> {
+    pub game: GameVersion,
+    pub league: &'a str,
+    pub snapshot: Option<&'a ExchangeSnapshot>,
+    pub custom: Option<&'a CustomRateStore>,
+}
+
+impl ConversionRates<'_> {
+    pub(crate) fn convert(
+        &self,
+        catalog: &Catalog,
+        index: &CrossLocaleIndex,
+        from: &str,
+        to: &str,
+        amount: f64,
+    ) -> Result<CurrencyConversion, ExchangeError> {
+        if self.snapshot.is_none()
+            && self
+                .custom
+                .is_none_or(|rates| rates.market_rates(self.game, self.league).next().is_none())
+        {
+            return Err(ExchangeError::NotSynchronized);
+        }
         if !amount.is_finite() || amount < 0.0 {
             return Err(ExchangeError::InvalidAmount);
         }
-        let from = self.resolve(catalog, index, from)?;
-        let to = self.resolve(catalog, index, to)?;
+        let (from, from_entry) = self.resolve(catalog, index, from)?;
+        let (to, to_entry) = self.resolve(catalog, index, to)?;
+        let from_custom = self.custom_rate_for(from, from_entry);
+        let to_custom = self.custom_rate_for(to, to_entry);
+        let used_custom_rate = from != to && (from_custom.is_some() || to_custom.is_some());
+        if self.snapshot.is_none() && !used_custom_rate {
+            return Err(ExchangeError::NotSynchronized);
+        }
         let rate = if from == to {
             1.0
         } else {
-            self.rate(from)? / self.rate(to)?
+            self.rate(from, from_custom)? / self.rate(to, to_custom)?
         };
         let amount = rate * amount;
         if !positive(rate) || !amount.is_finite() {
@@ -302,22 +411,43 @@ impl ExchangeSnapshot {
             to_metadata_id: to.to_owned(),
             rate,
             amount,
+            used_custom_rate,
         })
     }
 
-    fn rate(&self, id: &str) -> Result<f64, ExchangeError> {
-        self.quotes
-            .get(id)
-            .and_then(|quote| quote.rate_in_base)
+    fn rate(&self, id: &str, custom: Option<f64>) -> Result<f64, ExchangeError> {
+        if self.snapshot.is_none() && id == base_metadata(self.game) {
+            return Ok(1.0);
+        }
+        custom
+            .or_else(|| {
+                self.snapshot
+                    .and_then(|snapshot| snapshot.quotes.get(id))
+                    .and_then(|quote| quote.rate_in_base)
+            })
             .ok_or_else(|| ExchangeError::MissingQuote(id.to_owned()))
     }
 
-    fn resolve<'a>(
+    fn custom_rate_for(&self, id: &str, entry: Option<&CurrencyEntry>) -> Option<f64> {
+        if id == base_metadata(self.game) {
+            return None;
+        }
+        self.custom_rate(id)
+            .or_else(|| entry.and_then(|entry| self.custom_rate(&entry.id)))
+    }
+
+    fn custom_rate(&self, id: &str) -> Option<f64> {
+        self.custom?
+            .get_rate(self.game, self.league, id)
+            .map(|entry| entry.base_amount)
+    }
+
+    pub(crate) fn resolve<'a>(
         &'a self,
         catalog: &'a Catalog,
         index: &CrossLocaleIndex,
         text: &str,
-    ) -> Result<&'a str, ExchangeError> {
+    ) -> Result<(&'a str, Option<&'a CurrencyEntry>), ExchangeError> {
         let normalized = normalize(text);
         let currencies = catalog
             .currencies
@@ -329,12 +459,19 @@ impl ExchangeSnapshot {
         if let Some(entry) = currencies.clone().find(|entry| {
             normalize(&entry.id) == normalized || normalize(&entry.metadata_id) == normalized
         }) {
-            return self
-                .metadata_for(catalog, entry)
-                .ok_or_else(|| ExchangeError::MissingQuote(entry.id.clone()));
+            return self.resolve_entry(catalog, entry);
         }
-        if let Some(id) = self.quotes.keys().find(|id| normalize(id) == normalized) {
-            return Ok(id);
+        if let Some(id) = self.snapshot.and_then(|snapshot| {
+            snapshot
+                .quotes
+                .keys()
+                .find(|id| normalize(id) == normalized)
+        }) {
+            let entry = currencies.clone().find(|entry| {
+                entry.exchange_icon_stem.as_deref() == id.rsplit('/').next()
+                    && self.metadata_for(catalog, entry) == Some(id.as_str())
+            });
+            return Ok((id, entry));
         }
         let hits = index.lookup(&LookupRequest {
             query: text.to_owned(),
@@ -352,11 +489,30 @@ impl ExchangeSnapshot {
                 .clone()
                 .find(|entry| exact_ids.contains(entry.id.as_str()))
         {
-            return self
-                .metadata_for(catalog, entry)
-                .ok_or_else(|| ExchangeError::MissingQuote(entry.id.clone()));
+            return self.resolve_entry(catalog, entry);
+        }
+        if let Some(rates) = self.custom
+            && let Some(entry) = rates
+                .market_rates(self.game, self.league)
+                .find(|entry| normalize(&entry.currency_id) == normalized)
+        {
+            return Ok((&entry.currency_id, None));
+        }
+        if self.snapshot.is_none() && normalize(base_metadata(self.game)) == normalized {
+            return Ok((base_metadata(self.game), None));
         }
         Err(ExchangeError::UnknownCurrency(text.to_owned()))
+    }
+
+    fn resolve_entry<'a>(
+        &'a self,
+        catalog: &Catalog,
+        entry: &'a CurrencyEntry,
+    ) -> Result<(&'a str, Option<&'a CurrencyEntry>), ExchangeError> {
+        self.metadata_for(catalog, entry)
+            .or_else(|| self.custom_rate(&entry.id).map(|_| entry.id.as_str()))
+            .map(|id| (id, Some(entry)))
+            .ok_or_else(|| ExchangeError::MissingQuote(entry.id.clone()))
     }
 
     fn metadata_for<'a>(&'a self, catalog: &Catalog, entry: &'a CurrencyEntry) -> Option<&'a str> {
@@ -365,6 +521,7 @@ impl ExchangeSnapshot {
         }
         let stem = entry.exchange_icon_stem.as_deref()?;
         let mut candidates = self
+            .snapshot?
             .quotes
             .keys()
             .filter(|id| id.rsplit('/').next() == Some(stem));
@@ -397,7 +554,7 @@ struct Market {
     league: String,
     #[serde(rename = "market_pair")]
     pair: [String; 2],
-    volume_traded: Quantities,
+    volume_traded: BTreeMap<String, Number>,
     lowest_ratio: Quantities,
     highest_ratio: Quantities,
     lowest_stock: Quantities,
@@ -409,10 +566,8 @@ fn positive(number: f64) -> bool {
 }
 
 impl Market {
-    fn supported_rate(&self, currency: &str, reference: &str) -> Option<f64> {
-        let ratio = |values: &Quantities| {
-            let from = *values.get(currency)?;
-            let to = *values.get(reference)?;
+    fn supported_point(&self, currency: &str, reference: &str, hour: u64) -> Option<PricePoint> {
+        let ratio = |from: f64, to: f64| {
             let rate = to / from;
             (positive(from) && positive(to) && positive(rate)).then_some(rate)
         };
@@ -424,38 +579,65 @@ impl Market {
                 return None;
             }
         }
-        let a = ratio(&self.lowest_ratio)?;
-        let b = ratio(&self.highest_ratio)?;
+        let a = ratio(
+            *self.lowest_ratio.get(currency)?,
+            *self.lowest_ratio.get(reference)?,
+        )?;
+        let b = ratio(
+            *self.highest_ratio.get(currency)?,
+            *self.highest_ratio.get(reference)?,
+        )?;
         let (low, high) = (a.min(b), a.max(b));
-        let traded = ratio(&self.volume_traded)?;
+        let units = self.volume_traded.get(currency)?;
+        let traded = ratio(
+            units.as_f64()?,
+            self.volume_traded.get(reference)?.as_f64()?,
+        )?;
         (high / low <= MAX_BOOK_SPREAD
             && low / traded <= MAX_TRADE_BOOK_DEVIATION
             && traded / high <= MAX_TRADE_BOOK_DEVIATION)
-            .then_some(traded)
+            .then(|| PricePoint {
+                hour_unix_secs: hour,
+                price: traded,
+                volume: units.as_u64().unwrap_or_default(),
+            })
     }
 }
 
 #[derive(Default)]
 struct Samples {
-    rates: Vec<f64>,
+    points: Vec<PricePoint>,
     rejected_order_book: usize,
 }
 
+#[derive(Default)]
+struct EstimatedLeg {
+    estimate: RouteEstimate,
+    points: Vec<PricePoint>,
+}
+
 impl Samples {
-    fn estimate(mut self) -> RouteEstimate {
-        self.rates.sort_by(f64::total_cmp);
-        let initial_median = median(&self.rates);
-        let count = self.rates.len();
-        if let Some(center) = initial_median {
-            self.rates.retain(|rate| {
-                rate / center <= MAX_MEDIAN_DEVIATION && center / rate <= MAX_MEDIAN_DEVIATION
+    fn estimate(mut self) -> EstimatedLeg {
+        self.points.sort_by(|a, b| a.price.total_cmp(&b.price));
+        let mut rates: Vec<_> = self.points.iter().map(|point| point.price).collect();
+        let count = rates.len();
+        if let Some(center) = median(&rates) {
+            self.points.retain(|point| {
+                point.price / center <= MAX_MEDIAN_DEVIATION
+                    && center / point.price <= MAX_MEDIAN_DEVIATION
             });
+            rates.clear();
+            rates.extend(self.points.iter().map(|point| point.price));
         }
-        RouteEstimate {
-            rate_in_base: median(&self.rates),
-            samples: self.rates.len(),
+        let estimate = RouteEstimate {
+            rate_in_base: median(&rates),
+            samples: self.points.len(),
             rejected_order_book: self.rejected_order_book,
-            rejected_outliers: count - self.rates.len(),
+            rejected_outliers: count - self.points.len(),
+        };
+        EstimatedLeg {
+            estimate,
+            points: self.points,
         }
     }
 }
@@ -465,6 +647,7 @@ fn collect_markets<'a>(
     rows: Vec<serde_json::Value>,
     league: &str,
     base: &'a str,
+    hour: u64,
 ) {
     let mut hourly = BTreeMap::new();
     for row in rows {
@@ -485,61 +668,88 @@ fn collect_markets<'a>(
         if currency.is_empty() || currency == reference {
             continue;
         }
-        let rate = market.supported_rate(currency, reference);
+        let point = market.supported_point(currency, reference, hour);
         hourly
             .entry((currency.to_owned(), reference))
-            .and_modify(|previous: &mut Option<f64>| *previous = previous.or(rate))
-            .or_insert(rate);
+            .and_modify(|previous: &mut Option<PricePoint>| *previous = previous.or(point))
+            .or_insert(point);
     }
-    for (key, rate) in hourly {
+    for (key, point) in hourly {
         let samples = legs.entry(key).or_default();
-        if let Some(rate) = rate {
-            samples.rates.push(rate);
+        if let Some(point) = point {
+            samples.points.push(point);
         } else {
             samples.rejected_order_book += 1;
         }
     }
 }
 
+type HourlyPrices = BTreeMap<String, Vec<PricePoint>>;
+
 fn build_quotes<'a>(
     mut legs: BTreeMap<(String, &'a str), Samples>,
     base: &'a str,
-) -> BTreeMap<String, CurrencyQuote> {
-    let mut estimates: BTreeMap<String, (RouteEstimate, RouteEstimate)> = BTreeMap::new();
+) -> (BTreeMap<String, CurrencyQuote>, HourlyPrices) {
+    let mut estimates = BTreeMap::<String, (EstimatedLeg, Option<EstimatedLeg>)>::new();
     let divine = legs
         .remove(&(DIVINE_METADATA.to_owned(), base))
-        .map_or_else(RouteEstimate::default, Samples::estimate);
-    estimates.entry(DIVINE_METADATA.to_owned()).or_default().0 = divine;
+        .map_or_else(EstimatedLeg::default, Samples::estimate);
     for ((currency, reference), samples) in legs {
         let entry = estimates.entry(currency).or_default();
         if reference == base {
             entry.0 = samples.estimate();
         } else {
-            entry.1 = bridge_estimate(samples.estimate(), divine);
+            entry.1 = Some(samples.estimate());
         }
     }
-    let mut quotes: BTreeMap<_, _> = estimates
-        .into_iter()
-        .map(|(currency, (direct, via_divine))| {
-            let (route, rate_in_base) = match (direct.rate_in_base, via_divine.rate_in_base) {
-                (_, Some(rate)) if via_divine.samples > direct.samples => {
-                    (RouteDecision::ViaDivine, Some(rate))
+    let mut quotes = BTreeMap::new();
+    let mut hourly_prices = BTreeMap::new();
+    for (currency, (direct, via_divine)) in estimates {
+        let via_estimate = via_divine
+            .as_ref()
+            .map_or_else(RouteEstimate::default, |leg| {
+                bridge_estimate(leg.estimate, divine.estimate)
+            });
+        let quote = make_quote(direct.estimate, via_estimate);
+        let mut bridged = BTreeMap::new();
+        for point in via_divine.into_iter().flat_map(|leg| leg.points) {
+            if let Some(reference) = divine
+                .points
+                .iter()
+                .find(|reference| reference.hour_unix_secs == point.hour_unix_secs)
+            {
+                let price = point.price * reference.price;
+                if positive(price) {
+                    bridged.insert(point.hour_unix_secs, PricePoint { price, ..point });
                 }
-                (Some(rate), _) => (RouteDecision::Direct, Some(rate)),
-                (_, Some(rate)) => (RouteDecision::ViaDivine, Some(rate)),
-                _ => (RouteDecision::Unavailable, None),
-            };
-            (
-                currency,
-                CurrencyQuote {
-                    rate_in_base,
-                    route,
-                    direct,
-                    via_divine,
-                },
-            )
-        })
-        .collect();
+            }
+        }
+        let mut points: BTreeMap<_, _> = direct
+            .points
+            .into_iter()
+            .map(|point| (point.hour_unix_secs, point))
+            .collect();
+        if quote.route == RouteDecision::ViaDivine {
+            points.append(&mut bridged);
+        } else {
+            for (hour, point) in bridged {
+                points.entry(hour).or_insert(point);
+            }
+        }
+        if !points.is_empty() {
+            hourly_prices.insert(currency.clone(), points.into_values().collect());
+        }
+        quotes.insert(currency, quote);
+    }
+    if !divine.points.is_empty() {
+        let mut points = divine.points;
+        points.sort_by_key(|point| point.hour_unix_secs);
+        hourly_prices.insert(DIVINE_METADATA.to_owned(), points);
+    }
+    quotes.insert(
+        DIVINE_METADATA.to_owned(),
+        make_quote(divine.estimate, RouteEstimate::default()),
+    );
     quotes.insert(
         base.to_owned(),
         CurrencyQuote {
@@ -549,7 +759,24 @@ fn build_quotes<'a>(
             via_divine: RouteEstimate::default(),
         },
     );
-    quotes
+    (quotes, hourly_prices)
+}
+
+fn make_quote(direct: RouteEstimate, via_divine: RouteEstimate) -> CurrencyQuote {
+    let (route, rate_in_base) = match (direct.rate_in_base, via_divine.rate_in_base) {
+        (_, Some(rate)) if via_divine.samples > direct.samples => {
+            (RouteDecision::ViaDivine, Some(rate))
+        }
+        (Some(rate), _) => (RouteDecision::Direct, Some(rate)),
+        (_, Some(rate)) => (RouteDecision::ViaDivine, Some(rate)),
+        _ => (RouteDecision::Unavailable, None),
+    };
+    CurrencyQuote {
+        rate_in_base,
+        route,
+        direct,
+        via_divine,
+    }
 }
 
 fn bridge_estimate(first: RouteEstimate, second: RouteEstimate) -> RouteEstimate {
