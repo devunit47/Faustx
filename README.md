@@ -106,3 +106,7 @@ cargo run --release -p faustx-app -- --self-test
 Faustx はゲームプロセスとは独立して動作し、ゲームメモリの読み取り・書き換え、コード注入、パケット傍受、自動操作は一切行いません。クリップボードの読み書きとブラウザ起動はユーザーの手動操作で実行します。バックグラウンドでは、ユーザーが有効化したログの読み取りと公式 Trade の定期チェックを実行します。
 
 Faustx は Grinding Gear Games と提携しておらず、同社の承認・推奨を受けていません。
+
+## ライセンス
+
+本プロジェクトは [MIT License](LICENSE-MIT) または [Apache License, Version 2.0](LICENSE-APACHE) のいずれか（`MIT OR Apache-2.0`）のデュアルライセンスで提供されます。利用しているサードパーティクレートおよび公開データ出典については [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
