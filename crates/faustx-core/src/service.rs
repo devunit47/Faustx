@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use faustx_data::{
-    Catalog, CrossLocaleIndex, ImportReport, ItemEntry, ItemKind, LookupKind, normalize,
+    Catalog, CrossLocaleIndex, ImportReport, ItemEntry, ItemKind, LookupKind,
+    builtin_currency_icon, normalize,
 };
 pub use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize};
@@ -22,8 +23,8 @@ use crate::model::{GameVersion, ItemRarity, Locale, ParsedItem, TradeQuery};
 use crate::parser::{ParseError, parse_item_text};
 use crate::poe_ninja::{
     PoeNinjaClient, ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceSource,
-    ReferenceTarget, RelatedReferencePrice, UnidentifiedCandidate, all_types, currency_types,
-    poe2_unique_types, positive, preferred_types, related_items, unique_types,
+    ReferenceTarget, RelatedReferencePrice, UnidentifiedCandidate, all_types, base_currency,
+    currency_types, poe2_unique_types, positive, preferred_types, related_items, unique_types,
 };
 use crate::query::{
     QueryOptions, build_trade_query, official_trade_query_url, query_from_lookup_hit,
@@ -306,6 +307,9 @@ impl CoreService {
             return self.reference_candidates(market, item, offline);
         }
         let mut price = self.reference_quote(market, target, offline)?;
+        if price.name == price.base_currency && price.divine_amount.is_none() {
+            self.complete_divine_rate(market, &mut price, offline);
+        }
         let mut offline = offline;
         price.related = related_items(market.game, &price.name)
             .filter_map(|(name, categories)| {
@@ -323,7 +327,36 @@ impl CoreService {
                 })
             })
             .collect();
-        Ok(ReferencePriceResult::Quote(price))
+        Ok(ReferencePriceResult::Quote(Box::new(price)))
+    }
+
+    /// Resolves just the currency quote for the dedicated appraisal view.
+    ///
+    /// # Errors
+    /// Returns an error if the primary quote cannot be resolved.
+    pub fn resolve_currency_appraisal(
+        &mut self,
+        market: &MarketScope,
+        item: &ParsedItem,
+    ) -> Result<ReferencePriceResult, ReferenceError> {
+        let mut price = self.reference_quote(market, ReferenceTarget::Item(item), false)?;
+        if price.divine_amount.is_none() && price.name != "Divine Orb" {
+            self.complete_divine_rate(market, &mut price, false);
+        }
+        Ok(ReferencePriceResult::Quote(Box::new(price)))
+    }
+
+    fn complete_divine_rate(
+        &mut self,
+        market: &MarketScope,
+        price: &mut ReferencePrice,
+        offline: bool,
+    ) {
+        price.divine_amount = self
+            .poe_ninja
+            .divine_in_base(market, offline)
+            .map(|divine| price.base_amount / divine)
+            .filter(|amount| positive(*amount));
     }
 
     fn reference_candidates(
@@ -491,15 +524,22 @@ impl CoreService {
                 ReferenceSource::OfficialExchange
             },
             base_amount,
-            base_currency: match market.game {
-                GameVersion::Poe1 => "Chaos Orb",
-                GameVersion::Poe2 => "Exalted Orb",
-            }
-            .into(),
+            base_currency: base_currency(market.game).into(),
             divine_amount,
             change_7d_percent: None,
             listing_count: None,
             note,
+            icon_url: entry.and_then(|entry| {
+                entry
+                    .icon_path
+                    .as_deref()
+                    .and_then(crate::icon_cache::official_icon_url)
+                    .or_else(|| {
+                        builtin_currency_icon(market.game, &entry.id)
+                            .and_then(crate::icon_cache::official_icon_url)
+                    })
+            }),
+            trend_currency: None,
             sparkline_7d: Vec::new(),
             related: Vec::new(),
         })

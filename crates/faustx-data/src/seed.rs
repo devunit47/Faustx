@@ -49,6 +49,32 @@ const CURRENCIES: [(&str, &str, &str, &str, &str); 6] = [
     ),
 ];
 
+// The paths are from each game's official Trade data/static response.
+#[must_use]
+pub fn builtin_currency_icon(game: GameVersion, id: &str) -> Option<&'static str> {
+    Some(match (game, id) {
+        (GameVersion::Poe1, "chaos") => {
+            "/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lSZXJvbGxSYXJlIiwic2NhbGUiOjF9XQ/46a2347805/CurrencyRerollRare.png"
+        }
+        (GameVersion::Poe1, "exalted") => {
+            "/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lBZGRNb2RUb1JhcmUiLCJzY2FsZSI6MX1d/33f2656aea/CurrencyAddModToRare.png"
+        }
+        (GameVersion::Poe1, "divine") => {
+            "/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lNb2RWYWx1ZXMiLCJzY2FsZSI6MX1d/ec48896769/CurrencyModValues.png"
+        }
+        (GameVersion::Poe2, "chaos") => {
+            "/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lSZXJvbGxSYXJlIiwic2NhbGUiOjEsInJlYWxtIjoicG9lMiJ9XQ/c0ca392a78/CurrencyRerollRare.png"
+        }
+        (GameVersion::Poe2, "exalted") => {
+            "/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lBZGRNb2RUb1JhcmUiLCJzY2FsZSI6MSwicmVhbG0iOiJwb2UyIn1d/ad7c366789/CurrencyAddModToRare.png"
+        }
+        (GameVersion::Poe2, "divine") => {
+            "/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lNb2RWYWx1ZXMiLCJzY2FsZSI6MSwicmVhbG0iOiJwb2UyIn1d/2986e220b3/CurrencyModValues.png"
+        }
+        _ => return None,
+    })
+}
+
 const LIFE: &str = "3299347043";
 const FIRE: &str = "3372524247";
 const COLD: &str = "4220027924";
@@ -183,6 +209,7 @@ fn seed_items(catalog: &mut Catalog, game: GameVersion) {
             id: id.to_owned(),
             metadata_id: format!("Metadata/Items/Currency/{metadata}"),
             exchange_icon_stem: None,
+            icon_path: builtin_currency_icon(game, id).map(str::to_owned),
             name: name.clone(),
             aliases: vec![alias.to_owned()],
         });

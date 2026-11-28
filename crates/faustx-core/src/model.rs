@@ -179,6 +179,17 @@ pub struct ParsedItem {
 
 impl ParsedItem {
     #[must_use]
+    pub fn stack_size(&self) -> Option<u32> {
+        let value = self.properties.get("stack_size")?;
+        let count = value.split('/').next()?;
+        let mut size = 0_u32;
+        for digit in count.chars().filter(|ch| *ch != ',' && !ch.is_whitespace()) {
+            size = size.checked_mul(10)?.checked_add(digit.to_digit(10)?)?;
+        }
+        (size > 0).then_some(size)
+    }
+
+    #[must_use]
     pub fn is_unidentified_unique(&self) -> bool {
         self.rarity == ItemRarity::Unique && self.flags.unidentified
     }

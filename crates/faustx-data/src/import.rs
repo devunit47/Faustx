@@ -540,6 +540,7 @@ fn import_currencies(
                         .as_deref()
                         .and_then(exchange_icon_stem)
                         .map(str::to_owned),
+                    icon_path: entry.image.clone(),
                     name: LocalizedText::new(
                         translations
                             .get(&(group.id.as_str(), id))
@@ -619,11 +620,38 @@ fn merge_currency(current: &mut CurrencyEntry, incoming: CurrencyEntry) {
     if incoming.exchange_icon_stem.is_some() {
         current.exchange_icon_stem = incoming.exchange_icon_stem;
     }
+    if incoming.icon_path.is_some() {
+        current.icon_path = incoming.icon_path;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_currency_icon_and_accepts_catalogs_without_it() -> serde_json::Result<()> {
+        let static_data: Response<StaticEntry> = serde_json::from_str(
+            r#"{"result":[{"id":"Currency","entries":[{"id":"alchemy","text":"Orb of Alchemy","image":"/gen/image/token/Alchemy.png"}]}]}"#,
+        )?;
+        let imported = import_currencies(GameVersion::Poe1, &static_data, &static_data, &[]);
+        assert_eq!(
+            imported[0].icon_path.as_deref(),
+            Some("/gen/image/token/Alchemy.png")
+        );
+
+        let mut json = serde_json::to_value(&imported[0])?;
+        let object = json.as_object_mut().expect("serialized currency record");
+        assert!(object.remove("icon_path").is_some());
+        let older: CurrencyEntry = serde_json::from_value(json)?;
+        assert_eq!(older.icon_path, None);
+        assert!(serde_json::to_value(&older)?.get("icon_path").is_none());
+        let mut merged = older.clone();
+        merge_currency(&mut merged, imported[0].clone());
+        merge_currency(&mut merged, older);
+        assert_eq!(merged.icon_path, imported[0].icon_path);
+        Ok(())
+    }
 
     #[test]
     fn joins_both_games_uses_ids_and_preserves_seed_metadata() {

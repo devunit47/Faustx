@@ -491,9 +491,23 @@ fn execute(
                 consumed: ids.len().min(LISTINGS_PER_FETCH),
             })
         }
-        Job::ReferencePrice(market, item) => Ok(Output::ReferencePrice(
-            service.resolve_reference_price(&market, ReferenceTarget::Item(&item), false),
-        )),
+        Job::ReferencePrice(market, item) => {
+            if service.exchange_snapshot(&market).is_none()
+                && let Ok(now_unix_secs) = now()
+            {
+                drop(service.load_cached_exchange(&SyncExchangeRequest {
+                    market: market.clone(),
+                    now_unix_secs,
+                    hours: TREND_HOURS,
+                }));
+            }
+            let price = if item.rarity == faustx_core::ItemRarity::Currency {
+                service.resolve_currency_appraisal(&market, &item)
+            } else {
+                service.resolve_reference_price(&market, ReferenceTarget::Item(&item), false)
+            };
+            Ok(Output::ReferencePrice(price))
+        }
         Job::LookupSearch(hit, league, locale) => {
             let search = lookup_search(service, &hit, league, locale)?;
             prices(service, directory, search, locale)
@@ -890,6 +904,60 @@ mod tests {
         fn post_json(&self, _: &str, _: &serde_json::Value) -> Result<HttpResponse, HttpError> {
             Err(HttpError::Transport("Unexpected POST".into()))
         }
+    }
+
+    #[test]
+    fn reference_job_uses_an_exchange_snapshot_cached_on_disk() -> Result<(), JobError> {
+        use faustx_core::exchange::{DIVINE_METADATA, latest_completed_hour};
+
+        let directory =
+            crate::settings::tests::TestDirectory::new().map_err(|error| detail(&error))?;
+        let market = MarketScope {
+            game: GameVersion::Poe1,
+            league: "Standard".into(),
+        };
+        let base = base_metadata(market.game);
+        let payload = serde_json::json!({"markets": [{
+            "league": market.league,
+            "market_pair": [DIVINE_METADATA, base],
+            "volume_traded": { (DIVINE_METADATA): 2, (base): 300 },
+            "lowest_ratio": { (DIVINE_METADATA): 1, (base): 150 },
+            "highest_ratio": { (DIVINE_METADATA): 1, (base): 150 },
+            "lowest_stock": { (DIVINE_METADATA): 5, (base): 5 },
+            "highest_stock": { (DIVINE_METADATA): 5, (base): 5 }
+        }]});
+        let hour = latest_completed_hour(now()?);
+        fs::write(
+            directory.0.join(format!("poe1-{hour}.json")),
+            payload.to_string(),
+        )
+        .map_err(|error| detail(&error))?;
+        let catalog = Catalog::builtin_seed();
+        let item = faustx_core::parse_item_text(
+            "Rarity: Currency\nChaos Orb",
+            &catalog,
+            Some(market.game),
+        )
+        .map_err(|error| detail(&error))?;
+        let mut service = CoreService::with_transport(
+            catalog,
+            Arc::new(CatalogFixture),
+            Some(directory.0.clone()),
+        );
+        assert!(service.exchange_snapshot(&market).is_none());
+        let output = execute(
+            Job::ReferencePrice(market, Box::new(item)),
+            None,
+            &mut service,
+            &mut WorkflowWorker::new(Settings::default().active_leagues()),
+        )?;
+        assert!(
+            matches!(output, Output::ReferencePrice(Ok(ReferencePriceResult::Quote(price)))
+            if price.source == faustx_core::ReferenceSource::OfficialExchange
+                && (price.base_amount - 1.0).abs() < 1e-9
+                && price.divine_amount.is_some_and(|amount| (amount - 1.0 / 150.0).abs() < 1e-9))
+        );
+        Ok(())
     }
 
     #[test]

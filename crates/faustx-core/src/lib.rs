@@ -6,6 +6,7 @@ pub mod equipment;
 pub mod exchange;
 pub mod history;
 pub mod http;
+pub mod icon_cache;
 pub mod live_search;
 pub mod model;
 mod modifier;

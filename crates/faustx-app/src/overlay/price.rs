@@ -3,22 +3,27 @@ mod listings;
 pub(super) mod roll;
 
 use std::{
+    path::{Path, PathBuf},
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use faustx_core::icon_cache::{self, official_icon_url};
 use faustx_core::{
     AffixKind, CorruptedFilter, EquipmentMetrics, GameVersion, ItemRarity, ListedWithin, Locale,
-    ParsedItem, ParsedModifier, ReferenceError, ReferencePriceResult, ReferenceSource, StatKind,
-    TradeStatus, UnidentifiedCandidate,
+    ParsedItem, ParsedModifier, ReferenceError, ReferencePrice, ReferencePriceResult,
+    ReferenceSource, StatKind, TradeStatus, UnidentifiedCandidate,
     trade_client::{
         LISTINGS_PER_FETCH, PriceCheckResult, summarize_listings, unique_seller_listings,
     },
 };
+use faustx_data::builtin_currency_icon;
 use faustx_win32::CopyMode;
 use gpui_kit::{
-    Anchor, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    Anchor, AnyElement, App, Asset, Context, Div, Image, ImageFormat, InteractiveElement,
+    IntoElement, ParentElement, RenderImage, SharedString, StatefulInteractiveElement, Styled,
+    Window,
     assets::IconName,
     base::{Disableable, StyledExt},
     component::theme::ActiveTheme,
@@ -30,7 +35,7 @@ use gpui_kit::{
         menu::{DropdownMenu, PopupMenuItem},
         tooltip::Tooltip,
     },
-    div,
+    div, img,
     prelude::FluentBuilder,
     px, rgb,
 };
@@ -50,6 +55,11 @@ const TIER_WIDTH: f32 = 32.;
 
 impl Overlay {
     pub(super) fn price_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
+        if let Some(selection) = &model.item
+            && selection.item.rarity == ItemRarity::Currency
+        {
+            return Self::currency_panel(&selection.item, model, palette, cx);
+        }
         let view = if self.price_view == PriceView::Comparison && model.comparison.is_none() {
             PriceView::Appraisal
         } else {
@@ -124,6 +134,93 @@ impl Overlay {
                     .as_ref()
                     .map(|prices| self.price_results(prices, model, palette, cx)),
             )
+    }
+
+    fn currency_panel(
+        item: &ParsedItem,
+        model: &Model,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
+        let quote = model
+            .reference_price
+            .as_ref()
+            .and_then(|result| match result {
+                Ok(ReferencePriceResult::Quote(price)) => Some(price),
+                _ => None,
+            });
+        let names = item.localized_name.as_ref();
+        let english = names
+            .map(|name| name.en.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| quote.map(|price| price.name.as_str()));
+        let label = names
+            .map(|name| name.get(locale))
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| (locale == Locale::En).then_some(english).flatten())
+            .unwrap_or(&item.name);
+        let stack = item.stack_size().filter(|&count| count > 1);
+        let target_icon = |size| {
+            currency_icon_sized(
+                model,
+                item.game,
+                english.unwrap_or(label),
+                quote.and_then(|price| price.icon_url.as_deref()),
+                size,
+            )
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .pb_2()
+            .child(target_icon(28.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(heading(label.to_owned()).truncate())
+                    .children(
+                        english
+                            .filter(|name| locale == Locale::Ja && *name != label)
+                            .map(|name| hint(cx, name.to_owned()).text_xs().truncate()),
+                    ),
+            )
+            .children(stack.map(|count| {
+                let count = match locale {
+                    Locale::Ja => format!("所持 {count}個"),
+                    Locale::En => format!("Stack {count}"),
+                };
+                badge(count, cx.theme().muted_foreground).rounded_full()
+            }));
+        let panel = div().flex().flex_col().min_w_0().gap_2().child(header);
+        let Some(quote) = quote else {
+            return panel
+                .children(
+                    model
+                        .reference_price
+                        .as_ref()
+                        .map(|price| reference_chip(price, locale, palette, cx)),
+                )
+                .when(model.can_submit(), |panel| {
+                    panel.child(div().child(Self::model_button(
+                        cx,
+                        "load-currency-rate",
+                        tr(locale, "参考価格を取得", "Load reference price"),
+                        Model::search_reference_price,
+                    )))
+                });
+        };
+        panel
+            .children(
+                currency_rate_rows(item.game, quote, stack).map(|rate| {
+                    currency_rate_card(&rate, item.game, model, palette, &target_icon, cx)
+                }),
+            )
+            .child(currency_footer(quote, locale, palette, cx))
     }
 
     fn catalog_hint(item: &ParsedItem, model: &Model, cx: &Context<Self>) -> Option<Div> {
@@ -700,11 +797,7 @@ fn reference_chip(
         }
         Err(error) => return hint(cx, error.to_string()).text_xs(),
     };
-    let source = match price.source {
-        ReferenceSource::CustomRate => tr(locale, "カスタムレート", "Custom rate"),
-        ReferenceSource::OfficialExchange => tr(locale, "公式 Exchange", "Official Exchange"),
-        ReferenceSource::PoeNinja => "poe.ninja",
-    };
+    let source = reference_source_label(price.source, locale);
     let unit = reference_unit(&price.base_currency);
     let divine = price.divine_amount.map_or_else(String::new, |value| {
         format!(" ({} div)", compact_number(value))
@@ -712,24 +805,24 @@ fn reference_chip(
     let trend = price
         .change_7d_percent
         .map_or_else(String::new, |change| format!(" · 7d {change:+.1}%"));
-    let text = format!(
+    let color = rgb(readable_text(palette.highlight, palette.surface));
+    let label = format!(
         "{source} · {} {unit}{divine}{trend}",
         compact_number(price.base_amount)
     );
-    let color = rgb(readable_text(palette.highlight, palette.surface));
     div()
         .flex()
         .flex_col()
+        .gap_1()
         .min_w_0()
         .max_w_full()
-        .gap_1()
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_1()
-                .child(badge(text, color.into()))
+                .child(badge(label, color.into()))
                 .children(reference_sparkline(&price.sparkline_7d, palette, cx)),
         )
         .when(!price.related.is_empty(), |chip| {
@@ -760,6 +853,318 @@ fn reference_chip(
                     .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
             )
         })
+}
+
+fn reference_source_label(source: ReferenceSource, locale: Locale) -> &'static str {
+    match source {
+        ReferenceSource::CustomRate => tr(locale, "カスタムレート", "Custom rate"),
+        ReferenceSource::OfficialExchange => tr(locale, "公式 Exchange", "Official Exchange"),
+        ReferenceSource::PoeNinja => "poe.ninja",
+    }
+}
+
+struct CurrencyUnit {
+    id: &'static str,
+    en: &'static str,
+    ja: &'static str,
+}
+
+const CHAOS: CurrencyUnit = CurrencyUnit {
+    id: "chaos",
+    en: "Chaos Orb",
+    ja: "カオスオーブ",
+};
+const EXALTED: CurrencyUnit = CurrencyUnit {
+    id: "exalted",
+    en: "Exalted Orb",
+    ja: "高貴なオーブ",
+};
+const DIVINE: CurrencyUnit = CurrencyUnit {
+    id: "divine",
+    en: "Divine Orb",
+    ja: "神のオーブ",
+};
+
+struct CurrencyRate {
+    unit: CurrencyUnit,
+    amount: Option<f64>,
+    stack: Option<(u32, Option<f64>)>,
+}
+
+impl CurrencyRate {
+    fn inverse_label(&self, locale: Locale) -> Option<String> {
+        let inverse = self
+            .amount
+            .filter(|&amount| 0.0 < amount && amount < 1.0)?
+            .recip();
+        let value = currency_number(inverse.is_finite().then_some(inverse)?);
+        let unit = &self.unit;
+        Some(match locale {
+            Locale::Ja => format!("参考: 1 {} ≒ {value} 個", unit.ja),
+            Locale::En => format!("Ref: 1 {} ≈ {value}", unit.en),
+        })
+    }
+}
+
+fn currency_rate_card(
+    rate: &CurrencyRate,
+    game: GameVersion,
+    model: &Model,
+    palette: Palette,
+    target_icon: &impl Fn(f32) -> Div,
+    cx: &Context<Overlay>,
+) -> Div {
+    let locale = model.locale;
+    let unit = tr(locale, rate.unit.ja, rate.unit.en);
+    let line = |count, amount, color| {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(target_icon(16.))
+            .child(div().child(currency_quantity(count, locale)))
+            .child(hint(cx, "→"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_right()
+                    .font_bold()
+                    .text_color(color)
+                    .child(currency_amount(amount)),
+            )
+            .child(currency_icon_sized(model, game, rate.unit.en, None, 20.))
+            .child(div().w(px(96.)).flex_shrink_0().child(unit))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded_md()
+        .px_3()
+        .py_2()
+        .child(line(1, rate.amount, cx.theme().foreground))
+        .children(rate.stack.map(|(count, total)| {
+            line(
+                count,
+                total,
+                rgb(readable_text(palette.highlight, palette.surface)).into(),
+            )
+        }))
+        .children(rate.inverse_label(locale).map(|label| {
+            hint(cx, label)
+                .text_xs()
+                .text_right()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .pt_1()
+        }))
+}
+
+fn currency_rate_rows(
+    game: GameVersion,
+    price: &ReferencePrice,
+    count: Option<u32>,
+) -> impl Iterator<Item = CurrencyRate> {
+    let base = match game {
+        GameVersion::Poe1 => CHAOS,
+        GameVersion::Poe2 => EXALTED,
+    };
+    [
+        (base, Some(price.base_amount)),
+        (DIVINE, price.divine_amount),
+    ]
+    .into_iter()
+    .filter(|(unit, _)| !price.name.eq_ignore_ascii_case(unit.en))
+    .map(move |(unit, amount)| {
+        let amount = amount.filter(|amount| amount.is_finite() && *amount > 0.0);
+        let stack = count.filter(|&count| count > 1).map(|count| {
+            let total = amount
+                .map(|amount| amount * f64::from(count))
+                .filter(|total| total.is_finite());
+            (count, total)
+        });
+        CurrencyRate {
+            unit,
+            amount,
+            stack,
+        }
+    })
+}
+
+fn currency_number(value: f64) -> String {
+    if 0.0 < value && value < 0.01 {
+        return "<0.01".into();
+    }
+    let rounded = if value < 1e14 {
+        // Account for a half-cent represented one float below the exact midpoint.
+        (value * 100.0).next_up().round() / 100.0
+    } else {
+        value
+    };
+    format!("{rounded:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+fn currency_quantity(count: u32, locale: Locale) -> String {
+    match locale {
+        Locale::Ja => format!("{count}個"),
+        Locale::En => count.to_string(),
+    }
+}
+
+fn currency_amount(amount: Option<f64>) -> String {
+    amount.map_or_else(|| "—".into(), currency_number)
+}
+
+fn currency_source_label(source: ReferenceSource, locale: Locale) -> String {
+    let source = reference_source_label(source, locale);
+    format!("{}: {source}", tr(locale, "出典", "Source"))
+}
+
+fn currency_trend_label(unit: Option<&str>, locale: Locale) -> String {
+    let name = match unit {
+        Some("Chaos Orb") => tr(locale, "カオス", "Chaos"),
+        Some("Exalted Orb") => tr(locale, "高貴", "Exalted"),
+        Some("Divine Orb") => tr(locale, "神", "Divine"),
+        Some(name) => name,
+        None => return tr(locale, "過去7日推移", "7d trend").into(),
+    };
+    match locale {
+        Locale::Ja => format!("過去7日({name}建て)"),
+        Locale::En => format!("7d ({name})"),
+    }
+}
+
+fn currency_change_label(change: f64) -> String {
+    let sign = if change < 0.0 {
+        "−"
+    } else if change > 0.0 {
+        "+"
+    } else {
+        "±"
+    };
+    format!("{sign}{}%", currency_number(change.abs()))
+}
+
+fn currency_footer(
+    quote: &ReferencePrice,
+    locale: Locale,
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Div {
+    let change = quote.change_7d_percent.filter(|change| change.is_finite());
+    let sparkline = reference_sparkline(&quote.sparkline_7d, palette, cx);
+    div()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .pt_2()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(hint(cx, currency_source_label(quote.source, locale)).text_xs())
+        .when(change.is_some() || sparkline.is_some(), |footer| {
+            footer.child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .child(hint(
+                        cx,
+                        currency_trend_label(quote.trend_currency.as_deref(), locale),
+                    ))
+                    .children(change.map(|change| {
+                        let color = if change > 0.0 {
+                            rgb(readable_text(palette.success, palette.surface)).into()
+                        } else if change < 0.0 {
+                            rgb(readable_text(palette.danger, palette.surface)).into()
+                        } else {
+                            cx.theme().muted_foreground
+                        };
+                        div().text_color(color).child(currency_change_label(change))
+                    }))
+                    .children(sparkline),
+            )
+        })
+}
+
+struct CurrencyIcon;
+
+impl Asset for CurrencyIcon {
+    type Source = (PathBuf, String);
+    type Output = Result<Arc<RenderImage>, Instant>;
+
+    fn load(
+        (directory, url): Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            icon_cache::load(&directory, &url)
+                .and_then(|bytes| {
+                    Image::from_bytes(ImageFormat::Png, bytes)
+                        .to_image_data(renderer)
+                        .ok()
+                })
+                .ok_or_else(Instant::now)
+        }
+    }
+}
+
+fn currency_icon_sized(
+    model: &Model,
+    game: GameVersion,
+    name: &str,
+    quote_icon: Option<&str>,
+    size: f32,
+) -> Div {
+    let slot = div().size(px(size)).flex_shrink_0();
+    let Some(directory) = model.data_dir.as_deref() else {
+        return slot;
+    };
+    let entry = model.dictionary.as_ref().and_then(|(catalog, _)| {
+        catalog
+            .currencies
+            .iter()
+            .find(|entry| entry.game == game && (entry.name.en == name || entry.name.ja == name))
+    });
+    let url = entry
+        .and_then(|entry| entry.icon_path.as_deref())
+        .and_then(official_icon_url)
+        .or_else(|| {
+            let unit = [CHAOS, EXALTED, DIVINE]
+                .into_iter()
+                .find(|unit| name == unit.en || name == unit.ja)?;
+            builtin_currency_icon(game, unit.id).and_then(official_icon_url)
+        })
+        .or_else(|| quote_icon.and_then(official_icon_url));
+    slot.children(url.map(|url| currency_image(directory, url)))
+}
+
+fn currency_image(directory: &Path, url: String) -> gpui_kit::Img {
+    let source = (directory.to_path_buf(), url);
+    img(move |window: &mut Window, cx: &mut App| {
+        match window.use_asset::<CurrencyIcon>(&source, cx)? {
+            Ok(image) => Some(Ok(image)),
+            Err(failed_at) => {
+                if failed_at.elapsed() >= Duration::from_secs(60) {
+                    cx.remove_asset::<CurrencyIcon>(&source);
+                    drop(window.use_asset::<CurrencyIcon>(&source, cx));
+                }
+                None
+            }
+        }
+    })
+    .size_full()
 }
 
 fn candidate_prices(
@@ -2113,6 +2518,172 @@ fn rarity_name(rarity: ItemRarity, locale: Locale) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn currency_numbers_round_to_two_places_without_trailing_zeroes() {
+        for (amount, label) in [
+            (0.0, "0"),
+            (150.0, "150"),
+            (12.50, "12.5"),
+            (12.34, "12.34"),
+            (12.125, "12.13"),
+            (1.005, "1.01"),
+            (0.126, "0.13"),
+            (0.01, "0.01"),
+            (0.004_123_45, "<0.01"),
+        ] {
+            assert_eq!(currency_number(amount), label);
+        }
+    }
+
+    #[test]
+    fn currency_rates_exclude_self_and_include_stack_totals_in_each_market() {
+        let mut price = ReferencePrice {
+            name: String::new(),
+            source: ReferenceSource::PoeNinja,
+            base_amount: 0.0,
+            base_currency: String::new(),
+            divine_amount: None,
+            change_7d_percent: None,
+            trend_currency: None,
+            listing_count: None,
+            note: None,
+            icon_url: None,
+            sparkline_7d: vec![],
+            related: vec![],
+        };
+        for (game, base, divine_in_base) in [
+            (GameVersion::Poe1, CHAOS, 150.0_f64),
+            (GameVersion::Poe2, EXALTED, 240.0),
+        ] {
+            for (target, amount, divines, expected) in [
+                (
+                    "Orb of Alchemy",
+                    0.25,
+                    0.0001,
+                    vec![
+                        (base.en, "0.25".into(), "5".to_owned()),
+                        (DIVINE.en, "<0.01".into(), "<0.01".into()),
+                    ],
+                ),
+                (
+                    base.en,
+                    1.0,
+                    divine_in_base.recip(),
+                    vec![(
+                        DIVINE.en,
+                        "<0.01".into(),
+                        currency_number(20.0 / divine_in_base),
+                    )],
+                ),
+                (
+                    DIVINE.en,
+                    divine_in_base,
+                    1.0,
+                    vec![(
+                        base.en,
+                        currency_number(divine_in_base),
+                        currency_number(20.0 * divine_in_base),
+                    )],
+                ),
+            ] {
+                price.name = target.into();
+                price.base_currency = base.en.into();
+                price.base_amount = amount;
+                price.divine_amount = Some(divines);
+                let rows = currency_rate_rows(game, &price, Some(20))
+                    .map(|rate| {
+                        let (count, total) = rate.stack.unwrap();
+                        assert_eq!(count, 20);
+                        (
+                            rate.unit.en,
+                            currency_amount(rate.amount),
+                            currency_amount(total),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(rows, expected);
+                for count in [None, Some(1)] {
+                    assert!(
+                        currency_rate_rows(game, &price, count).all(|rate| rate.stack.is_none())
+                    );
+                }
+            }
+        }
+        price.divine_amount = None;
+        price.name = "Orb of Alchemy".into();
+        let divine_rate = currency_rate_rows(GameVersion::Poe1, &price, Some(20))
+            .last()
+            .unwrap();
+        assert_eq!(currency_amount(divine_rate.amount), "—");
+        assert_eq!(divine_rate.stack, Some((20, None)));
+    }
+
+    #[test]
+    fn currency_inverse_is_an_optional_reference_below_one() {
+        assert_eq!(currency_quantity(1, Locale::Ja), "1個");
+        assert_eq!(currency_quantity(20, Locale::En), "20");
+        let mut rate = CurrencyRate {
+            unit: DIVINE,
+            amount: Some(0.27),
+            stack: None,
+        };
+        assert_eq!(currency_amount(rate.amount), "0.27");
+        assert_eq!(
+            rate.inverse_label(Locale::Ja).as_deref(),
+            Some("参考: 1 神のオーブ ≒ 3.7 個")
+        );
+        assert_eq!(
+            rate.inverse_label(Locale::En).as_deref(),
+            Some("Ref: 1 Divine Orb ≈ 3.7")
+        );
+        for amount in [
+            None,
+            Some(0.0),
+            Some(f64::from_bits(1)),
+            Some(1.0),
+            Some(2.0),
+        ] {
+            rate.amount = amount;
+            assert!(rate.inverse_label(Locale::En).is_none());
+        }
+    }
+
+    #[test]
+    fn currency_footer_labels_source_and_trend_separately() {
+        for (source, ja, en) in [
+            (
+                ReferenceSource::PoeNinja,
+                "出典: poe.ninja",
+                "Source: poe.ninja",
+            ),
+            (
+                ReferenceSource::OfficialExchange,
+                "出典: 公式 Exchange",
+                "Source: Official Exchange",
+            ),
+            (
+                ReferenceSource::CustomRate,
+                "出典: カスタムレート",
+                "Source: Custom rate",
+            ),
+        ] {
+            assert_eq!(currency_source_label(source, Locale::Ja), ja);
+            assert_eq!(currency_source_label(source, Locale::En), en);
+        }
+        for (unit, ja, en) in [
+            (Some(CHAOS.en), "過去7日(カオス建て)", "7d (Chaos)"),
+            (Some(EXALTED.en), "過去7日(高貴建て)", "7d (Exalted)"),
+            (Some(DIVINE.en), "過去7日(神建て)", "7d (Divine)"),
+            (None, "過去7日推移", "7d trend"),
+        ] {
+            assert_eq!(currency_trend_label(unit, Locale::Ja), ja);
+            assert_eq!(currency_trend_label(unit, Locale::En), en);
+        }
+        for (value, label) in [(4.2, "+4.2%"), (-3.505, "−3.51%"), (-0.0, "±0%")] {
+            assert_eq!(currency_change_label(value), label);
+        }
+    }
 
     #[test]
     fn price_filter_choices_and_estimate_use_the_localized_labels() {

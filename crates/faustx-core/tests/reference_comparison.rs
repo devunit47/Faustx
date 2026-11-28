@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 fn quote(result: ReferencePriceResult) -> ReferencePrice {
     match result {
-        ReferencePriceResult::Quote(quote) => quote,
+        ReferencePriceResult::Quote(quote) => *quote,
         ReferencePriceResult::Unidentified { .. } => unreachable!("expected a one-unit quote"),
     }
 }
@@ -66,8 +66,11 @@ impl HttpTransport for MarketTransport {
         {
             json!({"lines":[{"name":"Belt A","baseType":"Heavy Belt","primaryValue":0.75,"listingCount":55}]})
         } else if url.ends_with("&type=Currency") {
-            json!({"lines":[{"currencyTypeName":"Divine Orb","chaosEquivalent":150.0,
-                "receive":{"listing_count":50},"receiveSparkLine":{"data":[0.0,4.2],"totalChange":4.2}}]})
+            json!({
+                "lines":[{"currencyTypeName":"Divine Orb","chaosEquivalent":150.0,
+                    "receive":{"listing_count":50},"receiveSparkLine":{"data":[0.0,4.2],"totalChange":4.2}}],
+                "currencyDetails":[{"id":1,"name":"Chaos Orb","icon":"https://web.poecdn.com/image/Chaos.png"}]
+            })
         } else if url.contains("/stash/current/currency/") && url.ends_with("&type=Fragment") {
             json!({"lines":[{"currencyTypeName":"Sacrifice at Midnight","chaosEquivalent":3.0}]})
         } else if url.contains("/exchange/current/") && url.ends_with("&type=Fragment") {
@@ -310,6 +313,7 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     );
     near(price.divine_amount, 1.0);
     near(price.change_7d_percent, 4.2);
+    assert_eq!(price.trend_currency.as_deref(), Some("Chaos Orb"));
     assert_eq!(price.sparkline_7d, [Some(0.0), Some(4.2)]);
     assert_eq!(price.listing_count, Some(50));
     assert_eq!(
@@ -355,6 +359,43 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
         core.convert_live_price(&market, 1.0, "divine", "chaos"),
         125.0,
     );
+    assert_eq!(transport.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn primary_currencies_resolve_both_sides_from_one_overview_per_game() {
+    let transport = Arc::new(MarketTransport::default());
+    let mut core = CoreService::with_transport(Catalog::builtin_seed(), transport.clone(), None);
+    for (game, name, divisor) in [
+        (GameVersion::Poe1, "Chaos Orb", 150.0_f64),
+        (GameVersion::Poe2, "Exalted Orb", 200.0),
+    ] {
+        let market = MarketScope { game, ..market() };
+        let item = core
+            .parse_clipboard_item(&ParseItemRequest {
+                text: format!("Rarity: Currency\n{name}"),
+                game_hint: Some(game),
+            })
+            .unwrap();
+        let base = core
+            .resolve_currency_appraisal(&market, &item)
+            .map(quote)
+            .unwrap();
+        near(Some(base.base_amount), 1.0);
+        near(base.divine_amount, divisor.recip());
+        if game == GameVersion::Poe1 {
+            assert_eq!(
+                base.icon_url.as_deref(),
+                Some("https://web.poecdn.com/image/Chaos.png")
+            );
+        }
+        let divine = core
+            .resolve_reference_price(&market, ReferenceTarget::Name("Divine Orb"), true)
+            .map(quote)
+            .unwrap();
+        near(Some(divine.base_amount), divisor);
+        near(divine.divine_amount, 1.0);
+    }
     assert_eq!(transport.requests.lock().unwrap().len(), 2);
 }
 
@@ -424,6 +465,7 @@ fn values_extended_poe1_categories_and_bulk_items_with_custom_priority() {
         assert_eq!(price.source, ReferenceSource::PoeNinja);
         near(Some(price.base_amount), 10.0);
         near(price.divine_amount, 0.05);
+        assert_eq!(price.trend_currency.as_deref(), Some("Chaos Orb"));
         assert_eq!(price.sparkline_7d, [Some(0.0), None, Some(4.0)]);
     }
     assert_eq!(
@@ -654,6 +696,7 @@ fn resolves_card_from_exchange_overview_in_chaos_and_divines() {
     near(price.divine_amount, 12.0);
     assert!(price.listing_count.is_none());
     assert!(price.change_7d_percent.is_none());
+    assert_eq!(price.trend_currency.as_deref(), Some("Divine Orb"));
     assert_eq!(price.sparkline_7d, [Some(0.0), Some(4.2)]);
 }
 

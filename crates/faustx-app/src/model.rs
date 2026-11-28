@@ -950,7 +950,7 @@ pub enum ClipboardLoad {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PendingResult {
     Price,
-    ReferencePrice,
+    ReferencePrice { automatic: bool },
     Conversion,
     Bulk,
 }
@@ -958,7 +958,7 @@ enum PendingResult {
 #[derive(Default)]
 struct AppraisalRequests {
     trade: bool,
-    candidates: bool,
+    reference: bool,
 }
 
 pub struct Model {
@@ -1214,8 +1214,11 @@ impl Model {
 
     fn clear_reference_price(&mut self) {
         self.reference_price = None;
-        self.appraisal_requests.candidates = false;
-        if self.pending_result == Some(PendingResult::ReferencePrice) {
+        self.appraisal_requests.reference = false;
+        if matches!(
+            self.pending_result,
+            Some(PendingResult::ReferencePrice { .. })
+        ) {
             self.pending_result = None;
         }
     }
@@ -1230,15 +1233,21 @@ impl Model {
             if selection.refresh_item(item, Some(catalog), self.settings.auto_select_key_mods) {
                 self.item_revision = self.item_revision.wrapping_add(1);
                 let pending_trade = self.appraisal_requests.trade;
+                let pending_reference = self.appraisal_requests.reference
+                    || matches!(
+                        self.pending_result,
+                        Some(PendingResult::ReferencePrice { automatic: true })
+                    );
                 self.clear_prices();
                 self.appraisal_requests.trade = pending_trade;
                 self.clear_reference_price();
+                self.appraisal_requests.reference = pending_reference;
                 self.update_comparison();
             }
             if unidentified {
-                self.appraisal_requests.candidates = true;
-                self.run_pending_appraisal();
+                self.appraisal_requests.reference = true;
             }
+            self.run_pending_appraisal();
         }
     }
 
@@ -1332,6 +1341,14 @@ impl Model {
             if league != self.market.league {
                 self.market.league = league;
                 self.clear_market_results();
+                if self
+                    .item
+                    .as_ref()
+                    .is_some_and(|selection| selection.item.rarity == ItemRarity::Currency)
+                {
+                    self.appraisal_requests.reference = true;
+                    self.run_pending_appraisal();
+                }
             }
         }
     }
@@ -1423,10 +1440,19 @@ impl Model {
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");
                 self.appraisal_requests.trade = automatic && self.can_auto_search_item();
-                self.appraisal_requests.candidates = self
-                    .item
-                    .as_ref()
-                    .is_some_and(|selection| selection.item.is_unidentified_unique());
+                self.appraisal_requests.reference = self.item.as_ref().is_some_and(|selection| {
+                    let item = &selection.item;
+                    item.is_unidentified_unique()
+                        || match item.rarity {
+                            ItemRarity::Currency => {
+                                !automatic || self.settings.auto_search_on_hotkey
+                            }
+                            ItemRarity::Unique | ItemRarity::DivinationCard | ItemRarity::Gem => {
+                                automatic && self.settings.auto_search_on_hotkey
+                            }
+                            _ => false,
+                        }
+                });
                 self.run_pending_appraisal();
                 ClipboardLoad::New
             }
@@ -1471,9 +1497,9 @@ impl Model {
                 self.search_prices();
             }
         }
-        if self.appraisal_requests.candidates && self.can_submit() {
-            self.appraisal_requests.candidates = false;
-            self.search_reference_price();
+        if self.appraisal_requests.reference && self.can_submit() {
+            self.appraisal_requests.reference = false;
+            self.request_reference_price(true);
         }
     }
 
@@ -1486,7 +1512,6 @@ impl Model {
             return;
         }
         let prices = matches!(job, Job::Prices(..) | Job::LookupSearch(..));
-        let reference_price = matches!(job, Job::ReferencePrice(..));
         let converts = matches!(job, Job::Convert(_));
         let assesses = matches!(
             job,
@@ -1502,10 +1527,6 @@ impl Model {
             if prices {
                 self.prices = None;
                 self.pending_result = Some(PendingResult::Price);
-            }
-            if reference_price {
-                self.reference_price = None;
-                self.pending_result = Some(PendingResult::ReferencePrice);
             }
             if converts {
                 self.conversion = None;
@@ -1554,11 +1575,26 @@ impl Model {
     }
 
     pub fn search_reference_price(&mut self) {
-        if let Some(selection) = &self.item {
+        self.request_reference_price(false);
+    }
+
+    fn request_reference_price(&mut self, automatic: bool) {
+        if self.can_submit()
+            && let Some(selection) = &self.item
+        {
+            let message = if automatic {
+                self.status.clone()
+            } else {
+                Message::new("参考価格を取得中…", "Loading reference price…")
+            };
             self.submit(
                 Job::ReferencePrice(self.market.clone(), Box::new(selection.item.clone())),
-                Message::new("参考価格を取得中…", "Loading reference price…"),
+                message,
             );
+            if self.busy {
+                self.reference_price = None;
+                self.pending_result = Some(PendingResult::ReferencePrice { automatic });
+            }
         }
     }
 
@@ -1782,7 +1818,7 @@ impl Model {
         self.catalog_syncing.clear();
         self.busy = false;
         self.appraisal_requests.trade = false;
-        self.appraisal_requests.candidates = false;
+        self.appraisal_requests.reference = false;
         self.workflow.stop_monitors();
         self.status = Message::new("ワーカーの接続が終了しました", "Worker disconnected");
     }
@@ -1967,10 +2003,13 @@ impl Model {
         &mut self,
         result: Result<ReferencePriceResult, ReferenceError>,
     ) -> Message {
-        if self.pending_result != Some(PendingResult::ReferencePrice) {
+        let Some(PendingResult::ReferencePrice { automatic }) = self.pending_result else {
             return conditions_changed();
-        }
+        };
         self.pending_result = None;
+        if automatic && matches!(result, Err(ReferenceError::Unavailable)) {
+            return self.status.clone();
+        }
         let message = match &result {
             Ok(ReferencePriceResult::Quote(_)) => {
                 Message::new("参考価格を取得しました", "Reference price loaded")
@@ -1983,8 +2022,13 @@ impl Model {
                 "Reference price unavailable",
             ),
         };
+        let keep_trade_status = automatic && self.prices.is_some();
         self.reference_price = Some(result);
-        message
+        if keep_trade_status {
+            self.status.clone()
+        } else {
+            message
+        }
     }
 
     fn apply_prices(&mut self, output: PricesOutput) -> Message {
@@ -2081,6 +2125,7 @@ impl Model {
             && (manual
                 || !(self.busy
                     || self.prices.is_some()
+                    || self.reference_price.is_some()
                     || self.snapshot().is_some()
                     || self.conversion.is_some()
                     || self.workflow.bulk.is_some()))
@@ -2097,14 +2142,17 @@ impl Model {
 }
 
 fn is_confirmed_item(item: &ParsedItem) -> bool {
-    matches!(
-        item.rarity,
-        ItemRarity::Unique | ItemRarity::Currency | ItemRarity::DivinationCard | ItemRarity::Gem
-    ) || item
-        .category
-        .as_deref()
-        .and_then(|category| category.split('.').next())
-        == Some("map")
+    match item.rarity {
+        ItemRarity::Currency => false,
+        ItemRarity::Unique => !item.is_unidentified_unique(),
+        ItemRarity::DivinationCard | ItemRarity::Gem => true,
+        _ => {
+            item.category
+                .as_deref()
+                .and_then(|category| category.split('.').next())
+                == Some("map")
+        }
+    }
 }
 
 fn searching() -> Message {
@@ -3044,7 +3092,6 @@ mod tests {
                 "Rarity: Unique\nHeadhunter\nLeather Belt\n--------\n+80 to maximum Life",
                 GameVersion::Poe1,
             ),
-            ("Rarity: Currency\nDivine Orb", GameVersion::Poe1),
             (
                 "Item Class: Divination Cards\nRarity: Divination Card\nThe Doctor",
                 GameVersion::Poe1,
@@ -3067,10 +3114,12 @@ mod tests {
                 model.apply_hotkey_copy(Ok(Some(copy.into())), Some(game)),
                 ClipboardLoad::New
             );
-            assert!(
-                matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.query.game == game)
-            );
+            let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+                unreachable!("expected Trade before a reference lookup");
+            };
+            assert_eq!(search.query.game, game);
             let item = model.item.as_ref().unwrap();
+            let expects_reference = item.item.rarity != ItemRarity::Rare;
             if copy.contains("maximum Life") {
                 assert!(
                     item.item
@@ -3085,6 +3134,60 @@ mod tests {
                 ClipboardLoad::Same
             );
             assert!(jobs.try_recv().is_err());
+            model.receive(Event::Complete(Ok(Output::Prices(Box::new(
+                PricesOutput {
+                    search,
+                    prices: empty_result(),
+                    history: vec![],
+                    history_warning: None,
+                },
+            )))));
+            assert!(model.prices.is_some());
+            if expects_reference {
+                assert!(
+                    matches!(jobs.try_recv(), Ok(Job::ReferencePrice(market, item))
+                    if market.game == game && item.raw_text == copy)
+                );
+                let trade_status = model.status.ja.clone();
+                model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
+                    ReferenceError::Unavailable,
+                )))));
+                assert!(model.prices.is_some());
+                assert!(model.reference_price.is_none());
+                assert_eq!(model.status.ja, trade_status);
+            }
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn currency_reads_reference_price_and_allows_manual_trade_search() {
+        let copy = "Rarity: Currency\nChaos Orb";
+        for automatic in [true, false] {
+            let (mut model, jobs) = ready_model();
+            if automatic {
+                model.defer_trade_searches(60);
+                assert_eq!(
+                    model.apply_hotkey_copy(Ok(Some(copy.into())), None),
+                    ClipboardLoad::New
+                );
+            } else {
+                model.settings.auto_search_on_hotkey = false;
+                model.load_manual_clipboard(Ok(Some(copy.into())));
+            }
+            assert!(
+                matches!(jobs.try_recv(), Ok(Job::ReferencePrice(market, item))
+                if market == model.market && item.raw_text == copy)
+            );
+            assert!(jobs.try_recv().is_err());
+            model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
+                ReferenceError::Unavailable,
+            )))));
+            assert!(model.reference_price.is_none());
+            model.trade_retry_at = None;
+            model.search_prices();
+            assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _))
+                if search.title == "カオスオーブ / Chaos Orb"));
         }
     }
 
@@ -3188,13 +3291,12 @@ mod tests {
     fn continuous_appraisal_keeps_only_the_latest_search_and_stops_on_rate_limit() {
         let (mut model, jobs) = ready_model();
         assert_eq!(
-            model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nChaos Orb".into())), None),
+            model.apply_hotkey_copy(Ok(Some(ITEM.into())), None),
             ClipboardLoad::New
         );
         let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
             unreachable!("hotkey dispatched a different job");
         };
-        assert_eq!(search.title, "カオスオーブ / Chaos Orb");
         model.prices = Some(empty_result());
         model.external_search = Some(search.clone());
         model.reference_price = Some(Err(ReferenceError::Unavailable));
@@ -3219,11 +3321,16 @@ mod tests {
         )))));
         assert!(model.prices.is_none());
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.title == "高貴なオーブ / Exalted Orb")
+            matches!(jobs.try_recv(), Ok(Job::ReferencePrice(_, item)) if item.name == "Exalted Orb")
         );
-        model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nDivine Orb".into())), None);
+        model.apply_hotkey_copy(Ok(Some(ITEM.into())), None);
+        model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
+            ReferenceError::Unavailable,
+        )))));
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+        model.apply_hotkey_copy(Ok(Some(ITEM.replace("Storm Coil", "Storm Ring"))), None);
         model.receive(Event::Complete(Err(JobError::RateLimit(60))));
-        model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nChaos Orb".into())), None);
+        model.apply_hotkey_copy(Ok(Some(ITEM.into())), None);
         assert!(jobs.try_recv().is_err());
         assert!(!model.appraisal_requests.trade);
     }

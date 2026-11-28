@@ -218,8 +218,12 @@ pub struct ReferencePrice {
     pub base_currency: String,
     pub divine_amount: Option<f64>,
     pub change_7d_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_currency: Option<String>,
     pub listing_count: Option<u64>,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sparkline_7d: Vec<Option<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -229,7 +233,7 @@ pub struct ReferencePrice {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ReferencePriceResult {
-    Quote(ReferencePrice),
+    Quote(Box<ReferencePrice>),
     Unidentified {
         unidentified_candidates: Vec<UnidentifiedCandidate>,
     },
@@ -276,8 +280,17 @@ impl std::error::Error for ReferenceError {}
 #[derive(Deserialize)]
 struct Overview {
     lines: Vec<OverviewRow>,
+    #[serde(default, rename = "currencyDetails")]
+    currency_details: Vec<StashCurrencyDetails>,
     #[serde(skip)]
     primary_rates: Option<(f64, Option<f64>)>,
+}
+
+#[derive(Deserialize)]
+struct StashCurrencyDetails {
+    name: String,
+    icon: Option<String>,
+    image: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -292,6 +305,8 @@ struct OverviewRow {
     )]
     base_value: f64,
     divine_value: Option<f64>,
+    icon: Option<String>,
+    image: Option<String>,
     listing_count: Option<u64>,
     #[serde(alias = "spark_line")]
     spark_line: Option<SparkLine>,
@@ -301,6 +316,8 @@ struct OverviewRow {
     pay_spark_line: Option<SparkLine>,
     #[serde(skip)]
     trend_in_base: Option<bool>,
+    #[serde(skip)]
+    trend_currency: Option<String>,
     receive: Option<CurrencySide>,
     pay: Option<CurrencySide>,
     base_type: Option<String>,
@@ -315,6 +332,17 @@ struct SparkLine {
     #[serde(alias = "total_change")]
     total_change: Option<f64>,
     data: Vec<Option<f64>>,
+}
+
+impl SparkLine {
+    fn has_points(&self) -> bool {
+        self.data
+            .iter()
+            .flatten()
+            .filter(|value| value.is_finite())
+            .nth(1)
+            .is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -341,6 +369,8 @@ struct ExchangeCurrencies {
 struct ExchangeItem {
     id: String,
     name: String,
+    icon: Option<String>,
+    image: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -365,7 +395,7 @@ impl ExchangeCurrencies {
 }
 
 impl ExchangeOverview {
-    fn into_overview(self, game: GameVersion) -> Overview {
+    fn into_overview(self, game: GameVersion, category: &str) -> Overview {
         let base = match game {
             GameVersion::Poe1 => "chaos",
             GameVersion::Poe2 => "exalted",
@@ -377,10 +407,11 @@ impl ExchangeOverview {
             .items
             .into_iter()
             .chain(self.items)
-            .map(|item| (item.id, item.name))
+            .map(|item| (item.id.clone(), item))
             .collect();
-        Overview {
+        let mut overview = Overview {
             primary_rates: base_rate.map(|rate| (rate, divine_rate)),
+            currency_details: Vec::new(),
             lines: self
                 .lines
                 .into_iter()
@@ -390,8 +421,20 @@ impl ExchangeOverview {
                         "divine" => divine_rate.map_or(trade.primary_value, |rate| 1.0 / rate),
                         _ => trade.primary_value,
                     };
+                    let item = items.get(&trade.id)?;
+                    let trend_currency =
+                        trade
+                            .max_volume_currency
+                            .as_deref()
+                            .and_then(|id| match id {
+                                "chaos" => Some("Chaos Orb".into()),
+                                "exalted" => Some("Exalted Orb".into()),
+                                "divine" => Some("Divine Orb".into()),
+                                _ => items.get(id).map(|item| item.name.clone()),
+                            });
                     Some(OverviewRow {
-                        name: items.get(&trade.id)?.clone(),
+                        name: item.name.clone(),
+                        icon: icon_url(item.icon.as_deref(), item.image.as_deref()),
                         base_value: if trade.id == base {
                             1.0
                         } else {
@@ -405,16 +448,83 @@ impl ExchangeOverview {
                         // A PoE1 percentage has historically described the Chaos pair.
                         trend_in_base: (game == GameVersion::Poe1)
                             .then(|| trade.max_volume_currency.as_deref() == Some(base)),
+                        trend_currency,
                         spark_line: trade.sparkline,
                         ..OverviewRow::default()
                     })
                 })
                 .collect(),
+        };
+        for (id, name, value) in [
+            (base, base_currency(game), base_rate.map(|_| 1.0)),
+            (
+                "divine",
+                "Divine Orb",
+                base_rate
+                    .zip(divine_rate)
+                    .map(|(base, divine)| base / divine),
+            ),
+        ] {
+            if category == "Currency"
+                && let Some(base_value) = value
+                && !overview.lines.iter().any(|row| row.name == name)
+            {
+                overview.lines.push(OverviewRow {
+                    name: name.into(),
+                    base_value,
+                    divine_value: if id == base {
+                        base_rate
+                            .zip(divine_rate)
+                            .map(|(base, divine)| divine / base)
+                    } else {
+                        Some(1.0)
+                    },
+                    icon: items
+                        .get(id)
+                        .and_then(|item| icon_url(item.icon.as_deref(), item.image.as_deref())),
+                    ..OverviewRow::default()
+                });
+            }
         }
+        overview
+    }
+}
+
+fn icon_url(icon: Option<&str>, image: Option<&str>) -> Option<String> {
+    icon.and_then(crate::icon_cache::official_icon_url)
+        .or_else(|| image.and_then(crate::icon_cache::official_icon_url))
+}
+
+impl Overview {
+    fn icon(&self, line: &OverviewRow) -> Option<String> {
+        icon_url(line.icon.as_deref(), line.image.as_deref()).or_else(|| {
+            let details = self
+                .currency_details
+                .iter()
+                .find(|details| details.name == line.name)?;
+            icon_url(details.icon.as_deref(), details.image.as_deref())
+        })
+    }
+}
+
+pub(crate) const fn base_currency(game: GameVersion) -> &'static str {
+    match game {
+        GameVersion::Poe1 => "Chaos Orb",
+        GameVersion::Poe2 => "Exalted Orb",
     }
 }
 
 impl OverviewRow {
+    fn divine_amount(&self, divine_in_base: Option<f64>) -> Option<f64> {
+        self.divine_value
+            .filter(|value| positive(*value))
+            .or_else(|| {
+                divine_in_base
+                    .map(|rate| self.base_value / rate)
+                    .filter(|value| positive(*value))
+            })
+    }
+
     fn listing_count(&self) -> Option<u64> {
         self.listing_count.or_else(|| {
             self.receive
@@ -430,21 +540,18 @@ impl OverviewRow {
             &self.receive_spark_line,
             &self.pay_spark_line,
         ];
-        let has_points = |trend: &&SparkLine| {
-            trend
-                .data
-                .iter()
-                .flatten()
-                .filter(|value| value.is_finite())
-                .take(2)
-                .count()
-                == 2
-        };
         trends
             .into_iter()
             .flatten()
-            .find(has_points)
+            .find(|trend| trend.has_points())
             .or_else(|| trends.into_iter().flatten().next())
+    }
+
+    fn trend_currency(&self, game: GameVersion) -> Option<String> {
+        self.trend_currency.clone().or_else(|| {
+            (game == GameVersion::Poe1 && self.trend_in_base.is_none())
+                .then(|| base_currency(game).into())
+        })
     }
 }
 
@@ -533,6 +640,16 @@ impl PoeNinjaClient {
                     .map(|row| row.base_value)
                     .or(divine_rate);
             }
+            // The PoE1 stash overview omits the Chaos row, although its prices use Chaos.
+            let implied_base = (category == "Currency"
+                && market.game == GameVersion::Poe1
+                && name == "chaos orb"
+                && divine_rate.is_some())
+            .then(|| OverviewRow {
+                name: "Chaos Orb".into(),
+                base_value: 1.0,
+                ..OverviewRow::default()
+            });
             if let Some(line) = overview
                 .lines
                 .iter()
@@ -548,40 +665,23 @@ impl PoeNinjaClient {
                             || item.is_none_or(|item| gem_matches(line, item)))
                 })
                 .max_by_key(|line| line.listing_count().unwrap_or_default())
+                .or(implied_base.as_ref())
             {
                 let trend = line.trend();
                 let mut price = ReferencePrice {
                     name: line.name.clone(),
                     source: ReferenceSource::PoeNinja,
                     base_amount: line.base_value,
-                    base_currency: match market.game {
-                        GameVersion::Poe1 => "Chaos Orb",
-                        GameVersion::Poe2 => "Exalted Orb",
-                    }
-                    .into(),
-                    divine_amount: line.divine_value.filter(|value| positive(*value)).or_else(
-                        || {
-                            divine_rate
-                                .map(|rate| line.base_value / rate)
-                                .filter(|value| positive(*value))
-                        },
-                    ),
+                    base_currency: base_currency(market.game).into(),
+                    divine_amount: line.divine_amount(divine_rate),
                     change_7d_percent: trend
-                        .filter(|trend| {
-                            line.trend_in_base != Some(false)
-                                && trend
-                                    .data
-                                    .iter()
-                                    .flatten()
-                                    .filter(|point| point.is_finite())
-                                    .take(2)
-                                    .count()
-                                    == 2
-                        })
+                        .filter(|trend| line.trend_in_base != Some(false) && trend.has_points())
                         .and_then(|trend| trend.total_change)
                         .filter(|change| change.is_finite()),
+                    trend_currency: trend.and_then(|_| line.trend_currency(market.game)),
                     listing_count: line.listing_count(),
                     note: None,
+                    icon_url: overview.icon(line),
                     sparkline_7d: trend.map_or_else(Vec::new, |trend| {
                         trend
                             .data
@@ -627,6 +727,14 @@ impl PoeNinjaClient {
                 .iter()
                 .find(|row| normalize(&row.name) == name && positive(row.base_value))
                 .map(|row| row.base_value)
+        })
+    }
+
+    pub(crate) fn divine_in_base(&mut self, market: &MarketScope, offline: bool) -> Option<f64> {
+        self.cached_currency_rate(market, "Divine Orb").or_else(|| {
+            self.lookup(market, "Divine Orb", &["Currency"], None, None, offline)
+                .ok()
+                .map(|quote| quote.base_amount)
         })
     }
 
@@ -678,7 +786,7 @@ impl PoeNinjaClient {
             let overview = if exchange {
                 serde_json::from_str::<ExchangeOverview>(&response.body)
                     .map_err(decode)?
-                    .into_overview(market.game)
+                    .into_overview(market.game, category)
             } else {
                 serde_json::from_str(&response.body).map_err(decode)?
             };
@@ -770,7 +878,8 @@ mod tests {
         ] {
             let raw: ExchangeOverview = serde_json::from_value(serde_json::json!({
                 "core": {"primary": primary, "rates": rates, "items":[
-                    {"id":"exalted","name":"Exalted Orb"}, {"id":"divine","name":"Divine Orb"}
+                    {"id":"exalted","name":"Exalted Orb","image":"/gen/image/test/Exalted.png"},
+                    {"id":"divine","name":"Divine Orb"}
                 ]},
                 "items":[{"id":"desert-rune","name":"Desert Rune"}],
                 "lines":[
@@ -780,8 +889,12 @@ mod tests {
                     {"id":"divine","primaryValue":201.0}
                 ]
             }))?;
-            let overview = raw.into_overview(GameVersion::Poe2);
+            let overview = raw.into_overview(GameVersion::Poe2, "Currency");
             assert_eq!(overview.lines.len(), 3);
+            assert_eq!(
+                overview.icon(&overview.lines[1]).as_deref(),
+                Some("https://web.poecdn.com/gen/image/test/Exalted.png")
+            );
             for (row, (base, divine)) in
                 overview
                     .lines
@@ -808,10 +921,14 @@ mod tests {
             "name":"Divine Orb", "source":"poe_ninja", "base_amount":200.0, "base_currency":"Chaos Orb"
         }))?;
         assert!(price.sparkline_7d.is_empty());
+        assert_eq!(price.trend_currency, None);
         assert!(price.related.is_empty());
+        assert_eq!(price.icon_url, None);
         let encoded = serde_json::to_value(price)?;
         assert!(encoded.get("sparkline_7d").is_none());
+        assert!(encoded.get("trend_currency").is_none());
         assert!(encoded.get("related").is_none());
+        assert!(encoded.get("icon_url").is_none());
         Ok(())
     }
 

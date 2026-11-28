@@ -354,6 +354,33 @@ fn reads_card_and_socketable_item_properties_without_description_mods() {
 }
 
 #[test]
+fn parses_positive_stack_size_from_english_and_japanese_properties() {
+    for (property, expected) in [
+        ("Stack Size: 15/20", Some(15)),
+        ("Stack Size: 1,200/5,000", Some(1_200)),
+        ("Stack Size: 10", Some(10)),
+        ("スタック数: 1 200 / 5 000", Some(1_200)),
+        ("スタックサイズ: 3/20", Some(3)),
+        ("Stack Size: 0/20", None),
+        ("Stack Size: -1/20", None),
+        ("Stack Size: +1/20", None),
+        ("Stack Size: 1x/20", None),
+        ("Stack Size: /20", None),
+        ("Stack Size: 4,294,967,296", None),
+        ("", None),
+    ] {
+        let header = if property.starts_with("スタック") {
+            "レアリティ: 通貨\nカオスオーブ"
+        } else {
+            "Rarity: Currency\nChaos Orb"
+        };
+        let text = format!("{header}\n--------\n{property}");
+        let item = parse_item_text(&text, &Catalog::default(), Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(item.stack_size(), expected, "{property}");
+    }
+}
+
+#[test]
 fn counts_augment_sections_and_distinguishes_suffix_tags() {
     let en = "Item Class: Crossbows\nRarity: Rare\nStorm Bolt\nCrossbow\n--------\nAugment Sockets: 2\n--------\n+10 to Strength (rune)\n+10% to Fire Resistance (rune)\n--------\nAugments:\n+10 to Dexterity\n--------\n+20 to Life (implicit)\n+30 to Life (fractured) (crafted)\n+5 to Life (crafted)\n+6 to Life (enchant)";
     let ja = "アイテムクラス: クロスボウ\nレアリティ: レア\n嵐の矢\nクロスボウ\n--------\nルーンソケット: 2\n--------\n筋力 +10（ルーン）\n火耐性 +10% (ルーン)\n--------\nルーン効果：\n器用さ +10\n--------\n最大ライフ +20 (暗黙)\n最大ライフ +30 (フラクチャー) (クラフト)\n最大ライフ +5 (クラフト)\n最大ライフ +6 (エンチャント)";

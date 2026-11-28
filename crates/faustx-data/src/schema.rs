@@ -119,6 +119,8 @@ pub struct CurrencyEntry {
     /// Optional basename of the official icon, used to match observed exchange IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_icon_stem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
     pub name: LocalizedText,
     #[serde(default)]
     pub aliases: Vec<String>,
