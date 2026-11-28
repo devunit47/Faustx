@@ -5,7 +5,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HWND, POINT, RECT, SetLastError,
+            CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
+            SetLastError, WPARAM,
         },
         Graphics::{
             Dwm::{
@@ -13,8 +14,8 @@ use windows::{
                 DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
             },
             Gdi::{
-                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-                MonitorFromWindow,
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+                MonitorFromPoint, MonitorFromWindow,
             },
         },
         System::{
@@ -27,13 +28,15 @@ use windows::{
         UI::{
             Controls::MARGINS,
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
                 GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible,
-                SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
-                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SystemParametersInfoW, WS_CAPTION,
-                WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+                MA_NOACTIVATE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+                SystemParametersInfoW, WM_MOUSEACTIVATE, WM_NCDESTROY, WS_CAPTION,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
             },
         },
     },
@@ -41,6 +44,10 @@ use windows::{
 };
 
 use crate::MemoryUsage;
+
+// These extended style flags fit in a signed pointer even on 32-bit Windows.
+#[allow(clippy::cast_possible_wrap)]
+const TOAST_EX_STYLE: isize = (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForegroundWindow {
@@ -237,6 +244,82 @@ impl OverlayWindow {
         Ok(())
     }
 
+    /// Configures the hidden notification popup on its owning UI thread.
+    ///
+    /// # Errors
+    /// Returns a Win32 error if styling or installing the mouse-activation handler fails.
+    pub fn configure_toast(self, border_rgb: u32) -> Result<()> {
+        self.configure()?;
+        let hwnd = self.hwnd();
+        // SAFETY: The HWND belongs to the calling UI thread. The static subclass
+        // callback has no borrowed state and is removed when the HWND is destroyed.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | TOAST_EX_STYLE;
+            SetLastError(ERROR_SUCCESS);
+            if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style) == 0 && GetLastError() != ERROR_SUCCESS {
+                return Err(windows::core::Error::from_thread());
+            }
+            SetWindowSubclass(hwnd, Some(toast_subclass), 0, 0).ok()?;
+        }
+        self.apply_frame_appearance(border_rgb);
+        Ok(())
+    }
+
+    /// Returns the work area in physical pixels and the effective monitor DPI.
+    /// An unopened toast uses the foreground window's monitor.
+    #[must_use]
+    pub fn toast_work_area(anchor: Option<Self>) -> Option<([i32; 4], u32)> {
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(size_of::<MONITORINFO>()).ok()?,
+            ..Default::default()
+        };
+        let (mut dpi, mut dpi_y) = (0, 0);
+        // SAFETY: Win32 validates the HWND and monitor. The output buffers are writable.
+        unsafe {
+            let hwnd = anchor.map_or_else(|| GetForegroundWindow(), Self::hwnd);
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            GetMonitorInfoW(monitor, &raw mut info).ok().ok()?;
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi, &raw mut dpi_y).ok()?;
+        }
+        let area = info.rcWork;
+        (dpi != 0).then_some(([area.left, area.top, area.right, area.bottom], dpi))
+    }
+
+    /// Positions and shows the toast using physical pixels without changing foreground focus.
+    ///
+    /// # Errors
+    /// Returns a Win32 error if the window could not be positioned or shown.
+    pub fn show_toast_at(self, [x, y, width, height]: [i32; 4]) -> Result<()> {
+        // SAFETY: Win32 validates the HWND and receives position and size by value.
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        }
+    }
+
+    #[must_use]
+    pub fn is_no_activate_topmost(self) -> bool {
+        // SAFETY: The style index is valid and Win32 checks the HWND.
+        let style = unsafe { GetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE) };
+        style & TOAST_EX_STYLE == TOAST_EX_STYLE
+    }
+
+    /// Checks the popup's response to Windows' mouse-activation query.
+    #[must_use]
+    pub fn declines_mouse_activation(self) -> bool {
+        // SAFETY: Query our HWND on the owning thread. This message carries scalar
+        // values only and does not generate any mouse or keyboard input.
+        let response = unsafe { SendMessageW(self.hwnd(), WM_MOUSEACTIVATE, None, None) };
+        response.0 == isize::try_from(MA_NOACTIVATE).unwrap_or_default()
+    }
+
     /// Requests the native dark frame, rounded corners, and theme-colored border.
     pub fn apply_frame_appearance(self, border_rgb: u32) {
         // All three DWM attributes take four-byte values (BOOL, enum, and COLORREF).
@@ -370,6 +453,28 @@ impl OverlayWindow {
     pub fn exists(self) -> bool {
         // SAFETY: IsWindow checks the HWND value without dereferencing it as a pointer.
         unsafe { IsWindow(Some(self.hwnd())).as_bool() }
+    }
+}
+
+unsafe extern "system" fn toast_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass_id: usize,
+    _reference: usize,
+) -> LRESULT {
+    // GPUI handles this message by returning MA_ACTIVATE even on a no-activate HWND.
+    if message == WM_MOUSEACTIVATE {
+        return LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or_default());
+    }
+    // SAFETY: Comctl32 calls this on the owning thread with the active subclass
+    // arguments. Remove our handler on teardown and forward the original message.
+    unsafe {
+        if message == WM_NCDESTROY {
+            let _removed = RemoveWindowSubclass(hwnd, Some(toast_subclass), subclass_id);
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
     }
 }
 

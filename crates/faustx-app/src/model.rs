@@ -26,8 +26,8 @@ use crate::{
     settings::{Settings, game_key, trade_leagues},
     theme::{self, Themes},
 };
-pub use workflow::WhisperRow;
 use workflow::WorkflowModel;
+pub use workflow::{LiveNotice, WhisperRow};
 
 #[derive(Clone)]
 pub struct Message {
@@ -1636,6 +1636,84 @@ mod tests {
         assert!(!model.workflow.monitoring_log);
         assert!(model.workflow.log_error.is_some());
         assert!(model.busy);
+    }
+
+    #[test]
+    fn only_incoming_whispers_received_with_monitoring_and_toasts_enabled_are_shown() {
+        let mut model = Model::new(None, None);
+        let incoming = parse_client_log_line(
+            "@From Buyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard.",
+        )
+        .unwrap();
+        let outgoing = parse_client_log_line(
+            "@To Seller: Hi, I would like to buy your Ring listed for 3 chaos in Standard.",
+        )
+        .unwrap();
+        let event = |entries| Event::Workflow(WorkflowUpdate::LogEvents(entries));
+
+        model.receive(event(vec![incoming.clone()]));
+        assert_eq!(model.workflow.toast_whispers().count(), 0);
+        model.receive(Event::Workflow(WorkflowUpdate::MonitoringLog(true)));
+        model.set_toast_notifications(false);
+        model.receive(event(vec![incoming.clone()]));
+        model.set_toast_notifications(true);
+        assert_eq!(model.workflow.toast_whispers().count(), 0);
+        model.receive(event(vec![outgoing, incoming.clone()]));
+
+        let row = model.workflow.toast_whispers().next().unwrap();
+        assert_eq!(row.trade.player, "Buyer");
+        let id = row.id;
+        assert!(!model.workflow.player_in_area("Buyer"));
+        model.receive(event(vec![
+            parse_client_log_line("Buyer has joined the area.").unwrap(),
+        ]));
+        assert!(model.workflow.player_in_area("Buyer"));
+        model.workflow.dismiss_whisper(id);
+        assert_eq!(model.workflow.toast_whispers().count(), 0);
+        assert_eq!(model.workflow.whispers.len(), 3);
+
+        model.receive(event(vec![incoming]));
+        model.set_toast_notifications(false);
+        model.set_toast_notifications(true);
+        assert_eq!(model.workflow.toast_whispers().count(), 0);
+        assert_eq!(model.workflow.whispers.len(), 4);
+    }
+
+    #[test]
+    fn live_toasts_require_periodic_monitoring_and_can_be_dismissed_by_id() {
+        let mut model = Model::new(None, None);
+        let notice = LiveSearchNotification {
+            bookmark_id: "watch".into(),
+            title: "Watch".into(),
+            league: "Standard".into(),
+            official_trade_url: empty_result().official_trade_url,
+            new_listings: vec![faustx_core::trade_client::PriceListing {
+                id: "new".into(),
+                amount: 2.,
+                currency: "chaos".into(),
+                account_name: None,
+                indexed_at: None,
+                item_name: "Ring".into(),
+            }],
+            checked_at_unix_secs: 0,
+        };
+        let check = |periodic| WorkflowUpdate::LiveChecked {
+            notifications: vec![notice.clone()],
+            periodic,
+            error: None,
+        };
+        model.receive(Event::Complete(Ok(Output::Workflow(check(false)))));
+        assert_eq!(model.workflow.toast_live_notices().count(), 0);
+
+        model.receive(Event::Workflow(WorkflowUpdate::Periodic(true)));
+        model.receive(Event::Workflow(check(true)));
+        model.receive(Event::Workflow(check(true)));
+        let id = model.workflow.toast_live_notices().next().unwrap().id;
+        model.workflow.dismiss_live_notice(id);
+        assert_eq!(model.workflow.toast_live_notices().count(), 1);
+        model.workflow.dismiss_toasts();
+        assert_eq!(model.workflow.toast_live_notices().count(), 0);
+        assert_eq!(model.workflow.notifications.len(), 1);
     }
 
     #[test]

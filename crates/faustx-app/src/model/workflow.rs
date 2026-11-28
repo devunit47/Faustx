@@ -3,7 +3,7 @@ use std::collections::{HashSet, VecDeque};
 use faustx_core::{
     BulkValuationReport, SavedTradeStore,
     live_search::LiveSearchNotification,
-    whisper::{ClientLogEvent, TradeWhisper, WhisperAction, format_chat_command},
+    whisper::{ClientLogEvent, TradeWhisper, WhisperAction, WhisperDirection, format_chat_command},
 };
 use faustx_win32::{read_clipboard_text, write_clipboard_text};
 
@@ -19,6 +19,13 @@ const NOTIFICATION_LIMIT: usize = 30;
 pub struct WhisperRow {
     pub id: usize,
     pub trade: TradeWhisper,
+    show_in_toast: bool,
+}
+
+pub struct LiveNotice {
+    pub id: usize,
+    pub notice: LiveSearchNotification,
+    show_in_toast: bool,
 }
 
 #[derive(Default)]
@@ -28,13 +35,14 @@ pub struct WorkflowModel {
     pub whispers: VecDeque<WhisperRow>,
     pub watched: HashSet<String>,
     pub periodic: bool,
-    pub notifications: VecDeque<LiveSearchNotification>,
+    pub notifications: VecDeque<LiveNotice>,
     pub live_status: Option<Message>,
     pub log_error: Option<Message>,
     pub bulk: Option<BulkValuationReport>,
     pub bulk_cache_warning: Option<String>,
     present_players: HashSet<String>,
     next_whisper_id: usize,
+    next_notice_id: usize,
 }
 
 impl WorkflowModel {
@@ -44,6 +52,23 @@ impl WorkflowModel {
 
     pub fn dismiss_whisper(&mut self, id: usize) {
         self.whispers.retain(|row| row.id != id);
+    }
+
+    pub fn dismiss_live_notice(&mut self, id: usize) {
+        self.notifications.retain(|row| row.id != id);
+    }
+
+    pub fn toast_whispers(&self) -> impl Iterator<Item = &WhisperRow> {
+        self.whispers.iter().filter(|row| row.show_in_toast)
+    }
+
+    pub fn toast_live_notices(&self) -> impl Iterator<Item = &LiveNotice> {
+        self.notifications.iter().filter(|row| row.show_in_toast)
+    }
+
+    pub fn dismiss_toasts(&mut self) {
+        self.whispers.retain(|row| !row.show_in_toast);
+        self.notifications.retain(|row| !row.show_in_toast);
     }
 
     pub(super) fn stop_monitors(&mut self) {
@@ -60,20 +85,24 @@ impl WorkflowModel {
             .map(|bookmark| bookmark.id.as_str())
             .collect();
         self.watched.retain(|id| ids.contains(id.as_str()));
-        self.notifications.retain(|notice| {
-            ids.contains(notice.bookmark_id.as_str()) && edited != Some(&notice.bookmark_id)
+        self.notifications.retain(|row| {
+            let id = row.notice.bookmark_id.as_str();
+            ids.contains(id) && edited != Some(id)
         });
         if self.watched.is_empty() {
             self.periodic = false;
         }
     }
 
-    fn add_log_events(&mut self, events: Vec<ClientLogEvent>) {
+    fn add_log_events(&mut self, events: Vec<ClientLogEvent>, toast_enabled: bool) {
         for event in events {
             match event {
                 ClientLogEvent::TradeWhisper(trade) => {
                     self.whispers.push_front(WhisperRow {
                         id: self.next_whisper_id,
+                        show_in_toast: toast_enabled
+                            && self.monitoring_log
+                            && trade.direction == WhisperDirection::Incoming,
                         trade,
                     });
                     self.next_whisper_id += 1;
@@ -91,6 +120,53 @@ impl WorkflowModel {
 }
 
 impl Model {
+    pub fn set_toast_notifications(&mut self, enabled: bool) {
+        self.settings.toast_notifications = enabled;
+        if !enabled {
+            for row in &mut self.workflow.whispers {
+                row.show_in_toast = false;
+            }
+            for row in &mut self.workflow.notifications {
+                row.show_in_toast = false;
+            }
+        }
+    }
+
+    pub fn show_test_toast(&mut self) {
+        if !self.settings.toast_notifications {
+            self.status = Message::new(
+                "ミニ通知バーが OFF のためテスト表示できません",
+                "Enable the mini notification bar to show a test notification",
+            );
+            return;
+        }
+        let item_name = match self.locale {
+            faustx_core::Locale::Ja => "ヘッドハンター (テスト通知)",
+            faustx_core::Locale::En => "Headhunter (Test Notification)",
+        };
+        let trade = TradeWhisper {
+            direction: WhisperDirection::Incoming,
+            player: "TestBuyer".into(),
+            item_name: item_name.into(),
+            price_amount: Some(55.0),
+            price_currency: Some("divine".into()),
+            league: Some(self.market.league.clone()),
+            stash_tab: Some("Sell".into()),
+            position: Some((5, 12)),
+            raw_message: "Test notification".into(),
+            locale: self.locale,
+        };
+        self.workflow.present_players.insert("testbuyer".into());
+        self.workflow.whispers.push_front(WhisperRow {
+            id: self.workflow.next_whisper_id,
+            show_in_toast: true,
+            trade,
+        });
+        self.workflow.next_whisper_id += 1;
+        self.workflow.whispers.truncate(WHISPER_LIMIT);
+        self.status = Message::new("テスト通知を表示しました", "Test notification shown");
+    }
+
     pub fn monitor_log(&mut self, path: &str) {
         if !self.can_submit() {
             return;
@@ -113,12 +189,8 @@ impl Model {
     }
 
     pub fn copy_whisper_command(&mut self, id: usize, action: WhisperAction) {
-        let Some(row) = self.workflow.whispers.iter().find(|row| row.id == id) else {
-            return;
-        };
-        let command = format_chat_command(&row.trade.player, action, row.trade.locale);
-        if !command.is_empty() {
-            self.status = match write_clipboard_text(&command) {
+        if let Some(result) = self.copy_whisper(id, action) {
+            self.status = match result {
                 Ok(()) => Message::new(
                     "コピーしました。ゲーム内チャットへ手動で貼り付けて送信してください",
                     "Copied. Paste and send it manually in game chat.",
@@ -129,6 +201,21 @@ impl Model {
                 ),
             };
         }
+    }
+
+    pub fn copy_whisper(
+        &self,
+        id: usize,
+        action: WhisperAction,
+    ) -> Option<Result<(), Box<dyn std::error::Error>>> {
+        let trade = &self
+            .workflow
+            .whispers
+            .iter()
+            .find(|row| row.id == id)?
+            .trade;
+        let command = format_chat_command(&trade.player, action, trade.locale);
+        (!command.is_empty()).then(|| write_clipboard_text(&command))
     }
 
     pub fn watch_bookmark(&mut self, id: String) {
@@ -210,7 +297,8 @@ impl Model {
                 }
             }
             WorkflowUpdate::LogEvents(events) => {
-                self.workflow.add_log_events(events);
+                self.workflow
+                    .add_log_events(events, self.settings.toast_notifications);
                 Message::new("ログを読み取りました", "Read new log entries")
             }
             WorkflowUpdate::LogStopped(error) => {
@@ -265,13 +353,19 @@ impl Model {
         periodic: bool,
         error: Option<JobError>,
     ) -> Message {
+        let toast_enabled = self.settings.toast_notifications && self.workflow.periodic;
         self.workflow.periodic = periodic;
         let count: usize = notifications
             .iter()
             .map(|notice| notice.new_listings.len())
             .sum();
         for notice in notifications {
-            self.workflow.notifications.push_front(notice);
+            self.workflow.notifications.push_front(LiveNotice {
+                id: self.workflow.next_notice_id,
+                show_in_toast: toast_enabled && !notice.new_listings.is_empty(),
+                notice,
+            });
+            self.workflow.next_notice_id += 1;
         }
         self.workflow.notifications.truncate(NOTIFICATION_LIMIT);
         if let Some(JobError::RateLimit(seconds)) = &error {

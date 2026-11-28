@@ -19,8 +19,11 @@ use gpui_kit::{
 
 use crate::{
     model::{ClipboardLoad, Message, Model},
-    overlay::{Overlay, OverlayInfo},
-    settings::{OverlayPositionMode, SavedWindowBounds, WindowSizePreset},
+    overlay::{
+        Overlay, OverlayInfo,
+        toast::{self, Toast},
+    },
+    settings::{OverlayPositionMode, SavedWindowBounds, ToastCorner, WindowSizePreset},
     theme, worker,
 };
 
@@ -76,10 +79,18 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
             if let Some(updates) = updates {
                 observe_worker(&model, updates, cx);
             }
+            if !self_test {
+                let commands = commands.clone();
+                cx.observe(&model, move |_, _| {
+                    drop(commands.unbounded_send(Command::SyncToast));
+                })
+                .detach();
+            }
             let mut desktop = Desktop {
                 resident,
                 commands,
                 open: None,
+                toast: None,
                 last_bounds: last_bounds.map(WindowBounds::Windowed),
                 last_display: None,
                 last_game: None,
@@ -189,10 +200,19 @@ struct OpenOverlay {
     remember_position: bool,
 }
 
+struct OpenToast {
+    window: AnyWindowHandle,
+    view: Entity<Toast>,
+    native: OverlayWindow,
+    bounds: Option<[i32; 4]>,
+    border: u32,
+}
+
 struct Desktop {
     resident: Resident,
     commands: UnboundedSender<Command>,
     open: Option<OpenOverlay>,
+    toast: Option<OpenToast>,
     last_bounds: Option<WindowBounds>,
     last_display: Option<DisplayId>,
     last_game: Option<faustx_data::GameVersion>,
@@ -207,17 +227,28 @@ impl Desktop {
         cx: &mut AsyncApp,
     ) {
         while let Some(command) = events.next().await {
-            if let Command::Hotkey(press) = command {
-                self.handle_hotkey(press, cx).await;
-            } else if cx.update(|cx| self.handle(&command, cx)) {
-                break;
+            match command {
+                Command::Hotkey(press) => self.handle_hotkey(press, cx).await,
+                Command::SyncToast => self.sync_toast(cx),
+                _ => {
+                    if cx.update(|cx| self.handle(&command, cx)) {
+                        break;
+                    }
+                }
             }
         }
     }
 
     fn handle(&mut self, command: &Command, cx: &mut App) -> bool {
         match command {
-            Command::Hotkey(_) => {}
+            Command::Hotkey(_) | Command::SyncToast => {}
+            Command::ShowOverlay => {
+                if let Some(open) = &self.open {
+                    let _activated = open.native.activate();
+                } else {
+                    self.show(ForegroundWindow::capture(), true, cx);
+                }
+            }
             Command::Toggle(previous) if self.open.is_none() => {
                 self.show(*previous, true, cx);
             }
@@ -241,12 +272,109 @@ impl Desktop {
             Command::SetHotkey(spec) => self.set_hotkey(spec.as_deref(), cx),
             Command::SetPoeOnly(value) => self.resident.set_poe_only(*value),
             Command::Quit => {
+                self.close_toast(cx);
                 self.hide(cx);
                 cx.quit();
                 return true;
             }
         }
         false
+    }
+
+    fn sync_toast(&mut self, cx: &mut AsyncApp) {
+        let Some((height, corner, border)) = cx.update(|cx| {
+            let model = self.model.read(cx);
+            let height = toast_height(model)?;
+            let palette = model.themes.palette(model.selected_theme_id());
+            Some((height, model.settings.toast_corner, palette.window_border))
+        }) else {
+            cx.update(|cx| self.close_toast(cx));
+            return;
+        };
+        let Some((area, dpi)) =
+            OverlayWindow::toast_work_area(self.toast.as_ref().map(|open| open.native))
+        else {
+            return;
+        };
+        let bounds = toast_bounds(area, dpi, corner, height);
+        if self.toast.is_none() {
+            self.toast = cx.update(|cx| self.open_toast(height, border, cx));
+        }
+        let Some(open) = &mut self.toast else { return };
+        if open.border != border {
+            open.native.apply_frame_appearance(border);
+            open.border = border;
+        }
+        // Win32 can synchronously deliver move/size events to GPUI.
+        if open.bounds != Some(bounds) {
+            if let Err(error) = open.native.show_toast_at(bounds) {
+                eprintln!("ミニ通知バーを配置できませんでした ({error})");
+                cx.update(|cx| self.close_toast(cx));
+                return;
+            }
+            open.bounds = Some(bounds);
+        }
+        open.view.update(cx, |_, cx| cx.notify());
+    }
+
+    fn open_toast(&self, height: u16, border: u32, cx: &mut App) -> Option<OpenToast> {
+        let preferred = size(px(f32::from(toast::WIDTH)), px(f32::from(height)));
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            window_bounds: Some(WindowBounds::centered(None, preferred, cx)),
+            titlebar: None,
+            focus: false,
+            show: false,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        };
+        let model = self.model.clone();
+        let commands = self.commands.clone();
+        let mut native = None;
+        let (window, view) = gpui_kit::open_window(options, cx, |window, cx| {
+            native = OverlayWindow::from_window(window);
+            let close_model = model.clone();
+            window.on_window_should_close(cx, move |_, cx| {
+                close_model.update(cx, |model, cx| {
+                    model.workflow.dismiss_toasts();
+                    cx.notify();
+                });
+                false
+            });
+            cx.new(|_| Toast::new(model, commands))
+        })
+        .map_err(|error| eprintln!("ミニ通知バーを開けませんでした ({error:#})"))
+        .ok()?;
+        let configured = native.and_then(|native| match native.configure_toast(border) {
+            Ok(()) => Some(native),
+            Err(error) => {
+                eprintln!("ミニ通知バーを非アクティブにできませんでした ({error})");
+                None
+            }
+        });
+        if let Some(native) = configured {
+            Some(OpenToast {
+                window,
+                view,
+                native,
+                bounds: None,
+                border,
+            })
+        } else {
+            drop(window.update(cx, |_, window, _| window.remove_window()));
+            None
+        }
+    }
+
+    fn close_toast(&mut self, cx: &mut App) {
+        if let Some(open) = self.toast.take() {
+            drop(
+                open.window
+                    .update(cx, |_, window, _| window.remove_window()),
+            );
+        }
     }
 
     async fn handle_hotkey(&mut self, press: HotkeyPress, cx: &mut AsyncApp) {
@@ -506,6 +634,40 @@ impl Desktop {
     }
 }
 
+fn toast_height(model: &Model) -> Option<u16> {
+    let whispers = model.workflow.toast_whispers().count();
+    let live = model.workflow.toast_live_notices().count();
+    (model.settings.toast_notifications && (whispers > 0 || live > 0))
+        .then(|| toast::height(whispers, live))
+}
+
+fn toast_bounds(
+    [left, top, right, bottom]: [i32; 4],
+    dpi: u32,
+    corner: ToastCorner,
+    height: u16,
+) -> [i32; 4] {
+    let physical = |pixels| {
+        let scaled = (i64::from(pixels) * i64::from(dpi) + 48) / 96;
+        i32::try_from(scaled).unwrap_or(i32::MAX)
+    };
+    let space_x = right - left;
+    let space_y = bottom - top;
+    let gap_x = physical(16).min((space_x - 1) / 2);
+    let gap_y = physical(16).min((space_y - 1) / 2);
+    let width = physical(toast::WIDTH).min(space_x - 2 * gap_x);
+    let height = physical(height).min(space_y - 2 * gap_y);
+    let x = match corner {
+        ToastCorner::TopLeft | ToastCorner::BottomLeft => left + gap_x,
+        ToastCorner::TopRight | ToastCorner::BottomRight => right - gap_x - width,
+    };
+    let y = match corner {
+        ToastCorner::TopLeft | ToastCorner::TopRight => top + gap_y,
+        ToastCorner::BottomLeft | ToastCorner::BottomRight => bottom - gap_y - height,
+    };
+    [x, y, width, height]
+}
+
 pub fn resize_overlay(
     model: &Entity<Model>,
     native: OverlayWindow,
@@ -628,6 +790,7 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let hidden_ok = sample("idle after hide", cx).await;
     let destroyed = native.is_some_and(|native| !native.exists());
     println!("overlay HWND destroyed: {destroyed}");
+    let toast_ok = verify_toast(desktop, cx).await;
 
     desktop.resident.tray_ready
         && desktop.resident.hotkey.is_some()
@@ -637,6 +800,61 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && visible_ok
         && hidden_ok
         && destroyed
+        && toast_ok
+}
+
+async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
+    use crate::worker::{Event, workflow::WorkflowUpdate};
+    use faustx_core::whisper::parse_client_log_line;
+
+    let Some(event) = parse_client_log_line(
+        "@From SelfTestBuyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard.",
+    ) else {
+        return false;
+    };
+    let foreground = ForegroundWindow::capture();
+    desktop.model.update(cx, |model, cx| {
+        model.receive(Event::Workflow(WorkflowUpdate::MonitoringLog(true)));
+        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(vec![event])));
+        cx.notify();
+    });
+    desktop.sync_toast(cx);
+    let Some(open) = &desktop.toast else {
+        println!("self-test toast failed to open");
+        return false;
+    };
+    let native = open.native;
+    let styles = native.is_no_activate_topmost() && native.is_visible_borderless_topmost();
+    let mouse = native.declines_mouse_activation();
+    let focus = ForegroundWindow::capture() == foreground;
+    println!("toast HWND visible, borderless, tool window, topmost and no-activate: {styles}");
+    println!("toast mouse activation declined: {mouse}; foreground unchanged: {focus}");
+    let visible = sample("toast visible", cx).await;
+    let viewport_ok = desktop.toast.as_ref().is_some_and(|open| {
+        open.window
+            .update(cx, |_, window, _| {
+                let actual = window.viewport_size();
+                let width = px(f32::from(toast::WIDTH));
+                let height = px(f32::from(toast::height(1, 0)));
+                (width - px(1.)..=width + px(1.)).contains(&actual.width)
+                    && (height - px(1.)..=height + px(1.)).contains(&actual.height)
+            })
+            .unwrap_or(false)
+    });
+    println!("toast viewport matches the notification count: {viewport_ok}");
+    desktop.model.update(cx, |model, cx| {
+        model.workflow.dismiss_toasts();
+        cx.notify();
+    });
+    desktop.sync_toast(cx);
+    // GPUI releases the view immediately and schedules native destruction on the UI thread.
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    let destroyed = desktop.toast.is_none() && !native.exists();
+    println!("toast HWND destroyed after dismissal: {destroyed}");
+    let idle = sample("idle after toast dismissal", cx).await;
+    styles && mouse && focus && viewport_ok && visible && destroyed && idle
 }
 
 fn verify_window_presets(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
@@ -701,6 +919,49 @@ mod tests {
             origin: point(px(x), px(y)),
             size: size(px(width), px(height)),
         }
+    }
+
+    #[test]
+    fn anchors_to_each_work_area_corner_and_scales_on_high_dpi() {
+        let area = [-1280, -100, 0, 860];
+        let height = toast::height(1, 1);
+        assert_eq!(height, 156);
+        for (corner, x, y) in [
+            (ToastCorner::TopLeft, -1264, -84),
+            (ToastCorner::TopRight, -376, -84),
+            (ToastCorner::BottomLeft, -1264, 688),
+            (ToastCorner::BottomRight, -376, 688),
+        ] {
+            assert_eq!(toast_bounds(area, 96, corner, height), [x, y, 360, 156]);
+        }
+        assert_eq!(
+            toast_bounds(area, 144, ToastCorner::BottomRight, height),
+            [-564, 602, 540, 234]
+        );
+        assert_eq!(
+            toast_bounds([10, 20, 210, 120], 96, ToastCorner::BottomRight, height),
+            [26, 36, 168, 68]
+        );
+        assert!(toast::height(30, 30) <= 320);
+    }
+
+    #[test]
+    fn stops_requesting_a_toast_after_the_last_notification_is_removed() {
+        use crate::worker::{Event, workflow::WorkflowUpdate};
+        use faustx_core::whisper::parse_client_log_line;
+
+        let mut model = Model::new(None, None);
+        assert_eq!(toast_height(&model), None);
+        model.receive(Event::Workflow(WorkflowUpdate::MonitoringLog(true)));
+        let event = parse_client_log_line(
+            "@From Buyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard.",
+        )
+        .unwrap();
+        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(vec![event])));
+        assert_eq!(toast_height(&model), Some(toast::height(1, 0)));
+        let id = model.workflow.whispers.front().unwrap().id;
+        model.workflow.dismiss_whisper(id);
+        assert_eq!(toast_height(&model), None);
     }
 
     #[test]

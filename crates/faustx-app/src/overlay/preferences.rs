@@ -19,7 +19,7 @@ use super::{Field, Overlay, SelectionButton, game_label, heading, hint, localize
 use crate::{
     desktop::resize_overlay,
     model::{Message, Model},
-    settings::{OverlayPositionMode, WindowSizePreset},
+    settings::{OverlayPositionMode, ToastCorner, WindowSizePreset},
     theme,
     worker::Job,
 };
@@ -33,9 +33,86 @@ impl Overlay {
             .child(Self::language_controls(model, cx))
             .child(self.hotkey_controls(model, cx))
             .child(self.appraisal_controls(model, cx))
+            .child(Self::toast_controls(model, cx))
             .child(Self::theme_controls(model, cx))
             .child(Self::data_settings(model, cx))
             .child(self.system_info(model, cx))
+    }
+
+    fn toast_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Switch::new("toast-notifications")
+                            .small()
+                            .label(tr(locale, "ミニ通知バー", "Mini notification bar"))
+                            .checked(model.settings.toast_notifications)
+                            .on_change(cx.listener(|overlay, enabled, _, cx| {
+                                overlay.update_model(cx, |model| {
+                                    model.set_toast_notifications(*enabled);
+                                });
+                            })),
+                    )
+                    .child(
+                        Self::model_button(
+                            cx,
+                            "test-toast",
+                            tr(locale, "テスト通知", "Test notification"),
+                            Model::show_test_toast,
+                        )
+                        .disabled(!model.settings.toast_notifications),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(hint(cx, tr(locale, "表示位置", "Position")))
+                    .children(
+                        [
+                            (
+                                ToastCorner::BottomRight,
+                                "toast-br",
+                                tr(locale, "右下", "Bottom right"),
+                            ),
+                            (
+                                ToastCorner::TopRight,
+                                "toast-tr",
+                                tr(locale, "右上", "Top right"),
+                            ),
+                            (
+                                ToastCorner::BottomLeft,
+                                "toast-bl",
+                                tr(locale, "左下", "Bottom left"),
+                            ),
+                            (
+                                ToastCorner::TopLeft,
+                                "toast-tl",
+                                tr(locale, "左上", "Top left"),
+                            ),
+                        ]
+                        .map(|(corner, id, label)| {
+                            Self::model_button(cx, id, label, move |model| {
+                                model.settings.toast_corner = corner;
+                            })
+                            .highlight_selected(model.settings.toast_corner == corner)
+                        }),
+                    ),
+            )
     }
 
     fn hotkey_controls(&self, model: &Model, cx: &Context<Self>) -> Div {

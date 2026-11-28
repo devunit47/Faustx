@@ -3,6 +3,7 @@ mod history;
 mod preferences;
 mod price;
 mod saved;
+pub(crate) mod toast;
 mod workflow;
 
 use faustx_data::{Catalog, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};

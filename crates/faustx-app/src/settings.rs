@@ -13,6 +13,7 @@ const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // Independent persisted on/off preferences.
 pub struct Settings {
     schema_version: u32,
     pub theme_id: String,
@@ -32,6 +33,18 @@ pub struct Settings {
     pub auto_search_on_hotkey: bool,
     pub auto_hide_on_blur: bool,
     pub position_mode: OverlayPositionMode,
+    pub toast_notifications: bool,
+    pub toast_corner: ToastCorner,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastCorner {
+    #[default]
+    BottomRight,
+    TopRight,
+    BottomLeft,
+    TopLeft,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -84,6 +97,8 @@ impl Default for Settings {
             auto_search_on_hotkey: true,
             auto_hide_on_blur: true,
             position_mode: OverlayPositionMode::default(),
+            toast_notifications: true,
+            toast_corner: ToastCorner::default(),
         }
     }
 }
@@ -294,6 +309,8 @@ pub(crate) mod tests {
             auto_search_on_hotkey: false,
             auto_hide_on_blur: false,
             position_mode: OverlayPositionMode::NearCursor,
+            toast_notifications: false,
+            toast_corner: ToastCorner::TopLeft,
             window_bounds: Some(SavedWindowBounds {
                 x: -120.,
                 y: 45.,
@@ -327,6 +344,8 @@ pub(crate) mod tests {
         assert!(settings.auto_hide_on_blur);
         assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);
         assert_eq!(settings.position_mode, OverlayPositionMode::Remembered);
+        assert!(settings.toast_notifications);
+        assert_eq!(settings.toast_corner, ToastCorner::BottomRight);
 
         let dirty = [" Dawn ", "SSF Dawn", "Dawn", "Standard"].map(str::to_owned);
         settings.league_lists.insert("poe2".into(), dirty.to_vec());

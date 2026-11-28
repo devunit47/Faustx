@@ -3,7 +3,7 @@ use std::{env, path::PathBuf};
 use faustx_core::{
     BulkValuationReport, GameVersion, Locale,
     live_search::LiveSearchNotification,
-    whisper::{WhisperAction, WhisperDirection},
+    whisper::{TradeWhisper, WhisperAction, WhisperDirection},
 };
 use gpui_kit::{
     Context, Div, ParentElement, SharedString, Styled,
@@ -20,6 +20,22 @@ use gpui_kit::{
 
 use super::{Field, Overlay, SelectionButton, badge, game_label, heading, hint, tr};
 use crate::model::{Model, WhisperRow};
+
+pub(super) fn whisper_details(trade: &TradeWhisper, locale: Locale) -> String {
+    trade
+        .price_amount
+        .zip(trade.price_currency.as_deref())
+        .map(|(amount, currency)| format!("{amount} {currency}"))
+        .into_iter()
+        .chain(trade.stash_tab.as_ref().map(|tab| {
+            let position = trade
+                .position
+                .map_or_else(String::new, |(x, y)| format!(" ({x}, {y})"));
+            format!("{} {tab}{position}", tr(locale, "スタッシュ", "Stash"))
+        }))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
 
 pub(super) struct ClientLogCandidate {
     game: GameVersion,
@@ -184,19 +200,7 @@ impl Overlay {
             WhisperDirection::Outgoing => tr(locale, "発信", "Outgoing"),
         };
         let joined = model.workflow.player_in_area(&trade.player);
-        let details = trade
-            .price_amount
-            .zip(trade.price_currency.as_deref())
-            .map(|(amount, currency)| format!("{amount} {currency}"))
-            .into_iter()
-            .chain(trade.stash_tab.as_ref().map(|tab| {
-                let position = trade
-                    .position
-                    .map_or_else(String::new, |(x, y)| format!(" ({x}, {y})"));
-                format!("{} {tab}{position}", tr(locale, "スタッシュ", "Stash"))
-            }))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let details = whisper_details(trade, locale);
         let actions = action_row()
             .children(
                 [
@@ -328,8 +332,7 @@ impl Overlay {
                             state
                                 .notifications
                                 .iter()
-                                .enumerate()
-                                .map(|(i, notice)| Self::notification_row(notice, i, locale, cx)),
+                                .map(|row| Self::notification_row(&row.notice, row.id, locale, cx)),
                         ),
                 )
             })

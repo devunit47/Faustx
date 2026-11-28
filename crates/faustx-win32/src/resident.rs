@@ -26,6 +26,8 @@ pub enum Command {
     Hotkey(HotkeyPress),
     OverlayBlurred(OverlayWindow),
     Toggle(Option<ForegroundWindow>),
+    ShowOverlay,
+    SyncToast,
     RefreshMemory,
     ResetOverlayPosition,
     SetHotkey(Option<String>),
