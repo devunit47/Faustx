@@ -477,6 +477,37 @@ impl Overlay {
                     })),
             )
             .child(
+                Switch::new("auto-select-key-mods")
+                    .small()
+                    .label(tr(
+                        locale,
+                        "レア・マジックの主要 Mod を自動選択",
+                        "Auto-select key mods for rare & magic",
+                    ))
+                    .checked(model.settings.auto_select_key_mods)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.settings.auto_select_key_mods = *enabled;
+                        });
+                    })),
+            )
+            .child(
+                Switch::new("auto-search-rare")
+                    .small()
+                    .label(tr(
+                        locale,
+                        "レア・マジックも自動検索",
+                        "Auto-search rare & magic on hotkey",
+                    ))
+                    .checked(model.settings.auto_search_rare_on_hotkey)
+                    .disabled(!model.settings.auto_search_on_hotkey)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.settings.auto_search_rare_on_hotkey = *enabled;
+                        });
+                    })),
+            )
+            .child(
                 Switch::new("auto-hide")
                     .small()
                     .label(tr(

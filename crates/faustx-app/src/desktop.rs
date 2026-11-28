@@ -1240,9 +1240,13 @@ async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let loaded = desktop.model.update(cx, |model, cx| {
         model.dictionary = Some(faustx_core::CoreService::default().dictionary());
         let item = "Item Class: Bows\nRarity: Rare\nStorm Volley\nSpine Bow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 1.5\n--------\nSockets: W-W-W-W-W W\n--------\nItem Level: 84\n--------\n+80 to maximum Life";
-        let loaded = model.apply_hotkey_copy(Ok(Some(item.to_owned())), Some(GameVersion::Poe1));
+        model.load_manual_clipboard(Ok(Some(item.to_owned())));
         cx.notify();
-        loaded == ClipboardLoad::New
+        model.item.as_ref().is_some_and(|selection| {
+            let query = selection.query();
+            query.equipment.dps.min.is_some()
+                && query.stats.iter().any(|stat| stat.stat_id == "pseudo.pseudo_total_life")
+        })
     });
     desktop.show(Surface::Price, None, false, Some(true), cx);
     let Some(open) = desktop.open(Surface::Price) else {

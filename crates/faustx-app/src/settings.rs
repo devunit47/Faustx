@@ -37,6 +37,8 @@ pub struct Settings {
     pub poe_only_hotkey: bool,
     pub copy_mode: CopyMode,
     pub auto_search_on_hotkey: bool,
+    pub auto_select_key_mods: bool,
+    pub auto_search_rare_on_hotkey: bool,
     pub auto_hide_on_blur: bool,
     #[serde(default)]
     pub minimize_behavior: MinimizeBehavior,
@@ -146,6 +148,8 @@ impl Default for Settings {
             poe_only_hotkey: true,
             copy_mode: CopyMode::default(),
             auto_search_on_hotkey: true,
+            auto_select_key_mods: true,
+            auto_search_rare_on_hotkey: true,
             auto_hide_on_blur: true,
             minimize_behavior: MinimizeBehavior::default(),
             position_mode: OverlayPositionMode::default(),
@@ -476,6 +480,8 @@ pub(crate) mod tests {
             poe_only_hotkey: false,
             copy_mode: CopyMode::ManualOnly,
             auto_search_on_hotkey: false,
+            auto_select_key_mods: false,
+            auto_search_rare_on_hotkey: false,
             auto_hide_on_blur: false,
             minimize_behavior: MinimizeBehavior::Tray,
             position_mode: OverlayPositionMode::NearCursor,
@@ -517,6 +523,8 @@ pub(crate) mod tests {
         assert!(settings.unpinned_hotkey.is_none());
         assert!(settings.poe_only_hotkey);
         assert!(settings.auto_search_on_hotkey);
+        assert!(settings.auto_select_key_mods);
+        assert!(settings.auto_search_rare_on_hotkey);
         assert!(settings.auto_hide_on_blur);
         assert_eq!(settings.minimize_behavior, MinimizeBehavior::Taskbar);
         assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);

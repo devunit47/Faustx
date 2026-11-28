@@ -1,6 +1,7 @@
 mod equipment;
 #[cfg(test)]
 mod hidden_mod_tests;
+mod key_mods;
 mod workflow;
 
 use std::{
@@ -129,6 +130,13 @@ pub struct ItemSelection {
     mod_hidden: Vec<Option<HiddenModReason>>,
     mod_bounds: Vec<ModBounds>,
     pseudo_bounds: Vec<ModBounds>,
+    mod_selection_source: ModSelectionSource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModSelectionSource {
+    Initial,
+    Edited,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -376,16 +384,39 @@ impl ItemSelection {
             mod_hidden,
             mod_bounds: vec![ModBounds::default(); item.modifiers.len()],
             pseudo_bounds: vec![ModBounds::default(); item.pseudos.len()],
+            mod_selection_source: ModSelectionSource::Initial,
             item,
         }
     }
 
-    fn refresh_item(&mut self, item: ParsedItem, catalog: Option<&Catalog>) -> bool {
+    fn refresh_item(
+        &mut self,
+        item: ParsedItem,
+        catalog: Option<&Catalog>,
+        auto_select_key_mods: bool,
+    ) -> bool {
         let mut equipment = equipment_rows(&item);
-        self.mod_hidden = classify_modifiers(&item, &equipment);
-        hide_aggregated_modifiers(&item, catalog, &mut self.mod_hidden);
-        if item == self.item {
+        let mut mod_hidden = classify_modifiers(&item, &equipment);
+        hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
+        if item == self.item && mod_hidden == self.mod_hidden {
             return false;
+        }
+        self.mod_hidden = mod_hidden;
+        if self.mod_selection_source == ModSelectionSource::Initial {
+            self.mods.clear();
+            self.mods.resize(item.modifiers.len(), false);
+            self.mod_bounds
+                .resize(item.modifiers.len(), ModBounds::default());
+            self.pseudos.clear();
+            self.pseudos.resize(item.pseudos.len(), false);
+            self.pseudo_bounds
+                .resize(item.pseudos.len(), ModBounds::default());
+            self.equipment = equipment;
+            self.item = item;
+            if auto_select_key_mods {
+                self.select_key_mods(catalog);
+            }
+            return true;
         }
         let mut previous = 0;
         let mut mods = vec![false; item.modifiers.len()];
@@ -487,6 +518,7 @@ impl ItemSelection {
                 (&mut row.bounds, &mut row.enabled)
             }
         };
+        self.mod_selection_source = ModSelectionSource::Edited;
         *stored = bounds;
         if bounds != ModBounds::default() {
             *selected = true;
@@ -620,11 +652,28 @@ impl ItemSelection {
     }
 
     pub fn set_row_selected(&mut self, row: ModRow, selected: bool) {
+        self.mod_selection_source = ModSelectionSource::Edited;
+        self.assign_row_selected(row, selected);
+    }
+
+    fn assign_row_selected(&mut self, row: ModRow, selected: bool) {
         match row {
             ModRow::Modifier(index) => self.mods[index] = selected,
             ModRow::Pseudo(index) => self.pseudos[index] = selected,
             ModRow::Equipment(index) => self.equipment[index].enabled = selected,
         }
+    }
+
+    fn can_auto_search(&self, rare_enabled: bool) -> bool {
+        is_confirmed_item(&self.item)
+            || (rare_enabled
+                && matches!(self.item.rarity, ItemRarity::Rare | ItemRarity::Magic)
+                && (self.rows().any(|row| self.row_selected(row))
+                    || (self.scope_base
+                        && (self.item.item_identity.is_some()
+                            || (self.item.rarity == ItemRarity::Rare
+                                && self.item.source_locale == Locale::En
+                                && !self.item.base_type.is_empty())))))
     }
 
     pub fn query(&self) -> TradeQuery {
@@ -1067,9 +1116,11 @@ impl Model {
             && let Ok(item) = parse_item_text(&selection.item.raw_text, catalog, Some(game))
         {
             let unidentified = item.is_unidentified_unique();
-            if selection.refresh_item(item, Some(catalog)) {
+            if selection.refresh_item(item, Some(catalog), self.settings.auto_select_key_mods) {
                 self.item_revision = self.item_revision.wrapping_add(1);
+                let pending_trade = self.appraisal_requests.trade;
                 self.clear_prices();
+                self.appraisal_requests.trade = pending_trade;
                 self.clear_reference_price();
                 self.update_comparison();
             }
@@ -1087,6 +1138,9 @@ impl Model {
                 .as_ref()
                 .map(|(catalog, _)| catalog.as_ref());
             let mut selection = ItemSelection::new(item, catalog);
+            if self.settings.auto_select_key_mods {
+                selection.select_key_mods(catalog);
+            }
             if self.settings.remember_trade_filters {
                 selection.restore_trade_filters(&self.settings);
             }
@@ -1253,13 +1307,11 @@ impl Model {
         match parse_item_text(&text, catalog, Some(game)) {
             Ok(item) => {
                 self.switch_game(game);
-                let auto_search =
-                    automatic && self.settings.auto_search_on_hotkey && is_confirmed_item(&item);
                 self.set_item(Some(item));
                 self.external_search = None;
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");
-                self.appraisal_requests.trade = auto_search && !self.trade_rate_limited();
+                self.appraisal_requests.trade = automatic && self.can_auto_search_item();
                 self.appraisal_requests.candidates = self
                     .item
                     .as_ref()
@@ -1282,6 +1334,15 @@ impl Model {
             .is_some_and(|until| Instant::now() < until)
     }
 
+    fn can_auto_search_item(&self) -> bool {
+        self.settings.auto_search_on_hotkey
+            && !self.trade_rate_limited()
+            && self
+                .item
+                .as_ref()
+                .is_some_and(|item| item.can_auto_search(self.settings.auto_search_rare_on_hotkey))
+    }
+
     fn defer_trade_searches(&mut self, seconds: u64) {
         self.trade_retry_at = Instant::now().checked_add(Duration::from_secs(seconds));
         self.appraisal_requests.trade = false;
@@ -1290,7 +1351,7 @@ impl Model {
     fn run_pending_appraisal(&mut self) {
         if self.appraisal_requests.trade && self.can_submit() {
             self.appraisal_requests.trade = false;
-            if self.settings.auto_search_on_hotkey && !self.trade_rate_limited() {
+            if self.can_auto_search_item() {
                 self.search_prices();
             }
         }
@@ -2087,9 +2148,10 @@ mod tests {
     }
 
     #[test]
-    fn magic_and_rare_filters_start_off_and_bulk_selection_skips_unmatched() {
+    fn disabling_key_mods_starts_unchecked_and_bulk_selection_skips_unmatched() {
         for text in [ITEM.to_owned(), ITEM.replace("Rare", "Magic")] {
             let (mut model, _) = ready_model();
+            model.settings.auto_select_key_mods = false;
             assert_eq!(model.parse_clipboard(text, None, false), ClipboardLoad::New);
             let item = model.item.as_mut().unwrap();
             assert_eq!(item.mods, [false, false]);
@@ -2243,11 +2305,12 @@ mod tests {
     fn equipment_bounds_auto_select_and_pause_in_base_preset() {
         let catalog = Catalog::builtin_seed();
         let item = parse_item_text(
-            "Item Class: Bows\nRarity: Rare\nStorm Volley\nBow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 2",
+            "Item Class: Bows\nRarity: Rare\nStorm Volley\nBow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 2\n--------\n{ Prefix Modifier \"Tyrannical\" (Tier: 1) }\n100% increased Physical Damage",
             &catalog,
             Some(GameVersion::Poe1),
         ).unwrap();
         let mut selection = ItemSelection::new(item, Some(&catalog));
+        selection.select_key_mods(Some(&catalog));
         let total = ModRow::Equipment(0);
         let physical = ModRow::Equipment(1);
         assert_eq!(
@@ -2255,6 +2318,17 @@ mod tests {
             Some(HiddenModReason::RedundantMetric)
         );
         assert!(!selection.is_row_visible(physical));
+        assert_eq!(
+            selection.hidden_reason(ModRow::Modifier(0)),
+            Some(HiddenModReason::ReflectedInEquipment)
+        );
+        assert_eq!(
+            selection
+                .rows()
+                .filter(|&row| selection.row_selected(row))
+                .collect::<Vec<_>>(),
+            [total]
+        );
         selection.set_all_filters(true);
         assert!(selection.all_filters_selected());
         let query = selection.query();
@@ -2422,7 +2496,7 @@ mod tests {
         assert!(selection.edit_bounds(ModRow::Modifier(1), "17", "19"));
         assert!(selection.edit_bounds(ModRow::Modifier(2), "18", "20"));
         let refreshed = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
-        assert!(selection.refresh_item(refreshed, Some(&catalog)));
+        assert!(selection.refresh_item(refreshed, Some(&catalog), true));
         assert!(selection.all_filters_selected());
         assert_eq!(selection.bounds(ModRow::Modifier(1)).max, Some(19.0));
         assert!(selection.edit_bounds(ModRow::Modifier(1), "18", "19"));
@@ -2668,7 +2742,7 @@ mod tests {
     fn hotkey_searches_confirmed_items_and_maps_once() {
         for (copy, game) in [
             (
-                "Rarity: Unique\nHeadhunter\nLeather Belt",
+                "Rarity: Unique\nHeadhunter\nLeather Belt\n--------\n+80 to maximum Life",
                 GameVersion::Poe1,
             ),
             ("Rarity: Currency\nDivine Orb", GameVersion::Poe1),
@@ -2681,11 +2755,11 @@ mod tests {
                 GameVersion::Poe1,
             ),
             (
-                "Item Class: Maps\nRarity: Rare\nGrim Coast\nBeach Map",
+                "Item Class: Maps\nRarity: Rare\nGrim Coast\nBeach Map\n--------\n+80 to maximum Life",
                 GameVersion::Poe1,
             ),
             (
-                "Item Class: Waystones\nRarity: Rare\nGrim Trail\nWaystone (Tier 12)",
+                "Item Class: Waystones\nRarity: Rare\nGrim Trail\nWaystone (Tier 12)\n--------\n+80 to maximum Life",
                 GameVersion::Poe2,
             ),
         ] {
@@ -2697,6 +2771,16 @@ mod tests {
             assert!(
                 matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.query.game == game)
             );
+            let item = model.item.as_ref().unwrap();
+            if copy.contains("maximum Life") {
+                assert!(
+                    item.item
+                        .modifiers
+                        .iter()
+                        .any(faustx_core::ParsedModifier::is_matched)
+                );
+            }
+            assert!(item.rows().all(|row| !item.row_selected(row)));
             assert_eq!(
                 model.apply_hotkey_copy(Ok(Some(copy.replace('\n', "\r\n"))), Some(game)),
                 ClipboardLoad::Same
@@ -2706,22 +2790,99 @@ mod tests {
     }
 
     #[test]
-    fn equipment_manual_read_and_disabled_setting_skip_auto_search() {
+    fn rare_hotkey_submits_the_default_pseudo_query_once() {
         let (mut model, jobs) = ready_model();
         assert_eq!(
             model.apply_hotkey_copy(Ok(Some(ITEM.into())), Some(GameVersion::Poe1)),
             ClipboardLoad::New
         );
+        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a price search");
+        };
+        assert_eq!(search.query.stats.len(), 1);
+        assert_eq!(search.query.stats[0].stat_id, "pseudo.pseudo_total_life");
+        assert_eq!(search.query.stats[0].min, Some(90.0));
         assert_eq!(
-            model.parse_clipboard("Rarity: Currency\nChaos Orb".into(), None, false),
+            model.apply_hotkey_copy(Ok(Some(ITEM.into())), None),
+            ClipboardLoad::Same
+        );
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn manual_copy_disabled_auto_search_and_rate_limit_skip_the_worker() {
+        let (mut model, jobs) = ready_model();
+        assert_eq!(
+            model.parse_clipboard(ITEM.into(), None, false),
             ClipboardLoad::New
+        );
+        assert!(
+            model
+                .item
+                .as_ref()
+                .unwrap()
+                .pseudos
+                .iter()
+                .any(|&selected| selected)
+        );
+        model.settings.auto_search_rare_on_hotkey = false;
+        model.apply_hotkey_copy(Ok(Some(ITEM.replace("Storm Coil", "Storm Loop"))), None);
+        assert!(
+            model
+                .item
+                .as_ref()
+                .unwrap()
+                .pseudos
+                .iter()
+                .any(|&selected| selected)
         );
         model.settings.auto_search_on_hotkey = false;
         assert_eq!(
             model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nDivine Orb".into())), None),
             ClipboardLoad::New
         );
+        model.settings.auto_search_on_hotkey = true;
+        model.settings.auto_search_rare_on_hotkey = true;
+        model.defer_trade_searches(60);
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some(ITEM.into())), None),
+            ClipboardLoad::New
+        );
         assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn hotkey_with_selection_disabled_requires_a_resolved_base() {
+        let (mut model, jobs) = ready_model();
+        model.settings.auto_select_key_mods = false;
+        let unknown = "アイテムクラス: ベルト\nレアリティ: マジック\n未知のベルト";
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some(unknown.into())), None),
+            ClipboardLoad::New
+        );
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some(ITEM.into())), None),
+            ClipboardLoad::New
+        );
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.query.stats.is_empty()
+            && (search.query.item_identity.is_some() || search.query.base_type.is_some()))
+        );
+    }
+
+    #[test]
+    fn magic_hotkey_can_search_an_unresolved_base_by_key_mods() {
+        let (mut model, jobs) = ready_model();
+        let text =
+            "アイテムクラス: ベルト\nレアリティ: マジック\n未知のベルト\n--------\n最大ライフ +70";
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some(text.into())), None),
+            ClipboardLoad::New
+        );
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if
+            search.query.rarity == Some(ItemRarity::Magic) && search.query.item_identity.is_none()
+            && search.query.stats.first().is_some_and(|stat| stat.stat_id == "pseudo.pseudo_total_life")));
     }
 
     #[test]
@@ -2982,13 +3143,15 @@ mod tests {
     #[test]
     fn independent_modifier_toggles_and_margin_reach_the_price_request() {
         let (mut model, jobs) = ready_model();
+        model.settings.auto_select_key_mods = false;
+        model.settings.auto_search_rare_on_hotkey = false;
         assert_ne!(
             model.parse_clipboard(ITEM.to_owned(), None, true),
             ClipboardLoad::Ignored
         );
         let item = model.item.as_mut().unwrap();
         assert_eq!(item.mods, [false, false]);
-        item.mods[0] = true;
+        item.set_row_selected(ModRow::Modifier(0), true);
         item.margin = 25;
         assert_ne!(
             model.parse_clipboard(ITEM.to_owned(), None, true),
@@ -3009,7 +3172,6 @@ mod tests {
             model.parse_clipboard(ITEM.to_owned(), None, true),
             ClipboardLoad::Ignored
         );
-        model.search_prices();
         let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
             unreachable!("search dispatched a different job");
         };
@@ -3043,7 +3205,7 @@ mod tests {
     fn replay_restores_the_saved_market_and_keeps_the_query_available() {
         let (mut model, jobs) = ready_model();
         assert_ne!(
-            model.parse_clipboard(ITEM.to_owned(), None, true),
+            model.parse_clipboard(ITEM.to_owned(), None, false),
             ClipboardLoad::Ignored
         );
         let mut search = model.current_search().unwrap();

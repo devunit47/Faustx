@@ -147,9 +147,9 @@ fn slink_gloves_show_single_source_life_and_hide_redundant_resists() {
     assert_eq!(selection.hidden_filter_count(), 2);
 
     selection.show_hidden_mods = true;
-    selection.refresh_item(selection.item.clone(), None);
+    selection.refresh_item(selection.item.clone(), None, false);
     assert_eq!(selection.hidden_filter_count(), 0);
-    selection.refresh_item(selection.item.clone(), Some(&catalog));
+    selection.refresh_item(selection.item.clone(), Some(&catalog), false);
     assert!(selection.show_hidden_mods);
     assert_eq!(selection.hidden_filter_count(), 2);
 }
@@ -273,10 +273,10 @@ fn non_unique_maps_and_waystones_only_hide_explicit_mods() {
     assert_eq!(selection.mod_hidden, [None, None, map_roll]);
     let mut item = selection.item.clone();
     item.category = Some("map.waystone".into());
-    selection.refresh_item(item.clone(), Some(&catalog));
+    selection.refresh_item(item.clone(), Some(&catalog), false);
     assert_eq!(selection.mod_hidden, [None, None, map_roll]);
     item.rarity = ItemRarity::Unique;
-    selection.refresh_item(item, Some(&catalog));
+    selection.refresh_item(item, Some(&catalog), false);
     assert_eq!(selection.mod_hidden, [None, None, None]);
 }
 
