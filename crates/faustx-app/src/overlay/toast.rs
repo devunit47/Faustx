@@ -258,6 +258,12 @@ impl Toast {
                             .child(live_details(&row.notice, locale)),
                     ),
             )
+            .children((row.notice.matched_target_count > 0).then(|| {
+                badge(
+                    tr(locale, "目標価格以下", "Target hit"),
+                    rgb(palette.highlight).into(),
+                )
+            }))
             .child(Self::button(
                 cx,
                 ("toast-open-live", id),

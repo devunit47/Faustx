@@ -7,7 +7,9 @@ use faustx_core::exchange::{base_metadata, latest_completed_hour};
 use faustx_core::{
     BookmarkFilter, BulkAssessRequest, BulkLineInput, ConvertCurrencyRequest, GameVersion,
     HistoryFilter, Locale, MarketCurrency, MarketScope, ParseItemRequest, QueryOptions,
-    ReferenceTarget, SavedTradeBookmark, SyncExchangeRequest, TradeQuery, parse_bulk_text,
+    ReferenceTarget, SavedTradeBookmark, SyncExchangeRequest, TargetPrice, TradeQuery,
+    parse_bulk_text,
+    trade_import::{IMPORTED_FOLDER_TITLE, parse_trade_import},
 };
 use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -105,6 +107,30 @@ struct SaveArgs {
     note: String,
     #[serde(default)]
     target_price_note: String,
+    #[serde(default)]
+    follow_active_league: bool,
+    target_price: Option<TargetPrice>,
+    #[serde(default)]
+    alert_only_under_target: bool,
+}
+
+#[derive(Deserialize)]
+struct ImportTradeArgs {
+    input: String,
+    game: Option<GameVersion>,
+    league: Option<String>,
+    title: Option<String>,
+    folder_id: Option<String>,
+    folder_title: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    follow_active_league: bool,
+    target_price: Option<TargetPrice>,
+    #[serde(default)]
+    alert_only_under_target: bool,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +171,7 @@ impl McpServer {
                 Ok(json!({"folders": folders, "bookmarks": self.core.filter_bookmarks(&filter)}))
             }
             "save_trade_bookmark" => self.save_bookmark(decode(arguments)?),
+            "import_trade_url" => self.import_trade(decode(arguments)?),
             "export_saved_trades" => {
                 let export: ExportArgs = decode(arguments)?;
                 self.reload_saved_trades()?;
@@ -405,6 +432,40 @@ impl McpServer {
             .map_err(ToolError::execution)
     }
 
+    fn import_trade(&mut self, args: ImportTradeArgs) -> ToolResult {
+        let mut imported = parse_trade_import(
+            &args.input,
+            args.game.unwrap_or(GameVersion::Poe1),
+            Locale::En,
+            self.core.catalog(),
+        )
+        .map_err(ToolError::invalid)?;
+        if let Some(game) = args.game {
+            imported.query.game = game;
+        }
+        let folder_title = args.folder_title.or_else(|| {
+            args.folder_id
+                .is_none()
+                .then(|| IMPORTED_FOLDER_TITLE.to_owned())
+        });
+        self.save_bookmark(SaveArgs {
+            folder_id: args.folder_id,
+            folder_title,
+            title: args.title.unwrap_or(imported.title),
+            league: args
+                .league
+                .or(imported.league)
+                .unwrap_or_else(|| "Standard".into()),
+            query: imported.query,
+            tags: args.tags,
+            note: args.note,
+            target_price_note: String::new(),
+            follow_active_league: args.follow_active_league,
+            target_price: args.target_price,
+            alert_only_under_target: args.alert_only_under_target,
+        })
+    }
+
     fn save_bookmark(&mut self, args: SaveArgs) -> ToolResult {
         if args.folder_id.is_some() && args.folder_title.is_some() {
             return Err(ToolError::invalid(
@@ -421,22 +482,19 @@ impl McpServer {
             tags: args.tags,
             note: args.note,
             target_price_note: args.target_price_note,
+            follow_active_league: args.follow_active_league,
+            target_price: args.target_price,
+            alert_only_under_target: args.alert_only_under_target,
         };
         fs::create_dir_all(&self.data_dir).map_err(ToolError::execution)?;
         let (folder, bookmark) = self
             .core
             .edit_saved_trades(&self.data_dir.join(SAVED_FILE), |store| {
-                let folder = if let Some(id) = args.folder_id {
-                    id
-                } else {
-                    let title = args.folder_title.as_deref().unwrap_or("MCP");
-                    match store.folders.iter().find(|folder| folder.title == title) {
-                        Some(folder) => folder.id.clone(),
-                        None => store.create_folder(title)?,
-                    }
-                };
-                let bookmark = store.add_bookmark(&folder, bookmark)?;
-                Ok((folder, bookmark))
+                store.add_to_folder(
+                    args.folder_id.as_deref(),
+                    args.folder_title.as_deref().unwrap_or("MCP"),
+                    bookmark,
+                )
             })
             .map_err(ToolError::execution)?;
         Ok(json!({"folder_id": folder, "bookmark_id": bookmark}))
@@ -462,7 +520,8 @@ pub(super) fn definitions() -> Vec<Value> {
             "stats":{"type":"array", "items":{"type":"object","required":["stat_id"],
                 "properties":{"stat_id":string, "min":{"type":["number","null"]}, "max":{"type":["number","null"]}}}},
             "item_identity":{"type":["string","null"]}, "category":{"type":["string","null"]},
-            "rarity":{"type":["string","null"]}, "base_type":{"type":["string","null"]}, "name":{"type":["string","null"]}
+            "rarity":{"type":["string","null"]}, "base_type":{"type":["string","null"]}, "name":{"type":["string","null"]},
+            "raw_official_payload":{"type":["object","null"],"required":["query"],"properties":{"query":{"type":"object"}}}
         }
     });
     let mut tools = vec![
@@ -524,7 +583,9 @@ pub(super) fn definitions() -> Vec<Value> {
             "save_trade_bookmark",
             "Save a query to a folder. Provide folder_id or folder_title; the default folder is MCP.",
             json!({"folder_id":string,"folder_title":string,"title":string,"league":string,"query":query,
-                "tags":{"type":"array","items":string},"note":string,"target_price_note":string}),
+                "tags":{"type":"array","items":string},"note":string,"target_price_note":string,
+                "follow_active_league":boolean,"target_price":target_price_schema(),
+                "alert_only_under_target":boolean}),
             &["title", "league", "query"],
         ),
         tool(
@@ -541,7 +602,27 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
     ];
     tools.extend(item_tools(&game, &string, &boolean));
+    tools.push(import_trade_tool(&game, &string, &boolean));
     tools
+}
+
+fn import_trade_tool(game: &Value, string: &Value, boolean: &Value) -> Value {
+    tool(
+        "import_trade_url",
+        "Save an official Trade URL with ?q= or an official search JSON string.",
+        json!({"input":string,"game":game,"league":string,"title":string,
+        "folder_id":string,"folder_title":string,"tags":{"type":"array","items":string},"note":string,
+        "follow_active_league":boolean,"target_price":target_price_schema(),
+        "alert_only_under_target":boolean}),
+        &["input"],
+    )
+}
+
+fn target_price_schema() -> Value {
+    json!({"type":"object","properties":{
+        "max_amount":{"type":"number","exclusiveMinimum":0},
+        "currency":{"type":"string","minLength":1}
+    },"required":["max_amount","currency"],"additionalProperties":false})
 }
 
 fn item_tools(game: &Value, string: &Value, boolean: &Value) -> [Value; 2] {

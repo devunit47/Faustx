@@ -306,6 +306,22 @@ impl PoeNinjaClient {
         Err(ReferenceError::Unavailable)
     }
 
+    pub(crate) fn cached_currency_rate(&self, league: &str, name: &str) -> Option<f64> {
+        let name = normalize(name);
+        let now = Instant::now();
+        ["Currency", "Fragment"].into_iter().find_map(|category| {
+            let url = overview_url(league, category);
+            self.cache
+                .get(&url)
+                .filter(|entry| now.saturating_duration_since(entry.fetched_at) < TTL)?
+                .overview
+                .lines
+                .iter()
+                .find(|row| normalize(&row.name) == name && positive(row.chaos_value))
+                .map(|row| row.chaos_value)
+        })
+    }
+
     fn overview(
         &mut self,
         league: &str,
@@ -313,15 +329,7 @@ impl PoeNinjaClient {
         offline: bool,
         now: Instant,
     ) -> Result<Option<&Overview>, ReferenceError> {
-        let endpoint = match category {
-            "DivinationCard" => "exchange/current",
-            "Currency" | "Fragment" => "stash/current/currency",
-            _ => "stash/current/item",
-        };
-        let league = encode_segment(league);
-        let url = format!(
-            "https://poe.ninja/poe1/api/economy/{endpoint}/overview?league={league}&type={category}"
-        );
+        let url = overview_url(league, category);
         let cached = self.cache.get(&url);
         if cached.is_some_and(|entry| now.saturating_duration_since(entry.fetched_at) < TTL) {
             return Ok(self.cache.get(&url).map(|entry| &entry.overview));
@@ -374,6 +382,18 @@ impl PoeNinjaClient {
         }
         Ok(self.cache.get(&url).map(|entry| &entry.overview))
     }
+}
+
+fn overview_url(league: &str, category: &str) -> String {
+    let endpoint = match category {
+        "DivinationCard" => "exchange/current",
+        "Currency" | "Fragment" => "stash/current/currency",
+        _ => "stash/current/item",
+    };
+    let league = encode_segment(league);
+    format!(
+        "https://poe.ninja/poe1/api/economy/{endpoint}/overview?league={league}&type={category}"
+    )
 }
 
 pub(crate) fn positive(value: f64) -> bool {

@@ -42,6 +42,8 @@ pub struct Settings {
     pub minimize_behavior: MinimizeBehavior,
     pub position_mode: OverlayPositionMode,
     pub toast_notifications: bool,
+    pub live_alert_sound: bool,
+    pub whisper_alert_sound: bool,
     pub toast_corner: ToastCorner,
     pub remember_trade_filters: bool,
     pub saved_trade_status: TradeStatus,
@@ -148,6 +150,8 @@ impl Default for Settings {
             minimize_behavior: MinimizeBehavior::default(),
             position_mode: OverlayPositionMode::default(),
             toast_notifications: true,
+            live_alert_sound: true,
+            whisper_alert_sound: true,
             toast_corner: ToastCorner::default(),
             remember_trade_filters: true,
             saved_trade_status: TradeStatus::default(),
@@ -201,6 +205,13 @@ impl Settings {
         });
     }
 
+    pub fn active_leagues(&self) -> ActiveLeagues {
+        ActiveLeagues {
+            poe1: self.resolved_league(GameVersion::Poe1).into(),
+            poe2: self.resolved_league(GameVersion::Poe2).into(),
+        }
+    }
+
     pub fn league(&self, game: GameVersion) -> &str {
         self.leagues
             .get(game_key(game))
@@ -231,6 +242,35 @@ impl Settings {
             .or_else(|| leagues.iter().find(|league| !is_private_league(league)))
             .or_else(|| leagues.first())
             .map_or("Standard", String::as_str)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveLeagues {
+    poe1: String,
+    poe2: String,
+}
+
+impl Default for ActiveLeagues {
+    fn default() -> Self {
+        Settings::default().active_leagues()
+    }
+}
+
+impl ActiveLeagues {
+    pub fn set(&mut self, game: GameVersion, league: &str) {
+        let selected = match game {
+            GameVersion::Poe1 => &mut self.poe1,
+            GameVersion::Poe2 => &mut self.poe2,
+        };
+        league.clone_into(selected);
+    }
+
+    pub fn get(&self, game: GameVersion) -> &str {
+        match game {
+            GameVersion::Poe1 => &self.poe1,
+            GameVersion::Poe2 => &self.poe2,
+        }
     }
 }
 
@@ -440,6 +480,8 @@ pub(crate) mod tests {
             minimize_behavior: MinimizeBehavior::Tray,
             position_mode: OverlayPositionMode::NearCursor,
             toast_notifications: false,
+            live_alert_sound: false,
+            whisper_alert_sound: false,
             toast_corner: ToastCorner::TopLeft,
             window_bounds: Some(SavedWindowBounds {
                 x: -120.,
@@ -480,6 +522,8 @@ pub(crate) mod tests {
         assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);
         assert_eq!(settings.position_mode, OverlayPositionMode::Remembered);
         assert!(settings.toast_notifications);
+        assert!(settings.live_alert_sound);
+        assert!(settings.whisper_alert_sound);
         assert_eq!(settings.toast_corner, ToastCorner::BottomRight);
         assert!(settings.remember_trade_filters);
         assert_eq!(settings.saved_trade_status, TradeStatus::Available);

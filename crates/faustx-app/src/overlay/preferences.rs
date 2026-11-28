@@ -1,5 +1,5 @@
 use faustx_data::Locale;
-use faustx_win32::{Command, CopyMode};
+use faustx_win32::{AlertSound, Command, CopyMode};
 use gpui_kit::{
     Context, Div, ParentElement, SharedString, Styled,
     base::{Disableable, StyledExt},
@@ -35,6 +35,7 @@ impl Overlay {
             .child(self.hotkey_controls(model, cx))
             .child(self.appraisal_controls(model, cx))
             .child(Self::toast_controls(model, cx))
+            .child(Self::sound_controls(model, cx))
             .child(Self::theme_controls(model, cx))
             .child(Self::data_settings(model, cx))
             .child(self.system_info(model, cx))
@@ -114,6 +115,42 @@ impl Overlay {
                         }),
                     ),
             )
+    }
+
+    fn sound_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(
+                Switch::new("live-alert-sound")
+                    .small()
+                    .label(tr(locale, "ライブサーチ通知音", "Live search sound"))
+                    .checked(model.settings.live_alert_sound)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay
+                            .update_model(cx, |model| model.settings.live_alert_sound = *enabled);
+                    })),
+            )
+            .child(
+                Switch::new("whisper-alert-sound")
+                    .small()
+                    .label(tr(locale, "ウィスパー通知音", "Whisper sound"))
+                    .checked(model.settings.whisper_alert_sound)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.settings.whisper_alert_sound = *enabled;
+                        });
+                    })),
+            )
+            .child(Self::model_button(
+                cx,
+                "test-alert-sound",
+                tr(locale, "音声テスト", "Test sound"),
+                |model| model.play_notification_sound(AlertSound::LiveTargetHit),
+            ))
     }
 
     fn hotkey_controls(&self, model: &Model, cx: &Context<Self>) -> Div {

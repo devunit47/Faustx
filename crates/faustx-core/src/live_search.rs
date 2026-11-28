@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::trade_client::{PriceCheckResult, PriceListing};
-use crate::{GameVersion, TradeQuery};
+use crate::{GameVersion, TargetPrice, TradeQuery};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct LiveSearchEntry {
@@ -13,6 +13,10 @@ pub struct LiveSearchEntry {
     pub league: String,
     pub query: TradeQuery,
     pub enabled: bool,
+    #[serde(default)]
+    pub target_price: Option<TargetPrice>,
+    #[serde(default)]
+    pub alert_only_under_target: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -22,6 +26,10 @@ pub struct LiveSearchNotification {
     pub league: String,
     pub official_trade_url: String,
     pub new_listings: Vec<PriceListing>,
+    #[serde(default)]
+    pub matched_target_count: usize,
+    #[serde(default)]
+    pub matched_target_listings: Vec<PriceListing>,
     pub checked_at_unix_secs: u64,
 }
 
@@ -55,6 +63,17 @@ impl LiveSearchTracker {
         result: &PriceCheckResult,
         now_unix_secs: u64,
     ) -> Option<LiveSearchNotification> {
+        self.apply_result_with_rates(entry, result, now_unix_secs, |_, _, _| None)
+    }
+
+    /// Applies a result using a caller-provided conversion for different currencies.
+    pub fn apply_result_with_rates(
+        &mut self,
+        entry: &LiveSearchEntry,
+        result: &PriceCheckResult,
+        now_unix_secs: u64,
+        convert: impl Fn(f64, &str, &str) -> Option<f64>,
+    ) -> Option<LiveSearchNotification> {
         if !entry.enabled || entry.game != entry.query.game {
             self.reset(&entry.bookmark_id);
             return None;
@@ -87,13 +106,54 @@ impl LiveSearchTracker {
                 ids,
             },
         );
-        (!new_listings.is_empty()).then(|| LiveSearchNotification {
+        let mut matched_target_listings = Vec::new();
+        if let Some(target) = &entry.target_price {
+            let to = currency_key(&target.currency);
+            matched_target_listings.extend(
+                new_listings
+                    .iter()
+                    .filter(|listing| {
+                        let from = currency_key(&listing.currency);
+                        let amount = if from.is_empty() || to.is_empty() {
+                            None
+                        } else if from == to {
+                            Some(listing.amount)
+                        } else {
+                            convert(listing.amount, &from, &to)
+                        };
+                        amount.is_some_and(|price| {
+                            price.is_finite() && price >= 0.0 && price <= target.max_amount
+                        })
+                    })
+                    .cloned(),
+            );
+        }
+        if new_listings.is_empty()
+            || (entry.alert_only_under_target
+                && entry.target_price.is_some()
+                && matched_target_listings.is_empty())
+        {
+            return None;
+        }
+        Some(LiveSearchNotification {
             bookmark_id: entry.bookmark_id.clone(),
             title: entry.title.clone(),
             league: entry.league.clone(),
             official_trade_url: result.official_trade_url.clone(),
             new_listings,
+            matched_target_count: matched_target_listings.len(),
+            matched_target_listings,
             checked_at_unix_secs: now_unix_secs,
         })
+    }
+}
+
+fn currency_key(currency: &str) -> String {
+    let currency = faustx_data::normalize(currency);
+    match currency.as_str() {
+        "c" => "chaos".into(),
+        "div" => "divine".into(),
+        "ex" => "exalted".into(),
+        _ => currency,
     }
 }

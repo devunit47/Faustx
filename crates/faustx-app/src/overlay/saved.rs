@@ -1,4 +1,6 @@
-use faustx_core::{BookmarkPatch, SavedTradeBookmark, SavedTradeFolder};
+use faustx_core::{
+    BookmarkPatch, SavedTradeBookmark, SavedTradeFolder, TargetPrice, TargetPricePatch,
+};
 use gpui_kit::{
     Context, Div, Focusable, ParentElement, Styled, Window,
     base::Disableable,
@@ -7,6 +9,7 @@ use gpui_kit::{
         Sizable,
         button::{Button, ButtonVariants},
         input::Input,
+        switch::Switch,
     },
     div,
 };
@@ -19,12 +22,22 @@ use crate::{
     worker::{SavedAction, Search},
 };
 
-pub(super) const EDIT_FIELDS: [Field; 4] = [
+const EDIT_FIELDS: [Field; 6] = [
     Field::BookmarkTitle,
     Field::BookmarkTags,
     Field::BookmarkNote,
     Field::BookmarkTarget,
+    Field::BookmarkTargetAmount,
+    Field::BookmarkTargetCurrency,
 ];
+
+#[derive(Default)]
+pub(super) struct BookmarkEdit {
+    original_fields: [gpui_kit::SharedString; EDIT_FIELDS.len()],
+    folder: Option<String>,
+    follow_league: bool,
+    alert_only_under_target: bool,
+}
 
 impl Overlay {
     pub(super) fn saved_and_history(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -119,6 +132,15 @@ impl Overlay {
                             "import-bookmarks",
                             tr(locale, "インポート", "Import"),
                             Model::import_clipboard,
+                        )
+                        .disabled(!model.can_submit()),
+                    )
+                    .child(
+                        Self::clipboard_button(
+                            cx,
+                            "import-official-trade",
+                            tr(locale, "URL / JSON 取込", "Import URL / JSON"),
+                            Model::import_official_clipboard,
                         )
                         .disabled(!model.can_submit()),
                     ),
@@ -255,40 +277,29 @@ impl Overlay {
     ) -> Div {
         let locale = model.locale;
         let delete_id = bookmark.id.clone();
+        let league = bookmark.effective_league(model.active_league(bookmark.game));
         let search = Search {
             query: bookmark.query.clone(),
-            league: bookmark.league.clone(),
+            league: league.to_owned(),
             title: bookmark.title.clone(),
         };
-        let row =
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .py_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(heading(bookmark.title.clone()))
-                        .children(
-                            model.workflow.watched.contains(&bookmark.id).then(|| {
-                                badge(tr(locale, "監視中", "Watching"), cx.theme().success)
-                            }),
-                        ),
-                )
-                .child(hint(
-                    cx,
-                    format!(
-                        "{} · {} · {}",
-                        game_label(bookmark.game),
-                        bookmark.league,
-                        folder.title
-                    ),
-                ));
+        let row = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .py_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(Self::bookmark_heading(model, bookmark, cx))
+            .child(hint(
+                cx,
+                format!(
+                    "{} · {} · {}",
+                    game_label(bookmark.game),
+                    league,
+                    folder.title
+                ),
+            ));
         if model.editing_bookmark.as_ref() == Some(&bookmark.id) {
             return row.child(self.bookmark_editor(model, bookmark, cx));
         }
@@ -301,8 +312,17 @@ impl Overlay {
                 (tr(locale, "タグ", "Tags"), bookmark.tags.join(", ")),
                 (tr(locale, "メモ", "Note"), bookmark.note.clone()),
                 (
-                    tr(locale, "目標価格", "Target price"),
+                    tr(locale, "目標価格メモ", "Target price note"),
                     bookmark.target_price_note.clone(),
+                ),
+                (
+                    tr(locale, "目標価格", "Target price"),
+                    bookmark
+                        .target_price
+                        .as_ref()
+                        .map_or_else(String::new, |price| {
+                            format!("{} {}", price.max_amount, price.currency)
+                        }),
                 ),
             ]
             .into_iter()
@@ -355,6 +375,40 @@ impl Overlay {
         )
     }
 
+    fn bookmark_heading(model: &Model, bookmark: &SavedTradeBookmark, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(heading(bookmark.title.clone()))
+            .children(bookmark.follow_active_league.then(|| {
+                badge(
+                    tr(locale, "リーグ追従", "Follows active league"),
+                    cx.theme().accent_foreground,
+                )
+            }))
+            .children(
+                model
+                    .workflow
+                    .notifications
+                    .iter()
+                    .any(|entry| {
+                        entry.notice.bookmark_id == bookmark.id
+                            && entry.notice.matched_target_count > 0
+                    })
+                    .then(|| badge(tr(locale, "目標価格以下", "Target hit"), cx.theme().success)),
+            )
+            .children(
+                model
+                    .workflow
+                    .watched
+                    .contains(&bookmark.id)
+                    .then(|| badge(tr(locale, "監視中", "Watching"), cx.theme().success)),
+            )
+    }
+
     fn start_bookmark_edit(
         &mut self,
         bookmark: &SavedTradeBookmark,
@@ -367,17 +421,27 @@ impl Overlay {
             bookmark.tags.join(", "),
             bookmark.note.clone(),
             bookmark.target_price_note.clone(),
+            bookmark
+                .target_price
+                .as_ref()
+                .map_or_else(String::new, |price| price.max_amount.to_string()),
+            bookmark
+                .target_price
+                .as_ref()
+                .map_or_else(String::new, |price| price.currency.clone()),
         ];
         for (index, (field, value)) in EDIT_FIELDS.into_iter().zip(values).enumerate() {
             let original = self.input(field).update(cx, |state, cx| {
                 state.set_value(value, window, cx);
                 state.value()
             });
-            self.original_fields[index] = original.clone();
+            self.bookmark_edit.original_fields[index] = original.clone();
             self.values[field as usize] = original;
             self.preedit[field as usize] = None;
         }
-        self.edit_folder = Some(folder_id.to_owned());
+        self.bookmark_edit.folder = Some(folder_id.to_owned());
+        self.bookmark_edit.follow_league = bookmark.follow_active_league;
+        self.bookmark_edit.alert_only_under_target = bookmark.alert_only_under_target;
         self.update_model(cx, |model| {
             model.editing_bookmark = Some(bookmark.id.clone());
         });
@@ -395,24 +459,11 @@ impl Overlay {
     ) -> Div {
         let locale = model.locale;
         let id = bookmark.id.clone();
-        let [title, tags, note, target] = std::array::from_fn(|index| {
-            let value = self.value(EDIT_FIELDS[index]);
-            (value != self.original_fields[index].as_ref()).then_some(value)
-        });
-        let patch = BookmarkPatch {
-            title: title.map(|title| title.trim().to_owned()),
-            tags: tags.map(|tags| {
-                tags.split([',', '、'])
-                    .map(str::trim)
-                    .filter(|tag| !tag.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            }),
-            note: note.map(str::to_owned),
-            target_price_note: target.map(str::to_owned),
-            folder_id: self.edit_folder.clone(),
-            ..BookmarkPatch::default()
-        };
+        let price = target_price_input(
+            self.value(Field::BookmarkTargetAmount),
+            self.value(Field::BookmarkTargetCurrency),
+        );
+        let patch = self.bookmark_patch(price.clone());
         div()
             .flex()
             .flex_col()
@@ -425,9 +476,12 @@ impl Overlay {
                         tr(locale, "タグ（カンマ区切り）", "Tags (comma-separated)"),
                         tr(locale, "メモ", "Note"),
                         tr(locale, "目標価格メモ", "Target price note"),
+                        tr(locale, "目標価格の上限", "Target amount"),
+                        tr(locale, "目標価格の通貨", "Target currency"),
                     ])
                     .map(|(field, label)| self.labeled_input(cx, field, label)),
             )
+            .child(self.bookmark_options(model, price.is_some(), cx))
             .child(hint(cx, tr(locale, "保存先フォルダ", "Destination folder")))
             .child(
                 div().flex().flex_wrap().gap_2().children(
@@ -442,9 +496,9 @@ impl Overlay {
                             Button::new(("move-bookmark-to", index))
                                 .small()
                                 .label(preview(&folder.title, 30))
-                                .highlight_selected(self.edit_folder.as_ref() == Some(&id))
+                                .highlight_selected(self.bookmark_edit.folder.as_ref() == Some(&id))
                                 .on_click(cx.listener(move |overlay, _, _, cx| {
-                                    overlay.edit_folder = Some(id.clone());
+                                    overlay.bookmark_edit.folder = Some(id.clone());
                                     cx.notify();
                                 }))
                         }),
@@ -466,6 +520,7 @@ impl Overlay {
                         )
                         .disabled(
                             !model.can_submit()
+                                || price.is_none()
                                 || self.value(Field::BookmarkTitle).trim().is_empty()
                                 || EDIT_FIELDS
                                     .into_iter()
@@ -481,6 +536,58 @@ impl Overlay {
             )
     }
 
+    fn bookmark_patch(&self, price: Option<TargetPricePatch>) -> BookmarkPatch {
+        let [title, tags, note, target, amount_changed, currency_changed] =
+            std::array::from_fn(|index| {
+                let value = self.value(EDIT_FIELDS[index]);
+                (value != self.bookmark_edit.original_fields[index].as_ref()).then_some(value)
+            });
+        BookmarkPatch {
+            title: title.map(|title| title.trim().to_owned()),
+            tags: tags.map(|tags| {
+                tags.split([',', '、'])
+                    .map(str::trim)
+                    .filter(|tag| !tag.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            note: note.map(str::to_owned),
+            target_price_note: target.map(str::to_owned),
+            target_price: if amount_changed.is_some() || currency_changed.is_some() {
+                price.unwrap_or_default()
+            } else {
+                TargetPricePatch::Unchanged
+            },
+            follow_active_league: Some(self.bookmark_edit.follow_league),
+            alert_only_under_target: Some(self.bookmark_edit.alert_only_under_target),
+            folder_id: self.bookmark_edit.folder.clone(),
+            ..BookmarkPatch::default()
+        }
+    }
+
+    fn bookmark_options(&self, model: &Model, valid_price: bool, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div().flex().flex_col().gap_2()
+            .children((!valid_price).then(|| hint(cx, tr(locale,
+                "目標価格を設定するには正の数値と通貨を入力してください。両方を空にすると解除します。",
+                "Enter a positive amount and a currency. Clear both fields to remove the target."
+            ))))
+            .child(Switch::new("follow-active-league").small()
+                .label(tr(locale, "現在のリーグに追従", "Follow active league"))
+                .checked(self.bookmark_edit.follow_league)
+                .on_change(cx.listener(|overlay, enabled, _, cx| {
+                    overlay.bookmark_edit.follow_league = *enabled;
+                    cx.notify();
+                })))
+            .child(Switch::new("alert-only-under-target").small()
+                .label(tr(locale, "目標価格以下のみ通知", "Notify only at or below target"))
+                .checked(self.bookmark_edit.alert_only_under_target)
+                .on_change(cx.listener(|overlay, enabled, _, cx| {
+                    overlay.bookmark_edit.alert_only_under_target = *enabled;
+                    cx.notify();
+                })))
+    }
+
     pub(super) fn labeled_input(
         &self,
         cx: &Context<Self>,
@@ -493,4 +600,17 @@ impl Overlay {
             .child(hint(cx, label))
             .child(Input::new(self.input(field)).small())
     }
+}
+
+fn target_price_input(amount: &str, currency: &str) -> Option<TargetPricePatch> {
+    let amount = amount.trim();
+    let currency = currency.trim();
+    if amount.is_empty() && currency.is_empty() {
+        return Some(TargetPricePatch::Clear);
+    }
+    let target = TargetPrice {
+        max_amount: amount.parse().ok()?,
+        currency: currency.to_owned(),
+    };
+    target.is_valid().then_some(TargetPricePatch::Set(target))
 }

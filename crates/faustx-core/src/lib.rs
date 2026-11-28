@@ -17,7 +17,9 @@ mod record_id;
 pub mod saved_trade;
 pub mod service;
 mod statistics;
+mod trade_categories;
 pub mod trade_client;
+pub mod trade_import;
 pub mod whisper;
 
 pub use bulk::{
@@ -33,9 +35,10 @@ pub use poe_ninja::{ReferenceError, ReferencePrice, ReferenceSource, ReferenceTa
 pub use query::{QueryOptions, build_trade_query, official_trade_url, query_from_lookup_hit};
 pub use saved_trade::{
     BookmarkPatch, ImportSummary, SavedTradeBookmark, SavedTradeError, SavedTradeFolder,
-    SavedTradeStore,
+    SavedTradeStore, TargetPrice, TargetPricePatch,
 };
 pub use service::{
     BookmarkFilter, BookmarkMatch, ConvertCurrencyRequest, CoreService, HistoryFilter,
     MarketCurrency, MarketScope, ParseItemRequest, PriceCheckRequest, SyncExchangeRequest,
 };
+pub use trade_categories::trade_category_names;

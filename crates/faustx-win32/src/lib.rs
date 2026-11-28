@@ -12,6 +12,9 @@ mod input;
 mod resident;
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod sound;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod window;
 
 #[cfg(windows)]
@@ -24,6 +27,8 @@ pub use input::{CopyMode, HotkeyPress, cursor_position};
 pub use resident::{
     Command, DEFAULT_PINNED_HOTKEY, DEFAULT_UNPINNED_HOTKEY, Resident, validate_hotkey_spec,
 };
+#[cfg(windows)]
+pub use sound::{AlertSound, play_alert_sound};
 #[cfg(windows)]
 pub use window::{
     ForegroundWindow, OverlayWindow, cursor_monitor, process_cpu_time, process_memory,

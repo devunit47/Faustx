@@ -282,6 +282,8 @@ pub struct EquipmentFilters {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TradeQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_official_payload: Option<serde_json::Value>,
     pub game: GameVersion,
     pub item_identity: Option<String>,
     pub category: Option<String>,

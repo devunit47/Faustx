@@ -12,6 +12,8 @@ use faustx_core::{
     whisper::{ClientLogEvent, ClientLogTailer},
 };
 
+use crate::settings::ActiveLeagues;
+
 use super::{JobError, TREND_HOURS, detail, now};
 
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
@@ -41,6 +43,7 @@ pub enum WorkflowUpdate {
 
 #[derive(Default)]
 pub(super) struct WorkflowWorker {
+    pub(super) active_leagues: ActiveLeagues,
     log: Option<(ClientLogTailer, Instant)>,
     live: LiveSearchTracker,
     watched: VecDeque<String>,
@@ -48,6 +51,13 @@ pub(super) struct WorkflowWorker {
 }
 
 impl WorkflowWorker {
+    pub(super) fn new(active_leagues: ActiveLeagues) -> Self {
+        Self {
+            active_leagues,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn next_timeout(&self) -> Option<Duration> {
         self.log
             .as_ref()
@@ -164,7 +174,7 @@ impl WorkflowWorker {
 
     fn check_live(
         &mut self,
-        service: &CoreService,
+        service: &mut CoreService,
         locale: Locale,
         ids: impl IntoIterator<Item = String>,
     ) -> WorkflowUpdate {
@@ -192,17 +202,34 @@ impl WorkflowWorker {
 
     fn check_bookmark(
         &mut self,
-        service: &CoreService,
+        service: &mut CoreService,
         locale: Locale,
         id: &str,
     ) -> Result<Option<LiveSearchNotification>, JobError> {
         let bookmark = bookmark(service.saved_trades(), id)?;
+        let market = MarketScope {
+            game: bookmark.game,
+            league: bookmark
+                .effective_league(self.active_leagues.get(bookmark.game))
+                .to_owned(),
+        };
+        let entry = LiveSearchEntry {
+            bookmark_id: id.to_owned(),
+            title: bookmark.title.clone(),
+            game: bookmark.game,
+            league: market.league.clone(),
+            query: bookmark.query.clone(),
+            enabled: true,
+            target_price: bookmark.target_price.clone(),
+            alert_only_under_target: bookmark.alert_only_under_target,
+        };
         let result = service
             .search_prices(&PriceCheckRequest {
-                query: bookmark.query.clone(),
-                league: bookmark.league.clone(),
+                query: entry.query.clone(),
+                league: market.league.clone(),
                 result_locale: locale,
                 max_fetch: 10,
+                bypass_cache: true,
             })
             .map_err(|error| match JobError::from(error) {
                 JobError::Detail(error) => {
@@ -210,15 +237,19 @@ impl WorkflowWorker {
                 }
                 error @ JobError::RateLimit(_) => error,
             })?;
-        let entry = LiveSearchEntry {
-            bookmark_id: id.to_owned(),
-            title: bookmark.title.clone(),
-            game: bookmark.game,
-            league: bookmark.league.clone(),
-            query: bookmark.query.clone(),
-            enabled: true,
-        };
-        Ok(self.live.apply_result(&entry, &result, now()?))
+        let checked_at = now()?;
+        if entry.target_price.is_some() && service.exchange_snapshot(&market).is_none() {
+            drop(service.load_cached_exchange(&SyncExchangeRequest {
+                market: market.clone(),
+                now_unix_secs: checked_at,
+                hours: TREND_HOURS,
+            }));
+        }
+        Ok(self
+            .live
+            .apply_result_with_rates(&entry, &result, checked_at, |amount, from, to| {
+                service.convert_live_price(&market, amount, from, to)
+            }))
     }
 }
 
@@ -307,6 +338,101 @@ mod tests {
         ));
         assert!(worker.next_timeout().is_none());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn manual_and_periodic_checks_follow_each_bookmarks_game_league() {
+        use faustx_core::{
+            GameVersion, SavedTradeBookmark,
+            http::{HttpError, HttpResponse, HttpTransport},
+        };
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct SearchRequests(Mutex<Vec<String>>);
+        impl HttpTransport for SearchRequests {
+            fn get(&self, _: &str) -> Result<HttpResponse, HttpError> {
+                Err(HttpError::Timeout)
+            }
+
+            fn post_json(&self, url: &str, _: &Value) -> Result<HttpResponse, HttpError> {
+                self.0.lock().unwrap().push(url.to_owned());
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: std::collections::BTreeMap::new(),
+                    body: json!({"id":"search","result":[]}).to_string(),
+                })
+            }
+        }
+
+        let requests = Arc::new(SearchRequests::default());
+        let mut service = CoreService::with_transport(
+            faustx_data::Catalog::builtin_seed(),
+            requests.clone(),
+            None,
+        );
+        let game = GameVersion::Poe2;
+        let query = faustx_core::trade_import::parse_trade_import(
+            "{}",
+            game,
+            Locale::En,
+            service.catalog(),
+        )
+        .unwrap()
+        .query;
+        let folder = service.create_folder("Test".into()).unwrap();
+        let mut active = ActiveLeagues::default();
+        active.set(GameVersion::Poe1, "Other Game");
+        active.set(game, "First League");
+        let mut worker = WorkflowWorker::new(active);
+        for follow_active_league in [true, false] {
+            let id = service
+                .add_bookmark(
+                    &folder,
+                    SavedTradeBookmark {
+                        id: String::new(),
+                        title: "Fixture".into(),
+                        game,
+                        league: "Fixed".into(),
+                        query: query.clone(),
+                        tags: vec![],
+                        note: String::new(),
+                        target_price_note: String::new(),
+                        follow_active_league,
+                        target_price: None,
+                        alert_only_under_target: false,
+                    },
+                )
+                .unwrap();
+            assert!(
+                worker
+                    .execute(WorkflowJob::WatchBookmark(id, true), &mut service)
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            worker.execute(WorkflowJob::CheckLive(Locale::En), &mut service),
+            Ok(WorkflowUpdate::LiveChecked { error: None, .. })
+        ));
+        worker.active_leagues.set(game, "Second League");
+        assert!(
+            worker
+                .execute(WorkflowJob::Periodic(Some(Locale::En)), &mut service)
+                .is_ok()
+        );
+        assert!(matches!(
+            worker.tick(&mut service),
+            Some(WorkflowUpdate::LiveChecked { error: None, .. })
+        ));
+        assert_eq!(
+            *requests.0.lock().unwrap(),
+            [
+                "https://www.pathofexile.com/api/trade2/search/poe2/First%20League",
+                "https://www.pathofexile.com/api/trade2/search/poe2/Fixed",
+                "https://www.pathofexile.com/api/trade2/search/poe2/Second%20League",
+            ]
+        );
     }
 
     #[test]

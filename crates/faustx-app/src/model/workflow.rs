@@ -6,7 +6,10 @@ use faustx_core::{
     whisper::{ClientLogEvent, TradeWhisper, WhisperAction, WhisperDirection, format_chat_command},
 };
 
+use faustx_win32::{AlertSound, play_alert_sound};
+
 use super::{Message, Model, PendingResult, conditions_changed};
+use crate::settings::ActiveLeagues;
 use crate::worker::{
     Job, JobError,
     workflow::{WorkflowJob, WorkflowUpdate},
@@ -30,6 +33,7 @@ pub struct LiveNotice {
 #[derive(Default)]
 pub struct WorkflowModel {
     pub log_path: String,
+    pub active_leagues: ActiveLeagues,
     pub monitoring_log: bool,
     pub whispers: VecDeque<WhisperRow>,
     pub watched: HashSet<String>,
@@ -119,6 +123,12 @@ impl WorkflowModel {
 }
 
 impl Model {
+    pub fn play_notification_sound(&self, sound: AlertSound) {
+        if !cfg!(test) && self.data_dir.is_some() {
+            play_alert_sound(sound);
+        }
+    }
+
     pub fn set_toast_notifications(&mut self, enabled: bool) {
         self.settings.toast_notifications = enabled;
         if !enabled {
@@ -290,6 +300,15 @@ impl Model {
                 }
             }
             WorkflowUpdate::LogEvents(events) => {
+                if self.settings.whisper_alert_sound
+                    && self.workflow.monitoring_log
+                    && events.iter().any(|event| {
+                        matches!(event, ClientLogEvent::TradeWhisper(trade)
+                        if trade.direction == WhisperDirection::Incoming)
+                    })
+                {
+                    self.play_notification_sound(AlertSound::Whisper);
+                }
                 self.workflow
                     .add_log_events(events, self.settings.toast_notifications);
                 Message::new("ログを読み取りました", "Read new log entries")
@@ -352,6 +371,17 @@ impl Model {
             .iter()
             .map(|notice| notice.new_listings.len())
             .sum();
+        if self.settings.live_alert_sound && count > 0 {
+            let sound = if notifications
+                .iter()
+                .any(|notice| notice.matched_target_count > 0)
+            {
+                AlertSound::LiveTargetHit
+            } else {
+                AlertSound::LiveListing
+            };
+            self.play_notification_sound(sound);
+        }
         for notice in notifications {
             self.workflow.notifications.push_front(LiveNotice {
                 id: self.workflow.next_notice_id,

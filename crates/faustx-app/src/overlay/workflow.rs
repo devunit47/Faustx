@@ -364,9 +364,15 @@ impl Overlay {
         let url = notice.official_trade_url.clone();
         list_row(cx)
             .child(
-                div()
-                    .font_semibold()
-                    .child(format!("{} · {}", notice.title, notice.league)),
+                action_row()
+                    .child(
+                        div()
+                            .font_semibold()
+                            .child(format!("{} · {}", notice.title, notice.league)),
+                    )
+                    .children((notice.matched_target_count > 0).then(|| {
+                        badge(tr(locale, "目標価格以下", "Target hit"), cx.theme().success)
+                    })),
             )
             .child(hint(
                 cx,
@@ -376,13 +382,23 @@ impl Overlay {
                 },
             ))
             .children(notice.new_listings.iter().map(|listing| {
-                div().child(format!(
-                    "{} · {} {} · {}",
-                    listing.item_name,
-                    listing.amount,
-                    listing.currency,
-                    listing.account_name.as_deref().unwrap_or("—")
-                ))
+                action_row()
+                    .child(format!(
+                        "{} · {} {} · {}",
+                        listing.item_name,
+                        listing.amount,
+                        listing.currency,
+                        listing.account_name.as_deref().unwrap_or("—")
+                    ))
+                    .children(
+                        notice
+                            .matched_target_listings
+                            .iter()
+                            .any(|matched| matched.id == listing.id)
+                            .then(|| {
+                                badge(tr(locale, "目標価格以下", "Target hit"), cx.theme().success)
+                            }),
+                    )
             }))
             .child(Self::trade_button(
                 cx,

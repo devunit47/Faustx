@@ -191,12 +191,12 @@ fn reports_json_rpc_and_tool_errors() {
 }
 
 #[test]
-fn discovers_all_eleven_tools_with_input_schemas() {
+fn discovers_all_twelve_tools_with_input_schemas() {
     let dir = TestDirectory::new().unwrap();
     let mut server = McpServer::new(&dir.0).unwrap();
     let reply = request(&mut server, "tools/list", json!({}));
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     for name in [
         "lookup_cross_locale",
         "parse_item_text",
@@ -207,6 +207,7 @@ fn discovers_all_eleven_tools_with_input_schemas() {
         "compare_items",
         "list_saved_trades",
         "save_trade_bookmark",
+        "import_trade_url",
         "export_saved_trades",
         "list_search_history",
     ] {
@@ -492,6 +493,69 @@ fn saves_lists_exports_and_reopens_bookmarks_without_lost_updates() {
             2
         );
     }
+}
+
+#[test]
+fn imports_official_search_to_selected_folder_and_preserves_advanced_query() -> io::Result<()> {
+    let dir = TestDirectory::new()?;
+    let mut server = McpServer::new(&dir.0)?;
+    let payload = json!({"query":{"type":"Divine Orb","stats":[{"type":"weight","value":{"min":5},
+        "filters":[{"id":"explicit.example","value":{"weight":2}}]}]},"sort":{"price":"desc"}});
+    let url = faustx_core::query::official_trade_query_url(
+        GameVersion::Poe2,
+        faustx_core::Locale::En,
+        "Hardcore Test",
+        &payload,
+    );
+    let saved = call(
+        &mut server,
+        "import_trade_url",
+        json!({
+            "input":url,"folder_title":"Imported fixture","tags":["build"],"note":"note",
+            "follow_active_league":true,"target_price":{"max_amount":2,"currency":"divine"},
+            "alert_only_under_target":true
+        }),
+    );
+    let second = call(
+        &mut server,
+        "import_trade_url",
+        json!({
+            "input":"{}","folder_id":saved["folder_id"],"game":"poe1","league":"Standard","title":"Manual title"
+        }),
+    );
+    assert_eq!(saved["folder_id"], second["folder_id"]);
+    let exported = call(
+        &mut server,
+        "export_saved_trades",
+        json!({"folder_id":saved["folder_id"]}),
+    );
+    assert_eq!(exported["schema_version"], 1);
+    let bookmarks = &exported["folders"][0]["bookmarks"];
+    assert_eq!(bookmarks[0]["id"], saved["bookmark_id"]);
+    assert_eq!(bookmarks[0]["game"], "poe2");
+    assert_eq!(bookmarks[0]["league"], "Hardcore Test");
+    assert_eq!(bookmarks[0]["title"], "Divine Orb");
+    assert_eq!(bookmarks[0]["tags"], json!(["build"]));
+    assert_eq!(bookmarks[0]["note"], "note");
+    assert_eq!(bookmarks[0]["query"]["raw_official_payload"], payload);
+    assert_eq!(bookmarks[0]["target_price"]["currency"], "divine");
+    assert_eq!(bookmarks[0]["alert_only_under_target"], true);
+    assert_eq!(bookmarks[0]["follow_active_league"], true);
+    assert_eq!(bookmarks[1]["title"], "Manual title");
+
+    let error = request(
+        &mut server,
+        "tools/call",
+        json!({
+            "name":"import_trade_url","arguments":{"input":"https://www.pathofexile.com/trade/search/Standard/id"}
+        }),
+    );
+    assert!(error.to_string().contains("?q="));
+    assert_eq!(
+        call(&mut server, "export_saved_trades", json!({}))["folders"][0]["bookmarks"],
+        *bookmarks
+    );
+    Ok(())
 }
 
 #[test]

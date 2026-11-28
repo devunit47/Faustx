@@ -136,6 +136,7 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
     let exact = options.match_base_type || item.category.is_none();
     let english = exact && item.source_locale == Locale::En && item.item_identity.is_none();
     TradeQuery {
+        raw_official_payload: None,
         game: item.game,
         item_identity: item.item_identity.clone().filter(|_| exact),
         category: item.category.clone(),
@@ -167,6 +168,7 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
 #[must_use]
 pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<TradeQuery> {
     let mut query = TradeQuery {
+        raw_official_payload: None,
         game: hit.game,
         item_identity: None,
         category: None,
@@ -215,6 +217,9 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<Trade
 
 impl TradeQuery {
     pub(crate) fn has_valid_stat_filters(&self) -> bool {
+        if let Some(payload) = &self.raw_official_payload {
+            return payload.get("query").is_some_and(Value::is_object);
+        }
         self.stats.iter().all(|filter| {
             !filter.stat_id.trim().is_empty()
                 && RangeFilter {
@@ -233,6 +238,9 @@ impl TradeQuery {
     /// Builds the request body for the corresponding game's official Trade search endpoint.
     #[must_use]
     pub fn to_official_payload(&self, catalog: &Catalog) -> Value {
+        if let Some(payload) = &self.raw_official_payload {
+            return payload.clone();
+        }
         let item = self.catalog_item(catalog);
         let mut query = json!({
             "status": { "option": match self.status {
@@ -292,6 +300,13 @@ impl TradeQuery {
         league: &str,
         en_search_id: Option<&str>,
     ) -> String {
+        if let Some(payload) = &self.raw_official_payload {
+            let source = self.official_payload_locale();
+            return match en_search_id.filter(|id| !id.trim().is_empty()) {
+                Some(id) => official_trade_url(self.game, Locale::En, league, id),
+                None => official_trade_query_url(self.game, source, league, payload),
+            };
+        }
         let mut payload = self.to_official_payload(catalog);
         if locale == Locale::Ja && self.localize_selector(catalog, &mut payload["query"]) {
             return official_trade_query_url(self.game, Locale::Ja, league, &payload);
@@ -300,6 +315,21 @@ impl TradeQuery {
             return official_trade_url(self.game, Locale::En, league, id);
         }
         official_trade_query_url(self.game, Locale::En, league, &payload)
+    }
+
+    pub(crate) fn official_payload_locale(&self) -> Locale {
+        self.raw_official_payload
+            .as_ref()
+            .and_then(|payload| {
+                ["name", "type"].into_iter().find_map(|key| {
+                    crate::trade_import::selector(&payload["query"][key]).filter(|text| {
+                        text.chars().any(
+                            |ch| matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'),
+                        )
+                    })
+                })
+            })
+            .map_or(Locale::En, |_| Locale::Ja)
     }
 
     fn catalog_item<'a>(&self, catalog: &'a Catalog) -> Option<&'a ItemEntry> {

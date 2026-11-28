@@ -21,6 +21,19 @@ pub struct SavedTradeFolder {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TargetPrice {
+    pub max_amount: f64,
+    pub currency: String,
+}
+
+impl TargetPrice {
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.max_amount.is_finite() && self.max_amount > 0.0 && !self.currency.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SavedTradeBookmark {
     pub id: String,
     pub title: String,
@@ -33,6 +46,12 @@ pub struct SavedTradeBookmark {
     pub note: String,
     #[serde(default)]
     pub target_price_note: String,
+    #[serde(default)]
+    pub follow_active_league: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_price: Option<TargetPrice>,
+    #[serde(default)]
+    pub alert_only_under_target: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -41,9 +60,30 @@ pub struct BookmarkPatch {
     pub tags: Option<Vec<String>>,
     pub note: Option<String>,
     pub target_price_note: Option<String>,
+    pub follow_active_league: Option<bool>,
+    // An omitted field leaves the target unchanged; explicit null clears it.
+    #[serde(default, skip_serializing_if = "TargetPricePatch::is_unchanged")]
+    pub target_price: TargetPricePatch,
+    pub alert_only_under_target: Option<bool>,
     pub folder_id: Option<String>,
     pub league: Option<String>,
     pub query: Option<TradeQuery>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum TargetPricePatch {
+    Set(TargetPrice),
+    Clear,
+    #[default]
+    #[serde(skip)]
+    Unchanged,
+}
+
+impl TargetPricePatch {
+    fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -66,6 +106,7 @@ pub enum SavedTradeError {
     DuplicateBookmarkId(String),
     GameMismatch(String),
     InvalidStatFilter(String),
+    InvalidTargetPrice(String),
 }
 
 impl fmt::Display for SavedTradeError {
@@ -92,6 +133,12 @@ impl fmt::Display for SavedTradeError {
                 formatter,
                 "query game differs from bookmark game for bookmark {id:?}"
             ),
+            Self::InvalidTargetPrice(id) => {
+                write!(
+                    formatter,
+                    "invalid target amount or currency in bookmark {id:?}"
+                )
+            }
             Self::InvalidStatFilter(id) => {
                 write!(formatter, "invalid stat ID or bounds in bookmark {id:?}")
             }
@@ -159,14 +206,55 @@ impl SavedTradeStore {
     pub fn add_bookmark(
         &mut self,
         folder_id: &str,
-        mut bookmark: SavedTradeBookmark,
+        bookmark: SavedTradeBookmark,
     ) -> Result<String, SavedTradeError> {
         let folder = self.folder_index(folder_id)?;
-        let id = record_id::next("bookmark", |id| self.bookmark_position(id).is_some());
-        bookmark.id.clone_from(&id);
-        bookmark.validate()?;
+        let bookmark = self.prepare_bookmark(bookmark)?;
+        let id = bookmark.id.clone();
         self.folders[folder].bookmarks.push(bookmark);
         Ok(id)
+    }
+
+    /// Adds a bookmark to the specified folder, or finds or creates the default folder.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid bookmark or folder.
+    pub fn add_to_folder(
+        &mut self,
+        folder_id: Option<&str>,
+        folder_title: &str,
+        bookmark: SavedTradeBookmark,
+    ) -> Result<(String, String), SavedTradeError> {
+        let bookmark = self.prepare_bookmark(bookmark)?;
+        let folder = match folder_id {
+            Some(id) => self.folder_index(id)?,
+            None => {
+                if let Some(index) = self
+                    .folders
+                    .iter()
+                    .position(|folder| folder.title == folder_title)
+                {
+                    index
+                } else {
+                    let index = self.folders.len();
+                    drop(self.create_folder(folder_title)?);
+                    index
+                }
+            }
+        };
+        let destination = &mut self.folders[folder];
+        let ids = (destination.id.clone(), bookmark.id.clone());
+        destination.bookmarks.push(bookmark);
+        Ok(ids)
+    }
+
+    fn prepare_bookmark(
+        &self,
+        mut bookmark: SavedTradeBookmark,
+    ) -> Result<SavedTradeBookmark, SavedTradeError> {
+        bookmark.id = record_id::next("bookmark", |id| self.bookmark_position(id).is_some());
+        bookmark.validate()?;
+        Ok(bookmark)
     }
 
     /// Applies the entire patch after validation. A moved bookmark keeps its ID.
@@ -195,6 +283,17 @@ impl SavedTradeStore {
             target_price_note: patch
                 .target_price_note
                 .unwrap_or_else(|| original.target_price_note.clone()),
+            follow_active_league: patch
+                .follow_active_league
+                .unwrap_or(original.follow_active_league),
+            target_price: match patch.target_price {
+                TargetPricePatch::Set(price) => Some(price),
+                TargetPricePatch::Clear => None,
+                TargetPricePatch::Unchanged => original.target_price.clone(),
+            },
+            alert_only_under_target: patch
+                .alert_only_under_target
+                .unwrap_or(original.alert_only_under_target),
             league: patch.league.unwrap_or_else(|| original.league.clone()),
             query: patch.query.unwrap_or_else(|| original.query.clone()),
         };
@@ -407,6 +506,15 @@ impl SavedTradeFolder {
 }
 
 impl SavedTradeBookmark {
+    #[must_use]
+    pub fn effective_league<'a>(&'a self, active_league: &'a str) -> &'a str {
+        if self.follow_active_league {
+            active_league
+        } else {
+            &self.league
+        }
+    }
+
     fn validate(&self) -> Result<(), SavedTradeError> {
         if [&self.id, &self.title, &self.league]
             .iter()
@@ -419,6 +527,13 @@ impl SavedTradeBookmark {
         }
         if !self.query.has_valid_stat_filters() {
             return Err(SavedTradeError::InvalidStatFilter(self.id.clone()));
+        }
+        if self
+            .target_price
+            .as_ref()
+            .is_some_and(|price| !price.is_valid())
+        {
+            return Err(SavedTradeError::InvalidTargetPrice(self.id.clone()));
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::settings::{ActiveLeagues, Settings};
 use faustx_core::{
     BookmarkPatch, ConvertCurrencyRequest, CoreService, CustomRateEntry, CustomRateStore,
     GameVersion, HistoryFilter, ImportSummary, MarketCurrency, MarketScope, ParsedItem,
@@ -55,6 +56,7 @@ pub enum Job {
     History(HistoryAction),
     Rates(RateAction),
     Workflow(WorkflowJob),
+    ActiveLeagues(ActiveLeagues),
 }
 
 pub enum SavedAction {
@@ -65,6 +67,7 @@ pub enum SavedAction {
     Delete(String),
     Export(Option<String>),
     Import(String),
+    ImportOfficial(Search, Option<String>),
 }
 
 pub enum HistoryAction {
@@ -203,15 +206,7 @@ fn run(
         directory.map(|path| path.join("exchange-cache")),
     );
     if let Some(directory) = directory {
-        load_local(directory, SAVED_FILE, &mut warnings, |path| {
-            service.load_saved_trades(path).map(|_| ())
-        });
-        load_local(directory, HISTORY_FILE, &mut warnings, |path| {
-            service.load_search_history(path)
-        });
-        load_local(directory, RATES_FILE, &mut warnings, |path| {
-            service.load_custom_rates(path)
-        });
+        load_local_stores(&mut service, directory, &mut warnings);
     }
     let catalog_jobs = directory.and_then(|_| {
         start_catalog_fetcher(&service, initial_game, replies, fetch_catalog)
@@ -237,12 +232,9 @@ fn run(
         return;
     }
     if directory.is_some() {
-        // TradeClient serializes requests. Keep startup league discovery on its own
-        // rate-limited client so it cannot hold the foreground client's request lock.
-        let client = TradeClient::new(Arc::new(UreqTransport::default()), service.dictionary().0);
-        start_league_fetcher(client, events.clone(), fetch);
+        start_league_fetcher(service.dictionary().0, events.clone(), fetch);
     }
-    let mut workflow = WorkflowWorker::default();
+    let mut workflow = WorkflowWorker::new(Settings::load(directory).0.active_leagues());
     loop {
         let job = match workflow.next_timeout() {
             Some(timeout) => jobs.recv_timeout(timeout),
@@ -250,7 +242,7 @@ fn run(
                 .recv()
                 .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
-        let delivery = match job {
+        let delivered = match job {
             Ok(Job::Catalog(game)) => {
                 if catalog_syncing.contains(&game) {
                     continue;
@@ -262,14 +254,22 @@ fn run(
                     catalog_syncing.push(game);
                     continue;
                 }
-                events.unbounded_send(Event::CatalogSyncFailed(
-                    game,
-                    JobError::Detail("Catalog worker unavailable".into()),
-                ))
+                events
+                    .unbounded_send(Event::CatalogSyncFailed(
+                        game,
+                        JobError::Detail("Catalog worker unavailable".into()),
+                    ))
+                    .is_ok()
             }
             Ok(Job::CatalogFetched(game, fetched)) => {
                 catalog_syncing.retain(|pending| *pending != game);
-                events.unbounded_send(finish_catalog_sync(&mut service, directory, game, fetched))
+                events
+                    .unbounded_send(finish_catalog_sync(&mut service, directory, game, fetched))
+                    .is_ok()
+            }
+            Ok(Job::ActiveLeagues(leagues)) => {
+                workflow.active_leagues = leagues;
+                continue;
             }
             Ok(job) => {
                 let result = execute(job, directory, &mut service, &mut workflow);
@@ -279,20 +279,29 @@ fn run(
                 {
                     break;
                 }
-                events.unbounded_send(Event::Complete(result))
+                events.unbounded_send(Event::Complete(result)).is_ok()
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let Some(update) = workflow.tick(&mut service) else {
-                    continue;
-                };
-                events.unbounded_send(Event::Workflow(update))
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => workflow
+                .tick(&mut service)
+                .is_none_or(|update| events.unbounded_send(Event::Workflow(update)).is_ok()),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if delivery.is_err() {
+        if !delivered {
             break;
         }
     }
+}
+
+fn load_local_stores(service: &mut CoreService, directory: &Path, warnings: &mut Vec<String>) {
+    load_local(directory, SAVED_FILE, warnings, |path| {
+        service.load_saved_trades(path).map(|_| ())
+    });
+    load_local(directory, HISTORY_FILE, warnings, |path| {
+        service.load_search_history(path)
+    });
+    load_local(directory, RATES_FILE, warnings, |path| {
+        service.load_custom_rates(path)
+    });
 }
 
 pub fn catalog_needs_sync(catalog: &Catalog, game: GameVersion) -> bool {
@@ -371,7 +380,7 @@ fn finish_catalog_sync(
 }
 
 fn start_league_fetcher(
-    client: TradeClient,
+    catalog: Arc<Catalog>,
     events: UnboundedSender<Event>,
     mut fetch: impl FnMut(&TradeClient, GameVersion) -> Result<Vec<String>, TradeClientError>
     + Send
@@ -381,6 +390,9 @@ fn start_league_fetcher(
         std::thread::Builder::new()
             .name("faustx-leagues".into())
             .spawn(move || {
+                // Startup discovery uses a separate rate-limited client so it
+                // cannot hold the foreground client's request lock.
+                let client = TradeClient::new(Arc::new(UreqTransport::default()), catalog);
                 for game in [GameVersion::Poe1, GameVersion::Poe2] {
                     if events.is_closed() {
                         break;
@@ -465,8 +477,8 @@ fn execute(
             let search = lookup_search(service, &hit, league, locale)?;
             saved(service, directory, SavedAction::Add(search, folder))
         }
-        Job::Catalog(_) | Job::CatalogFetched(..) => {
-            Err(JobError::Detail("Unexpected catalog job".into()))
+        Job::Catalog(_) | Job::CatalogFetched(..) | Job::ActiveLeagues(_) => {
+            Err(JobError::Detail("Unexpected background job".into()))
         }
         Job::Exchange(market) => {
             let snapshot = service
@@ -538,6 +550,7 @@ fn prices(
         league: search.league.clone(),
         result_locale: locale,
         max_fetch: 10,
+        bypass_cache: false,
     })?;
     let history_warning =
         directory.and_then(|directory| record_search(service, directory, &search, &prices).err());
@@ -676,18 +689,13 @@ fn edit_saved(
                 Some(folder) => folder,
                 None => default_folder(store)?,
             };
-            drop(store.add_bookmark(
-                &folder,
-                SavedTradeBookmark {
-                    id: String::new(),
-                    title: search.title,
-                    game: search.query.game,
-                    league: search.league,
-                    query: search.query,
-                    tags: Vec::new(),
-                    note: String::new(),
-                    target_price_note: String::new(),
-                },
+            drop(store.add_bookmark(&folder, new_bookmark(search))?);
+        }
+        SavedAction::ImportOfficial(search, folder) => {
+            drop(store.add_to_folder(
+                folder.as_deref(),
+                faustx_core::trade_import::IMPORTED_FOLDER_TITLE,
+                new_bookmark(search),
             )?);
         }
         SavedAction::Edit(id, patch) => {
@@ -701,6 +709,22 @@ fn edit_saved(
         SavedAction::Export(_) => {}
     }
     Ok((None, None))
+}
+
+fn new_bookmark(search: Search) -> SavedTradeBookmark {
+    SavedTradeBookmark {
+        id: String::new(),
+        title: search.title,
+        game: search.query.game,
+        league: search.league,
+        query: search.query,
+        tags: Vec::new(),
+        note: String::new(),
+        target_price_note: String::new(),
+        follow_active_league: false,
+        target_price: None,
+        alert_only_under_target: false,
+    }
 }
 
 fn default_folder(store: &mut SavedTradeStore) -> Result<String, SavedTradeError> {

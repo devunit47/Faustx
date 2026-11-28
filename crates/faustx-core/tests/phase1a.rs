@@ -328,6 +328,9 @@ fn saved_trade_round_trips_through_json_and_checks_record_integrity() {
         tags: vec!["ベルト".to_owned()],
         note: "比較用".to_owned(),
         target_price_note: "30 div".to_owned(),
+        follow_active_league: false,
+        target_price: None,
+        alert_only_under_target: false,
     };
     let mut store = SavedTradeStore {
         folders: vec![SavedTradeFolder {

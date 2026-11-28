@@ -274,6 +274,7 @@ fn exchange_caps_window_and_rechecks_unpublished_slot() {
 
 fn query(game: GameVersion) -> TradeQuery {
     TradeQuery {
+        raw_official_payload: None,
         game,
         item_identity: None,
         category: None,
@@ -333,6 +334,7 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
         league: league.to_owned(),
         result_locale: Locale::Ja,
         max_fetch: 100,
+        bypass_cache: false,
     };
     let result = service.search_prices(&request).unwrap();
     assert_eq!(result.total, Some(35));
@@ -382,6 +384,44 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
             .count,
         0
     );
+    mock.done();
+}
+
+#[test]
+fn live_bypass_refreshes_cached_search_and_fetch_responses() {
+    let catalog = Catalog::builtin_seed();
+    let query = query(GameVersion::Poe1);
+    let search = |total| {
+        Expected::post(
+            format!("{EN}/api/trade/search/Standard"),
+            query.to_official_payload(&catalog),
+            &json!({"id":"same-search","result":["same-listing"],"total":total}),
+        )
+    };
+    let fetch = |amount| {
+        Expected::get(
+            format!("{EN}/api/trade/fetch/same-listing?query=same-search"),
+            &json!({"result":[{"id":"same-listing","listing":{"price":{"amount":amount,"currency":"chaos"}},"item":{}}]}),
+        )
+    };
+    let mock = Mock::new([search(1), fetch(2), search(2), fetch(4)]);
+    let service = CoreService::with_transport(catalog, mock.clone(), None);
+    let request: PriceCheckRequest = serde_json::from_value(json!({
+        "query":query,"league":STANDARD,"result_locale":"en","max_fetch":1
+    }))
+    .unwrap();
+    assert!(!request.bypass_cache);
+    let first = service.search_prices(&request).unwrap();
+    assert_eq!(service.search_prices(&request).unwrap(), first);
+    let live = service
+        .search_prices(&PriceCheckRequest {
+            bypass_cache: true,
+            ..request.clone()
+        })
+        .unwrap();
+    assert_eq!(live.total, Some(2));
+    close(live.listings[0].amount, 4.0);
+    assert_eq!(service.search_prices(&request).unwrap(), live);
     mock.done();
 }
 
@@ -572,6 +612,9 @@ fn saved_trade_replaces_existing_file_and_rejects_invalid_data_before_writing() 
                 tags: vec!["テスト".to_owned()],
                 note: String::new(),
                 target_price_note: String::new(),
+                follow_active_league: false,
+                target_price: None,
+                alert_only_under_target: false,
             }],
         }],
         ..empty

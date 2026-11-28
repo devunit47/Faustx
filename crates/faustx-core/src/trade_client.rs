@@ -234,6 +234,17 @@ impl TradeClient {
         result_locale: Locale,
         max_fetch: usize,
     ) -> Result<PriceCheckResult, TradeClientError> {
+        self.search_prices_with_cache_policy(query, league, result_locale, max_fetch, false)
+    }
+
+    pub(crate) fn search_prices_with_cache_policy(
+        &self,
+        query: &TradeQuery,
+        league: &str,
+        result_locale: Locale,
+        max_fetch: usize,
+        bypass_cache: bool,
+    ) -> Result<PriceCheckResult, TradeClientError> {
         let league_segment = encode_segment(league);
         let (search, search_policy, fetch_policy, realm) = match query.game {
             GameVersion::Poe1 => ("trade/search", "poe1/search", "poe1/fetch", ""),
@@ -245,10 +256,16 @@ impl TradeClient {
             ),
         };
         let api = trade_path(query.game);
-        let url = format!("{EN_HOST}/api/{search}/{league_segment}");
+        let search_host = locale_host(query.official_payload_locale());
+        let url = format!("{search_host}/api/{search}/{league_segment}");
         let payload = query.to_official_payload(&self.catalog);
-        let result: SearchResponse =
-            self.request(search_policy, url, Some(&payload), decode_json)?;
+        let result: SearchResponse = self.request(
+            search_policy,
+            url,
+            Some(&payload),
+            bypass_cache,
+            decode_json,
+        )?;
         let ids = result
             .result
             .iter()
@@ -260,10 +277,11 @@ impl TradeClient {
         } else {
             let query_id = encode_segment(&result.id);
             let url = format!(
-                "{EN_HOST}/api/{api}/fetch/{}?query={query_id}{realm}",
+                "{search_host}/api/{api}/fetch/{}?query={query_id}{realm}",
                 ids.join(",")
             );
-            let fetched: Envelope<Option<FetchedListing>> = self.get_json(fetch_policy, url)?;
+            let fetched: Envelope<Option<FetchedListing>> =
+                self.request(fetch_policy, url, None, bypass_cache, decode_json)?;
             fetched
                 .result
                 .into_iter()
@@ -277,7 +295,7 @@ impl TradeClient {
                 &self.catalog,
                 result_locale,
                 league,
-                Some(&result.id),
+                (search_host == EN_HOST).then_some(result.id.as_str()),
             ),
             search_id: result.id,
             total: result.total,
@@ -331,6 +349,7 @@ impl TradeClient {
                 policy,
                 format!("{host}/api/{api}/data/{name}"),
                 None,
+                false,
                 |body| {
                     let _: Envelope<serde::de::IgnoredAny> = decode_json(body)?;
                     Ok(Arc::clone(body))
@@ -349,7 +368,7 @@ impl TradeClient {
         endpoint: &'static str,
         url: String,
     ) -> Result<T, TradeClientError> {
-        self.request(endpoint, url, None, decode_json)
+        self.request(endpoint, url, None, false, decode_json)
     }
 
     fn request<T>(
@@ -357,6 +376,7 @@ impl TradeClient {
         endpoint: &'static str,
         url: String,
         payload: Option<&Value>,
+        bypass_cache: bool,
         decode: impl Fn(&Arc<str>) -> Result<T, TradeClientError>,
     ) -> Result<T, TradeClientError> {
         let key = CacheKey {
@@ -370,7 +390,7 @@ impl TradeClient {
             .lock()
             .map_err(|_| TradeClientError::StateUnavailable)?;
         let now = self.started.elapsed();
-        if let Some(body) = state.cache.get(&key, now) {
+        if !bypass_cache && let Some(body) = state.cache.get(&key, now) {
             return decode(body);
         }
         let wait = state.limiter.wait_time(endpoint, now);

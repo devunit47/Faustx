@@ -811,6 +811,7 @@ impl Model {
         }
         let mut workflow = WorkflowModel::default();
         workflow.log_path = settings.client_log_path.clone().unwrap_or_default();
+        workflow.active_leagues = settings.active_leagues();
         let status = if jobs.is_some() {
             Message::new("ローカルデータを読み込み中…", "Loading local data…")
         } else {
@@ -920,6 +921,16 @@ impl Model {
                 game_key(self.market.game).into(),
                 self.market.league.clone(),
             );
+        }
+        if self.data_dir.is_some() {
+            let mut leagues = self.settings.active_leagues();
+            leagues.set(self.market.game, &self.market.league);
+            if leagues != self.workflow.active_leagues
+                && let Some(jobs) = &self.jobs
+            {
+                self.workflow.active_leagues = leagues.clone();
+                drop(jobs.send(Job::ActiveLeagues(leagues)));
+            }
         }
         self.settings.client_log_path =
             (!self.workflow.log_path.is_empty()).then(|| self.workflow.log_path.clone());
@@ -1419,6 +1430,48 @@ impl Model {
     pub fn save_prices(&mut self) {
         if let Some(search) = self.current_search() {
             self.save_action(SavedAction::Add(search, self.saved_folder.clone()));
+        }
+    }
+
+    pub fn active_league(&self, game: GameVersion) -> &str {
+        if game == self.market.game {
+            &self.market.league
+        } else {
+            self.settings.resolved_league(game)
+        }
+    }
+
+    pub fn import_official_clipboard(&mut self, result: Result<Option<String>, String>) {
+        let Some((catalog, _)) = &self.dictionary else {
+            return;
+        };
+        let text = match result {
+            Ok(Some(text)) if !text.trim().is_empty() => text,
+            empty_or_error => {
+                self.import_clipboard(empty_or_error);
+                return;
+            }
+        };
+        match faustx_core::trade_import::parse_trade_import(
+            &text,
+            self.market.game,
+            self.locale,
+            catalog,
+        ) {
+            Ok(imported) => {
+                let league = imported
+                    .league
+                    .unwrap_or_else(|| self.active_league(imported.query.game).to_owned());
+                self.save_action(SavedAction::ImportOfficial(
+                    Search {
+                        query: imported.query,
+                        league,
+                        title: imported.title,
+                    },
+                    self.saved_folder.clone(),
+                ));
+            }
+            Err(error) => self.status = Message::new(error, error),
         }
     }
 
@@ -2974,6 +3027,8 @@ mod tests {
             title: "Watch".into(),
             league: "Standard".into(),
             official_trade_url: empty_result().official_trade_url,
+            matched_target_count: 0,
+            matched_target_listings: Vec::new(),
             new_listings: vec![faustx_core::trade_client::PriceListing {
                 id: "new".into(),
                 amount: 2.,
@@ -3030,6 +3085,8 @@ mod tests {
                 title: "Watch".into(),
                 league: "Standard".into(),
                 official_trade_url: empty_result().official_trade_url,
+                matched_target_count: 0,
+                matched_target_listings: Vec::new(),
                 new_listings: Vec::new(),
                 checked_at_unix_secs: 0,
             }],
@@ -3151,6 +3208,9 @@ mod tests {
                 tags: vec!["fixture".into()],
                 note: String::new(),
                 target_price_note: "3 chaos".into(),
+                follow_active_league: false,
+                target_price: None,
+                alert_only_under_target: false,
             },
         )?;
         model.local.saved = store.clone();

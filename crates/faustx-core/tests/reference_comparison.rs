@@ -106,11 +106,19 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
         Err(ReferenceError::Unavailable)
     );
     assert!(transport.requests.lock().unwrap().is_empty());
+    assert!(
+        core.convert_live_price(&market, 1.0, "divine", "chaos")
+            .is_none()
+    );
     let price = core
         .resolve_reference_price(&market, target, false)
         .unwrap();
     assert_eq!(price.source, ReferenceSource::PoeNinja);
     near(Some(price.base_amount), 150.0);
+    near(
+        core.convert_live_price(&market, 1.0, "divine", "chaos"),
+        150.0,
+    );
     near(price.divine_amount, 1.0);
     near(price.change_7d_percent, 4.2);
     assert_eq!(price.listing_count, Some(50));
@@ -131,6 +139,10 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
         .unwrap();
     assert_eq!(price.source, ReferenceSource::OfficialExchange);
     near(Some(price.base_amount), 200.0);
+    near(
+        core.convert_live_price(&market, 1.0, "divine", "chaos"),
+        200.0,
+    );
     core.set_custom_rate(CustomRateEntry {
         game: market.game,
         league: market.league.clone(),
@@ -145,6 +157,10 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     assert_eq!(price.source, ReferenceSource::CustomRate);
     assert_eq!(price.note.as_deref(), Some("manual"));
     near(Some(price.base_amount), 125.0);
+    near(
+        core.convert_live_price(&market, 1.0, "divine", "chaos"),
+        125.0,
+    );
     assert_eq!(transport.requests.lock().unwrap().len(), 2);
 }
 

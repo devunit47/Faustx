@@ -50,6 +50,7 @@ impl Drop for TempDir {
 
 fn query(game: GameVersion, id: &str) -> TradeQuery {
     TradeQuery {
+        raw_official_payload: None,
         game,
         item_identity: Some(id.to_owned()),
         category: None,
@@ -78,6 +79,9 @@ fn bookmark(id: &str) -> SavedTradeBookmark {
         tags: vec!["Build".to_owned()],
         note: "価格比較".to_owned(),
         target_price_note: String::new(),
+        follow_active_league: false,
+        target_price: None,
+        alert_only_under_target: false,
     }
 }
 
@@ -105,6 +109,7 @@ fn saved_trade_crud_filters_and_persists_through_service() {
                 target_price_note: Some("80 div".to_owned()),
                 league: Some("Hardcore".to_owned()),
                 query: Some(new_query.clone()),
+                ..BookmarkPatch::default()
             },
         )
         .unwrap();
@@ -633,4 +638,60 @@ fn english_and_japanese_lookup_hits_build_official_item_currency_and_stat_querie
     );
     hit.id = "stale-id".to_owned();
     assert!(service.query_from_lookup_hit(&hit).is_none());
+}
+
+#[test]
+fn bookmark_v1_patch_updates_clears_and_rejects_targets_atomically() {
+    use faustx_core::{TargetPrice, TargetPricePatch};
+    let mut store = SavedTradeStore::default();
+    let folder = store.create_folder("Targets").unwrap();
+    let id = store.add_bookmark(&folder, bookmark("ignored")).unwrap();
+    let encoded = store.export_all_json().unwrap();
+    let mut legacy: Value = serde_json::from_str(&encoded).unwrap();
+    let raw = legacy["folders"][0]["bookmarks"][0]
+        .as_object_mut()
+        .unwrap();
+    raw.remove("follow_active_league");
+    raw.remove("alert_only_under_target");
+    let mut store = SavedTradeStore::import_json(&legacy.to_string()).unwrap();
+    assert_eq!(store.schema_version, 1);
+    let saved = &store.folders[0].bookmarks[0];
+    assert_eq!(saved.effective_league("Challenge"), saved.league);
+    assert!(!saved.alert_only_under_target);
+    assert!(saved.target_price.is_none());
+
+    let patch: BookmarkPatch = serde_json::from_str(
+        r#"{
+        "follow_active_league":true,"alert_only_under_target":true,
+        "target_price":{"max_amount":2.0,"currency":"divine"}
+    }"#,
+    )
+    .unwrap();
+    store.update_bookmark(&id, patch).unwrap();
+    let saved = &store.folders[0].bookmarks[0];
+    assert_eq!(saved.effective_league("Challenge"), "Challenge");
+    assert!(saved.alert_only_under_target);
+    let previous = store.clone();
+    for (max_amount, currency) in [(f64::INFINITY, "divine"), (0.0, "divine"), (2.0, " ")] {
+        assert!(
+            store
+                .update_bookmark(
+                    &id,
+                    BookmarkPatch {
+                        target_price: TargetPricePatch::Set(TargetPrice {
+                            max_amount,
+                            currency: currency.into()
+                        }),
+                        ..BookmarkPatch::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(store, previous);
+    }
+    let keep: BookmarkPatch = serde_json::from_str("{}").unwrap();
+    assert_eq!(keep.target_price, TargetPricePatch::Unchanged);
+    let clear = serde_json::from_str(r#"{"target_price":null}"#).unwrap();
+    store.update_bookmark(&id, clear).unwrap();
+    assert!(store.folders[0].bookmarks[0].target_price.is_none());
 }

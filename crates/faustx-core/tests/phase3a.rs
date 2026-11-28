@@ -14,7 +14,7 @@ use faustx_core::whisper::{
 };
 use faustx_core::{
     BulkAssessRequest, BulkLineInput, CoreService, CustomRateEntry, GameVersion, Locale,
-    MarketScope, SyncExchangeRequest, TradeQuery, TradeStatus, parse_bulk_text,
+    MarketScope, SyncExchangeRequest, TargetPrice, TradeQuery, TradeStatus, parse_bulk_text,
 };
 use faustx_data::Catalog;
 use serde_json::{Value, json};
@@ -291,6 +291,7 @@ fn entry() -> LiveSearchEntry {
         game,
         league: "Standard".to_owned(),
         query: TradeQuery {
+            raw_official_payload: None,
             game,
             category: None,
             item_identity: None,
@@ -308,6 +309,8 @@ fn entry() -> LiveSearchEntry {
             name: None,
         },
         enabled: true,
+        target_price: None,
+        alert_only_under_target: false,
     }
 }
 
@@ -389,4 +392,76 @@ fn live_search_evicts_old_ids_and_keeps_bookmarks_independent() {
             .apply_result(&entry, &result(&["oldest"]), 3)
             .is_some()
     );
+}
+
+#[test]
+fn live_target_matches_aliases_and_local_rates_and_keeps_suppressed_ids_seen() {
+    let mut entry = entry();
+    entry.target_price = Some(TargetPrice {
+        max_amount: 1.0,
+        currency: " DIV ".into(),
+    });
+    entry.alert_only_under_target = true;
+    let market = MarketScope {
+        game: entry.game,
+        league: entry.league.clone(),
+    };
+    let mut core = CoreService::default();
+    core.set_custom_rate(CustomRateEntry {
+        game: market.game,
+        league: market.league.clone(),
+        currency_id: "divine".into(),
+        base_amount: 100.0,
+        note: String::new(),
+    })
+    .unwrap();
+    let mut tracker = LiveSearchTracker::default();
+    let convert = |amount, from: &str, to: &str| core.convert_live_price(&market, amount, from, to);
+    assert!(
+        tracker
+            .apply_result_with_rates(&entry, &result(&["baseline"]), 1, convert)
+            .is_none()
+    );
+
+    let mut expensive = result(&["expensive", "unknown"]);
+    expensive.listings[0].amount = 2.0;
+    expensive.listings[1].currency = "unknown".into();
+    assert!(
+        tracker
+            .apply_result_with_rates(&entry, &expensive, 2, convert)
+            .is_none()
+    );
+
+    let mut recent = result(&["expensive", "same", "converted", "localized", "over"]);
+    recent.listings[2].currency = "ex".into();
+    recent.listings[2].amount = 100.0;
+    recent.listings[3].currency = "神のオーブ".into();
+    recent.listings[4].currency = "exalted".into();
+    recent.listings[4].amount = 101.0;
+    let notice = tracker
+        .apply_result_with_rates(&entry, &recent, 3, convert)
+        .unwrap();
+    assert_eq!(notice.new_listings.len(), 4);
+    assert_eq!(notice.matched_target_count, 3);
+    assert_eq!(
+        notice
+            .matched_target_listings
+            .iter()
+            .map(|listing| listing.id.as_str())
+            .collect::<Vec<_>>(),
+        ["same", "converted", "localized"]
+    );
+    assert!(
+        tracker
+            .apply_result_with_rates(&entry, &recent, 4, convert)
+            .is_none()
+    );
+
+    entry.alert_only_under_target = false;
+    let mut unmatched = result(&["unmatched"]);
+    unmatched.listings[0].currency = "unknown".into();
+    let notice = tracker
+        .apply_result_with_rates(&entry, &unmatched, 5, convert)
+        .unwrap();
+    assert_eq!(notice.matched_target_count, 0);
 }

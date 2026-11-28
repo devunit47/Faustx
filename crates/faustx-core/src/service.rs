@@ -95,6 +95,8 @@ pub struct PriceCheckRequest {
     pub league: String,
     pub result_locale: Locale,
     pub max_fetch: usize,
+    #[serde(default)]
+    pub bypass_cache: bool,
 }
 
 #[derive(Debug)]
@@ -480,6 +482,65 @@ impl CoreService {
         )
     }
 
+    /// Converts a live listing using only local data. Custom and exchange quotes
+    /// take precedence over existing `PoE1` poe.ninja currency quotes.
+    #[must_use]
+    pub fn convert_live_price(
+        &self,
+        market: &MarketScope,
+        amount: f64,
+        from: &str,
+        to: &str,
+    ) -> Option<f64> {
+        let rates = ConversionRates {
+            game: market.game,
+            league: &market.league,
+            snapshot: self.exchange_snapshot(market),
+            custom: Some(&self.custom_rates),
+        };
+        let resolve = |text: &str| {
+            let key = normalize(text);
+            let matches = |value: &str| normalize(value) == key;
+            let entries = self
+                .catalog
+                .currencies
+                .iter()
+                .filter(|entry| entry.game == market.game);
+            entries
+                .clone()
+                .find(|entry| matches(&entry.id) || matches(&entry.metadata_id))
+                .or_else(|| {
+                    let mut matches = entries.filter(|entry| {
+                        matches(&entry.name.en)
+                            || matches(&entry.name.ja)
+                            || entry.aliases.iter().any(|alias| matches(alias))
+                    });
+                    let entry = matches.next()?;
+                    matches.next().is_none().then_some(entry)
+                })
+        };
+        let from_entry = resolve(from);
+        let to_entry = resolve(to);
+        if from_entry
+            .zip(to_entry)
+            .is_some_and(|(from, to)| from.id == to.id)
+        {
+            return Some(amount);
+        }
+        let quote = |text, entry: Option<&faustx_data::CurrencyEntry>| {
+            let id = entry.map_or(text, |entry| entry.id.as_str());
+            if let Ok((_, _, rate, _)) = rates.valuation_quote(&self.catalog, &self.lookup, id) {
+                return Some(rate);
+            }
+            if market.game != GameVersion::Poe1 {
+                return None;
+            }
+            let name = entry.map_or(text, |entry| entry.name.en.as_str());
+            self.poe_ninja.cached_currency_rate(&market.league, name)
+        };
+        Some(amount * (quote(from, from_entry)? / quote(to, to_entry)?))
+    }
+
     /// # Errors
     /// Returns an error if the league list cannot be retrieved.
     pub fn fetch_leagues(&self, game: GameVersion) -> Result<Vec<TradeLeague>, TradeClientError> {
@@ -492,11 +553,12 @@ impl CoreService {
         &self,
         request: &PriceCheckRequest,
     ) -> Result<PriceCheckResult, TradeClientError> {
-        self.trade.search_prices(
+        self.trade.search_prices_with_cache_policy(
             &request.query,
             &request.league,
             request.result_locale,
             request.max_fetch,
+            request.bypass_cache,
         )
     }
 
