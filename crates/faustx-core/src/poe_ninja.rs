@@ -16,7 +16,6 @@ const POE1_CURRENCY_TYPES: &[&str] = &[
     "Currency",
     "Fragment",
     "ExchangeFragment",
-    "Scarab",
     "Essence",
     "Oil",
     "Fossil",
@@ -54,7 +53,6 @@ const POE1_TYPES: &[&str] = &[
     "Currency",
     "Fragment",
     "ExchangeFragment",
-    "Scarab",
     "Essence",
     "Oil",
     "Fossil",
@@ -156,7 +154,6 @@ pub(crate) fn preferred_types(game: GameVersion, name: &str) -> &'static [&'stat
         return categories;
     }
     match game {
-        GameVersion::Poe1 if name.split_whitespace().any(|part| part == "scarab") => &["Scarab"],
         GameVersion::Poe1 if name.contains("essence of ") => &["Essence"],
         GameVersion::Poe1 if name.ends_with(" oil") => &["Oil"],
         GameVersion::Poe1 if name.ends_with(" fossil") => &["Fossil"],
@@ -182,6 +179,20 @@ pub(crate) fn unique_types(category: &str) -> &'static [&'static str] {
         "flask" => &["UniqueFlask"],
         "map" => &["UniqueMap"],
         _ => UNIQUE_TYPES,
+    }
+}
+
+pub(crate) fn poe2_unique_types(category: &str) -> &'static [&'static str] {
+    match category.split('.').next().unwrap_or_default() {
+        "weapon" => &["UniqueWeapons"],
+        "armour" => &["UniqueArmours"],
+        "accessory" => &["UniqueAccessories"],
+        "flask" if category == "flask.charm" => &["UniqueCharms"],
+        "flask" => &["UniqueFlasks"],
+        "jewel" => &["UniqueJewels"],
+        "sanctum" => &["UniqueSanctumRelics"],
+        "map" if category == "map.tablet" => &["UniqueTablets"],
+        _ => &[],
     }
 }
 
@@ -213,6 +224,22 @@ pub struct ReferencePrice {
     pub sparkline_7d: Vec<Option<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<RelatedReferencePrice>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ReferencePriceResult {
+    Quote(ReferencePrice),
+    Unidentified {
+        unidentified_candidates: Vec<UnidentifiedCandidate>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct UnidentifiedCandidate {
+    pub name: LocalizedText,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<ReferencePrice>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -249,6 +276,8 @@ impl std::error::Error for ReferenceError {}
 #[derive(Deserialize)]
 struct Overview {
     lines: Vec<OverviewRow>,
+    #[serde(skip)]
+    primary_rates: Option<(f64, Option<f64>)>,
 }
 
 #[derive(Default, Deserialize)]
@@ -256,7 +285,11 @@ struct Overview {
 struct OverviewRow {
     #[serde(alias = "currencyTypeName")]
     name: String,
-    #[serde(rename = "chaosValue", alias = "chaosEquivalent")]
+    #[serde(
+        rename = "chaosValue",
+        alias = "chaosEquivalent",
+        alias = "primaryValue"
+    )]
     base_value: f64,
     divine_value: Option<f64>,
     listing_count: Option<u64>,
@@ -347,6 +380,7 @@ impl ExchangeOverview {
             .map(|item| (item.id, item.name))
             .collect();
         Overview {
+            primary_rates: base_rate.map(|rate| (rate, divine_rate)),
             lines: self
                 .lines
                 .into_iter()
@@ -442,6 +476,30 @@ impl PoeNinjaClient {
         }
     }
 
+    pub(crate) fn lookup_best_effort(
+        &mut self,
+        market: &MarketScope,
+        name: &str,
+        categories: &[&str],
+        base_type: Option<&str>,
+        offline: &mut bool,
+    ) -> Option<ReferencePrice> {
+        let cached = self.lookup(market, name, categories, base_type, None, true);
+        cached.ok().or_else(|| {
+            if *offline {
+                return None;
+            }
+            match self.lookup(market, name, categories, base_type, None, false) {
+                Ok(quote) => Some(quote),
+                Err(ReferenceError::Unavailable) => None,
+                Err(_) => {
+                    *offline = true;
+                    None
+                }
+            }
+        })
+    }
+
     pub(crate) fn lookup(
         &mut self,
         market: &MarketScope,
@@ -492,7 +550,7 @@ impl PoeNinjaClient {
                 .max_by_key(|line| line.listing_count().unwrap_or_default())
             {
                 let trend = line.trend();
-                return Ok(ReferencePrice {
+                let mut price = ReferencePrice {
                     name: line.name.clone(),
                     source: ReferenceSource::PoeNinja,
                     base_amount: line.base_value,
@@ -532,7 +590,21 @@ impl PoeNinjaClient {
                             .collect()
                     }),
                     related: Vec::new(),
-                });
+                };
+                if market.game == GameVersion::Poe2 && category.starts_with("Unique") {
+                    let (base_rate, divine_rate) = self
+                        .overview(market, "Currency", offline, Instant::now())?
+                        .and_then(|overview| overview.primary_rates)
+                        .ok_or(ReferenceError::Unavailable)?;
+                    price.divine_amount = divine_rate
+                        .map(|rate| price.base_amount * rate)
+                        .filter(|value| positive(*value));
+                    price.base_amount *= base_rate;
+                    if !positive(price.base_amount) {
+                        return Err(ReferenceError::Unavailable);
+                    }
+                }
+                return Ok(price);
             }
         }
         Err(ReferenceError::Unavailable)
@@ -635,6 +707,9 @@ impl PoeNinjaClient {
 
 fn overview_url(market: &MarketScope, category: &str) -> (String, bool) {
     let (game, endpoint) = match (market.game, category) {
+        (GameVersion::Poe2, category) if category.starts_with("Unique") => {
+            ("poe2", "stash/current/item")
+        }
         (GameVersion::Poe2, _) => ("poe2", "exchange/current"),
         (GameVersion::Poe1, "Currency" | "Fragment") => ("poe1", "stash/current/currency"),
         (
@@ -663,14 +738,8 @@ pub(crate) fn positive(value: f64) -> bool {
 }
 
 fn gem_matches(line: &OverviewRow, item: &ParsedItem) -> bool {
-    let level = item.properties.get("level").and_then(|value| {
-        value
-            .split(|ch: char| !ch.is_ascii_digit())
-            .next()?
-            .parse()
-            .ok()
-    });
-    level.is_none_or(|level| line.gem_level == Some(level))
+    item.gem_level()
+        .is_none_or(|level| line.gem_level == Some(level))
         && line.gem_quality.unwrap_or_default() == item.quality.unwrap_or_default()
         && line.corrupted.unwrap_or_default() == item.flags.corrupted
 }
@@ -684,6 +753,14 @@ mod tests {
 
     use super::*;
     use crate::http::HttpResponse;
+
+    #[test]
+    fn poe1_overviews_never_select_retired_scarab_category() {
+        let game = GameVersion::Poe1;
+        assert!(!currency_types(game).contains(&"Scarab"));
+        assert!(!all_types(game).contains(&"Scarab"));
+        assert!(preferred_types(game, "expedition scarab").is_empty());
+    }
 
     #[test]
     fn poe2_exchange_converts_both_primary_units() -> serde_json::Result<()> {

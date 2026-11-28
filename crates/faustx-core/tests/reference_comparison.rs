@@ -5,11 +5,19 @@ use faustx_core::exchange::{DIVINE_METADATA, base_metadata};
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
 use faustx_core::{
     BulkAssessRequest, CoreService, CustomRateEntry, GameVersion, ItemComparison, MarketScope,
-    ParseItemRequest, ParsedItem, ReferenceError, ReferenceSource, ReferenceTarget,
-    SyncExchangeRequest, parse_bulk_text,
+    ParseItemRequest, ParsedItem, ReferenceError, ReferencePrice, ReferencePriceResult,
+    ReferenceSource, ReferenceTarget, SyncExchangeRequest, parse_bulk_text,
+    unidentified_unique_candidates,
 };
-use faustx_data::Catalog;
+use faustx_data::{Catalog, ItemEntry, ItemKind, LocalizedText};
 use serde_json::{Value, json};
+
+fn quote(result: ReferencePriceResult) -> ReferencePrice {
+    match result {
+        ReferencePriceResult::Quote(quote) => quote,
+        ReferencePriceResult::Unidentified { .. } => unreachable!("expected a one-unit quote"),
+    }
+}
 
 #[derive(Default)]
 struct MarketTransport {
@@ -53,6 +61,10 @@ impl HttpTransport for MarketTransport {
                 &[]
             };
             exchange_overview("divine", &json!({"exalted":200.0}), rows)
+        } else if url.contains("/poe2/api/economy/stash/current/item/overview?")
+            && url.ends_with("&type=UniqueAccessories")
+        {
+            json!({"lines":[{"name":"Belt A","baseType":"Heavy Belt","primaryValue":0.75,"listingCount":55}]})
         } else if url.ends_with("&type=Currency") {
             json!({"lines":[{"currencyTypeName":"Divine Orb","chaosEquivalent":150.0,
                 "receive":{"listing_count":50},"receiveSparkLine":{"data":[0.0,4.2],"totalChange":4.2}}]})
@@ -62,7 +74,9 @@ impl HttpTransport for MarketTransport {
             exchange_overview("chaos", &json!({"divine":0.005}), &[])
         } else if url.ends_with("&type=UniqueAccessory") {
             json!({"lines":[{"name":"Mageblood","baseType":"Heavy Belt","chaosValue":120.0,
-                "divineValue":0.8,"listingCount":55,"sparkLine":{"data":[0.0,-4.2],"totalChange":-4.2}}]})
+                "divineValue":0.8,"listingCount":55,"sparkLine":{"data":[0.0,-4.2],"totalChange":-4.2}},
+                {"name":"Belt A","baseType":"Heavy Belt","chaosValue":75.0},
+                {"name":"Belt B","baseType":"Different Base","chaosValue":100.0}]})
         } else if url.ends_with("&type=SkillGem") {
             json!({"lines":[
                 {"name":"Fireball","gemLevel":20,"gemQuality":20,"corrupted":true,"chaosValue":99.0,"listingCount":200},
@@ -110,7 +124,6 @@ impl HttpTransport for MarketTransport {
 }
 
 const EXTRA_CATEGORIES: &[(&str, &str)] = &[
-    ("Scarab", "Expedition Scarab"),
     ("Essence", "Deafening Essence of Fear"),
     ("Oil", "Amber Oil"),
     ("Fossil", "Bound Fossil"),
@@ -145,6 +158,119 @@ fn near(actual: Option<f64>, expected: f64) {
     );
 }
 
+fn unidentified_catalog(game: GameVersion) -> Catalog {
+    let mut catalog = Catalog::default();
+    for name in ["Belt E", "Belt B", "Belt A", "Belt D", "Belt C", "Belt A"] {
+        catalog.items.push(ItemEntry {
+            game,
+            id: name.into(),
+            kind: ItemKind::Unique,
+            category: "accessory.belt".into(),
+            name: LocalizedText::new(format!("候補 {name}"), name),
+            base_type: Some(LocalizedText::new(
+                if matches!(name, "Belt A" | "Belt B") {
+                    "ヘビーベルト"
+                } else {
+                    ""
+                },
+                "Heavy Belt",
+            )),
+            aliases: Vec::new(),
+            discriminator: None,
+        });
+    }
+    let mut excluded = catalog.items[0].clone();
+    excluded.name.en = "Another game".into();
+    excluded.game = if game == GameVersion::Poe1 {
+        GameVersion::Poe2
+    } else {
+        GameVersion::Poe1
+    };
+    catalog.items.push(excluded);
+    let mut excluded = catalog.items[0].clone();
+    excluded.name.en = "Another base".into();
+    excluded.base_type = Some(LocalizedText::new("革のベルト", "Leather Belt"));
+    catalog.items.push(excluded);
+    catalog
+}
+
+#[test]
+fn unidentified_candidates_are_scoped_capped_and_use_cached_quotes() {
+    for (game, base_amount, base_currency) in [
+        (GameVersion::Poe1, 75.0, "Chaos Orb"),
+        (GameVersion::Poe2, 150.0, "Exalted Orb"),
+    ] {
+        let catalog = unidentified_catalog(game);
+        let transport = Arc::new(MarketTransport::default());
+        let mut core = CoreService::with_transport(catalog, transport.clone(), None);
+        let market = MarketScope {
+            game,
+            league: "Standard".into(),
+        };
+        let item = core
+            .parse_clipboard_item(&ParseItemRequest {
+                text:
+                    "アイテムクラス: ベルト\nレアリティ: ユニーク\nヘビーベルト\n--------\n未鑑定"
+                        .into(),
+                game_hint: Some(game),
+            })
+            .unwrap();
+        assert_eq!(
+            unidentified_unique_candidates(core.catalog(), &item).len(),
+            5
+        );
+        let target = ReferenceTarget::Item(&item);
+        let cold = core.resolve_reference_price(&market, target, true).unwrap();
+        let ReferencePriceResult::Unidentified {
+            unidentified_candidates,
+        } = cold
+        else {
+            unreachable!("expected candidates");
+        };
+        assert_eq!(unidentified_candidates.len(), 4);
+        assert!(
+            unidentified_candidates
+                .iter()
+                .all(|candidate| candidate.price.is_none())
+        );
+        assert!(transport.requests.lock().unwrap().is_empty());
+        let live = core
+            .resolve_reference_price(&market, target, false)
+            .unwrap();
+        let ReferencePriceResult::Unidentified {
+            unidentified_candidates,
+        } = &live
+        else {
+            unreachable!("expected priced candidates");
+        };
+        assert_eq!(
+            unidentified_candidates
+                .iter()
+                .map(|candidate| candidate.name.en.as_str())
+                .collect::<Vec<_>>(),
+            ["Belt A", "Belt B", "Belt C", "Belt D"]
+        );
+        assert_eq!(unidentified_candidates[0].name.ja, "候補 Belt A");
+        let price = unidentified_candidates[0].price.as_ref().unwrap();
+        assert_eq!(price.base_currency, base_currency);
+        near(Some(price.base_amount), base_amount);
+        assert!(
+            unidentified_candidates[1..]
+                .iter()
+                .all(|candidate| candidate.price.is_none())
+        );
+        assert_eq!(
+            core.resolve_reference_price(&market, target, true).unwrap(),
+            live
+        );
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            if game == GameVersion::Poe1 { 1 } else { 2 }
+        );
+    }
+}
+
 #[expect(
     clippy::unwrap_used,
     reason = "Assertion helper requires valid item fixtures."
@@ -174,6 +300,7 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     );
     let price = core
         .resolve_reference_price(&market, target, false)
+        .map(quote)
         .unwrap();
     assert_eq!(price.source, ReferenceSource::PoeNinja);
     near(Some(price.base_amount), 150.0);
@@ -186,7 +313,9 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     assert_eq!(price.sparkline_7d, [Some(0.0), Some(4.2)]);
     assert_eq!(price.listing_count, Some(50));
     assert_eq!(
-        core.resolve_reference_price(&market, target, true).unwrap(),
+        core.resolve_reference_price(&market, target, true)
+            .map(quote)
+            .unwrap(),
         price
     );
     assert!(transport.requests.lock().unwrap()[0].contains("league=Hardcore%20Standard"));
@@ -199,6 +328,7 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     .unwrap();
     let price = core
         .resolve_reference_price(&market, target, false)
+        .map(quote)
         .unwrap();
     assert_eq!(price.source, ReferenceSource::OfficialExchange);
     near(Some(price.base_amount), 200.0);
@@ -216,6 +346,7 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     .unwrap();
     let price = core
         .resolve_reference_price(&market, target, false)
+        .map(quote)
         .unwrap();
     assert_eq!(price.source, ReferenceSource::CustomRate);
     assert_eq!(price.note.as_deref(), Some("manual"));
@@ -239,12 +370,14 @@ fn finds_japanese_unique_and_exact_gem_variant_and_reuses_currency_overview() {
     let target = ReferenceTarget::Item(&item);
     let price = core
         .resolve_reference_price(&market, target, false)
+        .map(quote)
         .unwrap();
     assert_eq!(price.name, "Mageblood");
     near(price.divine_amount, 0.8);
     near(price.change_7d_percent, -4.2);
     assert_eq!(
         core.resolve_reference_price(&market, target, false)
+            .map(quote)
             .unwrap(),
         price
     );
@@ -256,11 +389,13 @@ fn finds_japanese_unique_and_exact_gem_variant_and_reuses_currency_overview() {
     );
     let price = core
         .resolve_reference_price(&market, ReferenceTarget::Item(&gem), false)
+        .map(quote)
         .unwrap();
     near(Some(price.base_amount), 3.0);
     let fragment = parse(&core, "Rarity: Currency\nSacrifice at Midnight");
     let price = core
         .resolve_reference_price(&market, ReferenceTarget::Item(&fragment), false)
+        .map(quote)
         .unwrap();
     near(price.divine_amount, 0.02);
     assert_eq!(transport.requests.lock().unwrap().len(), 4);
@@ -284,6 +419,7 @@ fn values_extended_poe1_categories_and_bulk_items_with_custom_priority() {
     for (_, name) in EXTRA_CATEGORIES {
         let price = core
             .resolve_reference_price(&market, ReferenceTarget::Name(name), false)
+            .map(quote)
             .unwrap();
         assert_eq!(price.source, ReferenceSource::PoeNinja);
         near(Some(price.base_amount), 10.0);
@@ -304,7 +440,7 @@ fn values_extended_poe1_categories_and_bulk_items_with_custom_priority() {
     .unwrap();
     let request = BulkAssessRequest {
         market,
-        items: parse_bulk_text("神のオーブ\nExpedition Scarab x 2\nThe Doctor\nMageblood"),
+        items: parse_bulk_text("神のオーブ\nDeafening Essence of Fear x 2\nThe Doctor\nMageblood"),
     };
     let cached = core.assess_bulk_with_reference(&request, true).unwrap();
     assert_eq!(cached.valued.len(), 2);
@@ -331,12 +467,12 @@ fn values_extended_poe1_categories_and_bulk_items_with_custom_priority() {
 fn poe2_reference_translates_names_and_reuses_rates_and_related_quotes() {
     let transport = Arc::new(MarketTransport::default());
     let mut catalog = Catalog::builtin_seed();
-    catalog.items.push(faustx_data::ItemEntry {
+    catalog.items.push(ItemEntry {
         game: GameVersion::Poe2,
         id: "test-faded".into(),
-        kind: faustx_data::ItemKind::Currency,
+        kind: ItemKind::Currency,
         category: "currency".into(),
-        name: faustx_data::LocalizedText::new("テスト用断片", "Faded Crisis Fragment"),
+        name: LocalizedText::new("テスト用断片", "Faded Crisis Fragment"),
         base_type: None,
         aliases: Vec::new(),
         discriminator: None,
@@ -349,6 +485,7 @@ fn poe2_reference_translates_names_and_reuses_rates_and_related_quotes() {
     let divine = ReferenceTarget::Name("神のオーブ");
     let price = core
         .resolve_reference_price(&market, divine, false)
+        .map(quote)
         .unwrap();
     near(Some(price.base_amount), 200.0);
     near(
@@ -372,6 +509,7 @@ fn poe2_reference_translates_names_and_reuses_rates_and_related_quotes() {
     let fragment = ReferenceTarget::Item(&parsed);
     let price = core
         .resolve_reference_price(&market, fragment, false)
+        .map(quote)
         .unwrap();
     assert_eq!(price.base_currency, "Exalted Orb");
     near(Some(price.base_amount), 100.0);
@@ -385,6 +523,7 @@ fn poe2_reference_translates_names_and_reuses_rates_and_related_quotes() {
     );
     assert_eq!(
         core.resolve_reference_price(&market, fragment, true)
+            .map(quote)
             .unwrap(),
         price
     );
@@ -416,6 +555,7 @@ fn resolves_invitation_group_and_uncut_gem_clipboard_with_one_request_each() {
     );
     let price = core
         .resolve_reference_price(&market(), ReferenceTarget::Item(&invitation), false)
+        .map(quote)
         .unwrap();
     near(Some(price.base_amount), 340.0);
     assert_eq!(price.related.len(), 3);
@@ -435,6 +575,7 @@ fn resolves_invitation_group_and_uncut_gem_clipboard_with_one_request_each() {
         .unwrap();
     let price = core
         .resolve_reference_price(&market, ReferenceTarget::Item(&gem), false)
+        .map(quote)
         .unwrap();
     assert_eq!(price.name, "Uncut Skill Gem (Level 20)");
     near(Some(price.base_amount), 40.0);
@@ -506,6 +647,7 @@ fn resolves_card_from_exchange_overview_in_chaos_and_divines() {
     );
     let price = core
         .resolve_reference_price(&market(), ReferenceTarget::Item(&item), false)
+        .map(quote)
         .unwrap();
     assert_eq!(price.name, "The Doctor");
     near(Some(price.base_amount), 1200.0);

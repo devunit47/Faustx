@@ -209,7 +209,9 @@ impl McpServer {
             }
             _ => return Err(ToolError::invalid("provide exactly one of name or text")),
         };
-        self.prepare_exchange(&args.market, 1, true)?;
+        if !matches!(target, ReferenceTarget::Item(item) if item.is_unidentified_unique()) {
+            self.prepare_exchange(&args.market, 1, true)?;
+        }
         encode(
             self.core
                 .resolve_reference_price(&args.market, target, args.offline)
@@ -639,7 +641,7 @@ fn item_tools(game: &Value, string: &Value, boolean: &Value) -> [Value; 2] {
         alternatives(
             tool(
                 "get_reference_price",
-                "Get a one-unit reference price, its source, and available seven-day trend and related prices. Offline never makes HTTP requests.",
+                "Get a one-unit reference price, its source, and available seven-day trend and related prices. Unidentified unique clipboard text returns up to four candidates with prices when available. Offline never makes HTTP requests.",
                 json!({"game":game,"league":string,"name":string,"text":string,"offline":boolean}),
                 &["game", "league"],
             ),

@@ -116,7 +116,7 @@ impl BoundInput {
 #[derive(Default)]
 pub(in crate::overlay) struct BoundInputs {
     revision: Option<u64>,
-    minimums: [Option<MinimumInput>; 4],
+    minimums: [Option<MinimumInput>; MinimumFilter::ALL.len()],
     mod_count: usize,
     pseudo_count: usize,
     rows: Vec<BoundRow>,

@@ -11,7 +11,7 @@ use faustx_core::exchange::{
     latest_completed_hour,
 };
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport, UreqTransport};
-use faustx_core::trade_client::{TradeClient, TradeClientError};
+use faustx_core::trade_client::{SellerStatus, TradeClient, TradeClientError};
 use faustx_core::{
     ConvertCurrencyRequest, CoreService, GameVersion, Locale, MarketScope, PriceCheckRequest,
     SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, SyncExchangeRequest, TradeQuery,
@@ -283,6 +283,8 @@ fn query(game: GameVersion) -> TradeQuery {
         listed_within: faustx_core::ListedWithin::Any,
         corrupted: faustx_core::CorruptedFilter::Any,
         min_item_level: None,
+        min_gem_level: None,
+        min_quality: None,
         min_memory_strands: None,
         equipment: faustx_core::EquipmentFilters::default(),
         price_currency: None,
@@ -313,8 +315,8 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
             ids[..10].join(",")
         ),
         &json!({"result":[
-            {"id":"r0","listing":{"price":{"amount":4,"currency":"exalted"},"account":{"name":"FixtureSeller"},"indexed":"2026-01-01T00:00:00Z"},"item":{"name":"","typeLine":"Two-Stone Ring","ilvl":86}},
             {"id":"r1","listing":{"price":{"amount":2,"currency":"exalted"}},"item":{"name":"Unique Fixture"}},
+            {"id":"r0","listing":{"price":{"amount":4,"currency":"exalted"},"account":{"name":"FixtureSeller","online":{"status":"AFK"}},"stash":{"name":"~price 4 exalted"},"indexed":"2026-01-01T00:00:00Z"},"item":{"name":"","typeLine":"Two-Stone Ring","ilvl":86}},
             {"id":"r2","listing":{"price":{"amount":1,"currency":"divine"}},"item":{"baseType":"Fallback Base"}},
             {"id":"r3","listing":{"price":null},"item":{}},
             null
@@ -353,6 +355,8 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
     );
     assert_eq!(result.listings[0].item_name, "Two-Stone Ring");
     assert_eq!(result.listings[0].item_level, Some(86));
+    assert_eq!(result.listings[0].seller_status, SellerStatus::Afk);
+    assert!(result.listings[0].tab_wide_price);
     assert_eq!(result.listings[1].item_name, "Unique Fixture");
     assert_eq!(result.listings[1].item_level, None);
     let mut old_listing = serde_json::to_value(&result.listings[0]).unwrap();

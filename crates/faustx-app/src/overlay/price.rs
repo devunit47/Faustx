@@ -5,8 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_core::{
     AffixKind, CorruptedFilter, EquipmentMetrics, GameVersion, ItemRarity, ListedWithin, Locale,
-    ParsedItem, ParsedModifier, ReferenceError, ReferencePrice, ReferenceSource, StatKind,
-    TradeStatus, trade_client::PriceCheckResult,
+    ParsedItem, ParsedModifier, ReferenceError, ReferencePriceResult, ReferenceSource, StatKind,
+    TradeStatus, UnidentifiedCandidate,
+    trade_client::{PriceCheckResult, summarize_listings, unique_seller_listings},
 };
 use faustx_win32::CopyMode;
 use gpui_kit::{
@@ -35,7 +36,7 @@ use crate::model::{
 };
 use crate::theme::{Palette, readable_text};
 use bounds::{Bound, BoundInputs, MinimumInput};
-use listings::listing_rows;
+use listings::{ListingRow, listing_rows};
 
 const BOUND_WIDTH: f32 = 56.;
 const KIND_WIDTH: f32 = 70.;
@@ -102,7 +103,7 @@ impl Overlay {
                 model
                     .prices
                     .as_ref()
-                    .map(|prices| self.price_results(prices, model, cx)),
+                    .map(|prices| self.price_results(prices, model, palette, cx)),
             );
         };
         panel
@@ -114,7 +115,7 @@ impl Overlay {
                 model
                     .prices
                     .as_ref()
-                    .map(|prices| self.price_results(prices, model, cx)),
+                    .map(|prices| self.price_results(prices, model, palette, cx)),
             )
     }
 
@@ -661,13 +662,18 @@ fn item_heading(
 }
 
 fn reference_chip(
-    price: &Result<ReferencePrice, ReferenceError>,
+    price: &Result<ReferencePriceResult, ReferenceError>,
     locale: Locale,
     palette: Palette,
     cx: &Context<Overlay>,
 ) -> Div {
     let price = match price {
-        Ok(price) => price,
+        Ok(ReferencePriceResult::Quote(price)) => price,
+        Ok(ReferencePriceResult::Unidentified {
+            unidentified_candidates,
+        }) => {
+            return candidate_prices(unidentified_candidates, locale, cx);
+        }
         Err(ReferenceError::Unavailable) => {
             return hint(
                 cx,
@@ -741,6 +747,41 @@ fn reference_chip(
                     .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
             )
         })
+}
+
+fn candidate_prices(
+    candidates: &[UnidentifiedCandidate],
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_xs()
+        .child(heading(tr(locale, "未鑑定候補", "Unidentified candidates")))
+        .children(candidates.iter().enumerate().map(|(index, candidate)| {
+            let name = candidate.name.get(locale);
+            let name = if name.is_empty() {
+                &candidate.name.en
+            } else {
+                name
+            };
+            let text = candidate.price.as_ref().map_or_else(
+                || name.to_owned(),
+                |price| {
+                    format!(
+                        "{name} · {} {} · poe.ninja",
+                        compact_number(price.base_amount),
+                        reference_unit(&price.base_currency)
+                    )
+                },
+            );
+            hint(cx, text.clone())
+                .truncate()
+                .id(("unidentified-candidate", index))
+                .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+        }))
 }
 
 fn reference_unit(currency: &str) -> &str {
@@ -1079,6 +1120,12 @@ fn minimum_controls(
             tr(locale, "アイテムレベルの下限", "Minimum item level"),
             50.,
         ),
+        MinimumFilter::GemLevel => (
+            "Gem Lv",
+            tr(locale, "ジェムレベルの下限", "Minimum gem level"),
+            46.,
+        ),
+        MinimumFilter::Quality => ("Q", tr(locale, "品質の下限", "Minimum quality"), 46.),
         MinimumFilter::Sockets => (
             tr(locale, "ソケット", "Sockets"),
             tr(locale, "ソケット数の下限", "Minimum sockets"),
@@ -1726,8 +1773,21 @@ fn official_trade_button(locale: Locale, cx: &Context<Overlay>) -> Button {
 }
 
 impl Overlay {
-    fn price_results(&self, prices: &PriceCheckResult, model: &Model, cx: &Context<Self>) -> Div {
+    fn price_results(
+        &self,
+        prices: &PriceCheckResult,
+        model: &Model,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = model.locale;
+        let listings: Vec<_> = if self.listing_display.unique_sellers {
+            unique_seller_listings(&prices.listings).collect()
+        } else {
+            prices.listings.iter().collect()
+        };
+        let excluded = prices.listings.len() - listings.len();
+        let summary = summarize_listings(listings.iter().copied());
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -1737,8 +1797,8 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_1()
-            .child(self.results_heading(prices, model, cx));
-        if prices.listings.is_empty() {
+            .child(self.results_heading(prices, excluded, model, cx));
+        if listings.is_empty() {
             return section.child(hint(
                 cx,
                 tr(
@@ -1758,31 +1818,19 @@ impl Overlay {
             .bg(cx.theme().secondary)
             .text_xs(),
         );
-        for listing in listing_rows(&prices.listings, self.grouped_prices) {
-            let mut price = format!("{} × {}", listing.amount, listing.currency);
-            if self.grouped_prices && listing.count > 1 {
-                use std::fmt::Write as _;
-                let _written = write!(price, "  ·  ×{}", listing.count);
-            }
+        for (index, listing) in listing_rows(listings, self.listing_display.grouped)
+            .into_iter()
+            .enumerate()
+        {
             section = section.child(result_cells(
                 cx,
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(div().font_semibold().child(price))
-                    .children(
-                        listing
-                            .account
-                            .map(|account| hint(cx, account.to_owned()).text_xs()),
-                    ),
+                listing_price_cell(&listing, index, locale, palette, cx),
                 div().child(listing.level_label()),
                 hint(cx, listing.indexed_label(now, locale)),
             ));
         }
         section.child(div().flex().flex_wrap().gap_2().pt_1().children(
-            prices.summary.by_currency.iter().map(|(currency, stats)| {
+            summary.by_currency.iter().map(|(currency, stats)| {
                 hint(
                     cx,
                     format!(
@@ -1800,9 +1848,15 @@ impl Overlay {
         ))
     }
 
-    fn results_heading(&self, prices: &PriceCheckResult, model: &Model, cx: &Context<Self>) -> Div {
+    fn results_heading(
+        &self,
+        prices: &PriceCheckResult,
+        excluded: usize,
+        model: &Model,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = model.locale;
-        let grouped = self.grouped_prices;
+        let grouped = self.listing_display.grouped;
         let total = prices
             .total
             .map_or_else(|| "—".to_owned(), |total| total.to_string());
@@ -1841,14 +1895,94 @@ impl Overlay {
                                 })
                                 .highlight_selected(value == grouped)
                                 .on_click(cx.listener(move |overlay, _, _, cx| {
-                                    overlay.grouped_prices = value;
+                                    overlay.listing_display.grouped = value;
                                     cx.notify();
                                 }))
                         }),
                     ),
                 )
+                .child(
+                    Checkbox::new("unique-sellers")
+                        .label(tr(locale, "1人1件", "Unique sellers"))
+                        .tooltip(tr(
+                            locale,
+                            "同じ出品者は先頭の1件のみ表示",
+                            "Show only the first listing per seller",
+                        ))
+                        .checked(self.listing_display.unique_sellers)
+                        .on_click(cx.listener(|overlay, checked, _, cx| {
+                            overlay.listing_display.unique_sellers = *checked;
+                            cx.notify();
+                        })),
+                )
+                .when(excluded > 0, |row| {
+                    row.child(
+                        hint(
+                            cx,
+                            match locale {
+                                Locale::Ja => format!("重複 {excluded} 件を除外"),
+                                Locale::En => format!("{excluded} duplicates hidden"),
+                            },
+                        )
+                        .text_xs(),
+                    )
+                })
             })
     }
+}
+
+fn listing_price_cell(
+    listing: &ListingRow<'_>,
+    index: usize,
+    locale: Locale,
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Div {
+    let mut price = format!("{} × {}", listing.amount, listing.currency);
+    if listing.count > 1 {
+        use std::fmt::Write as _;
+        let _written = write!(price, "  ·  ×{}", listing.count);
+    }
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(div().font_semibold().child(price))
+        .when(listing.has_afk, |cell| {
+            cell.child(badge(
+                "AFK",
+                rgb(readable_text(palette.warning, palette.surface)).into(),
+            ))
+        })
+        .when(listing.has_offline, |cell| {
+            cell.child(badge(
+                "OFF",
+                rgb(readable_text(palette.danger, palette.surface)).into(),
+            ))
+        })
+        .when(listing.tab_wide_price, |cell| {
+            cell.child(
+                badge(
+                    "?",
+                    rgb(readable_text(palette.warning, palette.surface)).into(),
+                )
+                .id(("tab-wide-price", index))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(tr(
+                        locale,
+                        "タブ一括値付け（ダンプタブ）の可能性",
+                        "Tab-wide price (possible dump tab)",
+                    ))
+                    .build(window, cx)
+                }),
+            )
+        })
+        .children(
+            listing
+                .account
+                .map(|account| hint(cx, account.to_owned()).text_xs()),
+        )
 }
 
 fn result_cells(cx: &Context<Overlay>, price: Div, level: Div, indexed: Div) -> Div {

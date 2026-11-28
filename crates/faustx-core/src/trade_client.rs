@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -61,6 +61,16 @@ pub fn is_trade_league_name(name: &str) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SellerStatus {
+    Online,
+    Afk,
+    Offline,
+    #[default]
+    Unknown,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PriceListing {
     pub id: String,
@@ -71,6 +81,10 @@ pub struct PriceListing {
     pub item_name: String,
     #[serde(default)]
     pub item_level: Option<u32>,
+    #[serde(default)]
+    pub seller_status: SellerStatus,
+    #[serde(default)]
+    pub tab_wide_price: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -93,6 +107,18 @@ pub struct PriceCheckResult {
     pub listings: Vec<PriceListing>,
     pub summary: PriceSummary,
     pub official_trade_url: String,
+}
+
+/// Keeps the first result per named seller, preserving the Trade search's price order.
+pub fn unique_seller_listings(listings: &[PriceListing]) -> impl Iterator<Item = &PriceListing> {
+    let mut seen = HashSet::new();
+    listings.iter().filter(move |listing| {
+        listing
+            .account_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .is_none_or(|name| seen.insert(name.to_lowercase()))
+    })
 }
 
 #[derive(Debug)]
@@ -282,14 +308,23 @@ impl TradeClient {
             );
             let fetched: Envelope<Option<FetchedListing>> =
                 self.request(fetch_policy, url, None, bypass_cache, decode_json)?;
-            fetched
+            let mut listings: Vec<_> = fetched
                 .result
                 .into_iter()
                 .flatten()
                 .filter_map(FetchedListing::priced)
-                .collect()
+                .collect();
+            // Fetch returns item details. Search supplies their ranked order.
+            let ranked_ids = &result.result[..ids.len()];
+            listings.sort_by_key(|listing| {
+                ranked_ids
+                    .iter()
+                    .position(|id| id == &listing.id)
+                    .unwrap_or(usize::MAX)
+            });
+            listings
         };
-        let summary = summarize(&listings);
+        let summary = summarize_listings(listings.iter());
         Ok(PriceCheckResult {
             official_trade_url: query.official_browser_url(
                 &self.catalog,
@@ -548,6 +583,12 @@ struct ListingData {
     price: Option<PriceData>,
     indexed: Option<String>,
     account: Option<AccountData>,
+    stash: Option<StashData>,
+}
+
+#[derive(Deserialize)]
+struct StashData {
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -559,6 +600,29 @@ struct PriceData {
 #[derive(Deserialize)]
 struct AccountData {
     name: Option<String>,
+    online: Option<OnlineData>,
+}
+
+#[derive(Deserialize)]
+struct OnlineData {
+    status: Option<String>,
+}
+
+impl AccountData {
+    fn status(&self) -> SellerStatus {
+        match &self.online {
+            None => SellerStatus::Offline,
+            Some(online)
+                if online
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status.eq_ignore_ascii_case("afk")) =>
+            {
+                SellerStatus::Afk
+            }
+            Some(_) => SellerStatus::Online,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -568,6 +632,7 @@ struct ItemData {
     type_line: Option<String>,
     base_type: Option<String>,
     ilvl: Option<u32>,
+    note: Option<String>,
 }
 
 impl FetchedListing {
@@ -581,6 +646,21 @@ impl FetchedListing {
             .flatten()
             .find(|name| !name.is_empty())
             .unwrap_or_default();
+        let seller_status = self
+            .listing
+            .account
+            .as_ref()
+            .map_or(SellerStatus::Unknown, AccountData::status);
+        let tab_wide_price = self
+            .item
+            .note
+            .as_deref()
+            .is_none_or(|note| note.trim().is_empty())
+            && self
+                .listing
+                .stash
+                .and_then(|stash| stash.name)
+                .is_some_and(|name| name.starts_with("~price ") || name.starts_with("~b/o "));
         Some(PriceListing {
             id: self.id,
             amount: price.amount,
@@ -589,13 +669,19 @@ impl FetchedListing {
             indexed_at: self.listing.indexed,
             item_name,
             item_level: self.item.ilvl,
+            seller_status,
+            tab_wide_price,
         })
     }
 }
 
-fn summarize(listings: &[PriceListing]) -> PriceSummary {
+pub fn summarize_listings<'a>(
+    listings: impl IntoIterator<Item = &'a PriceListing>,
+) -> PriceSummary {
     let mut amounts = BTreeMap::<&str, Vec<f64>>::new();
+    let mut count = 0;
     for listing in listings {
+        count += 1;
         amounts
             .entry(&listing.currency)
             .or_default()
@@ -615,15 +701,135 @@ fn summarize(listings: &[PriceListing]) -> PriceSummary {
             ))
         })
         .collect();
-    PriceSummary {
-        count: listings.len(),
-        by_currency,
-    }
+    PriceSummary { count, by_currency }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_seller_status_and_only_unpriced_items_in_priced_tabs() {
+        for (account, stash, note, expected_status, expected_tab_price) in [
+            (
+                serde_json::json!({"online":{"status":"aFk"}}),
+                "~price 15 chaos",
+                None,
+                SellerStatus::Afk,
+                true,
+            ),
+            (
+                serde_json::json!({"online":{}}),
+                "~b/o 2 divine",
+                Some(""),
+                SellerStatus::Online,
+                true,
+            ),
+            (
+                serde_json::json!({"online":{"status":"dnd"}}),
+                "~price 5 chaos",
+                Some("~price 10 chaos"),
+                SellerStatus::Online,
+                false,
+            ),
+            (
+                serde_json::json!({"online":null}),
+                "Public",
+                None,
+                SellerStatus::Offline,
+                false,
+            ),
+            (
+                serde_json::json!({"name":"Seller"}),
+                "~price",
+                None,
+                SellerStatus::Offline,
+                false,
+            ),
+            (
+                Value::Null,
+                "~b/o 2 chaos",
+                Some(" "),
+                SellerStatus::Unknown,
+                true,
+            ),
+        ] {
+            let mut entry = serde_json::json!({
+                "id":"listing","listing":{"price":{"amount":1.0,"currency":"chaos"},"stash":{"name":stash}},
+                "item":{}
+            });
+            if !account.is_null() {
+                entry["listing"]["account"] = account;
+            }
+            if let Some(note) = note {
+                entry["item"]["note"] = serde_json::json!(note);
+            }
+            let priced = serde_json::from_value::<FetchedListing>(entry)
+                .unwrap()
+                .priced()
+                .unwrap();
+            assert_eq!(priced.seller_status, expected_status);
+            assert_eq!(priced.tab_wide_price, expected_tab_price);
+        }
+        let legacy: PriceListing = serde_json::from_value(serde_json::json!({
+            "id":"legacy", "amount":1, "currency":"chaos", "item_name":"Base"
+        }))
+        .unwrap();
+        assert_eq!(legacy.seller_status, SellerStatus::Unknown);
+        assert!(!legacy.tab_wide_price);
+    }
+
+    #[test]
+    fn deduplicates_by_seller_and_recalculates_each_currency_summary() {
+        let listings: Vec<_> = [
+            (1, "chaos", Some("Seller#1234")),
+            (2, "chaos", Some("SELLER#1234")),
+            (2, "divine", Some("seller#1234")),
+            (6, "chaos", None),
+            (9, "chaos", Some("")),
+            (12, "chaos", Some("")),
+            (3, "divine", Some("Other#5678")),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (amount, currency, account_name))| PriceListing {
+            id: id.to_string(),
+            amount: f64::from(amount),
+            currency: currency.to_owned(),
+            account_name: account_name.map(str::to_owned),
+            indexed_at: None,
+            item_name: String::new(),
+            item_level: None,
+            seller_status: SellerStatus::Unknown,
+            tab_wide_price: false,
+        })
+        .collect();
+        let unique: Vec<_> = unique_seller_listings(&listings).collect();
+        assert_eq!(
+            unique
+                .iter()
+                .map(|listing| listing.id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "3", "4", "5", "6"]
+        );
+        for (summary, count, chaos, divine) in [
+            (
+                summarize_listings(&listings),
+                7,
+                (5, 1.0, 6.0),
+                (2, 2.0, 2.5),
+            ),
+            (summarize_listings(unique), 5, (4, 1.0, 7.5), (1, 3.0, 3.0)),
+        ] {
+            assert_eq!(summary.count, count);
+            for (currency, (count, min, median)) in [("chaos", chaos), ("divine", divine)] {
+                let prices = &summary.by_currency[currency];
+                assert_eq!(prices.count, count);
+                assert!((prices.minimum - min).abs() < f64::EPSILON);
+                assert!((prices.median - median).abs() < f64::EPSILON);
+            }
+        }
+    }
 
     fn cache_key(index: usize) -> CacheKey {
         CacheKey {

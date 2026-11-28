@@ -17,6 +17,10 @@ pub struct QueryOptions {
     pub listed_within: ListedWithin,
     pub corrupted: CorruptedFilter,
     pub min_item_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gem_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_quality: Option<u32>,
     pub min_memory_strands: Option<u32>,
     pub equipment: EquipmentFilters,
     pub match_base_type: bool,
@@ -36,6 +40,8 @@ impl Default for QueryOptions {
             listed_within: ListedWithin::Any,
             corrupted: CorruptedFilter::Any,
             min_item_level: None,
+            min_gem_level: None,
+            min_quality: None,
             min_memory_strands: None,
             equipment: EquipmentFilters::default(),
             match_base_type: true,
@@ -150,6 +156,8 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
         listed_within: options.listed_within,
         corrupted: options.corrupted,
         min_item_level: options.min_item_level,
+        min_gem_level: options.min_gem_level,
+        min_quality: options.min_quality,
         min_memory_strands: options.min_memory_strands,
         equipment: options.equipment.clone(),
         price_currency: options.price_currency.clone(),
@@ -177,6 +185,8 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<Trade
         listed_within: ListedWithin::default(),
         corrupted: CorruptedFilter::default(),
         min_item_level: None,
+        min_gem_level: None,
+        min_quality: None,
         min_memory_strands: None,
         equipment: EquipmentFilters::default(),
         price_currency: None,
@@ -466,12 +476,18 @@ impl TradeQuery {
             query["filters"]["misc_filters"]["filters"]["corrupted"] =
                 json!({ "option": corrupted });
         }
-        if let Some(level) = self.min_item_level {
-            let group = match self.game {
-                GameVersion::Poe1 => "misc_filters",
-                GameVersion::Poe2 => "type_filters",
-            };
-            query["filters"][group]["filters"]["ilvl"] = json!({ "min": level });
+        let level_and_quality_group = match self.game {
+            GameVersion::Poe1 => "misc_filters",
+            GameVersion::Poe2 => "type_filters",
+        };
+        for (group, key, minimum) in [
+            (level_and_quality_group, "ilvl", self.min_item_level),
+            ("misc_filters", "gem_level", self.min_gem_level),
+            (level_and_quality_group, "quality", self.min_quality),
+        ] {
+            if let Some(min) = minimum {
+                query["filters"][group]["filters"][key] = json!({ "min": min });
+            }
         }
     }
 }
@@ -767,12 +783,63 @@ mod tests {
         assert_eq!(query.listed_within, ListedWithin::Any);
         assert_eq!(query.corrupted, CorruptedFilter::Any);
         assert_eq!(query.min_item_level, None);
+        assert_eq!(query.min_gem_level, None);
+        assert_eq!(query.min_quality, None);
+        let options: QueryOptions = serde_json::from_str("{}")?;
+        let serialized = [
+            serde_json::to_value(&query)?,
+            serde_json::to_value(options)?,
+        ];
+        for value in serialized {
+            assert!(value.get("min_gem_level").is_none());
+            assert!(value.get("min_quality").is_none());
+        }
         let payload = query.to_official_payload(&Catalog::default());
         assert_eq!(
             payload["query"]["filters"],
             json!({"type_filters":{"filters":{"rarity":{"option":"rare"}}}})
         );
         Ok(())
+    }
+
+    #[test]
+    fn puts_gem_level_and_quality_in_verified_official_groups() {
+        let catalog = Catalog::default();
+        for (game, quality_group, other_group) in [
+            (GameVersion::Poe1, "misc_filters", "type_filters"),
+            (GameVersion::Poe2, "type_filters", "misc_filters"),
+        ] {
+            let item = crate::parse_item_text(
+                "Item Class: Skill Gems\nRarity: Gem\nFireball\n--------\nLevel: 20\nQuality: +23%",
+                &catalog,
+                Some(game),
+            )
+            .unwrap();
+            let query = build_trade_query(
+                &item,
+                &QueryOptions {
+                    min_gem_level: item.gem_level(),
+                    min_quality: item.quality,
+                    ..QueryOptions::default()
+                },
+            );
+            let payload = query.to_official_payload(&catalog);
+            let filters = &payload["query"]["filters"];
+            assert_eq!(
+                filters["misc_filters"]["filters"]["gem_level"],
+                json!({"min": 20})
+            );
+            assert_eq!(
+                filters[quality_group]["filters"]["quality"],
+                json!({"min": 23})
+            );
+            assert!(filters[other_group]["filters"].get("quality").is_none());
+            assert!(
+                filters["type_filters"]["filters"]
+                    .get("gem_level")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

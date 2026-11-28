@@ -12,7 +12,7 @@ use std::{
 use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
     GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope, ParsedItem,
-    QueryOptions, RangeFilter, ReferenceError, ReferencePrice, SavedTradeBookmark,
+    QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult, SavedTradeBookmark,
     SavedTradeFolder, SavedTradeStore, StatKind, TradeQuery, build_trade_query, compare_items,
     exchange::{CurrencyConversion, ExchangeSnapshot},
     official_trade_url, parse_item_text,
@@ -125,7 +125,7 @@ pub struct ItemSelection {
     pub price_currency: Option<String>,
     pub conditions_collapsed: bool,
     pub show_hidden_mods: bool,
-    minimum_texts: [Option<String>; 4],
+    minimum_texts: [Option<String>; MinimumFilter::ALL.len()],
     mod_hidden: Vec<Option<HiddenModReason>>,
     mod_bounds: Vec<ModBounds>,
     pseudo_bounds: Vec<ModBounds>,
@@ -147,14 +147,18 @@ pub enum ModRow {
 #[derive(Clone, Copy)]
 pub enum MinimumFilter {
     ItemLevel,
+    GemLevel,
+    Quality,
     Sockets,
     Links,
     RuneSockets,
 }
 
 impl MinimumFilter {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::ItemLevel,
+        Self::GemLevel,
+        Self::Quality,
         Self::Sockets,
         Self::Links,
         Self::RuneSockets,
@@ -164,6 +168,14 @@ impl MinimumFilter {
         let count = match (self, item.game) {
             (Self::ItemLevel, _) => {
                 return Some(item.item_level.map_or_else(String::new, |n| n.to_string()));
+            }
+            (Self::GemLevel, _) if item.rarity == ItemRarity::Gem => {
+                return Some(item.gem_level().map_or_else(String::new, |n| n.to_string()));
+            }
+            (Self::Quality, _)
+                if item.rarity == ItemRarity::Gem || item.quality.is_some_and(|q| q > 0) =>
+            {
+                return Some(item.quality.map_or_else(String::new, |n| n.to_string()));
             }
             (Self::Sockets, GameVersion::Poe1) => item.socket_count().filter(|&n| n > 0),
             (Self::Links, GameVersion::Poe1) => item.max_links().filter(|&n| n >= 2),
@@ -176,6 +188,8 @@ impl MinimumFilter {
     pub fn minimum(self, options: &QueryOptions) -> Option<u32> {
         match self {
             Self::ItemLevel => options.min_item_level,
+            Self::GemLevel => options.min_gem_level,
+            Self::Quality => options.min_quality,
             Self::Sockets => options.equipment.min_sockets,
             Self::Links => options.equipment.min_links,
             Self::RuneSockets => options.equipment.min_rune_sockets,
@@ -185,6 +199,8 @@ impl MinimumFilter {
     fn set_minimum(self, options: &mut QueryOptions, value: Option<u32>) {
         match self {
             Self::ItemLevel => options.min_item_level = value,
+            Self::GemLevel => options.min_gem_level = value,
+            Self::Quality => options.min_quality = value,
             Self::Sockets => options.equipment.min_sockets = value,
             Self::Links => options.equipment.min_links = value,
             Self::RuneSockets => options.equipment.min_rune_sockets = value,
@@ -343,7 +359,13 @@ impl ItemSelection {
             pseudos: vec![false; item.pseudos.len()],
             equipment,
             margin: 10,
-            options: QueryOptions::default(),
+            options: QueryOptions {
+                min_gem_level: item.gem_level(),
+                min_quality: item
+                    .quality
+                    .filter(|&quality| item.rarity == ItemRarity::Gem && quality > 0),
+                ..QueryOptions::default()
+            },
             scope_base: true,
             preset: AppraisalPreset::Finished,
             influences: vec![false; item.flags.influences.len()],
@@ -753,6 +775,12 @@ enum PendingResult {
     Bulk,
 }
 
+#[derive(Default)]
+struct AppraisalRequests {
+    trade: bool,
+    candidates: bool,
+}
+
 pub struct Model {
     pub market: MarketScope,
     pub locale: Locale,
@@ -760,7 +788,7 @@ pub struct Model {
     pub item: Option<ItemSelection>,
     pub item_revision: u64,
     pub prices: Option<PriceCheckResult>,
-    pub reference_price: Option<Result<ReferencePrice, ReferenceError>>,
+    pub reference_price: Option<Result<ReferencePriceResult, ReferenceError>>,
     pub comparison_baseline: Option<ParsedItem>,
     pub comparison: Option<ItemComparison>,
     pub conversion: Option<CurrencyConversion>,
@@ -788,7 +816,7 @@ pub struct Model {
     jobs: Option<Jobs>,
     catalog_syncing: HashSet<GameVersion>,
     clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
-    hotkey_search_pending: bool,
+    appraisal_requests: AppraisalRequests,
     trade_retry_at: Option<Instant>,
     pending_result: Option<PendingResult>,
 }
@@ -858,7 +886,7 @@ impl Model {
             jobs,
             catalog_syncing: HashSet::new(),
             clipboard_pending: None,
-            hotkey_search_pending: false,
+            appraisal_requests: AppraisalRequests::default(),
             trade_retry_at: None,
             pending_result: None,
         }
@@ -977,7 +1005,7 @@ impl Model {
 
     pub fn clear_prices(&mut self) {
         self.prices = None;
-        self.hotkey_search_pending = false;
+        self.appraisal_requests.trade = false;
         if self.pending_result == Some(PendingResult::Price) {
             self.pending_result = None;
         }
@@ -1004,6 +1032,7 @@ impl Model {
 
     fn clear_reference_price(&mut self) {
         self.reference_price = None;
+        self.appraisal_requests.candidates = false;
         if self.pending_result == Some(PendingResult::ReferencePrice) {
             self.pending_result = None;
         }
@@ -1015,13 +1044,17 @@ impl Model {
             && selection.item.game == game
             && let Ok(item) = parse_item_text(&selection.item.raw_text, catalog, Some(game))
         {
-            if !selection.refresh_item(item, Some(catalog)) {
-                return;
+            let unidentified = item.is_unidentified_unique();
+            if selection.refresh_item(item, Some(catalog)) {
+                self.item_revision = self.item_revision.wrapping_add(1);
+                self.clear_prices();
+                self.clear_reference_price();
+                self.update_comparison();
             }
-            self.item_revision = self.item_revision.wrapping_add(1);
-            self.clear_prices();
-            self.clear_reference_price();
-            self.update_comparison();
+            if unidentified {
+                self.appraisal_requests.candidates = true;
+                self.run_pending_appraisal();
+            }
         }
     }
 
@@ -1204,8 +1237,12 @@ impl Model {
                 self.external_search = None;
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");
-                self.hotkey_search_pending = auto_search && !self.trade_rate_limited();
-                self.run_pending_hotkey_search();
+                self.appraisal_requests.trade = auto_search && !self.trade_rate_limited();
+                self.appraisal_requests.candidates = self
+                    .item
+                    .as_ref()
+                    .is_some_and(|selection| selection.item.is_unidentified_unique());
+                self.run_pending_appraisal();
                 ClipboardLoad::New
             }
             Err(error) => {
@@ -1225,15 +1262,19 @@ impl Model {
 
     fn defer_trade_searches(&mut self, seconds: u64) {
         self.trade_retry_at = Instant::now().checked_add(Duration::from_secs(seconds));
-        self.hotkey_search_pending = false;
+        self.appraisal_requests.trade = false;
     }
 
-    fn run_pending_hotkey_search(&mut self) {
-        if self.hotkey_search_pending && self.can_submit() {
-            self.hotkey_search_pending = false;
+    fn run_pending_appraisal(&mut self) {
+        if self.appraisal_requests.trade && self.can_submit() {
+            self.appraisal_requests.trade = false;
             if self.settings.auto_search_on_hotkey && !self.trade_rate_limited() {
                 self.search_prices();
             }
+        }
+        if self.appraisal_requests.candidates && self.can_submit() {
+            self.appraisal_requests.candidates = false;
+            self.search_reference_price();
         }
     }
 
@@ -1519,7 +1560,8 @@ impl Model {
         self.jobs = None;
         self.catalog_syncing.clear();
         self.busy = false;
-        self.hotkey_search_pending = false;
+        self.appraisal_requests.trade = false;
+        self.appraisal_requests.candidates = false;
         self.workflow.stop_monitors();
         self.status = Message::new("ワーカーの接続が終了しました", "Worker disconnected");
     }
@@ -1559,7 +1601,7 @@ impl Model {
                         format!("Operation failed · {detail}"),
                     ),
                 };
-                self.run_pending_hotkey_search();
+                self.run_pending_appraisal();
             }
             Event::LeaguesSynced(game, leagues) => {
                 if !self.manual_league_updates.contains(&game) {
@@ -1682,18 +1724,25 @@ impl Model {
         }
     }
 
-    fn apply_reference_price(&mut self, result: Result<ReferencePrice, ReferenceError>) -> Message {
+    fn apply_reference_price(
+        &mut self,
+        result: Result<ReferencePriceResult, ReferenceError>,
+    ) -> Message {
         if self.pending_result != Some(PendingResult::ReferencePrice) {
             return conditions_changed();
         }
         self.pending_result = None;
-        let message = if result.is_ok() {
-            Message::new("参考価格を取得しました", "Reference price loaded")
-        } else {
-            Message::new(
+        let message = match &result {
+            Ok(ReferencePriceResult::Quote(_)) => {
+                Message::new("参考価格を取得しました", "Reference price loaded")
+            }
+            Ok(ReferencePriceResult::Unidentified { .. }) => {
+                Message::new("未鑑定候補を表示しました", "Unidentified candidates loaded")
+            }
+            Err(_) => Message::new(
                 "参考価格を取得できませんでした",
                 "Reference price unavailable",
-            )
+            ),
         };
         self.reference_price = Some(result);
         message
@@ -2078,6 +2127,45 @@ mod tests {
     }
 
     #[test]
+    fn gem_and_equipment_quality_minimums_start_with_expected_selection() {
+        let catalog = Catalog::default();
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            let item = parse_item_text("Item Class: Skill Gems\nRarity: Gem\nFireball\n--------\nLevel: 20 (Max)\nQuality: +20%", &catalog, Some(game)).unwrap();
+            let mut selection = ItemSelection::new(item, None);
+            assert_eq!(selection.minimum_text(MinimumFilter::GemLevel), Some("20"));
+            assert_eq!(selection.query().min_gem_level, Some(20));
+            assert_eq!(selection.query().min_quality, Some(20));
+            selection.set_minimum_enabled(MinimumFilter::GemLevel, false);
+            assert_eq!(selection.query().min_gem_level, None);
+            assert!(selection.edit_minimum(MinimumFilter::GemLevel, "19"));
+            assert_eq!(selection.query().min_gem_level, Some(19));
+            assert!(selection.edit_minimum(MinimumFilter::Quality, "0"));
+            assert_eq!(selection.query().min_quality, Some(0));
+            let item = parse_item_text(
+                "Item Class: Skill Gems\nRarity: Gem\nFireball\n--------\nLevel: 20",
+                &catalog,
+                Some(game),
+            )
+            .unwrap();
+            let selection = ItemSelection::new(item, None);
+            assert_eq!(selection.minimum_text(MinimumFilter::Quality), Some(""));
+            assert_eq!(selection.query().min_quality, None);
+            let item = parse_item_text(
+                "Item Class: Bows\nRarity: Normal\nBow\n--------\nQuality: +20%",
+                &catalog,
+                Some(game),
+            )
+            .unwrap();
+            let mut selection = ItemSelection::new(item, None);
+            assert_eq!(selection.minimum_text(MinimumFilter::GemLevel), None);
+            assert_eq!(selection.minimum_text(MinimumFilter::Quality), Some("20"));
+            assert_eq!(selection.query().min_quality, None);
+            selection.set_minimum_enabled(MinimumFilter::Quality, true);
+            assert_eq!(selection.query().min_quality, Some(20));
+        }
+    }
+
+    #[test]
     fn socket_minimum_edits_apply_in_both_presets() {
         let catalog = Catalog::builtin_seed();
         for (game, property, cases) in [
@@ -2107,7 +2195,9 @@ mod tests {
                             MinimumFilter::Sockets => filters.min_sockets,
                             MinimumFilter::Links => filters.min_links,
                             MinimumFilter::RuneSockets => filters.min_rune_sockets,
-                            MinimumFilter::ItemLevel => unreachable!(),
+                            MinimumFilter::ItemLevel
+                            | MinimumFilter::GemLevel
+                            | MinimumFilter::Quality => unreachable!(),
                         }
                     };
                     assert_eq!(selection.minimum_text(filter), Some(initial));
@@ -2610,7 +2700,31 @@ mod tests {
         model.receive(Event::Complete(Err(JobError::RateLimit(60))));
         model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nChaos Orb".into())), None);
         assert!(jobs.try_recv().is_err());
-        assert!(!model.hotkey_search_pending);
+        assert!(!model.appraisal_requests.trade);
+    }
+
+    #[test]
+    fn manual_copy_queues_reference_lookup_for_unidentified_unique() {
+        let (mut model, jobs) = ready_model();
+        let text = "Item Class: Belts\nRarity: Unique\nHeavy Belt\n--------\nUnidentified";
+        model.load_manual_clipboard(Ok(Some(text.into())));
+        let Job::ReferencePrice(market, item) = jobs.try_recv().unwrap() else {
+            unreachable!("expected reference lookup");
+        };
+        assert_eq!(market, model.market);
+        assert!(item.is_unidentified_unique());
+        model.receive(Event::Complete(Ok(Output::ReferencePrice(Ok(
+            ReferencePriceResult::Unidentified {
+                unidentified_candidates: vec![faustx_core::UnidentifiedCandidate {
+                    name: faustx_core::LocalizedText::new("候補", "Candidate"),
+                    price: None,
+                }],
+            },
+        )))));
+        assert!(matches!(
+            model.reference_price,
+            Some(Ok(ReferencePriceResult::Unidentified { .. }))
+        ));
     }
 
     #[test]
@@ -3034,6 +3148,8 @@ mod tests {
                 amount: 2.,
                 currency: "chaos".into(),
                 account_name: None,
+                seller_status: faustx_core::trade_client::SellerStatus::Unknown,
+                tab_wide_price: false,
                 indexed_at: None,
                 item_name: "Ring".into(),
                 item_level: None,

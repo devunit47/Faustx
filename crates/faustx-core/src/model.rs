@@ -160,6 +160,24 @@ pub struct ParsedItem {
 }
 
 impl ParsedItem {
+    #[must_use]
+    pub fn is_unidentified_unique(&self) -> bool {
+        self.rarity == ItemRarity::Unique && self.flags.unidentified
+    }
+
+    #[must_use]
+    pub fn gem_level(&self) -> Option<u32> {
+        if self.rarity != ItemRarity::Gem {
+            return None;
+        }
+        self.properties
+            .get("level")?
+            .split(|ch: char| !ch.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    }
+
     fn socket_groups(&self) -> impl Iterator<Item = u32> + '_ {
         self.sockets
             .iter()
@@ -295,6 +313,10 @@ pub struct TradeQuery {
     pub corrupted: CorruptedFilter,
     #[serde(default)]
     pub min_item_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gem_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_quality: Option<u32>,
     #[serde(default)]
     pub min_memory_strands: Option<u32>,
     #[serde(default)]

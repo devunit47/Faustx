@@ -59,6 +59,8 @@ fn query(game: GameVersion, id: &str) -> TradeQuery {
         listed_within: faustx_core::ListedWithin::Any,
         corrupted: faustx_core::CorruptedFilter::Any,
         min_item_level: None,
+        min_gem_level: None,
+        min_quality: None,
         min_memory_strands: None,
         equipment: faustx_core::EquipmentFilters::default(),
         price_currency: None,

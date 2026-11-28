@@ -87,6 +87,8 @@ pub fn parse_trade_import(
             listed_within: ListedWithin::default(),
             corrupted: CorruptedFilter::default(),
             min_item_level: None,
+            min_gem_level: None,
+            min_quality: None,
             min_memory_strands: None,
             equipment: EquipmentFilters::default(),
             price_currency: None,

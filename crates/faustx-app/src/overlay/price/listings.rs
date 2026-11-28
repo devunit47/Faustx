@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use faustx_core::{Locale, trade_client::PriceListing};
+use faustx_core::{
+    Locale,
+    trade_client::{PriceListing, SellerStatus},
+};
 
 use crate::overlay::tr;
 
@@ -10,6 +13,9 @@ pub(super) struct ListingRow<'a> {
     pub currency: &'a str,
     pub count: usize,
     pub account: Option<&'a str>,
+    pub has_afk: bool,
+    pub has_offline: bool,
+    pub tab_wide_price: bool,
     pub oldest: Option<i64>,
     pub newest: Option<i64>,
     levels: Option<(u32, u32)>,
@@ -36,7 +42,10 @@ impl ListingRow<'_> {
     }
 }
 
-pub(super) fn listing_rows(listings: &[PriceListing], grouped: bool) -> Vec<ListingRow<'_>> {
+pub(super) fn listing_rows<'a>(
+    listings: impl IntoIterator<Item = &'a PriceListing>,
+    grouped: bool,
+) -> Vec<ListingRow<'a>> {
     let mut rows: Vec<ListingRow<'_>> = Vec::new();
     let mut index = HashMap::new();
     for listing in listings {
@@ -51,6 +60,9 @@ pub(super) fn listing_rows(listings: &[PriceListing], grouped: bool) -> Vec<List
             let row: &mut ListingRow<'_> = &mut rows[position];
             row.count += 1;
             row.account = row.account.or(account);
+            row.has_afk |= listing.seller_status == SellerStatus::Afk;
+            row.has_offline |= listing.seller_status == SellerStatus::Offline;
+            row.tab_wide_price |= listing.tab_wide_price;
             if let Some(level) = listing.item_level {
                 row.levels = Some(row.levels.map_or((level, level), |(min, max)| {
                     (min.min(level), max.max(level))
@@ -69,6 +81,9 @@ pub(super) fn listing_rows(listings: &[PriceListing], grouped: bool) -> Vec<List
                 currency: &listing.currency,
                 count: 1,
                 account,
+                has_afk: listing.seller_status == SellerStatus::Afk,
+                has_offline: listing.seller_status == SellerStatus::Offline,
+                tab_wide_price: listing.tab_wide_price,
                 oldest: indexed_at,
                 newest: indexed_at,
                 levels: listing.item_level.map(|level| (level, level)),
@@ -235,11 +250,13 @@ mod tests {
                 amount,
                 currency: currency.into(),
                 account_name: account.map(str::to_owned),
+                seller_status: SellerStatus::Unknown,
+                tab_wide_price: false,
                 indexed_at: Some(time.into()),
                 item_name: String::new(),
                 item_level,
             };
-        let listings = [
+        let mut listings = [
             listing(50.0, "chaos", None, "unknown", None),
             listing(50.0, "divine", Some("Divine"), "1970-01-01T00:00:02Z", None),
             listing(
@@ -258,6 +275,9 @@ mod tests {
                 Some(83),
             ),
         ];
+        listings[2].seller_status = SellerStatus::Afk;
+        listings[4].seller_status = SellerStatus::Offline;
+        listings[4].tab_wide_price = true;
         let rows = listing_rows(&listings, true);
         assert_eq!(
             rows[0],
@@ -266,6 +286,9 @@ mod tests {
                 currency: "chaos",
                 count: 3,
                 account: Some("Seller"),
+                has_afk: true,
+                has_offline: true,
+                tab_wide_price: true,
                 oldest: Some(1),
                 newest: Some(5),
                 levels: Some((83, 85)),
@@ -281,5 +304,7 @@ mod tests {
         assert_eq!(rows[0].level_label(), "—");
         assert_eq!(rows[0].indexed_label(3601, Locale::Ja), "—");
         assert_eq!(rows[2].level_label(), "85");
+        assert!(rows[2].has_afk && !rows[2].has_offline && !rows[2].tab_wide_price);
+        assert!(!rows[4].has_afk && rows[4].has_offline && rows[4].tab_wide_price);
     }
 }

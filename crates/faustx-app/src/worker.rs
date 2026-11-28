@@ -12,7 +12,7 @@ use crate::settings::{ActiveLeagues, Settings};
 use faustx_core::{
     BookmarkPatch, ConvertCurrencyRequest, CoreService, CustomRateEntry, CustomRateStore,
     GameVersion, HistoryFilter, ImportSummary, MarketCurrency, MarketScope, ParsedItem,
-    PriceCheckRequest, ReferenceError, ReferencePrice, ReferenceTarget, SavedTradeBookmark,
+    PriceCheckRequest, ReferenceError, ReferencePriceResult, ReferenceTarget, SavedTradeBookmark,
     SavedTradeError, SavedTradeStore, SearchHistoryEntry, SyncExchangeRequest, TradeQuery,
     exchange::{CurrencyConversion, ExchangeSnapshot, base_metadata},
     http::UreqTransport,
@@ -112,7 +112,7 @@ pub struct PricesOutput {
 pub enum Output {
     Leagues(GameVersion, Vec<String>),
     Prices(Box<PricesOutput>),
-    ReferencePrice(Result<ReferencePrice, ReferenceError>),
+    ReferencePrice(Result<ReferencePriceResult, ReferenceError>),
     Exchange(MarketScope, ExchangeSnapshot),
     Convert(CurrencyConversion),
     Saved {

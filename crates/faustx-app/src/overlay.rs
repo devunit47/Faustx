@@ -118,6 +118,20 @@ pub struct OverlayInfo {
     pub idle_memory: Option<MemoryUsage>,
 }
 
+struct ListingDisplay {
+    grouped: bool,
+    unique_sellers: bool,
+}
+
+impl Default for ListingDisplay {
+    fn default() -> Self {
+        Self {
+            grouped: true,
+            unique_sellers: true,
+        }
+    }
+}
+
 pub struct Overlay {
     inputs: [Entity<InputState>; SINGLE_LINE_FIELDS],
     bulk_input: Entity<TextareaState>,
@@ -139,7 +153,7 @@ pub struct Overlay {
     pinned: bool,
     ignore_blur_until: Option<Instant>,
     price_view: PriceView,
-    grouped_prices: bool,
+    listing_display: ListingDisplay,
     bound_inputs: price::bounds::BoundInputs,
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
@@ -244,7 +258,7 @@ impl Overlay {
             league_picker_open: false,
             ignore_blur_until: None,
             price_view: PriceView::Appraisal,
-            grouped_prices: true,
+            listing_display: ListingDisplay::default(),
             bound_inputs: price::bounds::BoundInputs::default(),
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,

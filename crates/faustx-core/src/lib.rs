@@ -32,7 +32,8 @@ pub use history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 pub use model::*;
 pub use parser::{ParseError, detect_game_version, detect_locale, parse_item_text};
 pub use poe_ninja::{
-    ReferenceError, ReferencePrice, ReferenceSource, ReferenceTarget, RelatedReferencePrice,
+    ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceSource, ReferenceTarget,
+    RelatedReferencePrice, UnidentifiedCandidate,
 };
 pub use query::{QueryOptions, build_trade_query, official_trade_url, query_from_lookup_hit};
 pub use saved_trade::{
@@ -42,5 +43,6 @@ pub use saved_trade::{
 pub use service::{
     BookmarkFilter, BookmarkMatch, ConvertCurrencyRequest, CoreService, HistoryFilter,
     MarketCurrency, MarketScope, ParseItemRequest, PriceCheckRequest, SyncExchangeRequest,
+    unidentified_unique_candidates,
 };
 pub use trade_categories::trade_category_names;

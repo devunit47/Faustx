@@ -121,6 +121,30 @@ fn core_with_rate() -> Result<CoreService, CustomRateError> {
 }
 
 #[test]
+fn reference_price_returns_names_for_unidentified_uniques_offline() {
+    let dir = TestDirectory::new().unwrap();
+    let transport = Arc::new(Official {
+        offline: true,
+        ..Official::default()
+    });
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let result = call(
+        &mut server,
+        "get_reference_price",
+        json!({
+            "game":"poe1","league":"Standard",
+            "text":"Item Class: Belts\nRarity: Unique\nHeavy Belt\n--------\nUnidentified",
+            "offline":true,
+        }),
+    );
+    assert_eq!(
+        result,
+        json!({"unidentified_candidates":[{"name":{"ja":"メイジブラッド","en":"Mageblood"}}]})
+    );
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn negotiates_initialize_and_handles_ping_and_notifications() {
     let dir = TestDirectory::new().unwrap();
     let mut server = McpServer::new(&dir.0).unwrap();

@@ -3,7 +3,9 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use faustx_data::{Catalog, CrossLocaleIndex, ImportReport, ItemKind, LookupKind, normalize};
+use faustx_data::{
+    Catalog, CrossLocaleIndex, ImportReport, ItemEntry, ItemKind, LookupKind, normalize,
+};
 pub use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +21,9 @@ use crate::http::{HttpTransport, UreqTransport};
 use crate::model::{GameVersion, ItemRarity, Locale, ParsedItem, TradeQuery};
 use crate::parser::{ParseError, parse_item_text};
 use crate::poe_ninja::{
-    PoeNinjaClient, ReferenceError, ReferencePrice, ReferenceSource, ReferenceTarget,
-    RelatedReferencePrice, all_types, currency_types, positive, preferred_types, related_items,
-    unique_types,
+    PoeNinjaClient, ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceSource,
+    ReferenceTarget, RelatedReferencePrice, UnidentifiedCandidate, all_types, currency_types,
+    poe2_unique_types, positive, preferred_types, related_items, unique_types,
 };
 use crate::query::{
     QueryOptions, build_trade_query, official_trade_query_url, query_from_lookup_hit,
@@ -98,6 +100,57 @@ pub struct PriceCheckRequest {
     pub max_fetch: usize,
     #[serde(default)]
     pub bypass_cache: bool,
+}
+
+/// Finds unique names that can be revealed by identifying this base.
+#[must_use]
+pub fn unidentified_unique_candidates<'a>(
+    catalog: &'a Catalog,
+    item: &ParsedItem,
+) -> Vec<&'a ItemEntry> {
+    let copied_base = normalize(&item.base_type);
+    if !item.is_unidentified_unique() || copied_base.is_empty() {
+        return Vec::new();
+    }
+    let english_base = if item.source_locale == Locale::En {
+        Some(copied_base.clone())
+    } else {
+        catalog
+            .items
+            .iter()
+            .filter(|entry| entry.game == item.game)
+            .find_map(|entry| {
+                let base = match entry.kind {
+                    ItemKind::BaseType => &entry.name,
+                    ItemKind::Unique => entry.base_type.as_ref()?,
+                    _ => return None,
+                };
+                (normalize(&base.ja) == copied_base && !base.en.is_empty())
+                    .then(|| normalize(&base.en))
+            })
+    };
+    let mut candidates: Vec<_> = catalog
+        .items
+        .iter()
+        .filter(|entry| {
+            entry.game == item.game
+                && entry.kind == ItemKind::Unique
+                && entry.base_type.as_ref().is_some_and(|base| {
+                    english_base
+                        .as_ref()
+                        .is_some_and(|english| normalize(&base.en) == *english)
+                        || normalize(base.get(item.source_locale)) == copied_base
+                })
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.name
+            .en
+            .cmp(&b.name.en)
+            .then_with(|| a.name.ja.is_empty().cmp(&b.name.ja.is_empty()))
+    });
+    candidates.dedup_by(|a, b| a.name.en == b.name.en);
+    candidates
 }
 
 #[derive(Debug)]
@@ -243,31 +296,22 @@ impl CoreService {
         market: &MarketScope,
         target: ReferenceTarget<'_>,
         offline: bool,
-    ) -> Result<ReferencePrice, ReferenceError> {
+    ) -> Result<ReferencePriceResult, ReferenceError> {
+        if let ReferenceTarget::Item(item) = target
+            && item.is_unidentified_unique()
+        {
+            if item.game != market.game || market.league.trim().is_empty() {
+                return Err(ReferenceError::Unavailable);
+            }
+            return self.reference_candidates(market, item, offline);
+        }
         let mut price = self.reference_quote(market, target, offline)?;
         let mut offline = offline;
         price.related = related_items(market.game, &price.name)
             .filter_map(|(name, categories)| {
-                let cached = self.local_reference_price(market, name).or_else(|| {
+                let quote = self.local_reference_price(market, name).or_else(|| {
                     self.poe_ninja
-                        .lookup(market, name, categories, None, None, true)
-                        .ok()
-                });
-                let quote = cached.or_else(|| {
-                    if offline {
-                        return None;
-                    }
-                    match self
-                        .poe_ninja
-                        .lookup(market, name, categories, None, None, false)
-                    {
-                        Ok(quote) => Some(quote),
-                        Err(ReferenceError::Unavailable) => None,
-                        Err(_) => {
-                            offline = true;
-                            None
-                        }
-                    }
+                        .lookup_best_effort(market, name, categories, None, &mut offline)
                 })?;
                 Some(RelatedReferencePrice {
                     localized_name: Self::reference_labels(&self.lookup, market.game, &quote.name),
@@ -279,7 +323,44 @@ impl CoreService {
                 })
             })
             .collect();
-        Ok(price)
+        Ok(ReferencePriceResult::Quote(price))
+    }
+
+    fn reference_candidates(
+        &mut self,
+        market: &MarketScope,
+        item: &ParsedItem,
+        mut offline: bool,
+    ) -> Result<ReferencePriceResult, ReferenceError> {
+        let unidentified_candidates: Vec<_> = unidentified_unique_candidates(&self.catalog, item)
+            .into_iter()
+            .take(4)
+            .map(|entry| {
+                let categories = match market.game {
+                    GameVersion::Poe1 => unique_types(&entry.category),
+                    GameVersion::Poe2 => poe2_unique_types(&entry.category),
+                };
+                let base = entry.base_type.as_ref().map(|base| base.en.as_str());
+                let price = self.poe_ninja.lookup_best_effort(
+                    market,
+                    &entry.name.en,
+                    categories,
+                    base,
+                    &mut offline,
+                );
+                UnidentifiedCandidate {
+                    name: entry.name.clone(),
+                    price,
+                }
+            })
+            .collect();
+        if unidentified_candidates.is_empty() {
+            Err(ReferenceError::Unavailable)
+        } else {
+            Ok(ReferencePriceResult::Unidentified {
+                unidentified_candidates,
+            })
+        }
     }
 
     fn reference_quote(
