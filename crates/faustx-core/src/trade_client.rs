@@ -85,6 +85,8 @@ pub struct PriceListing {
     pub seller_status: SellerStatus,
     #[serde(default)]
     pub tab_wide_price: bool,
+    #[serde(default)]
+    pub instant_buyout: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -584,6 +586,8 @@ struct ListingData {
     indexed: Option<String>,
     account: Option<AccountData>,
     stash: Option<StashData>,
+    fee: Option<Value>,
+    hideout_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -671,6 +675,11 @@ impl FetchedListing {
             item_level: self.item.ilvl,
             seller_status,
             tab_wide_price,
+            instant_buyout: self.listing.fee.is_some()
+                || self
+                    .listing
+                    .hideout_token
+                    .is_some_and(|token| !token.is_empty()),
         })
     }
 }
@@ -707,6 +716,34 @@ pub fn summarize_listings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_instant_buyout_from_fee_or_hideout_token() {
+        for (fee, token, expected) in [
+            (serde_json::json!(16069), None, true),
+            (Value::Null, Some("example-token"), true),
+            (Value::Null, Some(""), false),
+            (Value::Null, None, false),
+        ] {
+            let entry = serde_json::json!({
+                "id": "listing",
+                "listing": {
+                    "method": "psapi",
+                    "fee": fee,
+                    "hideout_token": token,
+                    "price": {"amount": 1, "currency": "chaos"},
+                    "account": {"online": null}
+                },
+                "item": {}
+            });
+            let listing = serde_json::from_value::<FetchedListing>(entry)
+                .unwrap()
+                .priced()
+                .unwrap();
+            assert_eq!(listing.instant_buyout, expected);
+            assert_eq!(listing.seller_status, SellerStatus::Offline);
+        }
+    }
 
     #[test]
     fn parses_seller_status_and_only_unpriced_items_in_priced_tabs() {
@@ -777,6 +814,7 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.seller_status, SellerStatus::Unknown);
         assert!(!legacy.tab_wide_price);
+        assert!(!legacy.instant_buyout);
     }
 
     #[test]
@@ -802,6 +840,7 @@ mod tests {
             item_level: None,
             seller_status: SellerStatus::Unknown,
             tab_wide_price: false,
+            instant_buyout: false,
         })
         .collect();
         let unique: Vec<_> = unique_seller_listings(&listings).collect();

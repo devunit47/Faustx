@@ -329,6 +329,7 @@ fn result(ids: &[&str]) -> PriceCheckResult {
                 account_name: None,
                 seller_status: faustx_core::trade_client::SellerStatus::Unknown,
                 tab_wide_price: false,
+                instant_buyout: false,
                 indexed_at: None,
                 item_name: "Ring".to_owned(),
                 item_level: None,

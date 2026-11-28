@@ -346,6 +346,7 @@ impl Overlay {
         for (filter, initial, edited) in [
             (MinimumFilter::Sockets, "6", "5"),
             (MinimumFilter::Links, "5", "4"),
+            (MinimumFilter::MemoryStrands, "78", "56"),
         ] {
             let Some(input) = self.bound_inputs.minimum(filter) else {
                 return false;

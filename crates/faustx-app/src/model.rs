@@ -14,7 +14,8 @@ use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
     GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope, ParsedItem,
     QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult, SavedTradeBookmark,
-    SavedTradeFolder, SavedTradeStore, StatKind, TradeQuery, build_trade_query, compare_items,
+    SavedTradeFolder, SavedTradeStore, StatKind, TradeQuery, TradeStatus, build_trade_query,
+    compare_items,
     exchange::{CurrencyConversion, ExchangeSnapshot},
     official_trade_url, parse_item_text,
     query::StatBounds,
@@ -160,16 +161,18 @@ pub enum MinimumFilter {
     Sockets,
     Links,
     RuneSockets,
+    MemoryStrands,
 }
 
 impl MinimumFilter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ItemLevel,
         Self::GemLevel,
         Self::Quality,
         Self::Sockets,
         Self::Links,
         Self::RuneSockets,
+        Self::MemoryStrands,
     ];
 
     fn initial_text(self, item: &ParsedItem) -> Option<String> {
@@ -188,6 +191,7 @@ impl MinimumFilter {
             (Self::Sockets, GameVersion::Poe1) => item.socket_count().filter(|&n| n > 0),
             (Self::Links, GameVersion::Poe1) => item.max_links().filter(|&n| n >= 2),
             (Self::RuneSockets, GameVersion::Poe2) => item.rune_socket_count().filter(|&n| n > 0),
+            (Self::MemoryStrands, GameVersion::Poe1) => item.memory_strands,
             _ => None,
         };
         count.map(|n| n.to_string())
@@ -201,6 +205,7 @@ impl MinimumFilter {
             Self::Sockets => options.equipment.min_sockets,
             Self::Links => options.equipment.min_links,
             Self::RuneSockets => options.equipment.min_rune_sockets,
+            Self::MemoryStrands => options.min_memory_strands,
         }
     }
 
@@ -212,6 +217,7 @@ impl MinimumFilter {
             Self::Sockets => options.equipment.min_sockets = value,
             Self::Links => options.equipment.min_links = value,
             Self::RuneSockets => options.equipment.min_rune_sockets = value,
+            Self::MemoryStrands => options.min_memory_strands = value,
         }
     }
 }
@@ -971,6 +977,7 @@ pub struct Model {
     pub saved_folder: Option<String>,
     pub editing_bookmark: Option<String>,
     pub external_search: Option<Search>,
+    pub price_search_status: TradeStatus,
     pub pinned_only: bool,
     pub warnings: Vec<String>,
     pub status: Message,
@@ -1041,6 +1048,7 @@ impl Model {
             saved_folder: None,
             editing_bookmark: None,
             external_search: None,
+            price_search_status: TradeStatus::default(),
             pinned_only: false,
             warnings: Vec::new(),
             status,
@@ -1944,6 +1952,7 @@ impl Model {
             return conditions_changed();
         }
         let count = output.prices.summary.count;
+        self.price_search_status = output.search.query.status;
         if self.item.is_none() {
             self.external_search = Some(output.search);
         }
@@ -2314,6 +2323,48 @@ mod tests {
     }
 
     #[test]
+    fn memory_strands_edit_updates_poe1_payload_for_both_presets() {
+        let filter = MinimumFilter::MemoryStrands;
+        let catalog = Catalog::builtin_seed();
+        let mut item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(
+            ItemSelection::new(item.clone(), None).minimum_text(filter),
+            None
+        );
+        item.memory_strands = Some(78);
+
+        for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
+            let mut selection = ItemSelection::new(item.clone(), None);
+            selection.preset = preset;
+            assert_eq!(selection.minimum_text(filter), Some("78"));
+            assert_eq!(selection.query().min_memory_strands, None);
+            assert!(selection.edit_minimum(filter, "56"));
+            assert_eq!(selection.query().min_memory_strands, Some(56));
+            selection.set_minimum_enabled(filter, false);
+            assert_eq!(selection.query().min_memory_strands, None);
+            assert_eq!(selection.minimum_text(filter), Some("56"));
+            selection.set_minimum_enabled(filter, true);
+            assert_eq!(selection.query().min_memory_strands, Some(56));
+            assert!(!selection.edit_minimum(filter, "-1"));
+            assert!(selection.has_uncommitted_minimum());
+            assert!(selection.edit_minimum(filter, "56"));
+            assert!(!selection.has_uncommitted_minimum());
+
+            let payload = selection.query().to_official_payload(&catalog);
+            assert_eq!(
+                payload["query"]["filters"]["misc_filters"]["filters"]["memory_level"]["min"],
+                56
+            );
+        }
+
+        item.game = GameVersion::Poe2;
+        let mut selection = ItemSelection::new(item, None);
+        assert_eq!(selection.minimum_text(filter), None);
+        assert!(!selection.edit_minimum(filter, "56"));
+        assert_eq!(selection.query().min_memory_strands, None);
+    }
+
+    #[test]
     fn gem_and_equipment_quality_minimums_start_with_expected_selection() {
         let catalog = Catalog::default();
         for game in [GameVersion::Poe1, GameVersion::Poe2] {
@@ -2384,7 +2435,8 @@ mod tests {
                             MinimumFilter::RuneSockets => filters.min_rune_sockets,
                             MinimumFilter::ItemLevel
                             | MinimumFilter::GemLevel
-                            | MinimumFilter::Quality => unreachable!(),
+                            | MinimumFilter::Quality
+                            | MinimumFilter::MemoryStrands => unreachable!(),
                         }
                     };
                     assert_eq!(selection.minimum_text(filter), Some(initial));
@@ -3579,6 +3631,7 @@ mod tests {
                 account_name: None,
                 seller_status: faustx_core::trade_client::SellerStatus::Unknown,
                 tab_wide_price: false,
+                instant_buyout: false,
                 indexed_at: None,
                 item_name: "Ring".into(),
                 item_level: None,

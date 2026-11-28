@@ -1240,7 +1240,7 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
 async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let loaded = desktop.model.update(cx, |model, cx| {
         model.dictionary = Some(faustx_core::CoreService::default().dictionary());
-        let item = "Item Class: Bows\nRarity: Rare\nStorm Volley\nSpine Bow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 1.5\n--------\nSockets: W-W-W-W-W W\n--------\nItem Level: 84\n--------\n+80 to maximum Life";
+        let item = "Item Class: Bows\nRarity: Rare\nStorm Volley\nSpine Bow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 1.5\n--------\nSockets: W-W-W-W-W W\n--------\nItem Level: 84\n--------\nMemory Strands: 78\n--------\n+80 to maximum Life";
         model.load_manual_clipboard(Ok(Some(item.to_owned())));
         cx.notify();
         model.item.as_ref().is_some_and(|selection| {
@@ -1268,6 +1268,7 @@ async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
             desktop.model.read(cx).item.as_ref().is_some_and(|item| {
                 let query = item.query();
                 query.min_item_level == Some(83)
+                    && query.min_memory_strands == Some(56)
                     && query.equipment.min_sockets == Some(5)
                     && query.equipment.min_links == Some(4)
                     && query.equipment.dps.min == Some(190.)

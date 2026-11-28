@@ -1152,6 +1152,15 @@ fn minimum_controls(
             tr(locale, "ルーンソケット数の下限", "Minimum rune sockets"),
             46.,
         ),
+        MinimumFilter::MemoryStrands => (
+            tr(locale, "メモリーストランド", "Memory Strands"),
+            tr(
+                locale,
+                "メモリーストランド数の下限",
+                "Minimum Memory Strands",
+            ),
+            50.,
+        ),
     };
     div()
         .flex()
@@ -1213,30 +1222,7 @@ fn property_controls(
             Some(minimum_controls(selection, filter, input, locale, cx))
         }))
         .when(selection.item.game == GameVersion::Poe1, |row| {
-            row.children(selection.item.memory_strands.map(|strands| {
-                let tooltip = tr(
-                    locale,
-                    "コピー元のメモリーストランド数を下限にする",
-                    "Use copied Memory Strands as minimum",
-                );
-                Checkbox::new("min-memory-strands")
-                    .label(format!(
-                        "{}: {strands}",
-                        tr(locale, "メモリーストランド", "Memory Strands")
-                    ))
-                    .tooltip(tooltip)
-                    .accessibility_label(tooltip)
-                    .checked(selection.options.min_memory_strands.is_some())
-                    .on_click(cx.listener(|overlay, checked, _, cx| {
-                        overlay.update_model(cx, |model| {
-                            model.update_trade_filters(|item| {
-                                item.options.min_memory_strands =
-                                    item.item.memory_strands.filter(|_| *checked);
-                            });
-                        });
-                    }))
-            }))
-            .children(selection.item.flags.influences.iter().enumerate().map(
+            row.children(selection.item.flags.influences.iter().enumerate().map(
                 |(index, influence)| {
                     Checkbox::new(("influence", index))
                         .label(format!("{influence:?}"))
@@ -1855,9 +1841,13 @@ impl Overlay {
             .bg(cx.theme().secondary)
             .text_xs(),
         );
-        for (index, listing) in listing_rows(listings, self.listing_display.grouped)
-            .into_iter()
-            .enumerate()
+        for (index, listing) in listing_rows(
+            listings,
+            self.listing_display.grouped,
+            model.price_search_status,
+        )
+        .into_iter()
+        .enumerate()
         {
             section = section.child(result_cells(
                 cx,
@@ -1987,16 +1977,30 @@ fn listing_price_cell(
         .gap_2()
         .child(div().font_semibold().child(price))
         .when(listing.has_afk, |cell| {
-            cell.child(badge(
-                "AFK",
-                rgb(readable_text(palette.warning, palette.surface)).into(),
-            ))
+            cell.child(
+                badge(
+                    "AFK",
+                    rgb(readable_text(palette.warning, palette.surface)).into(),
+                )
+                .id(("seller-afk", index))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(tr(locale, "出品者が離席中 (AFK) です", "Seller is AFK"))
+                        .build(window, cx)
+                }),
+            )
         })
         .when(listing.has_offline, |cell| {
-            cell.child(badge(
-                "OFF",
-                rgb(readable_text(palette.danger, palette.surface)).into(),
-            ))
+            cell.child(
+                badge(
+                    tr(locale, "オフライン", "Offline"),
+                    rgb(readable_text(palette.danger, palette.surface)).into(),
+                )
+                .id(("seller-offline", index))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(tr(locale, "出品者がオフラインです", "Seller is offline"))
+                        .build(window, cx)
+                }),
+            )
         })
         .when(listing.tab_wide_price, |cell| {
             cell.child(

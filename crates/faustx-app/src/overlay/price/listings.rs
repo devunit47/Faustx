@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use faustx_core::{
-    Locale,
+    Locale, TradeStatus,
     trade_client::{PriceListing, SellerStatus},
 };
 
@@ -45,10 +45,14 @@ impl ListingRow<'_> {
 pub(super) fn listing_rows<'a>(
     listings: impl IntoIterator<Item = &'a PriceListing>,
     grouped: bool,
+    status: TradeStatus,
 ) -> Vec<ListingRow<'a>> {
     let mut rows: Vec<ListingRow<'_>> = Vec::new();
     let mut index = HashMap::new();
     for listing in listings {
+        let show_seller_status = status != TradeStatus::Instant && !listing.instant_buyout;
+        let has_afk = show_seller_status && listing.seller_status == SellerStatus::Afk;
+        let has_offline = show_seller_status && listing.seller_status == SellerStatus::Offline;
         let indexed_at = listing.indexed_at.as_deref().and_then(parse_timestamp);
         let account = listing
             .account_name
@@ -60,8 +64,8 @@ pub(super) fn listing_rows<'a>(
             let row: &mut ListingRow<'_> = &mut rows[position];
             row.count += 1;
             row.account = row.account.or(account);
-            row.has_afk |= listing.seller_status == SellerStatus::Afk;
-            row.has_offline |= listing.seller_status == SellerStatus::Offline;
+            row.has_afk |= has_afk;
+            row.has_offline |= has_offline;
             row.tab_wide_price |= listing.tab_wide_price;
             if let Some(level) = listing.item_level {
                 row.levels = Some(row.levels.map_or((level, level), |(min, max)| {
@@ -81,8 +85,8 @@ pub(super) fn listing_rows<'a>(
                 currency: &listing.currency,
                 count: 1,
                 account,
-                has_afk: listing.seller_status == SellerStatus::Afk,
-                has_offline: listing.seller_status == SellerStatus::Offline,
+                has_afk,
+                has_offline,
                 tab_wide_price: listing.tab_wide_price,
                 oldest: indexed_at,
                 newest: indexed_at,
@@ -252,6 +256,7 @@ mod tests {
                 account_name: account.map(str::to_owned),
                 seller_status: SellerStatus::Unknown,
                 tab_wide_price: false,
+                instant_buyout: false,
                 indexed_at: Some(time.into()),
                 item_name: String::new(),
                 item_level,
@@ -278,7 +283,7 @@ mod tests {
         listings[2].seller_status = SellerStatus::Afk;
         listings[4].seller_status = SellerStatus::Offline;
         listings[4].tab_wide_price = true;
-        let rows = listing_rows(&listings, true);
+        let rows = listing_rows(&listings, true, TradeStatus::Any);
         assert_eq!(
             rows[0],
             ListingRow {
@@ -299,12 +304,55 @@ mod tests {
         assert_eq!(rows[2].amount.to_bits(), 50.5_f64.to_bits());
         assert_eq!(rows[0].level_label(), "83–85");
         assert_eq!(rows[0].indexed_label(3601, Locale::Ja), "1時間前 – 59分前");
-        let rows = listing_rows(&listings, false);
+        let rows = listing_rows(&listings, false, TradeStatus::Any);
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].level_label(), "—");
         assert_eq!(rows[0].indexed_label(3601, Locale::Ja), "—");
         assert_eq!(rows[2].level_label(), "85");
         assert!(rows[2].has_afk && !rows[2].has_offline && !rows[2].tab_wide_price);
         assert!(!rows[4].has_afk && rows[4].has_offline && rows[4].tab_wide_price);
+    }
+
+    #[test]
+    fn seller_warnings_only_apply_to_in_person_listings() {
+        let listings = [
+            (SellerStatus::Offline, true),
+            (SellerStatus::Afk, true),
+            (SellerStatus::Offline, false),
+            (SellerStatus::Afk, false),
+        ]
+        .map(|(seller_status, instant_buyout)| PriceListing {
+            id: String::new(),
+            amount: 1.0,
+            currency: "chaos".into(),
+            account_name: None,
+            indexed_at: None,
+            item_name: String::new(),
+            item_level: None,
+            seller_status,
+            tab_wide_price: false,
+            instant_buyout,
+        });
+        let warnings = |rows: Vec<ListingRow<'_>>| {
+            rows.into_iter()
+                .map(|row| (row.has_offline, row.has_afk))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            warnings(listing_rows(&listings, false, TradeStatus::Any)),
+            [(false, false), (false, false), (true, false), (false, true)]
+        );
+        assert_eq!(
+            warnings(listing_rows(&listings[..2], true, TradeStatus::Any)),
+            [(false, false)]
+        );
+        assert_eq!(
+            warnings(listing_rows(&listings, true, TradeStatus::Any)),
+            [(true, true)]
+        );
+        for grouped in [false, true] {
+            let rows = listing_rows(&listings, grouped, TradeStatus::Instant);
+            assert!(rows.iter().all(|row| !row.has_offline && !row.has_afk));
+        }
     }
 }
