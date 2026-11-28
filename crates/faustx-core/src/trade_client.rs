@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ const EN_HOST: &str = "https://www.pathofexile.com";
 const JA_HOST: &str = "https://jp.pathofexile.com";
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const CACHE_CAPACITY: usize = 64;
+const CACHE_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const LISTINGS_PER_FETCH: usize = 10;
 const MAX_SEARCH_IDS: usize = 100;
 
@@ -982,41 +983,50 @@ struct ClientState {
     search_hosts: VecDeque<(GameVersion, String, &'static str)>,
 }
 
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct CacheKey {
     url: String,
-    // Hash the serialized payload for lookup and retain equality checking to
-    // keep hash collisions from returning a different query's results.
+    // Compare the entire serialized payload so different queries stay separate.
     payload: Option<String>,
 }
 
 #[derive(Debug, Default)]
 struct ResponseCache {
-    entries: HashMap<CacheKey, (Duration, Arc<str>)>,
+    entries: VecDeque<(CacheKey, Duration, Arc<str>)>,
 }
 
 impl ResponseCache {
     fn get(&mut self, key: &CacheKey, now: Duration) -> Option<&Arc<str>> {
+        self.remove_expired(now);
         self.entries
-            .retain(|_, (stored_at, _)| now.saturating_sub(*stored_at) < CACHE_TTL);
-        self.entries.get(key).map(|(_, body)| body)
+            .iter()
+            .find(|(stored_key, _, _)| stored_key == key)
+            .map(|(_, _, body)| body)
     }
 
     fn insert(&mut self, key: CacheKey, body: Arc<str>, now: Duration) {
-        if self.entries.len() >= CACHE_CAPACITY
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (time, _))| time)
-                .map(|(key, _)| key)
-        {
-            let oldest = CacheKey {
-                url: oldest.url.clone(),
-                payload: oldest.payload.clone(),
-            };
-            self.entries.remove(&oldest);
+        self.remove_expired(now);
+        self.entries.retain(|(stored_key, _, _)| *stored_key != key);
+        if body.len() > CACHE_MAX_BODY_BYTES {
+            return;
         }
-        self.entries.insert(key, (now, body));
+        let mut bytes = self
+            .entries
+            .iter()
+            .map(|(_, _, body)| body.len())
+            .sum::<usize>();
+        while self.entries.len() >= CACHE_CAPACITY || bytes + body.len() > CACHE_MAX_BODY_BYTES {
+            let Some((_, _, oldest)) = self.entries.pop_front() else {
+                break;
+            };
+            bytes -= oldest.len();
+        }
+        self.entries.push_back((key, now, body));
+    }
+
+    fn remove_expired(&mut self, now: Duration) {
+        self.entries
+            .retain(|(_, stored_at, _)| now.saturating_sub(*stored_at) < CACHE_TTL);
     }
 }
 
@@ -1772,5 +1782,39 @@ mod tests {
                 .get(&cache_key(CACHE_CAPACITY), Duration::from_secs(1))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn evicts_oldest_responses_until_the_body_budget_fits() {
+        let mut cache = ResponseCache::default();
+        let small: Arc<str> = "x".repeat(CACHE_MAX_BODY_BYTES / 4).into();
+        for index in 0..4 {
+            cache.insert(cache_key(index), Arc::clone(&small), Duration::ZERO);
+        }
+        let larger: Arc<str> = "x".repeat(CACHE_MAX_BODY_BYTES / 2).into();
+        cache.insert(cache_key(4), Arc::clone(&larger), Duration::ZERO);
+        for index in 0..2 {
+            assert!(cache.get(&cache_key(index), Duration::ZERO).is_none());
+        }
+        for index in 2..5 {
+            assert!(cache.get(&cache_key(index), Duration::ZERO).is_some());
+        }
+
+        cache.insert(cache_key(4), larger, Duration::ZERO);
+        assert_eq!(cache.entries.len(), 3);
+    }
+
+    #[test]
+    fn reclaims_expired_responses_on_insertion_and_skips_oversized_responses() {
+        let mut cache = ResponseCache::default();
+        cache.insert(cache_key(0), "expired".into(), Duration::ZERO);
+        cache.insert(cache_key(1), "fresh".into(), Duration::from_secs(1));
+        cache.insert(
+            cache_key(2),
+            "x".repeat(CACHE_MAX_BODY_BYTES + 1).into(),
+            CACHE_TTL,
+        );
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.get(&cache_key(1), CACHE_TTL).is_some());
     }
 }

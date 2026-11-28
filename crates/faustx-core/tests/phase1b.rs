@@ -241,6 +241,66 @@ fn exchange_supports_poe2_direct_conversion_and_disk_cache_across_instances() {
 }
 
 #[test]
+fn exchange_prunes_only_old_hour_files_and_preserves_the_daily_series()
+-> Result<(), Box<dyn std::error::Error>> {
+    const HOUR: u64 = 3600;
+    const NOW: u64 = 72 * HOUR;
+    const HOURS: u8 = 24;
+    let directory = TempDir::new("exchange-retention")?;
+    let game = GameVersion::Poe1;
+    let base = base_metadata(game);
+    let mock = Mock::new((1..=u64::from(HOURS)).map(|offset| {
+        let price = 10 + offset % 4;
+        digest(
+            game,
+            NOW - offset * HOUR,
+            vec![market(REGAL, base, price, price, price)],
+        )
+    }));
+    let engine = ExchangeEngine::new(mock.clone(), Some(directory.0.clone()));
+    let before = engine.sync(game, STANDARD, NOW, HOURS)?;
+    mock.done();
+
+    let old_files = ["poe1-82800.json", "poe2-0.json"];
+    let preserved_files = [
+        "poe1-86400.json", // Exactly at the 48-hour boundary.
+        "poe2-90000.json",
+        "poe1-259200.json", // Current hour.
+        "poe1-03600.json",
+        "poe1-+3600.json",
+        "poe1-3601.json",
+        "poe1-3600.json.bak",
+        "poe3-3600.json",
+    ];
+    for name in old_files.into_iter().chain(preserved_files) {
+        // New mtimes are irrelevant to retention.
+        fs::write(directory.0.join(name), "{}")?;
+    }
+    let matching_directory = directory.0.join("poe1-3600.json");
+    fs::create_dir(&matching_directory)?;
+
+    let after = engine.sync(game, STANDARD, NOW + 1800, HOURS)?;
+    mock.done();
+    assert_eq!(before, after);
+    assert_eq!(
+        after.price_trend(REGAL).map(|trend| trend.points.len()),
+        Some(usize::from(HOURS))
+    );
+    assert!(
+        old_files
+            .iter()
+            .all(|name| !directory.0.join(name).exists())
+    );
+    assert!(
+        preserved_files
+            .iter()
+            .all(|name| directory.0.join(name).is_file())
+    );
+    assert!(matching_directory.is_dir());
+    Ok(())
+}
+
+#[test]
 fn exchange_caps_window_and_rechecks_unpublished_slot() {
     let game = GameVersion::Poe1;
     let mut pending = digest(game, 3600, Vec::new());

@@ -882,6 +882,10 @@ impl PoeNinjaClient {
             } else {
                 serde_json::from_str(&response.body).map_err(decode)?
             };
+            // Keep the requested entry through revalidation so its ETag is usable.
+            self.cache.retain(|key, entry| {
+                key == &url || now.saturating_duration_since(entry.fetched_at) < TTL
+            });
             if self.cache.len() >= MAX_ENTRIES
                 && !self.cache.contains_key(&url)
                 && let Some(oldest) = self
@@ -1114,6 +1118,38 @@ mod tests {
             client
                 .overview(&market("League 0"), "SkillGem", true, later)?
                 .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inserting_an_overview_reclaims_expired_entries_for_other_urls() -> Result<(), ReferenceError>
+    {
+        let mut client = PoeNinjaClient::new(Arc::new(Transport::default()));
+        let start = Instant::now();
+        let market = |league: &str| MarketScope {
+            game: GameVersion::Poe1,
+            league: league.into(),
+        };
+        client.overview(&market("Expired"), "SkillGem", false, start)?;
+        client.overview(
+            &market("Fresh"),
+            "SkillGem",
+            false,
+            start + Duration::from_secs(1),
+        )?;
+        client.overview(&market("New"), "SkillGem", false, start + TTL)?;
+
+        assert_eq!(client.cache.len(), 2);
+        assert!(
+            !client
+                .cache
+                .contains_key(&overview_url(&market("Expired"), "SkillGem").0)
+        );
+        assert!(
+            client
+                .cache
+                .contains_key(&overview_url(&market("Fresh"), "SkillGem").0)
         );
         Ok(())
     }

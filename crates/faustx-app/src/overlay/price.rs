@@ -1,17 +1,16 @@
 pub(super) mod bounds;
+mod currency_icon;
 pub(super) mod hover_fixture;
 mod item_card;
 mod listings;
 pub(super) mod roll;
 
 use std::{
-    path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use faustx_core::icon_cache::{self, official_icon_url};
+use faustx_core::icon_cache::official_icon_url;
 use faustx_core::{
     AffixKind, CorruptedFilter, EquipmentMetrics, FracturedFilter, GameVersion, ItemRarity,
     ListedWithin, Locale, ParsedItem, ParsedModifier, ReferenceError, ReferencePrice,
@@ -25,9 +24,9 @@ use faustx_core::{
 use faustx_data::{Catalog, builtin_currency_icon};
 use faustx_win32::CopyMode;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext, Asset, Bounds, Context, Div, Entity, Image, ImageFormat,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Point, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, Window, anchored,
+    Anchor, AnyElement, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window,
+    anchored,
     assets::IconName,
     base::{Disableable, StyledExt},
     component::theme::ActiveTheme,
@@ -39,7 +38,7 @@ use gpui_kit::{
         menu::{DropdownMenu, PopupMenuItem},
         tooltip::Tooltip,
     },
-    deferred, div, img, point,
+    deferred, div, point,
     prelude::FluentBuilder,
     px, rems, rgb, size,
 };
@@ -1221,29 +1220,6 @@ fn currency_footer(
         })
 }
 
-struct CurrencyIcon;
-
-impl Asset for CurrencyIcon {
-    type Source = (PathBuf, String);
-    type Output = Result<Arc<RenderImage>, Instant>;
-
-    fn load(
-        (directory, url): Self::Source,
-        cx: &mut App,
-    ) -> impl Future<Output = Self::Output> + Send + 'static {
-        let renderer = cx.svg_renderer();
-        async move {
-            icon_cache::load(&directory, &url)
-                .and_then(|bytes| {
-                    Image::from_bytes(ImageFormat::Png, bytes)
-                        .to_image_data(renderer)
-                        .ok()
-                })
-                .ok_or_else(Instant::now)
-        }
-    }
-}
-
 pub(super) fn currency_icon_sized(
     model: &Model,
     game: GameVersion,
@@ -1271,24 +1247,7 @@ pub(super) fn currency_icon_sized(
             builtin_currency_icon(game, unit.id).and_then(official_icon_url)
         })
         .or_else(|| quote_icon.and_then(official_icon_url));
-    slot.children(url.map(|url| currency_image(directory, url)))
-}
-
-fn currency_image(directory: &Path, url: String) -> gpui_kit::Img {
-    let source = (directory.to_path_buf(), url);
-    img(move |window: &mut Window, cx: &mut App| {
-        match window.use_asset::<CurrencyIcon>(&source, cx)? {
-            Ok(image) => Some(Ok(image)),
-            Err(failed_at) => {
-                if failed_at.elapsed() >= Duration::from_secs(60) {
-                    cx.remove_asset::<CurrencyIcon>(&source);
-                    drop(window.use_asset::<CurrencyIcon>(&source, cx));
-                }
-                None
-            }
-        }
-    })
-    .size_full()
+    slot.children(url.map(|url| currency_icon::image(directory, url)))
 }
 
 fn candidate_prices(

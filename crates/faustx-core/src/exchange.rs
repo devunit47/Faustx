@@ -16,6 +16,7 @@ use crate::statistics::median;
 
 const HOUR: u64 = 3600;
 const MAX_HOURS: u8 = 24;
+const RETENTION_HOURS: u64 = 48;
 const MAX_BOOK_SPREAD: f64 = 1.5;
 const MAX_TRADE_BOOK_DEVIATION: f64 = 1.25;
 const MAX_MEDIAN_DEVIATION: f64 = 1.5;
@@ -188,6 +189,32 @@ impl ExchangeDiskCache {
         crate::atomic_file::write(&self.path(game, hour), body.as_bytes())
             .map_err(ExchangeError::Cache)
     }
+
+    fn prune(&self, now_unix_secs: u64) {
+        let cutoff = (now_unix_secs / HOUR * HOUR).saturating_sub(RETENTION_HOURS * HOUR);
+        let Ok(entries) = fs::read_dir(&self.directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some((realm, hour_text)) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|name| name.split_once('-'))
+            else {
+                continue;
+            };
+            if matches!(realm, "poe1" | "poe2")
+                && let Ok(hour) = hour_text.parse::<u64>()
+                && hour < cutoff
+                && hour.is_multiple_of(HOUR)
+                && hour.to_string() == hour_text
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                drop(fs::remove_file(entry.path()));
+            }
+        }
+    }
 }
 
 pub struct ExchangeEngine {
@@ -224,6 +251,9 @@ impl ExchangeEngine {
         now_unix_secs: u64,
         hours: u8,
     ) -> Result<ExchangeSnapshot, ExchangeError> {
+        if let Some(cache) = &self.cache {
+            cache.prune(now_unix_secs);
+        }
         Self::collect_window(game, league, now_unix_secs, hours, |hour| {
             self.load_hour(game, hour)
         })
