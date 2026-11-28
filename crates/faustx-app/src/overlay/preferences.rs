@@ -1,5 +1,5 @@
 use faustx_data::Locale;
-use faustx_win32::Command;
+use faustx_win32::{Command, CopyMode};
 use gpui_kit::{
     Context, Div, ParentElement, SharedString, Styled,
     base::{Disableable, StyledExt},
@@ -7,6 +7,7 @@ use gpui_kit::{
         Sizable,
         button::{Button, ButtonVariants},
         input::Input,
+        switch::Switch,
         theme::ActiveTheme,
     },
     div,
@@ -16,7 +17,9 @@ use gpui_kit::{
 
 use super::{Field, Overlay, SelectionButton, game_label, heading, hint, localized_memory, tr};
 use crate::{
+    desktop::resize_overlay,
     model::{Message, Model},
+    settings::{OverlayPositionMode, WindowSizePreset},
     theme,
     worker::Job,
 };
@@ -29,6 +32,7 @@ impl Overlay {
             .gap_3()
             .child(Self::language_controls(model, cx))
             .child(self.hotkey_controls(model, cx))
+            .child(self.appraisal_controls(model, cx))
             .child(Self::theme_controls(model, cx))
             .child(Self::data_settings(model, cx))
             .child(self.system_info(model, cx))
@@ -55,29 +59,21 @@ impl Overlay {
                     active.unwrap_or(tr(locale, "未登録", "Unregistered")),
                 ),
             ))
-            .child(
-                div().flex().flex_wrap().gap_2().children(
-                    [
-                        "Ctrl+Alt+Space",
-                        "Ctrl+Alt+Shift+Space",
-                        "Alt+D",
-                        "Ctrl+Shift+D",
-                    ]
-                    .map(|spec| {
-                        Button::new(spec)
-                            .small()
-                            .label(spec)
-                            .highlight_selected(active == Some(spec))
-                            .on_click(cx.listener(move |overlay, _, _, _| {
-                                drop(
-                                    overlay
-                                        .commands
-                                        .unbounded_send(Command::SetHotkey(Some(spec.into()))),
-                                );
-                            }))
-                    }),
-                ),
-            )
+            .child(div().flex().flex_wrap().gap_2().children(
+                ["Alt+D", "Ctrl+D", "Ctrl+Alt+Space", "Ctrl+Alt+Shift+Space"].map(|spec| {
+                    Button::new(spec)
+                        .small()
+                        .label(spec)
+                        .highlight_selected(active == Some(spec))
+                        .on_click(cx.listener(move |overlay, _, _, _| {
+                            drop(
+                                overlay
+                                    .commands
+                                    .unbounded_send(Command::SetHotkey(Some(spec.into()))),
+                            );
+                        }))
+                }),
+            ))
             .child(
                 div()
                     .flex()
@@ -120,6 +116,169 @@ impl Overlay {
                     .hotkey_status
                     .as_ref()
                     .map(|message| hint(cx, message.text(locale).to_owned())),
+            )
+    }
+
+    fn appraisal_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let settings = &model.settings;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(heading(tr(locale, "査定と表示", "Appraisal and display")))
+            .child(Self::appraisal_switches(model, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(hint(cx, tr(locale, "コピー方式", "Copy mode")))
+                    .children(
+                        [
+                            (
+                                CopyMode::AdvancedWithFallback,
+                                "copy-advanced",
+                                tr(locale, "Ctrl+Alt+C 優先", "Prefer Ctrl+Alt+C"),
+                            ),
+                            (CopyMode::Normal, "copy-normal", "Ctrl+C"),
+                            (
+                                CopyMode::ManualOnly,
+                                "copy-manual",
+                                tr(locale, "手動のみ", "Manual only"),
+                            ),
+                        ]
+                        .map(|(mode, id, label)| {
+                            Self::model_button(cx, id, label, move |model| {
+                                model.settings.copy_mode = mode;
+                            })
+                            .highlight_selected(settings.copy_mode == mode)
+                        }),
+                    ),
+            )
+            .child(self.window_size_controls(model, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(hint(cx, tr(locale, "表示位置", "Position")))
+                    .children(
+                        [
+                            (
+                                OverlayPositionMode::Remembered,
+                                "position-remembered",
+                                tr(locale, "位置記憶", "Remember position"),
+                            ),
+                            (
+                                OverlayPositionMode::NearCursor,
+                                "position-cursor",
+                                tr(locale, "カーソル付近", "Near cursor"),
+                            ),
+                        ]
+                        .map(|(mode, id, label)| {
+                            Self::model_button(cx, id, label, move |model| {
+                                model.settings.position_mode = mode;
+                            })
+                            .highlight_selected(settings.position_mode == mode)
+                        }),
+                    ),
+            )
+    }
+
+    fn window_size_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let settings = &model.settings;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(hint(cx, tr(locale, "ウィンドウサイズ", "Window size")))
+            .children(
+                [
+                    (
+                        WindowSizePreset::Compact,
+                        "window-compact",
+                        tr(locale, "コンパクト", "Compact"),
+                    ),
+                    (
+                        WindowSizePreset::Standard,
+                        "window-standard",
+                        tr(locale, "標準", "Standard"),
+                    ),
+                    (
+                        WindowSizePreset::Wide,
+                        "window-wide",
+                        tr(locale, "ワイド", "Wide"),
+                    ),
+                ]
+                .map(|(preset, id, name)| {
+                    let (width, height) = preset.dimensions();
+                    Button::new(id)
+                        .small()
+                        .label(format!("{name} ({width}×{height})"))
+                        .highlight_selected(settings.window_size.unwrap_or_default() == preset)
+                        .disabled(self.native.is_none())
+                        .on_click(cx.listener(move |overlay, _, _, cx| {
+                            let Some(native) = overlay.native else { return };
+                            let model = overlay.model.clone();
+                            cx.spawn(async move |overlay, cx| {
+                                if overlay.upgrade().is_some() {
+                                    resize_overlay(&model, native, preset, cx);
+                                }
+                            })
+                            .detach();
+                        }))
+                }),
+            )
+    }
+
+    fn appraisal_switches(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                Switch::new("poe-only")
+                    .small()
+                    .label(tr(locale, "PoE アクティブ時のみ", "Only in PoE"))
+                    .checked(model.settings.poe_only_hotkey)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| model.settings.poe_only_hotkey = *enabled);
+                        drop(
+                            overlay
+                                .commands
+                                .unbounded_send(Command::SetPoeOnly(*enabled)),
+                        );
+                    })),
+            )
+            .child(
+                Switch::new("auto-search")
+                    .small()
+                    .label(tr(locale, "ホットキーで自動検索", "Search on hotkey"))
+                    .checked(model.settings.auto_search_on_hotkey)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.settings.auto_search_on_hotkey = *enabled;
+                        });
+                    })),
+            )
+            .child(
+                Switch::new("auto-hide")
+                    .small()
+                    .label(tr(locale, "フォーカスが外れたら隠す", "Hide on focus loss"))
+                    .checked(model.settings.auto_hide_on_blur)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay
+                            .update_model(cx, |model| model.settings.auto_hide_on_blur = *enabled);
+                    })),
             )
     }
 

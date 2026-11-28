@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 faustx-data.workspace = true
+serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 global-hotkey.workspace = true

@@ -4,6 +4,9 @@ mod browser;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
+#[allow(unsafe_code)]
+mod input;
+#[cfg(windows)]
 mod resident;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -12,11 +15,15 @@ mod window;
 #[cfg(windows)]
 pub use browser::open_url_in_browser;
 #[cfg(windows)]
-pub use clipboard::{read_clipboard_text, write_clipboard_text};
+pub use clipboard::{clipboard_sequence_number, read_clipboard_text, write_clipboard_text};
+#[cfg(windows)]
+pub use input::{CopyMode, HotkeyPress, cursor_position};
 #[cfg(windows)]
 pub use resident::{Command, Resident, validate_hotkey_spec};
 #[cfg(windows)]
-pub use window::{ForegroundWindow, OverlayWindow, process_cpu_time, process_memory};
+pub use window::{
+    ForegroundWindow, OverlayWindow, cursor_monitor, process_cpu_time, process_memory,
+};
 
 /// Resolves the application data directory without creating it.
 #[must_use]

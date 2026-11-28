@@ -6,14 +6,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    GameVersion, ItemRarity, Locale, ParsedItem, StatFilter, TradeQuery, TradeStatus,
+    CorruptedFilter, GameVersion, ItemRarity, ListedWithin, Locale, ParsedItem, StatFilter,
+    TradeQuery, TradeStatus,
 };
-use crate::modifier::stat_value;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct QueryOptions {
     pub status: TradeStatus,
+    pub listed_within: ListedWithin,
+    pub corrupted: CorruptedFilter,
+    pub min_item_level: Option<u32>,
     /// Fraction subtracted from the magnitude of the displayed roll (0.10 is 10%).
     pub min_margin: f64,
     /// Absent selects matched mods for magic and rare items. An empty list selects none.
@@ -25,6 +28,9 @@ impl Default for QueryOptions {
     fn default() -> Self {
         Self {
             status: TradeStatus::Available,
+            listed_within: ListedWithin::Any,
+            corrupted: CorruptedFilter::Any,
+            min_item_level: None,
             min_margin: 0.1,
             selected_stat_ids: None,
         }
@@ -47,7 +53,7 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
             )
         {
             let total = selected.entry(id).or_default();
-            if let Some(value) = stat_value(&modifier.values) {
+            if let Some(value) = modifier.trade_value() {
                 *total = Some(total.unwrap_or_default() + value);
             }
         }
@@ -81,6 +87,9 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
             _ => None,
         },
         status: options.status,
+        listed_within: options.listed_within,
+        corrupted: options.corrupted,
+        min_item_level: options.min_item_level,
         stats,
         base_type: (english
             && !item.base_type.is_empty()
@@ -100,6 +109,9 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<Trade
         category: None,
         rarity: None,
         status: TradeStatus::default(),
+        listed_within: ListedWithin::default(),
+        corrupted: CorruptedFilter::default(),
+        min_item_level: None,
         stats: Vec::new(),
         base_type: None,
         name: None,
@@ -204,7 +216,37 @@ impl TradeQuery {
         if let Some(rarity) = rarity {
             query["filters"]["type_filters"]["filters"]["rarity"] = json!({ "option": rarity });
         }
+        self.apply_trade_filters(&mut query);
         json!({ "query": query, "sort": { "price": "asc" } })
+    }
+
+    fn apply_trade_filters(&self, query: &mut Value) {
+        let indexed = match self.listed_within {
+            ListedWithin::Any => None,
+            ListedWithin::OneDay => Some("1day"),
+            ListedWithin::ThreeDays => Some("3days"),
+            ListedWithin::OneWeek => Some("1week"),
+            ListedWithin::TwoWeeks => Some("2weeks"),
+        };
+        if let Some(indexed) = indexed {
+            query["filters"]["trade_filters"]["filters"]["indexed"] = json!({ "option": indexed });
+        }
+        let corrupted = match self.corrupted {
+            CorruptedFilter::Any => None,
+            CorruptedFilter::No => Some("false"),
+            CorruptedFilter::Yes => Some("true"),
+        };
+        if let Some(corrupted) = corrupted {
+            query["filters"]["misc_filters"]["filters"]["corrupted"] =
+                json!({ "option": corrupted });
+        }
+        if let Some(level) = self.min_item_level {
+            let group = match self.game {
+                GameVersion::Poe1 => "misc_filters",
+                GameVersion::Poe2 => "type_filters",
+            };
+            query["filters"][group]["filters"]["ilvl"] = json!({ "min": level });
+        }
     }
 }
 
@@ -279,4 +321,94 @@ pub(crate) fn encode_segment(text: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD_QUERY: &str = r#"{"game":"poe1","rarity":"rare","status":"available","stats":[]}"#;
+
+    #[test]
+    fn legacy_query_omits_new_filters() -> serde_json::Result<()> {
+        let query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
+        assert_eq!(query.listed_within, ListedWithin::Any);
+        assert_eq!(query.corrupted, CorruptedFilter::Any);
+        assert_eq!(query.min_item_level, None);
+        let payload = query.to_official_payload(&Catalog::default());
+        assert_eq!(
+            payload["query"]["filters"],
+            json!({"type_filters":{"filters":{"rarity":{"option":"rare"}}}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn emits_trade_filters_in_the_correct_groups_for_each_game() -> serde_json::Result<()> {
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
+        query.min_item_level = Some(84);
+        for (game, stats_group) in [
+            (GameVersion::Poe1, "misc_filters"),
+            (GameVersion::Poe2, "type_filters"),
+        ] {
+            query.game = game;
+            for (status, status_option, listed, indexed, corrupted, corrupted_option) in [
+                (
+                    TradeStatus::Instant,
+                    "securable",
+                    ListedWithin::OneDay,
+                    "1day",
+                    CorruptedFilter::No,
+                    "false",
+                ),
+                (
+                    TradeStatus::Online,
+                    "online",
+                    ListedWithin::ThreeDays,
+                    "3days",
+                    CorruptedFilter::Yes,
+                    "true",
+                ),
+                (
+                    TradeStatus::Available,
+                    "available",
+                    ListedWithin::OneWeek,
+                    "1week",
+                    CorruptedFilter::No,
+                    "false",
+                ),
+                (
+                    TradeStatus::Any,
+                    "any",
+                    ListedWithin::TwoWeeks,
+                    "2weeks",
+                    CorruptedFilter::Yes,
+                    "true",
+                ),
+            ] {
+                query.status = status;
+                query.listed_within = listed;
+                query.corrupted = corrupted;
+                let payload = query.to_official_payload(&Catalog::default());
+                let filters = &payload["query"]["filters"];
+                assert_eq!(payload["query"]["status"]["option"], status_option);
+                assert_eq!(
+                    filters["trade_filters"]["filters"]["indexed"]["option"],
+                    indexed
+                );
+                assert_eq!(
+                    filters["misc_filters"]["filters"]["corrupted"]["option"],
+                    corrupted_option
+                );
+                assert_eq!(filters[stats_group]["filters"]["ilvl"]["min"], 84);
+                let other_group = if game == GameVersion::Poe1 {
+                    "type_filters"
+                } else {
+                    "misc_filters"
+                };
+                assert!(filters[other_group]["filters"].get("ilvl").is_none());
+            }
+        }
+        Ok(())
+    }
 }

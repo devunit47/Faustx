@@ -7,19 +7,20 @@ use std::{
 };
 
 use faustx_win32::{
-    Command, ForegroundWindow, MemoryUsage, OverlayWindow, Resident, app_data_directory,
-    process_cpu_time, process_memory, validate_hotkey_spec,
+    Command, ForegroundWindow, HotkeyPress, MemoryUsage, OverlayWindow, Resident,
+    app_data_directory, cursor_monitor, cursor_position, process_cpu_time, process_memory,
+    validate_hotkey_spec,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, DisplayId, Entity, Pixels, QuitMode,
-    WindowBounds, WindowKind, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, DisplayId, Entity, Pixels, Point, QuitMode,
+    Size, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::{
-    model::{Message, Model},
+    model::{ClipboardLoad, Message, Model},
     overlay::{Overlay, OverlayInfo},
-    settings::SavedWindowBounds,
+    settings::{OverlayPositionMode, SavedWindowBounds, WindowSizePreset},
     theme, worker,
 };
 
@@ -46,26 +47,16 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
             let (jobs, updates) = start_worker(data_dir.clone());
             let mut state = Model::new(jobs, data_dir);
             let preferred = state.settings.hotkey.as_deref();
-            let (resident, commands, mut events) = if self_test {
+            let (resident, commands, events) = if self_test {
                 Resident::start_for_self_test()
             } else {
-                Resident::start_with_hotkey(preferred)
+                Resident::start_with_hotkey(preferred, state.settings.poe_only_hotkey)
             };
-            if resident.tray_ready {
-                println!("Faustx はトレイ常駐中です。トレイを左クリックすると表示を切り替えます。");
-            } else {
-                println!("Faustx のトレイは利用できません。");
-            }
-            println!("表示切替キー · {}", resident.hotkey.as_deref().unwrap_or("未登録"));
-            if resident.hotkey.is_some() {
-                println!("表示切替キーで開くと、クリップボードを一度読み取って PoE アイテムを解析します。");
-            }
-            for warning in &resident.warnings {
-                eprintln!("{warning}");
-            }
+            report_resident(&resident);
 
             if let Some(spec) = preferred
-                && !validate_hotkey_spec(spec).is_ok_and(|label| resident.hotkey.as_ref() == Some(&label))
+                && !validate_hotkey_spec(spec)
+                    .is_ok_and(|label| resident.hotkey.as_ref() == Some(&label))
             {
                 let reason = resident.warnings.first().map_or(spec, String::as_str);
                 state.hotkey_status = Some(Message::new(
@@ -77,7 +68,10 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
             let model = cx.new(|_| state);
             let state = model.read(cx);
             let palette = state.themes.palette(state.selected_theme_id());
-            let last_bounds = state.settings.window_bounds.and_then(SavedWindowBounds::bounds);
+            let last_bounds = state
+                .settings
+                .window_bounds
+                .and_then(SavedWindowBounds::bounds);
             theme::apply(palette, cx);
             if let Some(updates) = updates {
                 observe_worker(&model, updates, cx);
@@ -105,7 +99,7 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
                     cx.update(|cx| desktop.handle(&Command::Quit, cx));
                 } else if show || desktop.resident.tray_ready || desktop.resident.hotkey.is_some() {
                     if show {
-                        cx.update(|cx| desktop.show(ForegroundWindow::capture(), true, false, cx));
+                        cx.update(|cx| desktop.show(ForegroundWindow::capture(), true, cx));
                     }
                     if desktop.open.is_none()
                         && !desktop.resident.tray_ready
@@ -115,11 +109,7 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
                         return;
                     }
                     app_outcome.set(ExitCode::SUCCESS);
-                    while let Some(command) = events.next().await {
-                        if cx.update(|cx| desktop.handle(&command, cx)) {
-                            break;
-                        }
-                    }
+                    desktop.run_commands(events, cx).await;
                 } else {
                     cx.update(|cx| cx.quit());
                 }
@@ -130,6 +120,24 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
     // There is no watchdog receiver in a normal run.
     let _watchdog_notification = watchdog_done.send(());
     outcome.get()
+}
+
+fn report_resident(resident: &Resident) {
+    if resident.tray_ready {
+        println!("Faustx はトレイ常駐中です。トレイを左クリックすると表示を切り替えます。");
+    } else {
+        println!("Faustx のトレイは利用できません。");
+    }
+    println!(
+        "表示切替キー · {}",
+        resident.hotkey.as_deref().unwrap_or("未登録")
+    );
+    if resident.hotkey.is_some() {
+        println!("PoE で査定キーを押すと、設定したコピー方式でアイテムを査定します。");
+    }
+    for warning in &resident.warnings {
+        eprintln!("{warning}");
+    }
 }
 
 fn start_worker(
@@ -178,6 +186,7 @@ struct OpenOverlay {
     view: Entity<Overlay>,
     native: OverlayWindow,
     previous: Option<ForegroundWindow>,
+    remember_position: bool,
 }
 
 struct Desktop {
@@ -192,21 +201,45 @@ struct Desktop {
 }
 
 impl Desktop {
+    async fn run_commands(
+        &mut self,
+        mut events: futures::channel::mpsc::UnboundedReceiver<Command>,
+        cx: &mut AsyncApp,
+    ) {
+        while let Some(command) = events.next().await {
+            if let Command::Hotkey(press) = command {
+                self.handle_hotkey(press, cx).await;
+            } else if cx.update(|cx| self.handle(&command, cx)) {
+                break;
+            }
+        }
+    }
+
     fn handle(&mut self, command: &Command, cx: &mut App) -> bool {
         match command {
-            Command::Hotkey(previous) if self.open.is_none() => {
-                self.show(*previous, true, true, cx);
-            }
+            Command::Hotkey(_) => {}
             Command::Toggle(previous) if self.open.is_none() => {
-                self.show(*previous, true, false, cx);
+                self.show(*previous, true, cx);
             }
             Command::Hide if !self.resident.tray_ready && self.resident.hotkey.is_none() => {
                 return self.handle(&Command::Quit, cx);
             }
-            Command::Hotkey(_) | Command::Toggle(_) | Command::Hide => self.hide(cx),
+            Command::Toggle(_) | Command::Hide => self.hide(cx),
+            Command::OverlayBlurred(native) => {
+                if self
+                    .open
+                    .as_ref()
+                    .is_some_and(|open| open.native == *native && !open.view.read(cx).is_pinned())
+                    && self.model.read(cx).settings.auto_hide_on_blur
+                    && !native.can_restore_focus()
+                {
+                    return self.handle(&Command::Hide, cx);
+                }
+            }
             Command::RefreshMemory => self.refresh_memory(cx),
             Command::ResetOverlayPosition => self.reset_position(cx),
             Command::SetHotkey(spec) => self.set_hotkey(spec.as_deref(), cx),
+            Command::SetPoeOnly(value) => self.resident.set_poe_only(*value),
             Command::Quit => {
                 self.hide(cx);
                 cx.quit();
@@ -214,6 +247,46 @@ impl Desktop {
             }
         }
         false
+    }
+
+    async fn handle_hotkey(&mut self, press: HotkeyPress, cx: &mut AsyncApp) {
+        if press.game.is_none() && self.open.is_some() {
+            cx.update(|cx| self.hide(cx));
+            return;
+        }
+        let mode = cx.update(|cx| self.model.read(cx).settings.copy_mode);
+        let result = cx
+            .background_executor()
+            .spawn(async move { press.copy_item(mode) })
+            .await;
+        if press.game.is_some() && ForegroundWindow::capture() != press.previous {
+            return;
+        }
+        cx.update(|cx| {
+            let loaded = self.model.update(cx, |model, cx| {
+                let loaded = model.apply_hotkey_copy(result, press.game);
+                model.persist_settings();
+                cx.notify();
+                loaded
+            });
+            match hotkey_action(self.open.is_some(), loaded) {
+                HotkeyAction::Show => self.show(press.previous, true, cx),
+                HotkeyAction::Hide => self.hide(cx),
+                HotkeyAction::Refresh => {
+                    if let Some(open) = &mut self.open {
+                        self.last_game = press.game;
+                        open.previous = press.previous;
+                        drop(open.window.update(cx, |_, window, cx| {
+                            open.view.update(cx, |view, cx| {
+                                view.refresh_appraisal(press.game, window, cx);
+                            });
+                        }));
+                        let _activated = open.native.activate();
+                    }
+                }
+                HotkeyAction::Keep => {}
+            }
+        });
     }
 
     fn set_hotkey(&mut self, spec: Option<&str>, cx: &mut App) {
@@ -250,15 +323,10 @@ impl Desktop {
         });
     }
 
-    fn show(
-        &mut self,
-        previous: Option<ForegroundWindow>,
-        focus: bool,
-        read_on_open: bool,
-        cx: &mut App,
-    ) {
+    fn show(&mut self, previous: Option<ForegroundWindow>, focus: bool, cx: &mut App) {
         self.idle_memory = process_memory().ok();
-        let preferred = size(px(760.0), px(560.0));
+        let preset = self.model.read(cx).settings.window_size;
+        let preferred = preset.unwrap_or_default().size();
         let overlay_size = cx.primary_display().map_or(preferred, |display| {
             let work_area = display.visible_bounds().size;
             size(
@@ -266,7 +334,14 @@ impl Desktop {
                 preferred.height.min(work_area.height),
             )
         });
-        let (window_bounds, display_id) = self.restored_bounds(cx).map_or_else(
+        let remember_position =
+            self.model.read(cx).settings.position_mode == OverlayPositionMode::Remembered;
+        let bounds = if remember_position {
+            self.restored_bounds(preset, cx)
+        } else {
+            cursor_bounds(preferred, cx)
+        };
+        let (window_bounds, display_id) = bounds.map_or_else(
             || (WindowBounds::centered(None, overlay_size, cx), None),
             |(bounds, display)| (WindowBounds::Windowed(bounds), Some(display)),
         );
@@ -298,9 +373,6 @@ impl Desktop {
                 model.switch_game(game);
                 model.persist_settings();
             }
-            if read_on_open {
-                model.read_clipboard(true);
-            }
             cx.notify();
         });
         let commands = self.commands.clone();
@@ -326,6 +398,7 @@ impl Desktop {
                 let model = self.model.read(cx);
                 let palette = model.themes.palette(model.selected_theme_id());
                 native.apply_frame_appearance(palette.window_border);
+                self.resident.set_overlay(Some(native));
                 if focus && !native.activate() {
                     eprintln!("Windows がオーバーレイのフォーカス移動を許可しませんでした。");
                 }
@@ -334,6 +407,7 @@ impl Desktop {
                     view,
                     native,
                     previous,
+                    remember_position,
                 });
                 self.refresh_memory(cx);
             }
@@ -345,20 +419,31 @@ impl Desktop {
         }
     }
 
-    fn restored_bounds(&self, cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
-        let Some(WindowBounds::Windowed(bounds)) = self.last_bounds else {
+    fn restored_bounds(
+        &self,
+        preset: Option<WindowSizePreset>,
+        cx: &App,
+    ) -> Option<(Bounds<Pixels>, DisplayId)> {
+        let Some(WindowBounds::Windowed(mut bounds)) = self.last_bounds else {
             return None;
         };
         let mut displays = cx.displays();
         // Window coordinates on Windows are scaled for the window's display.
         displays.sort_by_key(|display| Some(display.id()) != self.last_display);
         displays.into_iter().find_map(|display| {
-            fit_saved_bounds(bounds, display.visible_bounds()).map(|bounds| (bounds, display.id()))
+            let area = display.visible_bounds();
+            let mut fitted = fit_saved_bounds(bounds, area)?;
+            if let Some(preset) = preset {
+                bounds.size = preset.size();
+                fitted = fit_saved_bounds(bounds, area)?;
+            }
+            Some((fitted, display.id()))
         })
     }
 
     fn hide(&mut self, cx: &mut App) {
         let Some(open) = self.open.take() else { return };
+        self.resident.set_overlay(None);
         if open.native.can_restore_focus()
             && let Some(previous) = open.previous
         {
@@ -371,7 +456,9 @@ impl Desktop {
         // A window already removed by GPUI needs no further cleanup.
         drop(open.window.update(cx, |_, window, cx| {
             let bounds = window.window_bounds();
-            if let WindowBounds::Windowed(bounds) = bounds {
+            if open.remember_position
+                && let WindowBounds::Windowed(bounds) = bounds
+            {
                 self.last_bounds = Some(WindowBounds::Windowed(bounds));
                 self.last_display = window.display(cx).map(|display| display.id());
                 self.model.update(cx, |model, cx| {
@@ -386,11 +473,13 @@ impl Desktop {
         cx.defer(|_| println!("idle after hide: {}", memory_label(process_memory().ok())));
     }
 
-    fn reset_position(&self, cx: &mut App) {
+    fn reset_position(&mut self, cx: &mut App) {
         let Some(open) = &self.open else { return };
         self.model.update(cx, |model, cx| {
             model.status = match open.native.center_on_primary_work_area() {
                 Ok(()) => {
+                    self.last_bounds = None;
+                    self.last_display = None;
                     model.settings.window_bounds = None;
                     model.persist_settings();
                     Message::new("位置をリセットしました", "Window position reset")
@@ -414,6 +503,89 @@ impl Desktop {
             self.idle_memory = usage;
             println!("idle: {}", memory_label(usage));
         }
+    }
+}
+
+pub fn resize_overlay(
+    model: &Entity<Model>,
+    native: OverlayWindow,
+    preset: WindowSizePreset,
+    cx: &mut AsyncApp,
+) {
+    let (width, height) = preset.dimensions();
+    // SetWindowPos delivers WM_SIZE synchronously. GPUI must be free to update
+    // the window's viewport while Win32 is processing the resize.
+    let result = native.resize_in_work_area(width, height);
+    model.update(cx, |model, cx| {
+        match result {
+            Ok(()) => {
+                model.settings.window_size = Some(preset);
+                model.persist_settings();
+            }
+            Err(error) => {
+                model.status = Message::new(
+                    format!("ウィンドウサイズを変更できませんでした · {error}"),
+                    format!("Could not resize the window · {error}"),
+                );
+            }
+        }
+        cx.notify();
+    });
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HotkeyAction {
+    Show,
+    Refresh,
+    Hide,
+    Keep,
+}
+
+fn hotkey_action(open: bool, loaded: ClipboardLoad) -> HotkeyAction {
+    match (open, loaded) {
+        (false, _) => HotkeyAction::Show,
+        (true, ClipboardLoad::New) => HotkeyAction::Refresh,
+        (true, ClipboardLoad::Same) => HotkeyAction::Hide,
+        (true, ClipboardLoad::Ignored) => HotkeyAction::Keep,
+    }
+}
+
+#[allow(clippy::cast_precision_loss)] // Win32 screen coordinates fit in f32 at desktop resolutions.
+fn cursor_bounds(preferred: Size<Pixels>, cx: &App) -> Option<(Bounds<Pixels>, DisplayId)> {
+    let cursor = cursor_position()?;
+    let (monitor, dpi) = cursor_monitor(cursor)?;
+    let display = cx
+        .displays()
+        .into_iter()
+        .find(|display| u64::from(display.id()) == monitor)?;
+    let scale = dpi as f32 / 96.;
+    let cursor = point(px(cursor.0 as f32 / scale), px(cursor.1 as f32 / scale));
+    Some((
+        near_cursor_bounds(cursor, preferred, display.visible_bounds()),
+        display.id(),
+    ))
+}
+
+fn near_cursor_bounds(
+    cursor: Point<Pixels>,
+    preferred: Size<Pixels>,
+    work_area: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let gap = px(12.);
+    let size = size(
+        preferred.width.min(work_area.size.width),
+        preferred.height.min(work_area.size.height),
+    );
+    let right = cursor.x + gap;
+    let x = if right + size.width <= work_area.right() {
+        right
+    } else {
+        cursor.x - gap - size.width
+    };
+    Bounds {
+        origin: point(x, cursor.y)
+            .clamp(&work_area.origin, &(work_area.bottom_right() - size.into())),
+        size,
     }
 }
 
@@ -443,11 +615,13 @@ pub fn memory_label(usage: Option<MemoryUsage>) -> String {
 
 async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let idle_ok = sample("idle", cx).await;
-    cx.update(|cx| desktop.show(None, false, false, cx));
+    cx.update(|cx| desktop.show(None, false, cx));
 
     let native = desktop.open.as_ref().map(|open| open.native);
     let style_ok = native.is_some_and(OverlayWindow::is_visible_borderless_topmost);
     println!("visible HWND is borderless and topmost: {style_ok}");
+    let presets_ok = verify_window_presets(desktop, cx);
+    println!("window presets resize the same borderless and topmost HWND: {presets_ok}");
     let visible_ok = sample("visible", cx).await;
 
     cx.update(|cx| desktop.handle(&Command::Hide, cx));
@@ -459,9 +633,42 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && desktop.resident.hotkey.is_some()
         && idle_ok
         && style_ok
+        && presets_ok
         && visible_ok
         && hidden_ok
         && destroyed
+}
+
+fn verify_window_presets(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    let Some(open) = &desktop.open else {
+        return false;
+    };
+    [
+        WindowSizePreset::Compact,
+        WindowSizePreset::Wide,
+        WindowSizePreset::Standard,
+    ]
+    .into_iter()
+    .all(|preset| {
+        resize_overlay(&desktop.model, open.native, preset, cx);
+        let settings_match =
+            cx.update(|cx| desktop.model.read(cx).settings.window_size == Some(preset));
+        let bounds_match = open
+            .window
+            .update(cx, |_, window, cx| {
+                let preferred = preset.size();
+                let actual = window.viewport_size();
+                let work_area = window
+                    .display(cx)
+                    .map_or(preferred, |display| display.visible_bounds().size);
+                let width = preferred.width.min(work_area.width);
+                let height = preferred.height.min(work_area.height);
+                (width - px(1.)..=width + px(1.)).contains(&actual.width)
+                    && (height - px(1.)..=height + px(1.)).contains(&actual.height)
+            })
+            .unwrap_or(false);
+        settings_match && bounds_match && open.native.is_visible_borderless_topmost()
+    })
 }
 
 async fn sample(label: &str, cx: &AsyncApp) -> bool {
@@ -532,6 +739,39 @@ mod tests {
         assert_eq!(
             fit_saved_bounds(rect(1920., 0., 720., 560.), work_area),
             None
+        );
+    }
+
+    #[test]
+    fn places_overlay_on_either_side_of_cursor_and_clamps_to_work_area() {
+        let area = rect(-1280., -100., 1280., 984.);
+        let preferred = size(px(760.), px(560.));
+        assert_eq!(
+            near_cursor_bounds(point(px(-1200.), px(-120.)), preferred, area),
+            rect(-1188., -100., 760., 560.)
+        );
+        assert_eq!(
+            near_cursor_bounds(point(px(-10.), px(870.)), preferred, area),
+            rect(-782., 324., 760., 560.)
+        );
+        let small_area = rect(30., 20., 640., 480.);
+        assert_eq!(
+            near_cursor_bounds(point(px(340.), px(240.)), preferred, small_area),
+            small_area
+        );
+    }
+
+    #[test]
+    fn refreshes_open_overlay_for_a_new_item_and_toggles_for_a_duplicate() {
+        assert_eq!(hotkey_action(false, ClipboardLoad::New), HotkeyAction::Show);
+        assert_eq!(
+            hotkey_action(true, ClipboardLoad::New),
+            HotkeyAction::Refresh
+        );
+        assert_eq!(hotkey_action(true, ClipboardLoad::Same), HotkeyAction::Hide);
+        assert_eq!(
+            hotkey_action(true, ClipboardLoad::Ignored),
+            HotkeyAction::Keep
         );
     }
 }

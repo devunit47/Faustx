@@ -194,6 +194,7 @@ fn allows_explicit_pseudo_selection_and_encodes_official_urls() {
                 "pseudo.pseudo_total_elemental_resistance".to_owned(),
                 "explicit.stat_3372524247".to_owned(),
             ]),
+            ..QueryOptions::default()
         },
     );
     let payload = query.to_official_payload(service.catalog());

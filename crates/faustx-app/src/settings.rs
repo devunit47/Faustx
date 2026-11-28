@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 
 use faustx_core::trade_client::is_trade_league_name;
 use faustx_data::{GameVersion, Locale};
-use gpui_kit::{Bounds, Pixels, point, px, size};
+use faustx_win32::CopyMode;
+use gpui_kit::{Bounds, Pixels, Size, point, px, size};
 use serde::{Deserialize, Serialize};
 
 use crate::theme::DEFAULT_ID;
@@ -24,6 +25,45 @@ pub struct Settings {
     #[serde(default)]
     pub hotkey: Option<String>,
     pub window_bounds: Option<SavedWindowBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<WindowSizePreset>,
+    pub poe_only_hotkey: bool,
+    pub copy_mode: CopyMode,
+    pub auto_search_on_hotkey: bool,
+    pub auto_hide_on_blur: bool,
+    pub position_mode: OverlayPositionMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayPositionMode {
+    #[default]
+    Remembered,
+    NearCursor,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowSizePreset {
+    Compact,
+    #[default]
+    Standard,
+    Wide,
+}
+
+impl WindowSizePreset {
+    pub fn dimensions(self) -> (u16, u16) {
+        match self {
+            Self::Compact => (680, 520),
+            Self::Standard => (760, 560),
+            Self::Wide => (920, 660),
+        }
+    }
+
+    pub fn size(self) -> Size<Pixels> {
+        let (width, height) = self.dimensions();
+        size(px(f32::from(width)), px(f32::from(height)))
+    }
 }
 
 impl Default for Settings {
@@ -38,6 +78,12 @@ impl Default for Settings {
             client_log_path: None,
             hotkey: None,
             window_bounds: None,
+            window_size: None,
+            poe_only_hotkey: true,
+            copy_mode: CopyMode::default(),
+            auto_search_on_hotkey: true,
+            auto_hide_on_blur: true,
+            position_mode: OverlayPositionMode::default(),
         }
     }
 }
@@ -171,6 +217,38 @@ pub(crate) mod tests {
 
     use super::*;
 
+    #[test]
+    fn window_size_presets_round_trip_without_changing_the_schema() -> serde_json::Result<()> {
+        let legacy: Settings = serde_json::from_str(
+            r#"{"schema_version":1,"window_bounds":{"x":50,"y":60,"width":800,"height":600}}"#,
+        )?;
+        assert!(legacy.window_size.is_none());
+        assert_eq!(
+            legacy.window_size.unwrap_or_default().size(),
+            size(px(760.), px(560.))
+        );
+        for (preset, width, height) in [
+            (WindowSizePreset::Compact, 680, 520),
+            (WindowSizePreset::Standard, 760, 560),
+            (WindowSizePreset::Wide, 920, 660),
+        ] {
+            let settings = Settings {
+                window_size: Some(preset),
+                ..legacy.clone()
+            };
+            let json = serde_json::to_value(&settings)?;
+            assert_eq!(json["schema_version"], 1);
+            let restored: Settings = serde_json::from_value(json)?;
+            assert_eq!(restored, settings);
+            assert_eq!(preset.dimensions(), (width, height));
+            assert_eq!(
+                preset.size(),
+                size(px(f32::from(width)), px(f32::from(height)))
+            );
+        }
+        Ok(())
+    }
+
     pub struct TestDirectory(pub PathBuf);
 
     impl TestDirectory {
@@ -211,6 +289,11 @@ pub(crate) mod tests {
             .into(),
             client_log_path: Some("logs/Client.txt".into()),
             hotkey: Some("Ctrl+Alt+D".into()),
+            poe_only_hotkey: false,
+            copy_mode: CopyMode::ManualOnly,
+            auto_search_on_hotkey: false,
+            auto_hide_on_blur: false,
+            position_mode: OverlayPositionMode::NearCursor,
             window_bounds: Some(SavedWindowBounds {
                 x: -120.,
                 y: 45.,
@@ -239,6 +322,11 @@ pub(crate) mod tests {
         assert_eq!(settings.league(GameVersion::Poe2), "Dawn");
         assert!(settings.league_lists.is_empty());
         assert!(settings.hotkey.is_none());
+        assert!(settings.poe_only_hotkey);
+        assert!(settings.auto_search_on_hotkey);
+        assert!(settings.auto_hide_on_blur);
+        assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);
+        assert_eq!(settings.position_mode, OverlayPositionMode::Remembered);
 
         let dirty = [" Dawn ", "SSF Dawn", "Dawn", "Standard"].map(str::to_owned);
         settings.league_lists.insert("poe2".into(), dirty.to_vec());

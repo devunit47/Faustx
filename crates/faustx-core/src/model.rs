@@ -79,6 +79,14 @@ pub struct ParsedModifier {
     pub is_local: bool,
 }
 
+impl ParsedModifier {
+    /// Scalar roll used by the trade API, including for multi-value modifiers.
+    #[must_use]
+    pub fn trade_value(&self) -> Option<f64> {
+        crate::modifier::stat_value(&self.values)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PseudoStat {
     pub stat_id: String,
@@ -122,6 +130,26 @@ pub enum TradeStatus {
     Any,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListedWithin {
+    #[default]
+    Any,
+    OneDay,
+    ThreeDays,
+    OneWeek,
+    TwoWeeks,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorruptedFilter {
+    #[default]
+    Any,
+    No,
+    Yes,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StatFilter {
     pub stat_id: String,
@@ -136,6 +164,12 @@ pub struct TradeQuery {
     pub category: Option<String>,
     pub rarity: Option<ItemRarity>,
     pub status: TradeStatus,
+    #[serde(default)]
+    pub listed_within: ListedWithin,
+    #[serde(default)]
+    pub corrupted: CorruptedFilter,
+    #[serde(default)]
+    pub min_item_level: Option<u32>,
     pub stats: Vec<StatFilter>,
     /// English base name for equipment outside the catalog.
     #[serde(default)]

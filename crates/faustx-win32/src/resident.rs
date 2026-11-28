@@ -1,14 +1,11 @@
 use std::{
     fmt,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    GlobalHotKeyManager,
     hotkey::{HotKey, Modifiers},
 };
 use tray_icon::{
@@ -16,28 +13,32 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 
-use crate::ForegroundWindow;
+use crate::{
+    ForegroundWindow, HotkeyPress, OverlayWindow,
+    input::{HookShortcut, KeyboardHook},
+};
 
-const HOTKEYS: [&str; 2] = ["Ctrl+Alt+Space", "Ctrl+Alt+Shift+Space"];
+const HOTKEYS: [&str; 3] = ["Alt+D", "Ctrl+Alt+Space", "Ctrl+Alt+Shift+Space"];
 const SELF_TEST_HOTKEY: &str = "Ctrl+Alt+Shift+F11";
 
 #[derive(Clone, Debug)]
 pub enum Command {
-    Hotkey(Option<ForegroundWindow>),
+    Hotkey(HotkeyPress),
+    OverlayBlurred(OverlayWindow),
     Toggle(Option<ForegroundWindow>),
     RefreshMemory,
     ResetOverlayPosition,
     SetHotkey(Option<String>),
+    SetPoeOnly(bool),
     Hide,
     Quit,
 }
 
-/// Owned by the GUI thread that pumps Win32 messages for both registrations.
+/// Owns the tray on the GUI thread and the keyboard hook on its input thread.
 pub struct Resident {
     tray: Option<TrayIcon>,
-    hotkeys: Option<GlobalHotKeyManager>,
-    registered_key: Option<HotKey>,
-    active_id: Arc<AtomicU32>,
+    hook: Option<KeyboardHook>,
+    _self_test_hotkeys: Option<GlobalHotKeyManager>,
     pub tray_ready: bool,
     pub hotkey: Option<String>,
     pub warnings: Vec<String>,
@@ -55,57 +56,71 @@ impl fmt::Debug for Resident {
 
 impl Resident {
     #[must_use]
-    pub fn start() -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
-        Self::start_with_hotkey(None)
-    }
-
-    #[must_use]
     pub fn start_with_hotkey(
         preferred: Option<&str>,
-    ) -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
-        Self::start_with_hotkeys(preferred.into_iter().chain(HOTKEYS))
-    }
-
-    /// Starts a resident instance with an extra hotkey candidate for concurrent self-tests.
-    #[must_use]
-    pub fn start_for_self_test() -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
-        Self::start_with_hotkeys(HOTKEYS.into_iter().chain([SELF_TEST_HOTKEY]))
-    }
-
-    fn start_with_hotkeys<'a>(
-        candidates: impl IntoIterator<Item = &'a str>,
+        poe_only: bool,
     ) -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
         let (sender, events) = unbounded();
         let mut warnings = Vec::new();
-        let hotkeys = GlobalHotKeyManager::new()
+        let hook = KeyboardHook::start(sender.clone(), poe_only)
             .map_err(|error| {
-                warnings.push(format!("ホットキーを初期化できませんでした ({error})"));
+                warnings.push(format!(
+                    "キーボードフックを初期化できませんでした ({error})"
+                ));
             })
             .ok();
-        let registered_key = hotkeys.as_ref().and_then(|manager| {
-            candidates.into_iter().find_map(|spec| {
-                match parse_hotkey(spec).and_then(|key| {
-                    manager.register(key).map_err(|error| error.to_string())?;
-                    Ok(key)
-                }) {
-                    Ok(key) => Some(key),
+        let hotkey = hook.as_ref().and_then(|hook| {
+            preferred.into_iter().chain(HOTKEYS).find_map(|spec| {
+                match parse_hotkey(spec)
+                    .and_then(|key| Ok((HookShortcut::try_from(key)?, hotkey_label(key))))
+                {
+                    Ok((shortcut, label)) => {
+                        hook.set_shortcut(shortcut);
+                        Some(label)
+                    }
                     Err(error) => {
-                        warnings.push(format!("{spec} を登録できませんでした ({error})"));
+                        warnings.push(format!("{spec} を設定できませんでした ({error})"));
                         None
                     }
                 }
             })
         });
-        let active_id = Arc::new(AtomicU32::new(registered_key.map_or(0, |key| key.id())));
-        let event_id = active_id.clone();
-        let event_sender = sender.clone();
-        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.state == HotKeyState::Pressed && event.id == event_id.load(Ordering::Relaxed) {
-                drop(event_sender.unbounded_send(Command::Hotkey(ForegroundWindow::capture())));
+        let resident = Self::with_tray(&sender, hook, None, hotkey, warnings);
+        (resident, sender, events)
+    }
+
+    /// Checks native registration using a dedicated test key and no input hook.
+    #[must_use]
+    pub fn start_for_self_test() -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
+        let (sender, events) = unbounded();
+        let mut warnings = Vec::new();
+        let (manager, hotkey) = match GlobalHotKeyManager::new()
+            .map_err(|error| error.to_string())
+            .and_then(|manager| {
+                let key = parse_hotkey(SELF_TEST_HOTKEY)?;
+                manager.register(key).map_err(|error| error.to_string())?;
+                Ok((manager, hotkey_label(key)))
+            }) {
+            Ok((manager, label)) => (Some(manager), Some(label)),
+            Err(error) => {
+                warnings.push(format!(
+                    "テスト用ホットキーを登録できませんでした ({error})"
+                ));
+                (None, None)
             }
-        }));
-        let hotkey = registered_key.map(hotkey_label);
-        let tray = match create_tray(&sender, hotkey.as_deref()) {
+        };
+        let resident = Self::with_tray(&sender, None, manager, hotkey, warnings);
+        (resident, sender, events)
+    }
+
+    fn with_tray(
+        sender: &UnboundedSender<Command>,
+        hook: Option<KeyboardHook>,
+        test_hotkeys: Option<GlobalHotKeyManager>,
+        hotkey: Option<String>,
+        mut warnings: Vec<String>,
+    ) -> Self {
+        let tray = match create_tray(sender, hotkey.as_deref()) {
             Ok(tray) => Some(tray),
             Err(error) => {
                 warnings.push(format!("タスクトレイを初期化できませんでした ({error})"));
@@ -113,45 +128,36 @@ impl Resident {
             }
         };
 
-        (
-            Self {
-                tray_ready: tray.is_some(),
-                tray,
-                hotkeys,
-                registered_key,
-                active_id,
-                hotkey,
-                warnings,
-            },
-            sender,
-            events,
-        )
+        Self {
+            tray_ready: tray.is_some(),
+            tray,
+            hook,
+            _self_test_hotkeys: test_hotkeys,
+            hotkey,
+            warnings,
+        }
     }
-    /// Registers the new key before releasing the current one.
-    ///
+
+    pub fn set_poe_only(&self, value: bool) {
+        if let Some(hook) = &self.hook {
+            hook.set_poe_only(value);
+        }
+    }
+
+    pub fn set_overlay(&self, overlay: Option<OverlayWindow>) {
+        if let Some(hook) = &self.hook {
+            hook.set_overlay(overlay.map_or(0, OverlayWindow::id));
+        }
+    }
+
     /// # Errors
-    /// Returns an error for invalid shortcuts or when Windows cannot change the registration.
+    /// Returns an error if the shortcut is invalid or the hook is unavailable.
     pub fn set_hotkey(&mut self, spec: &str) -> Result<String, String> {
         let key = parse_hotkey(spec)?;
+        let shortcut = HookShortcut::try_from(key)?;
         let label = hotkey_label(key);
-        if self.registered_key == Some(key) {
-            return Ok(label);
-        }
-        let manager = self.hotkeys.as_ref().ok_or("Hotkey manager unavailable")?;
-        manager.register(key).map_err(|error| error.to_string())?;
-
-        let old_id = self.active_id.swap(key.id(), Ordering::Relaxed);
-        if let Some(old_key) = self.registered_key
-            && let Err(error) = manager.unregister(old_key)
-        {
-            self.active_id.store(old_id, Ordering::Relaxed);
-            return match manager.unregister(key) {
-                Ok(()) => Err(error.to_string()),
-                Err(rollback) => Err(format!("{error}; {rollback}")),
-            };
-        }
-
-        self.registered_key = Some(key);
+        let hook = self.hook.as_ref().ok_or("Keyboard hook unavailable")?;
+        hook.set_shortcut(shortcut);
         self.hotkey = Some(label.clone());
         if let Some(tray) = &self.tray
             && let Err(error) = tray.set_tooltip(Some(tray_tooltip(Some(&label))))
@@ -164,14 +170,9 @@ impl Resident {
     }
 
     /// # Errors
-    /// Returns the registration errors if neither default candidate is available.
+    /// Returns an error if the default shortcut could not be configured.
     pub fn reset_hotkey(&mut self) -> Result<String, String> {
-        match self.set_hotkey(HOTKEYS[0]) {
-            Ok(label) => Ok(label),
-            Err(primary) => self.set_hotkey(HOTKEYS[1]).map_err(|fallback| {
-                format!("{}: {primary} / {}: {fallback}", HOTKEYS[0], HOTKEYS[1])
-            }),
-        }
+        self.set_hotkey(HOTKEYS[0])
     }
 }
 
@@ -180,7 +181,9 @@ impl Resident {
 /// # Errors
 /// Returns an error for invalid syntax or a shortcut without modifiers.
 pub fn validate_hotkey_spec(spec: &str) -> Result<String, String> {
-    parse_hotkey(spec).map(hotkey_label)
+    let key = parse_hotkey(spec)?;
+    HookShortcut::try_from(key)?;
+    Ok(hotkey_label(key))
 }
 
 fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
@@ -342,37 +345,15 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_active_registration_on_conflict_and_releases_it_on_success() -> Result<(), String>
-    {
+    fn keeps_the_active_shortcut_on_invalid_input() -> Result<(), String> {
         let first = "Ctrl+Alt+Shift+F18";
-        let next = "Ctrl+Alt+Shift+F19";
-        let competitor = GlobalHotKeyManager::new().map_err(|error| error.to_string())?;
-        let next_key = parse_hotkey(next)?;
-        competitor
-            .register(next_key)
-            .map_err(|error| error.to_string())?;
-
-        let (mut resident, _, _) = Resident::start_with_hotkey(Some(first));
+        let (mut resident, _, _) = Resident::start_with_hotkey(Some(first), true);
         assert_eq!(resident.hotkey.as_deref(), Some(first));
         assert_eq!(resident.set_hotkey("shift+alt+control+f18")?, first);
-        assert!(resident.set_hotkey(next).is_err());
+        assert!(resident.set_hotkey("Ctrl+").is_err());
         assert_eq!(resident.hotkey.as_deref(), Some(first));
-        let first_key = parse_hotkey(first)?;
-        assert!(competitor.register(first_key).is_err());
-        assert_eq!(resident.active_id.load(Ordering::Relaxed), first_key.id());
-
-        competitor
-            .unregister(next_key)
-            .map_err(|error| error.to_string())?;
-        assert_eq!(resident.set_hotkey(next)?, next);
-        assert_eq!(resident.hotkey.as_deref(), Some(next));
-        assert_eq!(resident.active_id.load(Ordering::Relaxed), next_key.id());
-        competitor
-            .register(first_key)
-            .map_err(|error| error.to_string())?;
-        competitor
-            .unregister(first_key)
-            .map_err(|error| error.to_string())?;
+        assert_eq!(resident.set_hotkey("Ctrl+D")?, "Ctrl+D");
+        assert_eq!(resident.reset_hotkey()?, "Alt+D");
         Ok(())
     }
 }

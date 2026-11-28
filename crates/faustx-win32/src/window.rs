@@ -4,17 +4,29 @@ use faustx_data::GameVersion;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{ERROR_SUCCESS, FILETIME, GetLastError, HWND, RECT, SetLastError},
-        Graphics::Dwm::{
-            DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+        Foundation::{
+            CloseHandle, ERROR_SUCCESS, FILETIME, GetLastError, HWND, POINT, RECT, SetLastError,
+        },
+        Graphics::{
+            Dwm::{
+                DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            },
+            Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+                MonitorFromWindow,
+            },
         },
         System::{
             ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-            Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessTimes},
+            Threading::{
+                GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
         },
         UI::{
             Controls::MARGINS,
+            HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
                 GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
                 GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible,
@@ -30,7 +42,7 @@ use windows::{
 
 use crate::MemoryUsage;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForegroundWindow {
     handle: NonZeroIsize,
     process_id: u32,
@@ -39,11 +51,23 @@ pub struct ForegroundWindow {
 impl ForegroundWindow {
     #[must_use]
     pub fn capture() -> Option<Self> {
+        Self::current().filter(|window| window.process_id != current_process_id())
+    }
+
+    pub(crate) fn current() -> Option<Self> {
         // SAFETY: This query takes no arguments and can return a null HWND.
         let hwnd = unsafe { GetForegroundWindow() };
         let handle = NonZeroIsize::new(hwnd.0 as isize)?;
         let process_id = window_process_id(hwnd)?;
-        (process_id != current_process_id()).then_some(Self { handle, process_id })
+        Some(Self { handle, process_id })
+    }
+
+    pub(crate) fn id(self) -> isize {
+        self.handle.get()
+    }
+
+    pub(crate) fn is_current_process(self) -> bool {
+        self.process_id == current_process_id()
     }
 
     #[must_use]
@@ -65,10 +89,70 @@ impl ForegroundWindow {
         let mut title = [0; 256];
         // SAFETY: The slice provides writable UTF-16 storage and its length to Win32.
         let len = unsafe { GetWindowTextW(hwnd, &mut title) };
-        game_from_title(&String::from_utf16_lossy(
+        let game = game_from_title(&String::from_utf16_lossy(
             title.get(..usize::try_from(len).ok()?)?,
-        ))
+        ))?;
+        is_game_executable(self.process_id).then_some(game)
     }
+}
+
+fn is_game_executable(process_id: u32) -> bool {
+    // SAFETY: The query opens a process handle with limited metadata access.
+    let Ok(process) =
+        (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) })
+    else {
+        return false;
+    };
+    let mut path = [0; 1024];
+    let mut units = 1024;
+    // SAFETY: The handle is live and units describes the writable UTF-16 buffer.
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()),
+            &raw mut units,
+        )
+    };
+    // SAFETY: Close our successfully opened handle exactly once.
+    drop(unsafe { CloseHandle(process) });
+    result.is_ok()
+        && path
+            .get(..usize::try_from(units).unwrap_or(0))
+            .is_some_and(|path| game_executable_name(&String::from_utf16_lossy(path)))
+}
+
+fn game_executable_name(path: &str) -> bool {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| {
+            [
+                "PathOfExile.exe",
+                "PathOfExile_x64.exe",
+                "PathOfExileSteam.exe",
+                "PathOfExile_x64Steam.exe",
+                "PathOfExileEpic.exe",
+                "PathOfExile_x64Epic.exe",
+                "PathOfExile2.exe",
+            ]
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        })
+}
+
+/// Returns the monitor handle as a display ID and its effective DPI.
+#[must_use]
+pub fn cursor_monitor((x, y): (i32, i32)) -> Option<(u64, u32)> {
+    let (mut dpi_x, mut dpi_y) = (0, 0);
+    // SAFETY: The point is passed by value and the DPI query receives the
+    // monitor from Win32 and two writable output values.
+    let monitor = unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y).ok()?;
+        monitor
+    };
+    (dpi_x != 0).then_some((monitor.0 as u64, dpi_x))
 }
 
 fn game_from_title(title: &str) -> Option<GameVersion> {
@@ -91,7 +175,7 @@ fn current_process_id() -> u32 {
     unsafe { GetCurrentProcessId() }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OverlayWindow(NonZeroIsize);
 
 impl OverlayWindow {
@@ -104,6 +188,10 @@ impl OverlayWindow {
 
     fn hwnd(self) -> HWND {
         HWND(self.0.get() as _)
+    }
+
+    pub(crate) fn id(self) -> isize {
+        self.0.get()
     }
 
     /// Applies the overlay's borderless, topmost style and sets its title.
@@ -216,6 +304,43 @@ impl OverlayWindow {
         }
     }
 
+    /// Resizes the popup in logical pixels, keeping it within its monitor's work area.
+    ///
+    /// # Errors
+    /// Returns a Win32 error if a geometry query or the resize fails.
+    pub fn resize_in_work_area(self, width: u16, height: u16) -> Result<()> {
+        let hwnd = self.hwnd();
+        let mut bounds = RECT::default();
+        let mut monitor_info = MONITORINFO {
+            cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or_default(),
+            ..Default::default()
+        };
+        // SAFETY: The HWND and monitor are validated by Win32. Both output pointers
+        // refer to writable Win32 structures.
+        unsafe {
+            GetWindowRect(hwnd, &raw mut bounds)?;
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &raw mut monitor_info).ok()?;
+            let dpi = i64::from(GetDpiForWindow(hwnd)).max(96);
+            let area = monitor_info.rcWork;
+            let physical = |logical, available| {
+                let pixels = (i64::from(logical) * dpi + 48) / 96;
+                i32::try_from(pixels).unwrap_or(i32::MAX).min(available)
+            };
+            let width = physical(width, area.right - area.left);
+            let height = physical(height, area.bottom - area.top);
+            SetWindowPos(
+                hwnd,
+                None,
+                bounds.left.clamp(area.left, area.right - width),
+                bounds.top.clamp(area.top, area.bottom - height),
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+    }
+
     #[must_use]
     pub fn can_restore_focus(self) -> bool {
         // SAFETY: This query takes no arguments and can return a null HWND.
@@ -320,5 +445,16 @@ mod tests {
         assert_eq!(game_from_title("Path of Exile"), Some(GameVersion::Poe1));
         assert_eq!(game_from_title("Path of Exile 2"), Some(GameVersion::Poe2));
         assert_eq!(game_from_title("Path of Exile 2 - Microsoft Edge"), None);
+    }
+
+    #[test]
+    fn rejects_non_game_executables_even_if_window_titles_match() {
+        assert!(game_executable_name(
+            r"C:\Games\Path of Exile 2\PathOfExileSteam.exe"
+        ));
+        assert!(game_executable_name(
+            r"C:\Games\Path of Exile\PathOfExile_x64.exe"
+        ));
+        assert!(!game_executable_name(r"C:\Apps\msedge.exe"));
     }
 }

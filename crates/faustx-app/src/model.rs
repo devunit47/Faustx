@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::mpsc,
+    time::{Duration, Instant},
 };
 
 use faustx_core::{
@@ -55,21 +56,85 @@ pub struct ItemSelection {
     pub mods: Vec<bool>,
     pub pseudos: Vec<bool>,
     pub margin: u8,
+    pub options: QueryOptions,
+    mod_bounds: Vec<ModBounds>,
+    pseudo_bounds: Vec<ModBounds>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModRow {
+    Modifier(usize),
+    Pseudo(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModBounds {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+impl ModBounds {
+    pub fn effective_min(self, roll: Option<f64>, margin: u8) -> Option<f64> {
+        self.min.or_else(|| {
+            roll.map(|value| {
+                let auto = value - value.abs() * (f64::from(margin) / 100.0);
+                self.max.map_or(auto, |max| auto.min(max))
+            })
+        })
+    }
 }
 
 impl ItemSelection {
     fn new(item: ParsedItem) -> Self {
-        let default_on = matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare);
         Self {
-            mods: item
-                .modifiers
-                .iter()
-                .map(|modifier| default_on && modifier.stat_id.is_some())
-                .collect(),
+            mods: vec![false; item.modifiers.len()],
             pseudos: vec![false; item.pseudos.len()],
             margin: 10,
+            options: QueryOptions::default(),
+            mod_bounds: vec![ModBounds::default(); item.modifiers.len()],
+            pseudo_bounds: vec![ModBounds::default(); item.pseudos.len()],
             item,
         }
+    }
+
+    pub fn bounds(&self, row: ModRow) -> ModBounds {
+        match row {
+            ModRow::Modifier(index) => self.mod_bounds[index],
+            ModRow::Pseudo(index) => self.pseudo_bounds[index],
+        }
+    }
+
+    pub fn set_bounds(&mut self, row: ModRow, bounds: ModBounds) -> bool {
+        if bounds.min.is_some_and(|value| !value.is_finite())
+            || bounds.max.is_some_and(|value| !value.is_finite())
+            || bounds
+                .min
+                .zip(bounds.max)
+                .is_some_and(|(min, max)| min > max)
+        {
+            return false;
+        }
+        let (stored, selected) = match row {
+            ModRow::Modifier(index) => {
+                if self.item.modifiers[index].stat_id.is_none() {
+                    return false;
+                }
+                (&mut self.mod_bounds[index], &mut self.mods[index])
+            }
+            ModRow::Pseudo(index) => (&mut self.pseudo_bounds[index], &mut self.pseudos[index]),
+        };
+        *stored = bounds;
+        if bounds != ModBounds::default() {
+            *selected = true;
+        }
+        true
+    }
+
+    pub fn set_all_filters(&mut self, enabled: bool) {
+        for (selected, modifier) in self.mods.iter_mut().zip(&self.item.modifiers) {
+            *selected = enabled && modifier.stat_id.is_some();
+        }
+        self.pseudos.fill(enabled);
     }
 
     pub fn query(&self) -> TradeQuery {
@@ -92,15 +157,85 @@ impl ItemSelection {
                     .map(|(pseudo, _)| pseudo.stat_id.clone()),
             )
             .collect();
-        build_trade_query(
+        let mut query = build_trade_query(
             &item,
             &QueryOptions {
                 min_margin: f64::from(self.margin) / 100.0,
                 selected_stat_ids: Some(selected_stat_ids),
-                ..QueryOptions::default()
+                ..self.options.clone()
             },
-        )
+        );
+        self.apply_bounds(&mut query);
+        query
     }
+
+    fn apply_bounds(&self, query: &mut TradeQuery) {
+        if self
+            .mod_bounds
+            .iter()
+            .chain(&self.pseudo_bounds)
+            .all(|bounds| *bounds == ModBounds::default())
+        {
+            return;
+        }
+        let rows = self
+            .item
+            .modifiers
+            .iter()
+            .zip(&self.mods)
+            .zip(&self.mod_bounds)
+            .filter_map(|((modifier, selected), bounds)| {
+                let id = modifier.stat_id.as_deref().filter(|_| *selected)?;
+                Some((id, modifier.trade_value(), *bounds))
+            })
+            .chain(
+                self.item
+                    .pseudos
+                    .iter()
+                    .zip(&self.pseudos)
+                    .zip(&self.pseudo_bounds)
+                    .filter(|((_, selected), _)| **selected)
+                    .map(|((pseudo, _), bounds)| {
+                        (pseudo.stat_id.as_str(), Some(pseudo.value), *bounds)
+                    }),
+            );
+        for filter in &mut query.stats {
+            let matching = rows.clone().filter(|(id, _, _)| *id == filter.stat_id);
+            if !matching
+                .clone()
+                .any(|(_, _, bounds)| bounds != ModBounds::default())
+            {
+                continue;
+            }
+            let mut min = None;
+            let mut max = None;
+            let mut has_max = false;
+            // The API accepts one bound pair per stat ID. Other selected rows with
+            // that ID contribute their copied rolls to a custom aggregate maximum.
+            for (_, roll, bounds) in matching {
+                let row_min = bounds.effective_min(roll, self.margin);
+                has_max |= bounds.max.is_some();
+                if let Some(value) = row_min {
+                    min = Some(min.unwrap_or(0.0) + value);
+                }
+                if let Some(value) = bounds.max.or_else(|| match (roll, row_min) {
+                    (Some(roll), Some(min)) => Some(roll.max(min)),
+                    (roll, min) => roll.or(min),
+                }) {
+                    max = Some(max.unwrap_or(0.0) + value);
+                }
+            }
+            filter.min = min.filter(|value| value.is_finite());
+            filter.max = max.filter(|value| has_max && value.is_finite());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardLoad {
+    New,
+    Same,
+    Ignored,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -116,6 +251,7 @@ pub struct Model {
     pub locale: Locale,
     pub dictionary: Option<Dictionary>,
     pub item: Option<ItemSelection>,
+    pub item_revision: u64,
     pub prices: Option<PriceCheckResult>,
     pub reference_price: Option<Result<ReferencePrice, ReferenceError>>,
     pub comparison_baseline: Option<ParsedItem>,
@@ -142,7 +278,9 @@ pub struct Model {
     manual_league_updates: HashSet<GameVersion>,
     snapshots: HashMap<MarketScope, ExchangeSnapshot>,
     jobs: Option<mpsc::Sender<Job>>,
-    clipboard_pending: Option<(String, bool)>,
+    clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
+    hotkey_search_pending: bool,
+    trade_retry_at: Option<Instant>,
     pending_result: Option<PendingResult>,
 }
 
@@ -171,6 +309,7 @@ impl Model {
             locale: settings.locale,
             dictionary: None,
             item: None,
+            item_revision: 0,
             prices: None,
             reference_price: None,
             comparison_baseline: None,
@@ -198,6 +337,8 @@ impl Model {
             snapshots: HashMap::new(),
             jobs,
             clipboard_pending: None,
+            hotkey_search_pending: false,
+            trade_retry_at: None,
             pending_result: None,
         }
     }
@@ -208,7 +349,7 @@ impl Model {
                 game,
                 league: self.settings.resolved_league(game).into(),
             };
-            self.item = None;
+            self.set_item(None);
             self.clear_comparison();
             self.clipboard_pending = None;
             self.clear_market_results();
@@ -269,6 +410,7 @@ impl Model {
 
     pub fn clear_prices(&mut self) {
         self.prices = None;
+        self.hotkey_search_pending = false;
         if self.pending_result == Some(PendingResult::Price) {
             self.pending_result = None;
         }
@@ -302,6 +444,7 @@ impl Model {
 
     fn set_item(&mut self, item: Option<ParsedItem>) {
         self.item = item.map(ItemSelection::new);
+        self.item_revision = self.item_revision.wrapping_add(1);
         self.clear_reference_price();
         self.update_comparison();
     }
@@ -364,65 +507,125 @@ impl Model {
         self.snapshots.get(&self.market)
     }
 
-    /// Returns true when clipboard text was accepted for the price-check tab.
-    pub fn read_clipboard(&mut self, automatic: bool) -> bool {
-        match read_clipboard_text() {
-            Ok(Some(text)) if !text.trim().is_empty() => self.parse_clipboard(text, automatic),
-            Ok(_) if automatic => false,
+    pub fn read_clipboard(&mut self) {
+        self.apply_clipboard(
+            read_clipboard_text().map_err(|error| error.to_string()),
+            None,
+            false,
+        );
+    }
+
+    pub fn apply_hotkey_copy(
+        &mut self,
+        result: Result<Option<String>, String>,
+        game: Option<GameVersion>,
+    ) -> ClipboardLoad {
+        self.apply_clipboard(result, game, true)
+    }
+
+    fn apply_clipboard(
+        &mut self,
+        result: Result<Option<String>, String>,
+        game: Option<GameVersion>,
+        automatic: bool,
+    ) -> ClipboardLoad {
+        match result {
+            Ok(Some(text)) if !text.trim().is_empty() => {
+                self.parse_clipboard(text, game, automatic)
+            }
+            Ok(_) if automatic && game.is_none() => ClipboardLoad::Ignored,
+            Ok(_) if automatic => {
+                self.status = Message::new(
+                    "アイテムをコピーできませんでした",
+                    "Could not copy the item",
+                );
+                ClipboardLoad::Ignored
+            }
             Ok(_) => {
                 self.status = Message::new(
                     "クリップボードにテキストがありません",
                     "The clipboard contains no text",
                 );
-                false
+                ClipboardLoad::Ignored
             }
             Err(error) => {
                 self.status = Message::new(
                     format!("クリップボード読込に失敗しました · {error}"),
                     format!("Could not read the clipboard · {error}"),
                 );
-                false
+                ClipboardLoad::Ignored
             }
         }
     }
 
-    fn parse_clipboard(&mut self, text: String, automatic: bool) -> bool {
+    fn parse_clipboard(
+        &mut self,
+        text: String,
+        game: Option<GameVersion>,
+        automatic: bool,
+    ) -> ClipboardLoad {
+        let game = game.unwrap_or(self.market.game);
         if automatic {
-            if self
-                .item
-                .as_ref()
-                .is_some_and(|item| item.item.raw_text == text)
+            if game == self.market.game
+                && self
+                    .item
+                    .as_ref()
+                    .is_some_and(|item| item.item.raw_text.trim().lines().eq(text.trim().lines()))
             {
-                return true;
+                return ClipboardLoad::Same;
             }
             if faustx_core::detect_locale(text.trim_start().trim_start_matches('\u{feff}'))
                 .is_none()
             {
-                return false;
+                return ClipboardLoad::Ignored;
             }
         }
         let Some((catalog, _)) = &self.dictionary else {
             if self.jobs.is_some() {
-                self.clipboard_pending = Some((text, automatic));
-                return true;
+                self.clipboard_pending = Some((text, Some(game), automatic));
+                return ClipboardLoad::New;
             }
-            return false;
+            return ClipboardLoad::Ignored;
         };
-        match parse_item_text(&text, catalog, Some(self.market.game)) {
+        match parse_item_text(&text, catalog, Some(game)) {
             Ok(item) => {
+                self.switch_game(game);
+                let auto_search =
+                    automatic && self.settings.auto_search_on_hotkey && is_confirmed_item(&item);
                 self.set_item(Some(item));
                 self.external_search = None;
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");
-                true
+                self.hotkey_search_pending = auto_search && !self.trade_rate_limited();
+                self.run_pending_hotkey_search();
+                ClipboardLoad::New
             }
-            Err(_) if automatic => false,
+            Err(_) if automatic => ClipboardLoad::Ignored,
             Err(error) => {
                 self.status = Message::new(
                     format!("PoE アイテムを読み込めませんでした · {error}"),
                     format!("Could not parse a PoE item · {error}"),
                 );
-                false
+                ClipboardLoad::Ignored
+            }
+        }
+    }
+
+    fn trade_rate_limited(&self) -> bool {
+        self.trade_retry_at
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn defer_trade_searches(&mut self, seconds: u64) {
+        self.trade_retry_at = Instant::now().checked_add(Duration::from_secs(seconds));
+        self.hotkey_search_pending = false;
+    }
+
+    fn run_pending_hotkey_search(&mut self) {
+        if self.hotkey_search_pending && self.can_submit() {
+            self.hotkey_search_pending = false;
+            if self.settings.auto_search_on_hotkey && !self.trade_rate_limited() {
+                self.search_prices();
             }
         }
     }
@@ -610,6 +813,7 @@ impl Model {
     pub fn worker_stopped(&mut self) {
         self.jobs = None;
         self.busy = false;
+        self.hotkey_search_pending = false;
         self.workflow.stop_monitors();
         self.status = Message::new("ワーカーの接続が終了しました", "Worker disconnected");
     }
@@ -625,25 +829,29 @@ impl Model {
                 self.local = local;
                 self.warnings = warnings;
                 self.status = Message::new("準備完了", "Ready");
-                if let Some((text, automatic)) = self.clipboard_pending.take() {
-                    self.parse_clipboard(text, automatic);
+                if let Some((text, game, automatic)) = self.clipboard_pending.take() {
+                    self.parse_clipboard(text, game, automatic);
                 }
             }
             Event::Complete(result) => {
                 self.busy = false;
                 self.status = match result {
                     Ok(output) => self.apply(output),
-                    Err(JobError::RateLimit(seconds)) => Message::new(
-                        format!(
-                            "公式 Trade のレート制限（429） · {seconds} 秒待って再試行してください"
-                        ),
-                        format!("Official Trade rate limit (429) · retry in {seconds} s"),
-                    ),
+                    Err(JobError::RateLimit(seconds)) => {
+                        self.defer_trade_searches(seconds);
+                        Message::new(
+                            format!(
+                                "公式 Trade のレート制限（429） · {seconds} 秒待って再試行してください"
+                            ),
+                            format!("Official Trade rate limit (429) · retry in {seconds} s"),
+                        )
+                    }
                     Err(JobError::Detail(detail)) => Message::new(
                         format!("処理に失敗しました · {detail}"),
                         format!("Operation failed · {detail}"),
                     ),
                 };
+                self.run_pending_hotkey_search();
             }
             Event::LeaguesSynced(game, leagues) => {
                 if !self.manual_league_updates.contains(&game) {
@@ -881,6 +1089,17 @@ impl Model {
     }
 }
 
+fn is_confirmed_item(item: &ParsedItem) -> bool {
+    matches!(
+        item.rarity,
+        ItemRarity::Unique | ItemRarity::Currency | ItemRarity::DivinationCard | ItemRarity::Gem
+    ) || item
+        .category
+        .as_deref()
+        .and_then(|category| category.split('.').next())
+        == Some("map")
+}
+
 fn searching() -> Message {
     Message::new("公式 Trade を検索中…", "Searching official Trade…")
 }
@@ -919,14 +1138,179 @@ mod tests {
     }
 
     #[test]
+    fn magic_and_rare_filters_start_off_and_bulk_selection_skips_unmatched() {
+        for text in [ITEM.to_owned(), ITEM.replace("Rare", "Magic")] {
+            let (mut model, _) = ready_model();
+            assert_eq!(model.parse_clipboard(text, None, false), ClipboardLoad::New);
+            let item = model.item.as_mut().unwrap();
+            assert_eq!(item.mods, [false, false]);
+            assert!(!item.pseudos.is_empty());
+            assert!(item.pseudos.iter().all(|selected| !selected));
+            item.item.modifiers[1].stat_id = None;
+            item.set_all_filters(true);
+            assert_eq!(item.mods, [true, false]);
+            assert!(item.pseudos.iter().all(|selected| *selected));
+            item.set_all_filters(false);
+            assert!(item.query().stats.is_empty());
+        }
+    }
+
+    #[test]
+    fn individual_mod_and_pseudo_bounds_reach_the_trade_query() {
+        let (mut model, _) = ready_model();
+        assert_eq!(
+            model.parse_clipboard(ITEM.to_owned(), None, false),
+            ClipboardLoad::New
+        );
+        let selection = model.item.as_mut().unwrap();
+        let id = selection.item.modifiers[0].stat_id.clone().unwrap();
+        let pseudo_id = selection.item.pseudos[0].stat_id.clone();
+        selection.options.listed_within = faustx_core::ListedWithin::OneWeek;
+        assert!(selection.set_bounds(
+            ModRow::Modifier(0),
+            ModBounds {
+                min: Some(70.0),
+                max: Some(90.0)
+            }
+        ));
+        assert!(selection.set_bounds(
+            ModRow::Pseudo(0),
+            ModBounds {
+                min: Some(95.0),
+                max: Some(120.0)
+            }
+        ));
+        selection.mods[1] = true;
+        let query = selection.query();
+        assert_eq!(query.listed_within, faustx_core::ListedWithin::OneWeek);
+        assert!(query.stats.contains(&faustx_core::StatFilter {
+            stat_id: id.clone(),
+            min: Some(88.0),
+            max: Some(110.0),
+        }));
+        assert!(query.stats.contains(&faustx_core::StatFilter {
+            stat_id: pseudo_id,
+            min: Some(95.0),
+            max: Some(120.0),
+        }));
+        assert!(!selection.set_bounds(
+            ModRow::Modifier(0),
+            ModBounds {
+                min: Some(100.0),
+                max: Some(90.0)
+            }
+        ));
+        assert!(selection.set_bounds(ModRow::Modifier(0), ModBounds::default()));
+        assert!(selection.query().stats.contains(&faustx_core::StatFilter {
+            stat_id: id,
+            min: Some(90.0),
+            max: None,
+        }));
+    }
+
+    #[test]
+    fn hotkey_searches_confirmed_items_and_maps_once() {
+        for (copy, game) in [
+            (
+                "Rarity: Unique\nHeadhunter\nLeather Belt",
+                GameVersion::Poe1,
+            ),
+            ("Rarity: Currency\nDivine Orb", GameVersion::Poe1),
+            (
+                "Item Class: Divination Cards\nRarity: Divination Card\nThe Doctor",
+                GameVersion::Poe1,
+            ),
+            (
+                "Item Class: Skill Gems\nRarity: Gem\nFireball",
+                GameVersion::Poe1,
+            ),
+            (
+                "Item Class: Maps\nRarity: Rare\nGrim Coast\nBeach Map",
+                GameVersion::Poe1,
+            ),
+            (
+                "Item Class: Waystones\nRarity: Rare\nGrim Trail\nWaystone (Tier 12)",
+                GameVersion::Poe2,
+            ),
+        ] {
+            let (mut model, jobs) = ready_model();
+            assert_eq!(
+                model.apply_hotkey_copy(Ok(Some(copy.into())), Some(game)),
+                ClipboardLoad::New
+            );
+            assert!(
+                matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.query.game == game)
+            );
+            assert_eq!(
+                model.apply_hotkey_copy(Ok(Some(copy.replace('\n', "\r\n"))), Some(game)),
+                ClipboardLoad::Same
+            );
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn equipment_manual_read_and_disabled_setting_skip_auto_search() {
+        let (mut model, jobs) = ready_model();
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some(ITEM.into())), Some(GameVersion::Poe1)),
+            ClipboardLoad::New
+        );
+        assert_eq!(
+            model.parse_clipboard("Rarity: Currency\nChaos Orb".into(), None, false),
+            ClipboardLoad::New
+        );
+        model.settings.auto_search_on_hotkey = false;
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nDivine Orb".into())), None),
+            ClipboardLoad::New
+        );
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn continuous_appraisal_keeps_only_the_latest_search_and_stops_on_rate_limit() {
+        let (mut model, jobs) = ready_model();
+        for name in ["Chaos Orb", "Divine Orb", "Exalted Orb"] {
+            assert_eq!(
+                model.apply_hotkey_copy(Ok(Some(format!("Rarity: Currency\n{name}"))), None),
+                ClipboardLoad::New
+            );
+        }
+        assert_eq!(model.item.as_ref().unwrap().item.name, "Exalted Orb");
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.title == "Chaos Orb")
+        );
+        assert!(jobs.try_recv().is_err());
+        model.receive(Event::Complete(Err(JobError::Detail("test".into()))));
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.title == "Exalted Orb")
+        );
+        model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nDivine Orb".into())), None);
+        model.receive(Event::Complete(Err(JobError::RateLimit(60))));
+        model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nChaos Orb".into())), None);
+        assert!(jobs.try_recv().is_err());
+        assert!(!model.hotkey_search_pending);
+    }
+
+    #[test]
     fn pins_baseline_compares_a_different_copy_and_clears_comparison() {
         let (mut model, _) = ready_model();
-        assert!(model.parse_clipboard(ITEM.to_owned(), false));
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, false),
+            ClipboardLoad::Ignored
+        );
         model.toggle_comparison_baseline();
         assert!(model.comparison_baseline.is_some());
-        assert!(model.parse_clipboard(ITEM.to_owned(), false));
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, false),
+            ClipboardLoad::Ignored
+        );
         assert!(model.comparison.is_none());
-        assert!(model.parse_clipboard(ITEM.replace("+80", "+90"), false));
+        assert_ne!(
+            model.parse_clipboard(ITEM.replace("+80", "+90"), None, false),
+            ClipboardLoad::Ignored
+        );
         let comparison = model.comparison.as_ref().unwrap();
         assert!(
             comparison
@@ -948,14 +1332,20 @@ mod tests {
     #[test]
     fn discards_reference_price_completion_for_a_previous_item() {
         let (mut model, jobs) = ready_model();
-        assert!(model.parse_clipboard(ITEM.to_owned(), false));
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, false),
+            ClipboardLoad::Ignored
+        );
         model.search_reference_price();
         let Job::ReferencePrice(market, item) = jobs.try_recv().unwrap() else {
             unreachable!("reference job");
         };
         assert_eq!(market, model.market);
         assert_eq!(item.raw_text, ITEM);
-        assert!(model.parse_clipboard(ITEM.replace("Storm Coil", "Storm Ring"), false));
+        assert_ne!(
+            model.parse_clipboard(ITEM.replace("Storm Coil", "Storm Ring"), None, false),
+            ClipboardLoad::Ignored
+        );
         model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
             ReferenceError::Unavailable,
         )))));
@@ -1073,12 +1463,18 @@ mod tests {
     #[test]
     fn independent_modifier_toggles_and_margin_reach_the_price_request() {
         let (mut model, jobs) = ready_model();
-        assert!(model.parse_clipboard(ITEM.to_owned(), true));
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, true),
+            ClipboardLoad::Ignored
+        );
         let item = model.item.as_mut().unwrap();
-        assert_eq!(item.mods, [true, true]);
-        item.mods[1] = false;
+        assert_eq!(item.mods, [false, false]);
+        item.mods[0] = true;
         item.margin = 25;
-        assert!(model.parse_clipboard(ITEM.to_owned(), true));
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, true),
+            ClipboardLoad::Ignored
+        );
         model.search_prices();
         let Job::Prices(request, _) = jobs.try_recv().unwrap() else {
             unreachable!("search dispatched a different job");
@@ -1090,7 +1486,10 @@ mod tests {
     #[test]
     fn switching_games_discards_an_in_flight_price_result() {
         let (mut model, jobs) = ready_model();
-        assert!(model.parse_clipboard(ITEM.to_owned(), true));
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, true),
+            ClipboardLoad::Ignored
+        );
         model.search_prices();
         let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
             unreachable!("search dispatched a different job");
@@ -1124,7 +1523,10 @@ mod tests {
     #[test]
     fn replay_restores_the_saved_market_and_keeps_the_query_available() {
         let (mut model, jobs) = ready_model();
-        assert!(model.parse_clipboard(ITEM.to_owned(), true));
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, true),
+            ClipboardLoad::Ignored
+        );
         let mut search = model.current_search().unwrap();
         search.league = "Saved League".into();
         model.switch_game(GameVersion::Poe2);
@@ -1367,7 +1769,7 @@ mod tests {
     fn saved_trade_filter_preserves_watch_after_moving_the_bookmark()
     -> Result<(), faustx_core::SavedTradeError> {
         let (mut model, jobs) = ready_model();
-        model.parse_clipboard(ITEM.to_owned(), false);
+        model.parse_clipboard(ITEM.to_owned(), None, false);
         let search = model.current_search().unwrap();
         let mut store = SavedTradeStore::default();
         let source = store.create_folder("Source")?;

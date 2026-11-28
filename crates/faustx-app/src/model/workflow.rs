@@ -274,6 +274,9 @@ impl Model {
             self.workflow.notifications.push_front(notice);
         }
         self.workflow.notifications.truncate(NOTIFICATION_LIMIT);
+        if let Some(JobError::RateLimit(seconds)) = &error {
+            self.defer_trade_searches(*seconds);
+        }
         self.workflow.live_status = Some(match error {
             Some(JobError::RateLimit(seconds)) => Message::new(
                 format!(

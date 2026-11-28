@@ -1,3 +1,5 @@
+use std::{env, path::PathBuf};
+
 use faustx_core::{
     BulkValuationReport, GameVersion, Locale,
     live_search::LiveSearchNotification,
@@ -18,6 +20,42 @@ use gpui_kit::{
 
 use super::{Field, Overlay, SelectionButton, badge, game_label, heading, hint, tr};
 use crate::model::{Model, WhisperRow};
+
+pub(super) struct ClientLogCandidate {
+    game: GameVersion,
+    source: &'static str,
+    path: PathBuf,
+}
+
+pub(super) fn client_log_candidates() -> Vec<ClientLogCandidate> {
+    existing_client_logs(
+        ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"]
+            .into_iter()
+            .filter_map(env::var_os)
+            .map(PathBuf::from),
+    )
+}
+
+fn existing_client_logs(roots: impl IntoIterator<Item = PathBuf>) -> Vec<ClientLogCandidate> {
+    let mut candidates: Vec<ClientLogCandidate> = Vec::new();
+    for root in roots.into_iter().filter(|path| path.is_absolute()) {
+        for (source, install) in [
+            ("Steam", r"Steam\steamapps\common"),
+            ("Standalone", "Grinding Gear Games"),
+        ] {
+            for (game, folder) in [
+                (GameVersion::Poe1, "Path of Exile"),
+                (GameVersion::Poe2, "Path of Exile 2"),
+            ] {
+                let path = root.join(install).join(folder).join(r"logs\Client.txt");
+                if !candidates.iter().any(|candidate| candidate.path == path) && path.is_file() {
+                    candidates.push(ClientLogCandidate { game, source, path });
+                }
+            }
+        }
+    }
+    candidates
+}
 
 impl Overlay {
     pub(super) fn whisper_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -70,6 +108,7 @@ impl Overlay {
                         .disabled(model.workflow.whispers.is_empty()),
                     ),
             )
+            .children(self.client_log_chips(active, locale, cx))
             .child(hint(
                 cx,
                 tr(
@@ -102,6 +141,38 @@ impl Overlay {
                     .iter()
                     .map(|row| Self::whisper_row(row, model, cx)),
             )
+    }
+
+    fn client_log_chips(&self, active: bool, locale: Locale, cx: &Context<Self>) -> Option<Div> {
+        self.client_log_candidates
+            .as_ref()
+            .filter(|paths| !paths.is_empty())
+            .map(|paths| {
+                div().flex().flex_wrap().items_center().gap_1().children(
+                    paths.iter().enumerate().map(|(index, candidate)| {
+                        let path =
+                            SharedString::from(candidate.path.to_string_lossy().into_owned());
+                        let source = if candidate.source == "Standalone" {
+                            tr(locale, "スタンドアロン", "Standalone")
+                        } else {
+                            candidate.source
+                        };
+                        Button::new(("client-log-candidate", index))
+                            .small()
+                            .ghost()
+                            .label(format!("{} · {source}", game_label(candidate.game)))
+                            .tooltip(path.clone())
+                            .disabled(active)
+                            .highlight_selected(self.value(Field::ClientLogPath) == path.as_ref())
+                            .on_click(cx.listener(move |overlay, _, window, cx| {
+                                overlay.focus_overlay(window, cx);
+                                overlay.input(Field::ClientLogPath).update(cx, |state, cx| {
+                                    state.set_value(path.clone(), window, cx);
+                                });
+                            }))
+                    }),
+                )
+            })
     }
 
     fn whisper_row(row: &WhisperRow, model: &Model, cx: &Context<Self>) -> Div {
@@ -436,5 +507,35 @@ fn other_locale(locale: Locale) -> Locale {
     match locale {
         Locale::Ja => Locale::En,
         Locale::En => Locale::Ja,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::{fs, io};
+
+    use super::*;
+    use crate::settings::tests::TestDirectory;
+
+    #[test]
+    fn suggests_existing_log_files_once_without_reading_or_writing_them() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let steam = directory
+            .0
+            .join(r"Steam\steamapps\common\Path of Exile 2\logs");
+        let standalone = directory
+            .0
+            .join(r"Grinding Gear Games\Path of Exile\logs\Client.txt");
+        fs::create_dir_all(&steam)?;
+        fs::create_dir_all(standalone)?;
+        let path = steam.join("Client.txt");
+        fs::write(&path, b"test log")?;
+
+        let candidates = existing_client_logs([directory.0.clone(), directory.0.clone()]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, path);
+        assert_eq!(candidates[0].game, GameVersion::Poe2);
+        assert_eq!(candidates[0].source, "Steam");
+        assert_eq!(fs::read(path)?, b"test log");
+        Ok(())
     }
 }

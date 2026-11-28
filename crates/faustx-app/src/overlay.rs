@@ -89,6 +89,7 @@ enum Field {
     RateNote,
     ClientLogPath,
     Hotkey,
+    ModBound,
     BulkText,
 }
 
@@ -119,7 +120,11 @@ pub struct Overlay {
     info: OverlayInfo,
     tab: Tab,
     league_picker_open: bool,
+    pinned: bool,
     price_view: PriceView,
+    grouped_prices: bool,
+    mod_editor: Option<price::ModEditor>,
+    client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     lookup_kind: Option<LookupKind>,
     exchange_view: ExchangeView,
     return_tab: Tab,
@@ -154,6 +159,7 @@ impl Overlay {
             "",
             r"C:\…\logs\Client.txt",
             "Ctrl+Alt+D",
+            "",
         ]
         .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
         inputs[Field::ClientLogPath as usize].update(cx, |state, cx| {
@@ -164,7 +170,26 @@ impl Overlay {
                 .rows(4)
                 .placeholder("Chaos Orb 20\n神のオーブ × 2")
         });
-        let mut subscriptions = vec![cx.observe(&model, |_, _, cx| cx.notify())];
+        let mut subscriptions =
+            vec![cx.observe_in(&model, window, |overlay, model, window, cx| {
+                overlay.model_changed(&model, window, cx);
+            })];
+        if let Some(native) = native {
+            let mut was_active = window.is_window_active();
+            subscriptions.push(
+                cx.observe_window_activation(window, move |overlay, window, _| {
+                    let active = window.is_window_active();
+                    if was_active && !active && !overlay.pinned {
+                        drop(
+                            overlay
+                                .commands
+                                .unbounded_send(Command::OverlayBlurred(native)),
+                        );
+                    }
+                    was_active = active;
+                }),
+            );
+        }
         for (index, input) in inputs.iter().enumerate() {
             subscriptions.push(
                 cx.observe_in(input, window, move |overlay, input, window, cx| {
@@ -202,13 +227,32 @@ impl Overlay {
             info,
             tab: Tab::Price,
             league_picker_open: false,
+            pinned: false,
             price_view: PriceView::Appraisal,
+            grouped_prices: true,
+            mod_editor: None,
+            client_log_candidates: None,
             lookup_kind: None,
             exchange_view: ExchangeView::Trend,
             return_tab: Tab::Price,
             visible_memory: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn model_changed(
+        &mut self,
+        model: &Entity<Model>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .mod_editor
+            .is_some_and(|editor| editor.revision != model.read(cx).item_revision)
+        {
+            self.focus_overlay(window, cx);
+        }
+        cx.notify();
     }
 
     fn input_changed(
@@ -256,6 +300,7 @@ impl Overlay {
     }
 
     fn focus_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mod_editor = None;
         self.focus.focus(window, cx);
         for (input, preedit) in self.inputs.iter().zip(&mut self.preedit) {
             if preedit.take().is_some() {
@@ -270,6 +315,9 @@ impl Overlay {
 
     fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_overlay(window, cx);
+        if tab == Tab::Whispers && self.model.read(cx).data_dir.is_some() {
+            self.client_log_candidates = Some(workflow::client_log_candidates());
+        }
         if tab != Tab::Settings {
             self.return_tab = tab;
         }
@@ -283,6 +331,20 @@ impl Overlay {
     fn show_appraisal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.price_view = PriceView::Appraisal;
         self.change_tab(Tab::Price, window, cx);
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    pub fn refresh_appraisal(
+        &mut self,
+        game: Option<GameVersion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.info.game = game;
+        self.show_appraisal(window, cx);
     }
 
     fn scroll_to_top(&self) {
@@ -343,6 +405,11 @@ impl Overlay {
 
     fn toolbar(&self, model: &Model, palette: theme::Palette, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let pin_label = if self.pinned {
+            tr(locale, "ピン留めを解除", "Unpin overlay")
+        } else {
+            tr(locale, "オーバーレイをピン留め", "Pin overlay")
+        };
         let drag = || {
             div()
                 .h(px(28.))
@@ -372,6 +439,19 @@ impl Overlay {
             .child(Self::game_switch(model, palette, cx))
             .child(drag().flex_1().min_w(px(8.)))
             .child(self.league_trigger(model, palette, cx))
+            .child(
+                Button::new("pin-overlay")
+                    .small()
+                    .ghost()
+                    .label(tr(locale, "ピン", "Pin"))
+                    .tooltip(pin_label)
+                    .accessibility_label(pin_label)
+                    .highlight_selected(self.pinned)
+                    .on_click(cx.listener(|overlay, _, _, cx| {
+                        overlay.pinned = !overlay.pinned;
+                        cx.notify();
+                    })),
+            )
             .child(
                 Button::new("settings")
                     .small()

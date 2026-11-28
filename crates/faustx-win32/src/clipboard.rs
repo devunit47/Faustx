@@ -4,8 +4,8 @@ use windows::Win32::{
     Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
     System::{
         DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
-            OpenClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+            IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::CF_UNICODETEXT,
@@ -14,6 +14,13 @@ use windows::Win32::{
         CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
     },
 };
+
+#[must_use]
+#[allow(unsafe_code)]
+pub fn clipboard_sequence_number() -> u32 {
+    // SAFETY: This query takes no arguments and does not open the clipboard.
+    unsafe { GetClipboardSequenceNumber() }
+}
 
 struct Clipboard;
 
