@@ -31,7 +31,9 @@ pub use equipment::EquipmentMetrics;
 pub use history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 pub use model::*;
 pub use parser::{ParseError, detect_game_version, detect_locale, parse_item_text};
-pub use poe_ninja::{ReferenceError, ReferencePrice, ReferenceSource, ReferenceTarget};
+pub use poe_ninja::{
+    ReferenceError, ReferencePrice, ReferenceSource, ReferenceTarget, RelatedReferencePrice,
+};
 pub use query::{QueryOptions, build_trade_query, official_trade_url, query_from_lookup_hit};
 pub use saved_trade::{
     BookmarkPatch, ImportSummary, SavedTradeBookmark, SavedTradeError, SavedTradeFolder,

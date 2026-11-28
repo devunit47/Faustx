@@ -371,10 +371,13 @@ impl McpServer {
         let warning = self.prepare_exchange(&args.market, 1, args.offline)?;
         let report = self
             .core
-            .assess_bulk(&BulkAssessRequest {
-                market: args.market,
-                items,
-            })
+            .assess_bulk_with_reference(
+                &BulkAssessRequest {
+                    market: args.market,
+                    items,
+                },
+                args.offline,
+            )
             .map_err(ToolError::execution)?;
         let mut value = encode(report)?;
         if let Some(warning) = warning {
@@ -565,7 +568,7 @@ pub(super) fn definitions() -> Vec<Value> {
         alternatives(
             tool(
                 "assess_bulk_items",
-                "Value a list of currency quantities. Entries without prices are returned as unvalued.",
+                "Value currencies and items using custom rates, official exchange or poe.ninja. Offline uses cached data. Entries without prices remain unvalued.",
                 json!({"game":game,"league":string,"text":string,"offline":boolean, "items":{"type":"array","items":{"type":"object",
                 "required":["query","quantity"],"properties":{"query":string,"quantity":{"type":"number"}}}}}),
                 &["game", "league"],
@@ -636,7 +639,7 @@ fn item_tools(game: &Value, string: &Value, boolean: &Value) -> [Value; 2] {
         alternatives(
             tool(
                 "get_reference_price",
-                "Get a one-unit reference price and its source. offline never makes HTTP requests.",
+                "Get a one-unit reference price, its source, and available seven-day trend and related prices. Offline never makes HTTP requests.",
                 json!({"game":game,"league":string,"name":string,"text":string,"offline":boolean}),
                 &["game", "league"],
             ),

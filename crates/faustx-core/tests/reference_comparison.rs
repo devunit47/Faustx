@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use faustx_core::exchange::{DIVINE_METADATA, base_metadata};
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
 use faustx_core::{
-    CoreService, CustomRateEntry, GameVersion, ItemComparison, MarketScope, ParseItemRequest,
-    ParsedItem, ReferenceError, ReferenceSource, ReferenceTarget, SyncExchangeRequest,
+    BulkAssessRequest, CoreService, CustomRateEntry, GameVersion, ItemComparison, MarketScope,
+    ParseItemRequest, ParsedItem, ReferenceError, ReferenceSource, ReferenceTarget,
+    SyncExchangeRequest, parse_bulk_text,
 };
 use faustx_data::Catalog;
 use serde_json::{Value, json};
@@ -32,11 +33,33 @@ impl HttpTransport for MarketTransport {
                 "lowest_stock":{(divine):5,(base):5},
                 "highest_stock":{(divine):5,(base):5}
             }]})
+        } else if url.contains("/poe2/api/economy/exchange/current/overview?") {
+            let rows: &[(&str, &str, f64)] = if url.ends_with("&type=Currency") {
+                &[
+                    ("divine", "Divine Orb", 1.0),
+                    ("exalted", "Exalted Orb", 0.005),
+                ]
+            } else if url.ends_with("&type=Fragments") {
+                &[
+                    ("ancient", "Ancient Crisis Fragment", 0.5),
+                    ("faded", "Faded Crisis Fragment", 0.1),
+                    ("weathered", "Weathered Crisis Fragment", 0.25),
+                ]
+            } else if url.ends_with("&type=Runes") {
+                &[("greater-desert-rune", "Greater Desert Rune", 0.025)]
+            } else if url.ends_with("&type=UncutGems") {
+                &[("uncut-skill-gem-20", "Uncut Skill Gem (Level 20)", 0.2)]
+            } else {
+                &[]
+            };
+            exchange_overview("divine", &json!({"exalted":200.0}), rows)
         } else if url.ends_with("&type=Currency") {
             json!({"lines":[{"currencyTypeName":"Divine Orb","chaosEquivalent":150.0,
                 "receive":{"listing_count":50},"receiveSparkLine":{"data":[0.0,4.2],"totalChange":4.2}}]})
-        } else if url.ends_with("&type=Fragment") {
+        } else if url.contains("/stash/current/currency/") && url.ends_with("&type=Fragment") {
             json!({"lines":[{"currencyTypeName":"Sacrifice at Midnight","chaosEquivalent":3.0}]})
+        } else if url.contains("/exchange/current/") && url.ends_with("&type=Fragment") {
+            exchange_overview("chaos", &json!({"divine":0.005}), &[])
         } else if url.ends_with("&type=UniqueAccessory") {
             json!({"lines":[{"name":"Mageblood","baseType":"Heavy Belt","chaosValue":120.0,
                 "divineValue":0.8,"listingCount":55,"sparkLine":{"data":[0.0,-4.2],"totalChange":-4.2}}]})
@@ -54,6 +77,23 @@ impl HttpTransport for MarketTransport {
                 "lines":[{"id":"the-doctor","primaryValue":1200.0,"maxVolumeCurrency":"divine",
                     "sparkline":{"data":[0.0,4.2],"totalChange":4.2}}]
             })
+        } else if url.contains("/poe1/api/economy/exchange/current/overview?")
+            && let Some((category, name)) = EXTRA_CATEGORIES
+                .iter()
+                .find(|(category, _)| url.ends_with(&format!("&type={category}")))
+        {
+            exchange_overview("chaos", &json!({"divine":0.005}), &[(category, name, 10.0)])
+        } else if url.contains("/poe1/api/economy/stash/current/item/overview?")
+            && url.ends_with("&type=Invitation")
+        {
+            json!({"lines":[
+                {"name":"Screaming Invitation","chaosValue":340.0,"divineValue":0.4},
+                {"name":"Incandescent Invitation","chaosValue":279.0,"divineValue":0.3},
+                {"name":"Writhing Invitation","chaosValue":4.0,"divineValue":0.005},
+                {"name":"Polaric Invitation","chaosValue":4.0,"divineValue":0.005}
+            ]})
+        } else if url.contains("/poe1/api/economy/stash/current/item/overview?") {
+            json!({"lines":[]})
         } else {
             return Err(HttpError::Transport(format!("unexpected URL {url}")));
         };
@@ -67,6 +107,28 @@ impl HttpTransport for MarketTransport {
     fn post_json(&self, _url: &str, _body: &Value) -> Result<HttpResponse, HttpError> {
         Err(HttpError::Transport("unexpected POST".into()))
     }
+}
+
+const EXTRA_CATEGORIES: &[(&str, &str)] = &[
+    ("Scarab", "Expedition Scarab"),
+    ("Essence", "Deafening Essence of Fear"),
+    ("Oil", "Amber Oil"),
+    ("Fossil", "Bound Fossil"),
+    ("Resonator", "Potent Chaotic Resonator"),
+    ("DeliriumOrb", "Cartographer's Delirium Orb"),
+    ("Omen", "Omen of Amelioration"),
+    ("Tattoo", "Tattoo of the Arohongui Warmonger"),
+];
+
+fn exchange_overview(primary: &str, rates: &Value, rows: &[(&str, &str, f64)]) -> Value {
+    json!({
+        "core":{"primary":primary,"rates":rates},
+        "items":rows.iter().map(|(id,name,_)| json!({"id":id,"name":name})).collect::<Vec<_>>(),
+        "lines":rows.iter().map(|(id,_,value)| json!({
+            "id":id,"primaryValue":value,"maxVolumeCurrency":primary,
+            "sparkline":{"data":[0.0,null,4.0],"totalChange":4.0}
+        })).collect::<Vec<_>>()
+    })
 }
 
 fn market() -> MarketScope {
@@ -121,6 +183,7 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     );
     near(price.divine_amount, 1.0);
     near(price.change_7d_percent, 4.2);
+    assert_eq!(price.sparkline_7d, [Some(0.0), Some(4.2)]);
     assert_eq!(price.listing_count, Some(50));
     assert_eq!(
         core.resolve_reference_price(&market, target, true).unwrap(),
@@ -207,10 +270,175 @@ fn finds_japanese_unique_and_exact_gem_variant_and_reuses_currency_overview() {
         ..market
     };
     assert_eq!(
-        core.resolve_reference_price(&poe2, ReferenceTarget::Name("Mageblood"), false),
+        core.resolve_reference_price(&poe2, ReferenceTarget::Name("Mageblood"), true),
         Err(ReferenceError::Unavailable)
     );
     assert_eq!(transport.requests.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn values_extended_poe1_categories_and_bulk_items_with_custom_priority() {
+    let transport = Arc::new(MarketTransport::default());
+    let mut core = CoreService::with_transport(Catalog::builtin_seed(), transport.clone(), None);
+    let market = market();
+    for (_, name) in EXTRA_CATEGORIES {
+        let price = core
+            .resolve_reference_price(&market, ReferenceTarget::Name(name), false)
+            .unwrap();
+        assert_eq!(price.source, ReferenceSource::PoeNinja);
+        near(Some(price.base_amount), 10.0);
+        near(price.divine_amount, 0.05);
+        assert_eq!(price.sparkline_7d, [Some(0.0), None, Some(4.0)]);
+    }
+    assert_eq!(
+        transport.requests.lock().unwrap().len(),
+        EXTRA_CATEGORIES.len()
+    );
+    core.set_custom_rate(CustomRateEntry {
+        game: market.game,
+        league: market.league.clone(),
+        currency_id: "divine".into(),
+        base_amount: 100.0,
+        note: String::new(),
+    })
+    .unwrap();
+    let request = BulkAssessRequest {
+        market,
+        items: parse_bulk_text("神のオーブ\nExpedition Scarab x 2\nThe Doctor\nMageblood"),
+    };
+    let cached = core.assess_bulk_with_reference(&request, true).unwrap();
+    assert_eq!(cached.valued.len(), 2);
+    assert_eq!(cached.unvalued.len(), 2);
+    assert_eq!(
+        transport.requests.lock().unwrap().len(),
+        EXTRA_CATEGORIES.len()
+    );
+    let report = core.assess_bulk_with_reference(&request, false).unwrap();
+    assert!(report.unvalued.is_empty());
+    near(Some(report.total_base), 1440.0);
+    near(report.total_divine, 14.4);
+    near(report.valued[1].unit_divine_price, 0.1);
+    near(report.valued[1].subtotal_divine, 0.2);
+    assert_eq!(report.valued[0].source, Some(ReferenceSource::CustomRate));
+    assert!(
+        report.valued[1..]
+            .iter()
+            .all(|item| item.source == Some(ReferenceSource::PoeNinja))
+    );
+}
+
+#[test]
+fn poe2_reference_translates_names_and_reuses_rates_and_related_quotes() {
+    let transport = Arc::new(MarketTransport::default());
+    let mut catalog = Catalog::builtin_seed();
+    catalog.items.push(faustx_data::ItemEntry {
+        game: GameVersion::Poe2,
+        id: "test-faded".into(),
+        kind: faustx_data::ItemKind::Currency,
+        category: "currency".into(),
+        name: faustx_data::LocalizedText::new("テスト用断片", "Faded Crisis Fragment"),
+        base_type: None,
+        aliases: Vec::new(),
+        discriminator: None,
+    });
+    let mut core = CoreService::with_transport(catalog, transport.clone(), None);
+    let market = MarketScope {
+        game: GameVersion::Poe2,
+        ..market()
+    };
+    let divine = ReferenceTarget::Name("神のオーブ");
+    let price = core
+        .resolve_reference_price(&market, divine, false)
+        .unwrap();
+    near(Some(price.base_amount), 200.0);
+    near(
+        core.convert_live_price(&market, 2.0, "divine", "exalted"),
+        400.0,
+    );
+    let other_game = MarketScope {
+        game: GameVersion::Poe1,
+        ..market.clone()
+    };
+    assert_eq!(
+        core.resolve_reference_price(&other_game, divine, true),
+        Err(ReferenceError::Unavailable)
+    );
+    let parsed = core
+        .parse_clipboard_item(&ParseItemRequest {
+            text: "Item Class: Map Fragments\nRarity: Normal\nAncient Crisis Fragment".into(),
+            game_hint: Some(market.game),
+        })
+        .unwrap();
+    let fragment = ReferenceTarget::Item(&parsed);
+    let price = core
+        .resolve_reference_price(&market, fragment, false)
+        .unwrap();
+    assert_eq!(price.base_currency, "Exalted Orb");
+    near(Some(price.base_amount), 100.0);
+    assert_eq!(price.related.len(), 2);
+    assert_eq!(
+        price.related[0]
+            .localized_name
+            .as_ref()
+            .map(|name| name.ja.as_str()),
+        Some("テスト用断片")
+    );
+    assert_eq!(
+        core.resolve_reference_price(&market, fragment, true)
+            .unwrap(),
+        price
+    );
+    let request = BulkAssessRequest {
+        market,
+        items: parse_bulk_text("テスト用断片 x 2\nGreater Desert Rune"),
+    };
+    let cold = core.assess_bulk_with_reference(&request, true).unwrap();
+    assert_eq!(cold.unvalued.len(), 1);
+    assert_eq!(transport.requests.lock().unwrap().len(), 2);
+    let warm = core.assess_bulk_with_reference(&request, false).unwrap();
+    assert!(warm.unvalued.is_empty());
+    near(Some(warm.total_base), 45.0);
+    near(warm.total_divine, 0.225);
+    assert_eq!(
+        core.assess_bulk_with_reference(&request, true).unwrap(),
+        warm
+    );
+    assert_eq!(transport.requests.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn resolves_invitation_group_and_uncut_gem_clipboard_with_one_request_each() {
+    let transport = Arc::new(MarketTransport::default());
+    let mut core = CoreService::with_transport(Catalog::builtin_seed(), transport.clone(), None);
+    let invitation = parse(
+        &core,
+        "Item Class: Misc Map Items\nRarity: Normal\nScreaming Invitation",
+    );
+    let price = core
+        .resolve_reference_price(&market(), ReferenceTarget::Item(&invitation), false)
+        .unwrap();
+    near(Some(price.base_amount), 340.0);
+    assert_eq!(price.related.len(), 3);
+    assert_eq!(price.related[0].name, "Incandescent Invitation");
+    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+
+    let market = MarketScope {
+        game: GameVersion::Poe2,
+        ..market()
+    };
+    let gem = core
+        .parse_clipboard_item(&ParseItemRequest {
+            text: "Item Class: Uncut Skill Gems\nRarity: Gem\nUncut Skill Gem\n--------\nLevel: 20"
+                .into(),
+            game_hint: Some(market.game),
+        })
+        .unwrap();
+    let price = core
+        .resolve_reference_price(&market, ReferenceTarget::Item(&gem), false)
+        .unwrap();
+    assert_eq!(price.name, "Uncut Skill Gem (Level 20)");
+    near(Some(price.base_amount), 40.0);
+    assert_eq!(transport.requests.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -284,6 +512,7 @@ fn resolves_card_from_exchange_overview_in_chaos_and_divines() {
     near(price.divine_amount, 12.0);
     assert!(price.listing_count.is_none());
     assert!(price.change_7d_percent.is_none());
+    assert_eq!(price.sparkline_7d, [Some(0.0), Some(4.2)]);
 }
 
 #[test]

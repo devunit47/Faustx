@@ -2,7 +2,8 @@ use faustx_data::{Catalog, CrossLocaleIndex};
 use serde::{Deserialize, Serialize};
 
 use crate::exchange::{ConversionRates, DIVINE_METADATA, ExchangeError, base_metadata};
-use crate::{GameVersion, LocalizedText, MarketScope};
+use crate::poe_ninja::positive;
+use crate::{GameVersion, LocalizedText, MarketScope, ReferencePrice, ReferenceSource};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BulkLineInput {
@@ -25,7 +26,11 @@ pub struct BulkValuationItem {
     pub unit_base_price: f64,
     pub subtotal_base_price: f64,
     pub subtotal_divine: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_divine_price: Option<f64>,
     pub used_custom_rate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ReferenceSource>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -142,6 +147,7 @@ pub(crate) fn assess(
     rates: &ConversionRates<'_>,
     catalog: &Catalog,
     index: &CrossLocaleIndex,
+    mut reference: impl FnMut(&str, bool) -> Option<(ReferencePrice, Option<LocalizedText>)>,
 ) -> Result<BulkValuationReport, ExchangeError> {
     let divine_rate = rates
         .valuation_quote(catalog, index, DIVINE_METADATA)
@@ -157,34 +163,75 @@ pub(crate) fn assess(
         total_base: 0.0,
         total_divine: None,
     };
+    let mut reference_divine_rate = None;
     for input in &request.items {
-        let Ok((id, entry, unit_base_price, used_custom_rate)) =
-            rates.valuation_quote(catalog, index, &input.query)
-        else {
+        if !positive(input.quantity) {
+            report.unvalued.push(input.clone());
+            continue;
+        }
+        let quote = match rates.valuation_quote(catalog, index, &input.query) {
+            Ok((id, entry, unit, custom)) => Some((
+                id.to_owned(),
+                entry.map(|entry| entry.name.clone()),
+                unit,
+                if custom {
+                    Some(ReferenceSource::CustomRate)
+                } else if rates
+                    .snapshot
+                    .is_some_and(|snapshot| snapshot.hours_available > 0)
+                {
+                    Some(ReferenceSource::OfficialExchange)
+                } else {
+                    None
+                },
+            )),
+            Err(_) => reference(&input.query, false).map(|(price, labels)| {
+                reference_divine_rate = reference_divine_rate.or_else(|| {
+                    price
+                        .divine_amount
+                        .map(|divine| price.base_amount / divine)
+                        .filter(|rate| positive(*rate))
+                });
+                let id = rates
+                    .resolve(catalog, index, &input.query)
+                    .map_or(price.name, |(id, _)| id.to_owned());
+                (id, labels, price.base_amount, Some(price.source))
+            }),
+        };
+        let Some((id, localized_name, unit_base_price, source)) = quote else {
             report.unvalued.push(input.clone());
             continue;
         };
         let subtotal_base_price = input.quantity * unit_base_price;
-        if input.quantity <= 0.0 || !subtotal_base_price.is_finite() {
+        if !subtotal_base_price.is_finite() {
             report.unvalued.push(input.clone());
             continue;
         }
         report.total_base += subtotal_base_price;
         report.valued.push(BulkValuationItem {
             input: input.clone(),
-            resolved_currency_id: id.to_owned(),
-            localized_name: entry.map(|entry| entry.name.clone()),
+            resolved_currency_id: id,
+            localized_name,
             quantity: input.quantity,
             unit_base_price,
             subtotal_base_price,
-            subtotal_divine: in_divine(subtotal_base_price, divine_rate)?,
-            used_custom_rate,
+            subtotal_divine: None,
+            unit_divine_price: None,
+            used_custom_rate: source == Some(ReferenceSource::CustomRate),
+            source,
         });
     }
     if !report.total_base.is_finite() {
         return Err(ExchangeError::InvalidAmount);
     }
-    report.total_divine = in_divine(report.total_base, divine_rate)?;
+    report.divine_rate = divine_rate
+        .or_else(|| reference("Divine Orb", true).map(|(quote, _)| quote.base_amount))
+        .or(reference_divine_rate);
+    for item in &mut report.valued {
+        item.unit_divine_price = in_divine(item.unit_base_price, report.divine_rate)?;
+        item.subtotal_divine = in_divine(item.subtotal_base_price, report.divine_rate)?;
+    }
+    report.total_divine = in_divine(report.total_base, report.divine_rate)?;
     Ok(report)
 }
 

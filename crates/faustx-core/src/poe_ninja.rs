@@ -6,13 +6,42 @@ use std::time::{Duration, Instant};
 use faustx_data::normalize;
 use serde::{Deserialize, Serialize};
 
-use crate::ParsedItem;
 use crate::http::{HttpError, HttpTransport};
 use crate::query::encode_segment;
+use crate::{GameVersion, LocalizedText, MarketScope, ParsedItem};
 
 const TTL: Duration = Duration::from_secs(600);
 const MAX_ENTRIES: usize = 32;
-pub(crate) const CURRENCY_TYPES: &[&str] = &["Currency", "Fragment"];
+const POE1_CURRENCY_TYPES: &[&str] = &[
+    "Currency",
+    "Fragment",
+    "ExchangeFragment",
+    "Scarab",
+    "Essence",
+    "Oil",
+    "Fossil",
+    "Resonator",
+    "DeliriumOrb",
+    "Omen",
+    "Tattoo",
+    "Invitation",
+];
+const POE2_TYPES: &[&str] = &[
+    "Currency",
+    "Fragments",
+    "Runes",
+    "SoulCores",
+    "Essences",
+    "Delirium",
+    "Breach",
+    "Ritual",
+    "Expedition",
+    "Abyss",
+    "UncutGems",
+    "Idols",
+    "LineageSupportGems",
+    "Verisium",
+];
 const UNIQUE_TYPES: &[&str] = &[
     "UniqueWeapon",
     "UniqueArmour",
@@ -21,9 +50,19 @@ const UNIQUE_TYPES: &[&str] = &[
     "UniqueFlask",
     "UniqueMap",
 ];
-pub(crate) const ALL_TYPES: &[&str] = &[
+const POE1_TYPES: &[&str] = &[
     "Currency",
     "Fragment",
+    "ExchangeFragment",
+    "Scarab",
+    "Essence",
+    "Oil",
+    "Fossil",
+    "Resonator",
+    "DeliriumOrb",
+    "Omen",
+    "Tattoo",
+    "Invitation",
     "UniqueWeapon",
     "UniqueArmour",
     "UniqueAccessory",
@@ -33,6 +72,106 @@ pub(crate) const ALL_TYPES: &[&str] = &[
     "DivinationCard",
     "SkillGem",
 ];
+
+pub(crate) fn currency_types(game: GameVersion) -> &'static [&'static str] {
+    match game {
+        GameVersion::Poe1 => POE1_CURRENCY_TYPES,
+        GameVersion::Poe2 => POE2_TYPES,
+    }
+}
+
+pub(crate) fn all_types(game: GameVersion) -> &'static [&'static str] {
+    match game {
+        GameVersion::Poe1 => POE1_TYPES,
+        GameVersion::Poe2 => POE2_TYPES,
+    }
+}
+
+type RelatedItem = (&'static str, &'static [&'static str]);
+
+fn related_group(game: GameVersion, name: &str) -> Option<&'static [RelatedItem]> {
+    const FRAGMENTS: &[&str] = &["Fragment", "ExchangeFragment"];
+    const POE1: &[&[RelatedItem]] = &[
+        &[
+            ("Fragment of the Phoenix", FRAGMENTS),
+            ("Fragment of the Hydra", FRAGMENTS),
+            ("Fragment of the Minotaur", FRAGMENTS),
+            ("Fragment of the Chimera", FRAGMENTS),
+            ("Fragment of Shape", FRAGMENTS),
+        ],
+        &[
+            ("The Maven's Writ", FRAGMENTS),
+            ("Cortex", &["UniqueMap"]),
+            ("Synthesising Fragment", FRAGMENTS),
+        ],
+        &[
+            ("Screaming Invitation", &["Invitation"]),
+            ("Incandescent Invitation", &["Invitation"]),
+            ("Writhing Invitation", &["Invitation"]),
+            ("Polaric Invitation", &["Invitation"]),
+        ],
+        &[
+            ("Simulacrum", FRAGMENTS),
+            ("Simulacrum Splinter", FRAGMENTS),
+        ],
+    ];
+    const POE2: &[&[RelatedItem]] = &[
+        &[
+            ("An Audience with the King", &["Ritual"]),
+            ("Head of the King", &["Ritual"]),
+            ("Breachstone", &["Breach"]),
+            ("Simulacrum", &["Fragments"]),
+        ],
+        &[
+            ("Ancient Crisis Fragment", &["Fragments"]),
+            ("Faded Crisis Fragment", &["Fragments"]),
+            ("Weathered Crisis Fragment", &["Fragments"]),
+        ],
+    ];
+    let groups = match game {
+        GameVersion::Poe1 => POE1,
+        GameVersion::Poe2 => POE2,
+    };
+    groups.iter().copied().find(|group| {
+        group
+            .iter()
+            .any(|(member, _)| name.eq_ignore_ascii_case(member))
+    })
+}
+
+pub(crate) fn related_items(game: GameVersion, name: &str) -> impl Iterator<Item = RelatedItem> {
+    related_group(game, name)
+        .into_iter()
+        .flat_map(|group| group.iter().copied())
+        .filter(move |(member, _)| !name.eq_ignore_ascii_case(member))
+        .take(4)
+}
+
+pub(crate) fn preferred_types(game: GameVersion, name: &str) -> &'static [&'static str] {
+    if let Some((_, categories)) = related_group(game, name)
+        .into_iter()
+        .flatten()
+        .find(|(member, _)| name.eq_ignore_ascii_case(member))
+    {
+        return categories;
+    }
+    match game {
+        GameVersion::Poe1 if name.split_whitespace().any(|part| part == "scarab") => &["Scarab"],
+        GameVersion::Poe1 if name.contains("essence of ") => &["Essence"],
+        GameVersion::Poe1 if name.ends_with(" oil") => &["Oil"],
+        GameVersion::Poe1 if name.ends_with(" fossil") => &["Fossil"],
+        GameVersion::Poe1 if name.ends_with(" resonator") => &["Resonator"],
+        GameVersion::Poe1 if name.ends_with(" delirium orb") => &["DeliriumOrb"],
+        GameVersion::Poe1 if name.starts_with("omen of ") => &["Omen"],
+        GameVersion::Poe1 if name.starts_with("tattoo of ") => &["Tattoo"],
+        GameVersion::Poe2 if name.ends_with(" rune") || name.contains(" rune of ") => &["Runes"],
+        GameVersion::Poe2 if name.starts_with("soul core of ") => &["SoulCores"],
+        GameVersion::Poe2 if name.starts_with("uncut ") => &["UncutGems"],
+        GameVersion::Poe2 if name.starts_with("omen of ") => &["Ritual"],
+        GameVersion::Poe2 if name.ends_with(" idol") || name.starts_with("idol of ") => &["Idols"],
+        _ => &[],
+    }
+}
 
 pub(crate) fn unique_types(category: &str) -> &'static [&'static str] {
     match category.split('.').next().unwrap_or_default() {
@@ -70,6 +209,20 @@ pub struct ReferencePrice {
     pub change_7d_percent: Option<f64>,
     pub listing_count: Option<u64>,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparkline_7d: Vec<Option<f64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedReferencePrice>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RelatedReferencePrice {
+    pub name: String,
+    pub localized_name: Option<LocalizedText>,
+    pub base_amount: f64,
+    pub base_currency: String,
+    pub divine_amount: Option<f64>,
+    pub change_7d_percent: Option<f64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,13 +256,18 @@ struct Overview {
 struct OverviewRow {
     #[serde(alias = "currencyTypeName")]
     name: String,
-    #[serde(alias = "chaosEquivalent")]
-    chaos_value: f64,
+    #[serde(rename = "chaosValue", alias = "chaosEquivalent")]
+    base_value: f64,
     divine_value: Option<f64>,
     listing_count: Option<u64>,
+    #[serde(alias = "spark_line")]
     spark_line: Option<SparkLine>,
+    #[serde(alias = "receive_spark_line")]
     receive_spark_line: Option<SparkLine>,
+    #[serde(alias = "pay_spark_line")]
     pay_spark_line: Option<SparkLine>,
+    #[serde(skip)]
+    trend_in_base: Option<bool>,
     receive: Option<CurrencySide>,
     pay: Option<CurrencySide>,
     base_type: Option<String>,
@@ -121,7 +279,8 @@ struct OverviewRow {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SparkLine {
-    total_change: f64,
+    #[serde(alias = "total_change")]
+    total_change: Option<f64>,
     data: Vec<Option<f64>>,
 }
 
@@ -131,69 +290,93 @@ struct CurrencySide {
 }
 
 #[derive(Deserialize)]
-struct CardOverview {
-    core: CardCurrencies,
-    items: Vec<CardItem>,
-    lines: Vec<CardTrade>,
+struct ExchangeOverview {
+    core: ExchangeCurrencies,
+    items: Vec<ExchangeItem>,
+    lines: Vec<ExchangeTrade>,
 }
 
 #[derive(Deserialize)]
-struct CardCurrencies {
+struct ExchangeCurrencies {
     primary: String,
     rates: HashMap<String, f64>,
+    #[serde(default)]
+    items: Vec<ExchangeItem>,
 }
 
 #[derive(Deserialize)]
-struct CardItem {
+struct ExchangeItem {
     id: String,
     name: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CardTrade {
+struct ExchangeTrade {
     id: String,
     primary_value: f64,
     max_volume_currency: Option<String>,
     sparkline: Option<SparkLine>,
 }
 
-impl CardOverview {
-    fn into_overview(self) -> Result<Overview, HttpError> {
-        if self.core.primary != "chaos" {
-            return Err(HttpError::Decode(
-                "unexpected poe.ninja card price unit".into(),
-            ));
+impl ExchangeCurrencies {
+    fn units_per_primary(&self, currency: &str) -> Option<f64> {
+        if self.primary == currency {
+            return Some(1.0);
         }
+        self.rates
+            .get(currency)
+            .copied()
+            .filter(|value| positive(*value))
+    }
+}
+
+impl ExchangeOverview {
+    fn into_overview(self, game: GameVersion) -> Overview {
+        let base = match game {
+            GameVersion::Poe1 => "chaos",
+            GameVersion::Poe2 => "exalted",
+        };
+        let base_rate = self.core.units_per_primary(base);
+        let divine_rate = self.core.units_per_primary("divine");
         let items: HashMap<_, _> = self
+            .core
             .items
             .into_iter()
+            .chain(self.items)
             .map(|item| (item.id, item.name))
             .collect();
-        let divine_rate = self
-            .core
-            .rates
-            .get("divine")
-            .copied()
-            .filter(|value| positive(*value));
-        Ok(Overview {
+        Overview {
             lines: self
                 .lines
                 .into_iter()
                 .filter_map(|trade| {
+                    let primary_value = match trade.id.as_str() {
+                        id if id == base => 1.0 / base_rate?,
+                        "divine" => divine_rate.map_or(trade.primary_value, |rate| 1.0 / rate),
+                        _ => trade.primary_value,
+                    };
                     Some(OverviewRow {
                         name: items.get(&trade.id)?.clone(),
-                        chaos_value: trade.primary_value,
-                        divine_value: divine_rate.map(|rate| trade.primary_value * rate),
-                        // The trend uses the most traded pair; only show the Chaos trend.
-                        spark_line: trade
-                            .sparkline
-                            .filter(|_| trade.max_volume_currency.as_deref() == Some("chaos")),
+                        base_value: if trade.id == base {
+                            1.0
+                        } else {
+                            primary_value * base_rate?
+                        },
+                        divine_value: if trade.id == "divine" {
+                            Some(1.0)
+                        } else {
+                            divine_rate.map(|rate| primary_value * rate)
+                        },
+                        // A PoE1 percentage has historically described the Chaos pair.
+                        trend_in_base: (game == GameVersion::Poe1)
+                            .then(|| trade.max_volume_currency.as_deref() == Some(base)),
+                        spark_line: trade.sparkline,
                         ..OverviewRow::default()
                     })
                 })
                 .collect(),
-        })
+        }
     }
 }
 
@@ -207,16 +390,27 @@ impl OverviewRow {
         })
     }
 
-    fn change(&self) -> Option<f64> {
-        [
+    fn trend(&self) -> Option<&SparkLine> {
+        let trends = [
             &self.spark_line,
             &self.receive_spark_line,
             &self.pay_spark_line,
-        ]
-        .into_iter()
-        .flatten()
-        .find(|trend| trend.data.iter().flatten().count() >= 2)
-        .map(|trend| trend.total_change)
+        ];
+        let has_points = |trend: &&SparkLine| {
+            trend
+                .data
+                .iter()
+                .flatten()
+                .filter(|value| value.is_finite())
+                .take(2)
+                .count()
+                == 2
+        };
+        trends
+            .into_iter()
+            .flatten()
+            .find(has_points)
+            .or_else(|| trends.into_iter().flatten().next())
     }
 }
 
@@ -229,6 +423,7 @@ struct CachedOverview {
 pub struct PoeNinjaClient {
     transport: Arc<dyn HttpTransport>,
     cache: HashMap<String, CachedOverview>,
+    retry_at: Option<Instant>,
 }
 
 impl fmt::Debug for PoeNinjaClient {
@@ -243,12 +438,13 @@ impl PoeNinjaClient {
         Self {
             transport,
             cache: HashMap::new(),
+            retry_at: None,
         }
     }
 
     pub(crate) fn lookup(
         &mut self,
-        league: &str,
+        market: &MarketScope,
         name: &str,
         categories: &[&str],
         base_type: Option<&str>,
@@ -257,24 +453,34 @@ impl PoeNinjaClient {
     ) -> Result<ReferencePrice, ReferenceError> {
         let name = normalize(name);
         let base_type = base_type.map(normalize);
-        let mut divine_rate = None;
+        let mut divine_rate = self.cached_currency_rate(market, "Divine Orb");
+        let preferred = preferred_types(market.game, &name);
+        let categories = preferred
+            .iter()
+            .filter(|category| categories.contains(category))
+            .chain(
+                categories
+                    .iter()
+                    .filter(|category| !preferred.contains(category)),
+            );
         for &category in categories {
-            let Some(overview) = self.overview(league, category, offline, Instant::now())? else {
+            let Some(overview) = self.overview(market, category, offline, Instant::now())? else {
                 continue;
             };
             if category == "Currency" {
                 divine_rate = overview
                     .lines
                     .iter()
-                    .find(|row| normalize(&row.name) == "divine orb" && positive(row.chaos_value))
-                    .map(|row| row.chaos_value);
+                    .find(|row| normalize(&row.name) == "divine orb" && positive(row.base_value))
+                    .map(|row| row.base_value)
+                    .or(divine_rate);
             }
             if let Some(line) = overview
                 .lines
                 .iter()
                 .filter(|line| {
                     normalize(&line.name) == name
-                        && positive(line.chaos_value)
+                        && positive(line.base_value)
                         && base_type.as_ref().is_none_or(|base| {
                             line.base_type
                                 .as_deref()
@@ -285,57 +491,90 @@ impl PoeNinjaClient {
                 })
                 .max_by_key(|line| line.listing_count().unwrap_or_default())
             {
+                let trend = line.trend();
                 return Ok(ReferencePrice {
                     name: line.name.clone(),
                     source: ReferenceSource::PoeNinja,
-                    base_amount: line.chaos_value,
-                    base_currency: "Chaos Orb".into(),
+                    base_amount: line.base_value,
+                    base_currency: match market.game {
+                        GameVersion::Poe1 => "Chaos Orb",
+                        GameVersion::Poe2 => "Exalted Orb",
+                    }
+                    .into(),
                     divine_amount: line.divine_value.filter(|value| positive(*value)).or_else(
                         || {
                             divine_rate
-                                .map(|rate| line.chaos_value / rate)
+                                .map(|rate| line.base_value / rate)
                                 .filter(|value| positive(*value))
                         },
                     ),
-                    change_7d_percent: line.change(),
+                    change_7d_percent: trend
+                        .filter(|trend| {
+                            line.trend_in_base != Some(false)
+                                && trend
+                                    .data
+                                    .iter()
+                                    .flatten()
+                                    .filter(|point| point.is_finite())
+                                    .take(2)
+                                    .count()
+                                    == 2
+                        })
+                        .and_then(|trend| trend.total_change)
+                        .filter(|change| change.is_finite()),
                     listing_count: line.listing_count(),
                     note: None,
+                    sparkline_7d: trend.map_or_else(Vec::new, |trend| {
+                        trend
+                            .data
+                            .iter()
+                            .map(|point| point.filter(|point| point.is_finite()))
+                            .collect()
+                    }),
+                    related: Vec::new(),
                 });
             }
         }
         Err(ReferenceError::Unavailable)
     }
 
-    pub(crate) fn cached_currency_rate(&self, league: &str, name: &str) -> Option<f64> {
+    pub(crate) fn cached_currency_rate(&self, market: &MarketScope, name: &str) -> Option<f64> {
         let name = normalize(name);
         let now = Instant::now();
-        ["Currency", "Fragment"].into_iter().find_map(|category| {
-            let url = overview_url(league, category);
+        let categories = match market.game {
+            GameVersion::Poe1 => &["Currency", "Fragment", "ExchangeFragment"][..],
+            GameVersion::Poe2 => &["Currency", "Fragments"][..],
+        };
+        categories.iter().find_map(|category| {
+            let (url, _) = overview_url(market, category);
             self.cache
                 .get(&url)
                 .filter(|entry| now.saturating_duration_since(entry.fetched_at) < TTL)?
                 .overview
                 .lines
                 .iter()
-                .find(|row| normalize(&row.name) == name && positive(row.chaos_value))
-                .map(|row| row.chaos_value)
+                .find(|row| normalize(&row.name) == name && positive(row.base_value))
+                .map(|row| row.base_value)
         })
     }
 
     fn overview(
         &mut self,
-        league: &str,
+        market: &MarketScope,
         category: &str,
         offline: bool,
         now: Instant,
     ) -> Result<Option<&Overview>, ReferenceError> {
-        let url = overview_url(league, category);
+        let (url, exchange) = overview_url(market, category);
         let cached = self.cache.get(&url);
         if cached.is_some_and(|entry| now.saturating_duration_since(entry.fetched_at) < TTL) {
             return Ok(self.cache.get(&url).map(|entry| &entry.overview));
         }
         if offline {
             return Ok(None);
+        }
+        if self.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return Err(ReferenceError::Status(429));
         }
         let response = match cached.and_then(|entry| entry.etag.as_deref()) {
             Some(etag) => self.transport.get_if_changed(&url, etag),
@@ -348,16 +587,26 @@ impl PoeNinjaClient {
             entry.fetched_at = now;
         } else {
             if !response.is_success() {
+                if response.status == 429 {
+                    let delay = response
+                        .headers
+                        .get("retry-after")
+                        .and_then(|value| value.parse().ok())
+                        .map_or(TTL, Duration::from_secs);
+                    let received_at = now.max(Instant::now());
+                    self.retry_at = received_at
+                        .checked_add(delay)
+                        .or_else(|| received_at.checked_add(TTL));
+                }
                 return Err(ReferenceError::Status(response.status));
             }
             let decode = |error: serde_json::Error| {
                 ReferenceError::Http(HttpError::Decode(error.to_string()))
             };
-            let overview = if category == "DivinationCard" {
-                serde_json::from_str::<CardOverview>(&response.body)
+            let overview = if exchange {
+                serde_json::from_str::<ExchangeOverview>(&response.body)
                     .map_err(decode)?
-                    .into_overview()
-                    .map_err(ReferenceError::Http)?
+                    .into_overview(market.game)
             } else {
                 serde_json::from_str(&response.body).map_err(decode)?
             };
@@ -384,15 +633,28 @@ impl PoeNinjaClient {
     }
 }
 
-fn overview_url(league: &str, category: &str) -> String {
-    let endpoint = match category {
-        "DivinationCard" => "exchange/current",
-        "Currency" | "Fragment" => "stash/current/currency",
-        _ => "stash/current/item",
+fn overview_url(market: &MarketScope, category: &str) -> (String, bool) {
+    let (game, endpoint) = match (market.game, category) {
+        (GameVersion::Poe2, _) => ("poe2", "exchange/current"),
+        (GameVersion::Poe1, "Currency" | "Fragment") => ("poe1", "stash/current/currency"),
+        (
+            GameVersion::Poe1,
+            "UniqueWeapon" | "UniqueArmour" | "UniqueAccessory" | "UniqueJewel" | "UniqueFlask"
+            | "UniqueMap" | "SkillGem" | "Invitation",
+        ) => ("poe1", "stash/current/item"),
+        (GameVersion::Poe1, _) => ("poe1", "exchange/current"),
     };
-    let league = encode_segment(league);
-    format!(
-        "https://poe.ninja/poe1/api/economy/{endpoint}/overview?league={league}&type={category}"
+    let league = encode_segment(&market.league);
+    let category = if category == "ExchangeFragment" {
+        "Fragment"
+    } else {
+        category
+    };
+    (
+        format!(
+            "https://poe.ninja/{game}/api/economy/{endpoint}/overview?league={league}&type={category}"
+        ),
+        endpoint == "exchange/current",
     )
 }
 
@@ -422,6 +684,59 @@ mod tests {
 
     use super::*;
     use crate::http::HttpResponse;
+
+    #[test]
+    fn poe2_exchange_converts_both_primary_units() -> serde_json::Result<()> {
+        for (primary, rates, primary_value) in [
+            ("divine", serde_json::json!({"exalted": 200.0}), 0.05),
+            ("exalted", serde_json::json!({"divine": 0.005}), 10.0),
+        ] {
+            let raw: ExchangeOverview = serde_json::from_value(serde_json::json!({
+                "core": {"primary": primary, "rates": rates, "items":[
+                    {"id":"exalted","name":"Exalted Orb"}, {"id":"divine","name":"Divine Orb"}
+                ]},
+                "items":[{"id":"desert-rune","name":"Desert Rune"}],
+                "lines":[
+                    {"id":"desert-rune","primaryValue":primary_value,
+                        "sparkline":{"data":[0.0,null,5.0],"totalChange":5.0}},
+                    {"id":"exalted","primaryValue":0.0049},
+                    {"id":"divine","primaryValue":201.0}
+                ]
+            }))?;
+            let overview = raw.into_overview(GameVersion::Poe2);
+            assert_eq!(overview.lines.len(), 3);
+            for (row, (base, divine)) in
+                overview
+                    .lines
+                    .iter()
+                    .zip([(10.0, 0.05), (1.0, 0.005), (200.0, 1.0)])
+            {
+                assert!((row.base_value - base).abs() < 1e-9);
+                assert!(
+                    row.divine_value
+                        .is_some_and(|value| (value - divine).abs() < 1e-9)
+                );
+            }
+            assert_eq!(
+                overview.lines[0].trend().map(|trend| trend.data.as_slice()),
+                Some(&[Some(0.0), None, Some(5.0)][..])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn older_reference_payload_defaults_to_empty_trend_and_related() -> serde_json::Result<()> {
+        let price: ReferencePrice = serde_json::from_value(serde_json::json!({
+            "name":"Divine Orb", "source":"poe_ninja", "base_amount":200.0, "base_currency":"Chaos Orb"
+        }))?;
+        assert!(price.sparkline_7d.is_empty());
+        assert!(price.related.is_empty());
+        let encoded = serde_json::to_value(price)?;
+        assert!(encoded.get("sparkline_7d").is_none());
+        assert!(encoded.get("related").is_none());
+        Ok(())
+    }
 
     #[derive(Default)]
     struct Transport {
@@ -459,24 +774,33 @@ mod tests {
         let transport = Arc::new(Transport::default());
         let mut client = PoeNinjaClient::new(transport.clone());
         let start = Instant::now();
+        let market = |league: &str| MarketScope {
+            game: GameVersion::Poe1,
+            league: league.into(),
+        };
         assert!(
             client
-                .overview("First", "SkillGem", false, start)?
+                .overview(&market("First"), "SkillGem", false, start)?
                 .is_some()
         );
         let expiry = start + TTL;
         assert!(
             client
-                .overview("First", "SkillGem", true, start + Duration::from_secs(599))?
+                .overview(
+                    &market("First"),
+                    "SkillGem",
+                    true,
+                    start + Duration::from_secs(599)
+                )?
                 .is_some()
         );
         assert!(
             client
-                .overview("First", "SkillGem", true, expiry)?
+                .overview(&market("First"), "SkillGem", true, expiry)?
                 .is_none()
         );
         assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 0);
-        let refreshed = client.overview("First", "SkillGem", false, expiry)?;
+        let refreshed = client.overview(&market("First"), "SkillGem", false, expiry)?;
         assert_eq!(
             refreshed
                 .and_then(|overview| overview.lines.first())
@@ -490,15 +814,19 @@ mod tests {
         for i in 0..MAX_ENTRIES {
             assert!(
                 client
-                    .overview(&format!("League {i}"), "SkillGem", false, later)?
+                    .overview(&market(&format!("League {i}")), "SkillGem", false, later)?
                     .is_some()
             );
         }
         assert_eq!(client.cache.len(), MAX_ENTRIES);
-        assert!(client.overview("First", "SkillGem", true, later)?.is_none());
         assert!(
             client
-                .overview("League 0", "SkillGem", true, later)?
+                .overview(&market("First"), "SkillGem", true, later)?
+                .is_none()
+        );
+        assert!(
+            client
+                .overview(&market("League 0"), "SkillGem", true, later)?
                 .is_some()
         );
         Ok(())

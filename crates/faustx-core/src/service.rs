@@ -19,8 +19,9 @@ use crate::http::{HttpTransport, UreqTransport};
 use crate::model::{GameVersion, ItemRarity, Locale, ParsedItem, TradeQuery};
 use crate::parser::{ParseError, parse_item_text};
 use crate::poe_ninja::{
-    ALL_TYPES, CURRENCY_TYPES, PoeNinjaClient, ReferenceError, ReferencePrice, ReferenceSource,
-    ReferenceTarget, positive, unique_types,
+    PoeNinjaClient, ReferenceError, ReferencePrice, ReferenceSource, ReferenceTarget,
+    RelatedReferencePrice, all_types, currency_types, positive, preferred_types, related_items,
+    unique_types,
 };
 use crate::query::{
     QueryOptions, build_trade_query, official_trade_query_url, query_from_lookup_hit,
@@ -243,6 +244,50 @@ impl CoreService {
         target: ReferenceTarget<'_>,
         offline: bool,
     ) -> Result<ReferencePrice, ReferenceError> {
+        let mut price = self.reference_quote(market, target, offline)?;
+        let mut offline = offline;
+        price.related = related_items(market.game, &price.name)
+            .filter_map(|(name, categories)| {
+                let cached = self.local_reference_price(market, name).or_else(|| {
+                    self.poe_ninja
+                        .lookup(market, name, categories, None, None, true)
+                        .ok()
+                });
+                let quote = cached.or_else(|| {
+                    if offline {
+                        return None;
+                    }
+                    match self
+                        .poe_ninja
+                        .lookup(market, name, categories, None, None, false)
+                    {
+                        Ok(quote) => Some(quote),
+                        Err(ReferenceError::Unavailable) => None,
+                        Err(_) => {
+                            offline = true;
+                            None
+                        }
+                    }
+                })?;
+                Some(RelatedReferencePrice {
+                    localized_name: Self::reference_labels(&self.lookup, market.game, &quote.name),
+                    name: quote.name,
+                    base_amount: quote.base_amount,
+                    base_currency: quote.base_currency,
+                    divine_amount: quote.divine_amount,
+                    change_7d_percent: quote.change_7d_percent,
+                })
+            })
+            .collect();
+        Ok(price)
+    }
+
+    fn reference_quote(
+        &mut self,
+        market: &MarketScope,
+        target: ReferenceTarget<'_>,
+        offline: bool,
+    ) -> Result<ReferencePrice, ReferenceError> {
         let item = match target {
             ReferenceTarget::Item(item) if item.game == market.game => Some(item),
             ReferenceTarget::Item(_) => return Err(ReferenceError::Unavailable),
@@ -259,54 +304,68 @@ impl CoreService {
         if currency_candidate && let Some(price) = self.local_reference_price(market, name) {
             return Ok(price);
         }
-        if market.game != GameVersion::Poe1 {
-            return Err(ReferenceError::Unavailable);
-        }
-        let (name, categories, base_type) = match item {
-            Some(item) => {
-                let categories = match item.rarity {
-                    ItemRarity::Currency => CURRENCY_TYPES,
-                    ItemRarity::Unique => {
-                        unique_types(item.category.as_deref().unwrap_or_default())
-                    }
-                    ItemRarity::Gem => &["SkillGem"],
-                    ItemRarity::DivinationCard => &["DivinationCard"],
-                    _ => return Err(ReferenceError::Unavailable),
-                };
-                let base_type = (item.rarity == ItemRarity::Unique)
-                    .then(|| {
-                        self.catalog
-                            .items
-                            .iter()
-                            .find(|entry| {
-                                entry.game == market.game
-                                    && Some(entry.id.as_str()) == item.item_identity.as_deref()
-                            })
-                            .and_then(|entry| entry.base_type.as_ref().map(|base| base.en.as_str()))
-                            .or_else(|| {
-                                (item.source_locale == Locale::En && item.name != item.base_type)
-                                    .then_some(item.base_type.as_str())
-                            })
-                    })
-                    .flatten();
-                let english = item
-                    .localized_name
-                    .as_ref()
-                    .map(|name| name.en.as_str())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| {
-                        if item.rarity == ItemRarity::Currency {
-                            Self::reference_name(&self.catalog, &self.lookup, market.game, name).0
-                        } else {
-                            name
-                        }
-                    });
-                (english, categories, base_type)
+        let (name, categories, base_type) = if let Some(item) = item {
+            let english = item
+                .localized_name
+                .as_ref()
+                .map(|name| name.en.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    Self::reference_name(&self.catalog, &self.lookup, market.game, name).0
+                });
+            if market.game == GameVersion::Poe2
+                && english.starts_with("Uncut ")
+                && let Some(level) = item
+                    .properties
+                    .get("level")
+                    .and_then(|level| level.split_whitespace().next())
+            {
+                let name = format!("{english} (Level {level})");
+                return self
+                    .poe_ninja
+                    .lookup(market, &name, &["UncutGems"], None, None, offline);
             }
-            None => Self::reference_name(&self.catalog, &self.lookup, market.game, name),
+            let categories = match (market.game, item.rarity) {
+                (_, ItemRarity::Currency) => currency_types(market.game),
+                (GameVersion::Poe1, ItemRarity::Unique) => {
+                    unique_types(item.category.as_deref().unwrap_or_default())
+                }
+                (GameVersion::Poe1, ItemRarity::Gem) => &["SkillGem"],
+                (GameVersion::Poe1, ItemRarity::DivinationCard) => &["DivinationCard"],
+                (GameVersion::Poe2, ItemRarity::Gem) => &["LineageSupportGems"],
+                (_, ItemRarity::Normal | ItemRarity::Unknown) => {
+                    let preferred = preferred_types(market.game, &normalize(english));
+                    if preferred.is_empty() {
+                        return Err(ReferenceError::Unavailable);
+                    }
+                    preferred
+                }
+                _ => return Err(ReferenceError::Unavailable),
+            };
+            let base_type = (item.rarity == ItemRarity::Unique)
+                .then(|| {
+                    self.catalog
+                        .items
+                        .iter()
+                        .find(|entry| {
+                            entry.game == market.game
+                                && Some(entry.id.as_str()) == item.item_identity.as_deref()
+                        })
+                        .and_then(|entry| entry.base_type.as_ref().map(|base| base.en.as_str()))
+                        .or_else(|| {
+                            (item.source_locale == Locale::En && item.name != item.base_type)
+                                .then_some(item.base_type.as_str())
+                        })
+                })
+                .flatten();
+            (english, categories, base_type)
+        } else {
+            let (english, categories) =
+                Self::reference_name(&self.catalog, &self.lookup, market.game, name);
+            (english, categories, None)
         };
         self.poe_ninja
-            .lookup(&market.league, name, categories, base_type, item, offline)
+            .lookup(market, name, categories, base_type, item, offline)
     }
 
     fn local_reference_price(&self, market: &MarketScope, name: &str) -> Option<ReferencePrice> {
@@ -360,6 +419,8 @@ impl CoreService {
             change_7d_percent: None,
             listing_count: None,
             note,
+            sparkline_7d: Vec::new(),
+            related: Vec::new(),
         })
     }
 
@@ -368,7 +429,7 @@ impl CoreService {
         lookup: &CrossLocaleIndex,
         game: GameVersion,
         name: &'a str,
-    ) -> (&'a str, &'static [&'static str], Option<&'a str>) {
+    ) -> (&'a str, &'static [&'static str]) {
         let hits = lookup.lookup(&LookupRequest {
             query: name.to_owned(),
             game: Some(game),
@@ -383,30 +444,49 @@ impl CoreService {
                 .iter()
                 .find(|entry| entry.game == game && entry.id == hit.id)
         {
-            return (&entry.name.en, CURRENCY_TYPES, None);
+            return (&entry.name.en, currency_types(game));
         }
         let normalized = normalize(name);
         if let Some(entry) = catalog.items.iter().find(|entry| {
             entry.game == game
-                && matches!(
-                    entry.kind,
-                    ItemKind::Unique | ItemKind::Gem | ItemKind::DivinationCard
-                )
+                && entry.kind != ItemKind::BaseType
                 && !entry.name.en.is_empty()
                 && [&entry.name.en, &entry.name.ja]
                     .into_iter()
                     .chain(&entry.aliases)
                     .any(|label| normalize(label) == normalized)
         }) {
-            let categories = match entry.kind {
-                ItemKind::Unique => unique_types(&entry.category),
-                ItemKind::Gem => &["SkillGem"],
-                ItemKind::DivinationCard => &["DivinationCard"],
-                _ => ALL_TYPES,
+            let categories = match (game, entry.kind) {
+                (GameVersion::Poe1, ItemKind::Unique) => unique_types(&entry.category),
+                (GameVersion::Poe1, ItemKind::Gem) => &["SkillGem"],
+                (GameVersion::Poe1, ItemKind::DivinationCard) => &["DivinationCard"],
+                (_, ItemKind::Currency) => currency_types(game),
+                _ => all_types(game),
             };
-            return (&entry.name.en, categories, None);
+            return (&entry.name.en, categories);
         }
-        (name, ALL_TYPES, None)
+        (name, all_types(game))
+    }
+
+    fn reference_labels(
+        lookup: &CrossLocaleIndex,
+        game: GameVersion,
+        name: &str,
+    ) -> Option<crate::LocalizedText> {
+        [LookupKind::Currency, LookupKind::Item]
+            .into_iter()
+            .find_map(|kind| {
+                lookup
+                    .lookup(&LookupRequest {
+                        query: name.to_owned(),
+                        game: Some(game),
+                        kind: Some(kind),
+                        limit: Some(1),
+                    })
+                    .into_iter()
+                    .find(|hit| hit.score == 100 && normalize(&hit.text.en) == normalize(name))
+                    .map(|hit| hit.text)
+            })
     }
 
     /// Loads available hourly data from disk without issuing requests.
@@ -443,7 +523,56 @@ impl CoreService {
             snapshot: self.exchange_snapshot(&request.market),
             custom: Some(&self.custom_rates),
         };
-        bulk::assess(request, &rates, &self.catalog, &self.lookup)
+        bulk::assess(request, &rates, &self.catalog, &self.lookup, |_, _| None)
+    }
+
+    /// Values a list using custom and official rates, then poe.ninja for missing rows.
+    /// Offline appraisal only reads the synchronized exchange and fresh overview caches.
+    ///
+    /// # Errors
+    /// Returns an error if the total or a divine equivalent cannot be represented.
+    pub fn assess_bulk_with_reference(
+        &mut self,
+        request: &BulkAssessRequest,
+        offline: bool,
+    ) -> Result<BulkValuationReport, ExchangeError> {
+        let market = &request.market;
+        let rates = ConversionRates {
+            game: market.game,
+            league: &market.league,
+            snapshot: self.snapshots.get(market),
+            custom: Some(&self.custom_rates),
+        };
+        let mut offline = offline;
+        let client = &mut self.poe_ninja;
+        bulk::assess(
+            request,
+            &rates,
+            &self.catalog,
+            &self.lookup,
+            |query, cache_only| {
+                let (name, categories) =
+                    Self::reference_name(&self.catalog, &self.lookup, market.game, query);
+                let quote = client
+                    .lookup(market, name, categories, None, None, true)
+                    .ok()
+                    .or_else(|| {
+                        if offline || cache_only {
+                            return None;
+                        }
+                        match client.lookup(market, name, categories, None, None, false) {
+                            Ok(quote) => Some(quote),
+                            Err(ReferenceError::Unavailable) => None,
+                            Err(_) => {
+                                offline = true;
+                                None
+                            }
+                        }
+                    })?;
+                let labels = Self::reference_labels(&self.lookup, market.game, &quote.name);
+                Some((quote, labels))
+            },
+        )
     }
 
     #[must_use]
@@ -483,7 +612,7 @@ impl CoreService {
     }
 
     /// Converts a live listing using only local data. Custom and exchange quotes
-    /// take precedence over existing `PoE1` poe.ninja currency quotes.
+    /// take precedence over existing poe.ninja currency quotes.
     #[must_use]
     pub fn convert_live_price(
         &self,
@@ -532,11 +661,8 @@ impl CoreService {
             if let Ok((_, _, rate, _)) = rates.valuation_quote(&self.catalog, &self.lookup, id) {
                 return Some(rate);
             }
-            if market.game != GameVersion::Poe1 {
-                return None;
-            }
             let name = entry.map_or(text, |entry| entry.name.en.as_str());
-            self.poe_ninja.cached_currency_rate(&market.league, name)
+            self.poe_ninja.cached_currency_rate(market, name)
         };
         Some(amount * (quote(from, from_entry)? / quote(to, to_entry)?))
     }

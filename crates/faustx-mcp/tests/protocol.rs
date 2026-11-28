@@ -252,6 +252,86 @@ fn reference_price_accepts_names_and_copy_text_without_network_in_offline_mode()
 }
 
 #[test]
+fn poe2_mcp_returns_related_prices_and_bulk_sources_from_the_shared_cache() {
+    #[derive(Default)]
+    struct Prices(AtomicUsize);
+
+    impl HttpTransport for Prices {
+        fn get(&self, url: &str) -> Result<HttpResponse, HttpError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let body = if url.starts_with("https://web.poecdn.com/api/currency-exchange/poe2/") {
+                json!({"markets":[]})
+            } else if url
+                == "https://poe.ninja/poe2/api/economy/exchange/current/overview?league=Standard&type=Fragments"
+            {
+                json!({
+                    "core":{"primary":"exalted","rates":{"divine":0.005}},
+                    "items":[
+                        {"id":"ancient","name":"Ancient Crisis Fragment"},
+                        {"id":"weathered","name":"Weathered Crisis Fragment"}
+                    ],
+                    "lines":[
+                        {"id":"ancient","primaryValue":100.0,"sparkline":{"data":[0.0,null,1.5],"totalChange":1.5}},
+                        {"id":"weathered","primaryValue":25.0}
+                    ]
+                })
+            } else {
+                return Err(HttpError::Transport(format!("unexpected URL {url}")));
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: body.to_string(),
+            })
+        }
+
+        fn post_json(&self, _url: &str, _body: &Value) -> Result<HttpResponse, HttpError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(HttpError::Transport("unexpected POST".into()))
+        }
+    }
+
+    let dir = TestDirectory::new().unwrap();
+    let transport = Arc::new(Prices::default());
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let mut bulk_args = json!({
+        "game":"poe2","league":"Standard","text":"Ancient Crisis Fragment x 2\nWeathered Crisis Fragment",
+        "offline":true
+    });
+    let cold = call(&mut server, "assess_bulk_items", bulk_args.clone());
+    assert_eq!(cold["valued"], json!([]));
+    assert_eq!(cold["unvalued"].as_array().map(Vec::len), Some(2));
+    assert_eq!(transport.0.load(Ordering::Relaxed), 0);
+
+    bulk_args["offline"] = json!(false);
+    let online = call(&mut server, "assess_bulk_items", bulk_args.clone());
+    assert_eq!(online["unvalued"], json!([]));
+    assert_eq!(online["total_base"], json!(225.0));
+    assert_eq!(online["total_divine"], json!(1.125));
+    assert_eq!(online["valued"][0]["source"], "poe_ninja");
+    assert_eq!(online["valued"][0]["unit_divine_price"], json!(0.5));
+    let requests = transport.0.load(Ordering::Relaxed);
+    assert!(requests > 0);
+
+    let price = call(
+        &mut server,
+        "get_reference_price",
+        json!({
+            "game":"poe2","league":"Standard","name":"Ancient Crisis Fragment","offline":true
+        }),
+    );
+    assert_eq!(price["base_currency"], "Exalted Orb");
+    assert_eq!(price["divine_amount"], json!(0.5));
+    assert_eq!(price["sparkline_7d"], json!([0.0, null, 1.5]));
+    assert_eq!(price["related"][0]["name"], "Weathered Crisis Fragment");
+    assert_eq!(price["related"][0]["base_amount"], json!(25.0));
+    bulk_args["offline"] = json!(true);
+    let warm = call(&mut server, "assess_bulk_items", bulk_args);
+    assert_eq!(warm["valued"], online["valued"]);
+    assert_eq!(transport.0.load(Ordering::Relaxed), requests);
+}
+
+#[test]
 fn compares_two_item_texts_over_mcp() {
     let dir = TestDirectory::new().unwrap();
     let transport = Arc::new(Official::default());

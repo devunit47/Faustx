@@ -686,11 +686,7 @@ fn reference_chip(
         ReferenceSource::OfficialExchange => tr(locale, "公式 Exchange", "Official Exchange"),
         ReferenceSource::PoeNinja => "poe.ninja",
     };
-    let unit = match price.base_currency.as_str() {
-        "Chaos Orb" => "c",
-        "Exalted Orb" => "ex",
-        unit => unit,
-    };
+    let unit = reference_unit(&price.base_currency);
     let divine = price.divine_amount.map_or_else(String::new, |value| {
         format!(" ({} div)", compact_number(value))
     });
@@ -704,9 +700,105 @@ fn reference_chip(
     let color = rgb(readable_text(palette.highlight, palette.surface));
     div()
         .flex()
-        .flex_wrap()
+        .flex_col()
+        .min_w_0()
+        .max_w_full()
         .gap_1()
-        .child(badge(text, color.into()))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(badge(text, color.into()))
+                .children(reference_sparkline(&price.sparkline_7d, palette, cx)),
+        )
+        .when(!price.related.is_empty(), |chip| {
+            let quotes = price
+                .related
+                .iter()
+                .map(|quote| {
+                    let name = quote
+                        .localized_name
+                        .as_ref()
+                        .map(|name| name.get(locale))
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(&quote.name);
+                    format!(
+                        "{name} {} {}",
+                        compact_number(quote.base_amount),
+                        reference_unit(&quote.base_currency)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let text = format!("{} · {quotes}", tr(locale, "関連", "Related"));
+            chip.child(
+                hint(cx, text.clone())
+                    .text_xs()
+                    .truncate()
+                    .id("related-reference-prices")
+                    .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)),
+            )
+        })
+}
+
+fn reference_unit(currency: &str) -> &str {
+    match currency {
+        "Chaos Orb" => "c",
+        "Exalted Orb" => "ex",
+        unit => unit,
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "A bounded chart height is converted to GPUI pixels."
+)]
+fn reference_sparkline(
+    points: &[Option<f64>],
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Option<Div> {
+    let points = &points[points.len().saturating_sub(7)..];
+    let mut valid = points
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|value| value.is_finite());
+    let first = valid.next()?;
+    let second = valid.next()?;
+    let (min, max, last) = valid.fold(
+        (first.min(second), first.max(second), second),
+        |(min, max, _), point| (min.min(point), max.max(point), point),
+    );
+    let trend = if last > first {
+        palette.success
+    } else if last < first {
+        palette.danger
+    } else {
+        palette.highlight
+    };
+    let scale = min.abs().max(max.abs()).max(1.0);
+    let span = max / scale - min / scale;
+    Some(
+        div()
+            .flex()
+            .items_end()
+            .gap(px(1.))
+            .h(px(12.))
+            .children(points.iter().map(|point| {
+                let Some(value) = point.filter(|value| value.is_finite()) else {
+                    return div().w(px(2.)).h(px(1.)).bg(cx.theme().border);
+                };
+                let height = if span > 0. {
+                    2. + 10. * ((value / scale - min / scale) / span)
+                } else {
+                    7.
+                };
+                div().w(px(2.)).h(px(height as f32)).bg(rgb(trend))
+            })),
+    )
 }
 
 fn compact_number(value: f64) -> String {

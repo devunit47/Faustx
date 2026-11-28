@@ -284,7 +284,7 @@ fn assess_bulk(
         None
     };
     let report = service
-        .assess_bulk(&BulkAssessRequest { market, items })
+        .assess_bulk_with_reference(&BulkAssessRequest { market, items }, false)
         .map_err(|error| detail(&error))?;
     Ok(WorkflowUpdate::BulkAssessed(report, cache_warning))
 }

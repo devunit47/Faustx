@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf};
 
 use faustx_core::{
-    BulkValuationReport, GameVersion, Locale,
+    BulkValuationReport, GameVersion, Locale, ReferenceSource,
     live_search::LiveSearchNotification,
     whisper::{TradeWhisper, WhisperAction, WhisperDirection},
 };
@@ -501,8 +501,12 @@ impl Overlay {
                 list_row(cx).child(div().font_semibold().child(name)).child(hint(cx, format!(
                     "{} × {:.4} {base} = {:.4} {base}{}",
                     item.quantity, item.unit_base_price, item.subtotal_base_price,
-                    if item.used_custom_rate { tr(locale, " · カスタムレート", " · Custom rate") } else { "" }
-                )))
+                    if item.used_custom_rate { tr(locale, " · カスタムレート", " · Custom rate") }
+                    else if item.source == Some(ReferenceSource::PoeNinja) { " · poe.ninja" }
+                    else { "" }
+                ))).children(item.unit_divine_price.zip(item.subtotal_divine).map(|(unit, subtotal)|
+                    hint(cx, format!("{} × {unit:.4} div = {subtotal:.4} div", item.quantity))
+                ))
             }))
             .when(!report.unvalued.is_empty(), |panel| panel
                 .child(heading(tr(locale, "未査定", "Unvalued")))
