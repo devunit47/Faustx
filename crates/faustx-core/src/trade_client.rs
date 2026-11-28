@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,8 @@ const EN_HOST: &str = "https://www.pathofexile.com";
 const JA_HOST: &str = "https://jp.pathofexile.com";
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const CACHE_CAPACITY: usize = 64;
+pub const LISTINGS_PER_FETCH: usize = 10;
+const MAX_SEARCH_IDS: usize = 100;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TradeLeague {
@@ -109,6 +111,26 @@ pub struct PriceCheckResult {
     pub listings: Vec<PriceListing>,
     pub summary: PriceSummary,
     pub official_trade_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_ids: Vec<String>,
+}
+
+impl PriceCheckResult {
+    pub fn append_listings(&mut self, listings: Vec<PriceListing>, consumed: usize) {
+        let mut seen: HashSet<_> = self
+            .listings
+            .iter()
+            .map(|listing| listing.id.clone())
+            .collect();
+        self.listings.extend(
+            listings
+                .into_iter()
+                .filter(|listing| seen.insert(listing.id.clone())),
+        );
+        self.remaining_ids
+            .drain(..consumed.min(self.remaining_ids.len()));
+        self.summary = summarize_listings(self.listings.iter());
+    }
 }
 
 /// Keeps the first result per named seller, preserving the Trade search's price order.
@@ -274,16 +296,10 @@ impl TradeClient {
         bypass_cache: bool,
     ) -> Result<PriceCheckResult, TradeClientError> {
         let league_segment = encode_segment(league);
-        let (search, search_policy, fetch_policy, realm) = match query.game {
-            GameVersion::Poe1 => ("trade/search", "poe1/search", "poe1/fetch", ""),
-            GameVersion::Poe2 => (
-                "trade2/search/poe2",
-                "poe2/search",
-                "poe2/fetch",
-                "&realm=poe2",
-            ),
+        let (search, search_policy) = match query.game {
+            GameVersion::Poe1 => ("trade/search", "poe1/search"),
+            GameVersion::Poe2 => ("trade2/search/poe2", "poe2/search"),
         };
-        let api = trade_path(query.game);
         let search_host = locale_host(query.official_payload_locale());
         let url = format!("{search_host}/api/{search}/{league_segment}");
         let payload = query.to_official_payload(&self.catalog);
@@ -294,38 +310,30 @@ impl TradeClient {
             bypass_cache,
             decode_json,
         )?;
-        let ids = result
-            .result
-            .iter()
-            .take(max_fetch.min(10))
-            .map(|id| encode_segment(id))
-            .collect::<Vec<_>>();
-        let listings = if ids.is_empty() {
-            Vec::new()
-        } else {
-            let query_id = encode_segment(&result.id);
-            let url = format!(
-                "{search_host}/api/{api}/fetch/{}?query={query_id}{realm}",
-                ids.join(",")
-            );
-            let fetched: Envelope<Option<FetchedListing>> =
-                self.request(fetch_policy, url, None, bypass_cache, decode_json)?;
-            let mut listings: Vec<_> = fetched
-                .result
-                .into_iter()
-                .flatten()
-                .filter_map(FetchedListing::priced)
-                .collect();
-            // Fetch returns item details. Search supplies their ranked order.
-            let ranked_ids = &result.result[..ids.len()];
-            listings.sort_by_key(|listing| {
-                ranked_ids
-                    .iter()
-                    .position(|id| id == &listing.id)
-                    .unwrap_or(usize::MAX)
-            });
-            listings
-        };
+        let fetched_id_count = result.result.len().min(max_fetch).min(LISTINGS_PER_FETCH);
+        let listings = self.fetch_listings(
+            query.game,
+            search_host,
+            &result.id,
+            &result.result[..fetched_id_count],
+            bypass_cache,
+        )?;
+        if result.result.len() > fetched_id_count {
+            // Continue on the same host, including searches imported with Japanese selectors.
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| TradeClientError::StateUnavailable)?;
+            state
+                .search_hosts
+                .retain(|(game, id, _)| *game != query.game || id != &result.id);
+            if state.search_hosts.len() == CACHE_CAPACITY {
+                state.search_hosts.pop_front();
+            }
+            state
+                .search_hosts
+                .push_back((query.game, result.id.clone(), search_host));
+        }
         let summary = summarize_listings(listings.iter());
         Ok(PriceCheckResult {
             official_trade_url: query.official_browser_url(
@@ -338,7 +346,74 @@ impl TradeClient {
             total: result.total,
             listings,
             summary,
+            remaining_ids: result
+                .result
+                .into_iter()
+                .take(MAX_SEARCH_IDS)
+                .skip(fetched_id_count)
+                .collect(),
         })
+    }
+
+    /// # Errors
+    /// Returns an error if listing retrieval fails or sends invalid data.
+    pub fn fetch_more_listings(
+        &self,
+        game: GameVersion,
+        search_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<PriceListing>, TradeClientError> {
+        let ids = &ids[..ids.len().min(LISTINGS_PER_FETCH)];
+        let host = self
+            .state
+            .lock()
+            .map_err(|_| TradeClientError::StateUnavailable)?
+            .search_hosts
+            .iter()
+            .find(|(search_game, id, _)| *search_game == game && id == search_id)
+            .map_or(EN_HOST, |(_, _, host)| *host);
+        let mut listings = self.fetch_listings(game, host, search_id, ids, false)?;
+        listings.retain(|listing| ids.contains(&listing.id));
+        Ok(listings)
+    }
+
+    fn fetch_listings(
+        &self,
+        game: GameVersion,
+        host: &str,
+        search_id: &str,
+        ids: &[String],
+        bypass_cache: bool,
+    ) -> Result<Vec<PriceListing>, TradeClientError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (policy, realm) = match game {
+            GameVersion::Poe1 => ("poe1/fetch", ""),
+            GameVersion::Poe2 => ("poe2/fetch", "&realm=poe2"),
+        };
+        let api = trade_path(game);
+        let query_id = encode_segment(search_id);
+        let segments: Vec<_> = ids.iter().map(|id| encode_segment(id)).collect();
+        let url = format!(
+            "{host}/api/{api}/fetch/{}?query={query_id}{realm}",
+            segments.join(",")
+        );
+        let fetched: Envelope<Option<FetchedListing>> =
+            self.request(policy, url, None, bypass_cache, decode_json)?;
+        let mut listings: Vec<_> = fetched
+            .result
+            .into_iter()
+            .flatten()
+            .filter_map(FetchedListing::priced)
+            .collect();
+        // Fetch returns item details. Search supplies their ranked order.
+        listings.sort_by_key(|listing| {
+            ids.iter()
+                .position(|id| id == &listing.id)
+                .unwrap_or(usize::MAX)
+        });
+        Ok(listings)
     }
 
     /// Builds the requested game's catalog on top of the bilingual offline seed.
@@ -489,6 +564,7 @@ fn decode_json<T: serde::de::DeserializeOwned>(body: &Arc<str>) -> Result<T, Tra
 struct ClientState {
     limiter: RateLimiter,
     cache: ResponseCache,
+    search_hosts: VecDeque<(GameVersion, String, &'static str)>,
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]

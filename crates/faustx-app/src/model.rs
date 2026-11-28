@@ -20,7 +20,7 @@ use faustx_core::{
     official_trade_url, parse_item_text,
     query::StatBounds,
     service::LookupHit,
-    trade_client::{PriceCheckResult, is_trade_league_name},
+    trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
 };
 use faustx_data::Catalog;
 use faustx_win32::open_url_in_browser;
@@ -1440,9 +1440,14 @@ impl Model {
         }
     }
 
-    fn trade_rate_limited(&self) -> bool {
+    pub fn trade_retry_wait(&self) -> Option<Duration> {
         self.trade_retry_at
-            .is_some_and(|until| Instant::now() < until)
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .filter(|wait| !wait.is_zero())
+    }
+
+    fn trade_rate_limited(&self) -> bool {
+        self.trade_retry_wait().is_some()
     }
 
     fn can_auto_search_item(&self) -> bool {
@@ -1523,6 +1528,28 @@ impl Model {
             && let Some(search) = self.current_search()
         {
             self.submit(Job::Prices(search, self.locale), searching());
+        }
+    }
+
+    pub fn fetch_more_prices(&mut self) {
+        if !self.can_submit() || self.trade_rate_limited() {
+            return;
+        }
+        if let Some(prices) = &self.prices
+            && !prices.remaining_ids.is_empty()
+        {
+            self.submit(
+                Job::FetchMorePrices {
+                    game: self
+                        .external_search
+                        .as_ref()
+                        .map_or(self.market.game, |search| search.query.game),
+                    search_id: prices.search_id.clone(),
+                    ids: prices.remaining_ids[..prices.remaining_ids.len().min(LISTINGS_PER_FETCH)]
+                        .to_vec(),
+                },
+                Message::new("追加の出品を取得中…", "Loading more listings…"),
+            );
         }
     }
 
@@ -1860,6 +1887,24 @@ impl Model {
                 }
             }
             Output::Prices(output) => self.apply_prices(*output),
+            Output::MorePrices {
+                search_id,
+                listings,
+                consumed,
+            } => {
+                if let Some(prices) = &mut self.prices
+                    && prices.search_id == search_id
+                {
+                    prices.append_listings(listings, consumed);
+                    let count = prices.summary.count;
+                    Message::new(
+                        format!("価格付き出品を合計 {count} 件取得しました"),
+                        format!("Fetched {count} priced listings in total"),
+                    )
+                } else {
+                    self.status.clone()
+                }
+            }
             Output::ReferencePrice(result) => self.apply_reference_price(result),
             Output::Convert(conversion)
                 if self.pending_result == Some(PendingResult::Conversion) =>
@@ -3842,9 +3887,64 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn more_prices_keeps_candidates_on_retry_and_ignores_a_replaced_search() {
+        let (mut model, jobs) = ready_model();
+        let mut first = empty_result();
+        first.remaining_ids = (0..15).map(|id| format!("r{id}")).collect();
+        model.prices = Some(first.clone());
+
+        model.fetch_more_prices();
+        let Job::FetchMorePrices {
+            game,
+            search_id,
+            ids,
+        } = jobs.try_recv().unwrap()
+        else {
+            unreachable!("additional fetch job");
+        };
+        assert_eq!(game, model.market.game);
+        assert_eq!(search_id, first.search_id);
+        assert_eq!(ids, first.remaining_ids[..10]);
+        model.fetch_more_prices();
+        assert!(jobs.try_recv().is_err());
+
+        model.receive(Event::Complete(Err(JobError::RateLimit(30))));
+        assert_eq!(model.prices.as_ref(), Some(&first));
+        model.fetch_more_prices();
+        assert!(jobs.try_recv().is_err());
+
+        model.trade_retry_at = Some(Instant::now());
+        model.fetch_more_prices();
+        assert!(matches!(jobs.try_recv(), Ok(Job::FetchMorePrices { .. })));
+        assert_ne!(
+            model.parse_clipboard(ITEM.into(), None, false),
+            ClipboardLoad::Ignored
+        );
+        assert!(model.prices.is_none());
+        let mut replacement = empty_result();
+        replacement.search_id = "other-search".into();
+        replacement.remaining_ids = vec!["other-listing".into()];
+        model.prices = Some(replacement.clone());
+        model.receive(Event::Complete(Ok(Output::MorePrices {
+            search_id,
+            listings: Vec::new(),
+            consumed: 10,
+        })));
+        assert_eq!(model.prices.as_ref(), Some(&replacement));
+
+        model.receive(Event::Complete(Ok(Output::MorePrices {
+            search_id: replacement.search_id,
+            listings: Vec::new(),
+            consumed: 1,
+        })));
+        assert!(model.prices.as_ref().unwrap().remaining_ids.is_empty());
+    }
+
     fn empty_result() -> PriceCheckResult {
         PriceCheckResult {
             search_id: "mock".into(),
+            remaining_ids: Vec::new(),
             total: Some(0),
             listings: Vec::new(),
             summary: PriceSummary {

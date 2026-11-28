@@ -11,7 +11,9 @@ use faustx_core::{
     AffixKind, CorruptedFilter, EquipmentMetrics, GameVersion, ItemRarity, ListedWithin, Locale,
     ParsedItem, ParsedModifier, ReferenceError, ReferencePriceResult, ReferenceSource, StatKind,
     TradeStatus, UnidentifiedCandidate,
-    trade_client::{PriceCheckResult, summarize_listings, unique_seller_listings},
+    trade_client::{
+        LISTINGS_PER_FETCH, PriceCheckResult, summarize_listings, unique_seller_listings,
+    },
 };
 use faustx_win32::CopyMode;
 use gpui_kit::{
@@ -1822,14 +1824,16 @@ impl Overlay {
             .gap_1()
             .child(self.results_heading(prices, excluded, model, cx));
         if listings.is_empty() {
-            return section.child(hint(
-                cx,
-                tr(
-                    locale,
-                    "価格付きの出品はありません。",
-                    "No priced listings.",
-                ),
-            ));
+            return section
+                .child(hint(
+                    cx,
+                    tr(
+                        locale,
+                        "価格付きの出品はありません。",
+                        "No priced listings.",
+                    ),
+                ))
+                .children(load_more_listings(prices, model, cx));
         }
         section = section.child(
             result_cells(
@@ -1856,23 +1860,25 @@ impl Overlay {
                 hint(cx, listing.indexed_label(now, locale)),
             ));
         }
-        section.child(div().flex().flex_wrap().gap_2().pt_1().children(
-            summary.by_currency.iter().map(|(currency, stats)| {
-                hint(
-                    cx,
-                    format!(
-                        "{currency} · {} {} · {} {} · {} {}",
-                        stats.count,
-                        tr(locale, "件", "listings"),
-                        tr(locale, "最安", "Min"),
-                        stats.minimum,
-                        tr(locale, "中央値", "Median"),
-                        stats.median,
-                    ),
-                )
-                .text_xs()
-            }),
-        ))
+        section
+            .child(div().flex().flex_wrap().gap_2().pt_1().children(
+                summary.by_currency.iter().map(|(currency, stats)| {
+                    hint(
+                        cx,
+                        format!(
+                            "{currency} · {} {} · {} {} · {} {}",
+                            stats.count,
+                            tr(locale, "件", "listings"),
+                            tr(locale, "最安", "Min"),
+                            stats.minimum,
+                            tr(locale, "中央値", "Median"),
+                            stats.median,
+                        ),
+                    )
+                    .text_xs()
+                }),
+            ))
+            .children(load_more_listings(prices, model, cx))
     }
 
     fn results_heading(
@@ -1956,6 +1962,46 @@ impl Overlay {
                 })
             })
     }
+}
+
+fn load_more_listings(
+    prices: &PriceCheckResult,
+    model: &Model,
+    cx: &Context<Overlay>,
+) -> Option<Div> {
+    let remaining = prices.remaining_ids.len();
+    if remaining == 0 {
+        return None;
+    }
+    let count = remaining.min(LISTINGS_PER_FETCH);
+    let label = match model.locale {
+        Locale::Ja => format!("さらに {count} 件取得（残り {remaining} 件）"),
+        Locale::En => format!("Load {count} more ({remaining} left)"),
+    };
+    let wait = model.trade_retry_wait();
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .pt_1()
+            .child(
+                Overlay::model_button(cx, "load-more-listings", label, Model::fetch_more_prices)
+                    .disabled(!model.can_submit() || wait.is_some()),
+            )
+            .children(wait.map(|wait| {
+                let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+                hint(
+                    cx,
+                    match model.locale {
+                        Locale::Ja => format!("429 · {seconds} 秒後に再試行"),
+                        Locale::En => format!("429 · retry in {seconds} s"),
+                    },
+                )
+                .text_xs()
+            })),
+    )
 }
 
 fn listing_price_cell(

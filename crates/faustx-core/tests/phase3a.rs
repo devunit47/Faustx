@@ -319,6 +319,7 @@ fn entry() -> LiveSearchEntry {
 fn result(ids: &[&str]) -> PriceCheckResult {
     PriceCheckResult {
         search_id: "search".to_owned(),
+        remaining_ids: Vec::new(),
         total: u64::try_from(ids.len()).ok(),
         listings: ids
             .iter()

@@ -11,7 +11,7 @@ use faustx_core::exchange::{
     latest_completed_hour,
 };
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport, UreqTransport};
-use faustx_core::trade_client::{SellerStatus, TradeClient, TradeClientError};
+use faustx_core::trade_client::{PriceCheckResult, SellerStatus, TradeClient, TradeClientError};
 use faustx_core::{
     ConvertCurrencyRequest, CoreService, GameVersion, Locale, MarketScope, PriceCheckRequest,
     SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, SyncExchangeRequest, TradeQuery,
@@ -303,11 +303,11 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
     query.base_type = Some("Two-Stone Ring".into());
     let league = "A/B League";
     let url = format!("{EN}/api/trade2/search/poe2/A%2FB%20League");
-    let ids: Vec<_> = (0..12).map(|i| format!("r{i}")).collect();
+    let ids: Vec<_> = (0..105).map(|i| format!("r{i}")).collect();
     let search = Expected::post(
         &url,
         query.to_official_payload(&catalog),
-        &json!({"id":"test-id", "result":ids, "total":35}),
+        &json!({"id":"test-id", "result":ids, "total":150}),
     );
     let fetch = Expected::get(
         format!(
@@ -339,7 +339,8 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
         bypass_cache: false,
     };
     let result = service.search_prices(&request).unwrap();
-    assert_eq!(result.total, Some(35));
+    assert_eq!(result.total, Some(150));
+    assert_eq!(result.remaining_ids, ids[10..100]);
     assert_eq!(result.summary.count, 3);
     let group = &result.summary.by_currency["exalted"];
     assert_eq!(group.count, 2);
@@ -389,6 +390,98 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
         0
     );
     mock.done();
+}
+
+#[test]
+fn fetches_two_more_pages_for_the_same_search_and_recalculates_summary() {
+    let catalog = Catalog::builtin_seed();
+    let game = GameVersion::Poe2;
+    let mut query = query(game);
+    query.raw_official_payload = Some(json!({"query": {"type": "指輪"}}));
+    let ids: Vec<_> = (1..=25).map(|number| format!("r{number}")).collect();
+    let search = Expected::post(
+        format!("{JA}/api/trade2/search/poe2/{STANDARD}"),
+        query.to_official_payload(&catalog),
+        &json!({"id": "paged", "result": ids, "total": 25}),
+    );
+    let fetch = |start: usize, end: usize| {
+        let listings: Vec<_> = (start..end)
+            .rev()
+            .map(|index| {
+                json!({
+                    "id": ids[index],
+                    "item": {"name": "Fixture"},
+                    "listing": {"price": {"amount": index + 1, "currency": "exalted"}},
+                })
+            })
+            .collect();
+        Expected::get(
+            format!(
+                "{JA}/api/trade2/fetch/{}?query=paged&realm=poe2",
+                ids[start..end].join(",")
+            ),
+            &json!({"result": listings}),
+        )
+    };
+    let mock = Mock::new([search, fetch(0, 10), fetch(10, 20), fetch(20, 25)]);
+    let service = CoreService::with_transport(catalog, mock.clone(), None);
+    let mut result = service
+        .search_prices(&PriceCheckRequest {
+            query,
+            league: STANDARD.to_owned(),
+            result_locale: Locale::En,
+            max_fetch: 10,
+            bypass_cache: false,
+        })
+        .unwrap();
+    assert_eq!(result.listings.len(), 10);
+    assert_eq!(result.remaining_ids, ids[10..]);
+    close(result.summary.by_currency["exalted"].median, 5.5);
+
+    for (consumed, count, median) in [(10, 20, 10.5), (5, 25, 13.0)] {
+        let mut listings = service
+            .fetch_more_prices(game, &result.search_id, &result.remaining_ids)
+            .unwrap();
+        assert_eq!(listings.len(), consumed);
+        assert_eq!(
+            service
+                .fetch_more_prices(game, &result.search_id, &result.remaining_ids)
+                .unwrap(),
+            listings
+        );
+        listings.push(listings[0].clone());
+        listings.push(result.listings[0].clone());
+        result.append_listings(listings, consumed);
+        assert_eq!(result.remaining_ids, ids[count..]);
+        assert_eq!(
+            result
+                .listings
+                .iter()
+                .map(|listing| &listing.id)
+                .collect::<Vec<_>>(),
+            ids[..count].iter().collect::<Vec<_>>()
+        );
+        assert_eq!(result.summary.count, count);
+        let summary = &result.summary.by_currency["exalted"];
+        assert_eq!(summary.count, count);
+        close(summary.minimum, 1.0);
+        close(summary.median, median);
+    }
+    mock.done();
+}
+
+#[test]
+fn price_result_json_without_remaining_ids_is_compatible() {
+    let old_json = json!({
+        "search_id": "old",
+        "total": 0,
+        "listings": [],
+        "summary": {"count": 0, "by_currency": {}},
+        "official_trade_url": "https://www.pathofexile.com/trade/search/Standard/old",
+    });
+    let result: PriceCheckResult = serde_json::from_value(old_json.clone()).unwrap();
+    assert!(result.remaining_ids.is_empty());
+    assert_eq!(serde_json::to_value(result).unwrap(), old_json);
 }
 
 #[test]

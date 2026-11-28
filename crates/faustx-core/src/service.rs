@@ -33,7 +33,7 @@ use crate::saved_trade::{
     SavedTradeStore,
 };
 use crate::trade_client::{
-    OfficialTradeData, PriceCheckResult, TradeClient, TradeClientError, TradeLeague,
+    OfficialTradeData, PriceCheckResult, PriceListing, TradeClient, TradeClientError, TradeLeague,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -767,6 +767,17 @@ impl CoreService {
             request.max_fetch,
             request.bypass_cache,
         )
+    }
+
+    /// # Errors
+    /// Returns an error if additional listings cannot be retrieved.
+    pub fn fetch_more_prices(
+        &self,
+        game: GameVersion,
+        search_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<PriceListing>, TradeClientError> {
+        self.trade.fetch_more_listings(game, search_id, ids)
     }
 
     /// # Errors

@@ -17,7 +17,10 @@ use faustx_core::{
     exchange::{CurrencyConversion, ExchangeSnapshot, base_metadata},
     http::UreqTransport,
     service::LookupHit,
-    trade_client::{OfficialTradeData, PriceCheckResult, TradeClient, TradeClientError},
+    trade_client::{
+        LISTINGS_PER_FETCH, OfficialTradeData, PriceCheckResult, PriceListing, TradeClient,
+        TradeClientError,
+    },
 };
 use faustx_data::{
     Catalog, CrossLocaleIndex, ImportReport, Locale, LookupKind, LookupRequest, normalize,
@@ -45,6 +48,11 @@ pub struct Search {
 pub enum Job {
     Leagues(GameVersion),
     Prices(Search, Locale),
+    FetchMorePrices {
+        game: GameVersion,
+        search_id: String,
+        ids: Vec<String>,
+    },
     ReferencePrice(MarketScope, Box<ParsedItem>),
     Catalog(GameVersion),
     CatalogFetched(GameVersion, Result<OfficialTradeData, TradeClientError>),
@@ -112,6 +120,11 @@ pub struct PricesOutput {
 pub enum Output {
     Leagues(GameVersion, Vec<String>),
     Prices(Box<PricesOutput>),
+    MorePrices {
+        search_id: String,
+        listings: Vec<PriceListing>,
+        consumed: usize,
+    },
     ReferencePrice(Result<ReferencePriceResult, ReferenceError>),
     Exchange(MarketScope, ExchangeSnapshot),
     Convert(CurrencyConversion),
@@ -466,6 +479,18 @@ fn execute(
                 .collect(),
         )),
         Job::Prices(search, locale) => prices(service, directory, search, locale),
+        Job::FetchMorePrices {
+            game,
+            search_id,
+            ids,
+        } => {
+            let listings = service.fetch_more_prices(game, &search_id, &ids)?;
+            Ok(Output::MorePrices {
+                search_id,
+                listings,
+                consumed: ids.len().min(LISTINGS_PER_FETCH),
+            })
+        }
         Job::ReferencePrice(market, item) => Ok(Output::ReferencePrice(
             service.resolve_reference_price(&market, ReferenceTarget::Item(&item), false),
         )),
@@ -1029,6 +1054,7 @@ mod tests {
         let search = lookup_search(&service, &hit, "Standard".into(), Locale::Ja).unwrap();
         let prices = PriceCheckResult {
             search_id: "test".into(),
+            remaining_ids: Vec::new(),
             total: Some(12),
             listings: Vec::new(),
             summary: PriceSummary {
