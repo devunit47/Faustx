@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "items": [
+    {
+      "game": "poe1",
+      "id": "flask:17:Divine Life Flask:0::",
+      "kind": "base_type",
+      "category": "flask",
+      "name": { "ja": "神々しいライフフラスコ", "en": "Divine Life Flask" }
+    }
+  ],
+  "stats": [
+    {
+      "game": "poe1",
+      "stat_id": "explicit.stat_700317374",
+      "template": {
+        "ja": "回復量が#%増加する",
+        "en": "#% increased Amount Recovered"
+      }
+    },
+    {
+      "game": "poe1",
+      "stat_id": "explicit.stat_173226756",
+      "template": {
+        "ja": "回復レートが#%増加する",
+        "en": "#% increased Recovery rate"
+      }
+    },
+    {
+      "game": "poe1",
+      "stat_id": "explicit.stat_182714578",
+      "template": {
+        "ja": "出血状態で使用すると出血の完全無効化を#秒間付与する\n穢れた血の影響下で使用すると穢れた血の完全無効化を#秒間付与する",
+        "en": "Grants Immunity to Bleeding for # seconds if used while Bleeding\nGrants Immunity to Corrupted Blood for # seconds if used while affected by Corrupted Blood"
+      }
+    }
+  ]
+}

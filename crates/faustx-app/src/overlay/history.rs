@@ -1,4 +1,5 @@
 use faustx_core::{Locale, SearchHistoryEntry, official_trade_url};
+use faustx_data::Catalog;
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
     base::{Disableable, StyledExt},
@@ -47,6 +48,7 @@ impl Overlay {
                             Self::model_button(cx, id, label, move |model| {
                                 model.pinned_only = pinned;
                             })
+                            .tooltip(label)
                             .highlight_selected(model.pinned_only == pinned)
                         }),
                     )
@@ -57,6 +59,11 @@ impl Overlay {
                             tr(locale, "非ピン留めをクリア", "Clear unpinned"),
                             |model| submit(model, HistoryAction::ClearUnpinned),
                         )
+                        .tooltip(tr(
+                            locale,
+                            "お気に入り以外の履歴を削除",
+                            "Remove history entries outside favorites",
+                        ))
                         .disabled(
                             !model.can_submit()
                                 || !model.local.history.iter().any(|entry| !entry.pinned),
@@ -90,10 +97,11 @@ fn history_row(
     let locale = model.locale;
     let pin_id = entry.id.clone();
     let delete_id = entry.id.clone();
+    let title = model.history_title(entry);
     let search = Search {
         query: entry.query.clone(),
         league: entry.league.clone(),
-        title: entry.title.clone(),
+        title: title.clone(),
     };
     let actions = div()
         .flex()
@@ -106,6 +114,11 @@ fn history_row(
                 if entry.pinned { "★" } else { "☆" },
                 move |model| submit(model, HistoryAction::Pin(pin_id.clone())),
             )
+            .tooltip(if entry.pinned {
+                tr(locale, "お気に入りから外す", "Remove from favorites")
+            } else {
+                tr(locale, "お気に入りに追加", "Add to favorites")
+            })
             .highlight_selected(entry.pinned)
             .disabled(!model.can_submit()),
         )
@@ -122,15 +135,31 @@ fn history_row(
                 tr(locale, "削除", "Delete"),
                 move |model| submit(model, HistoryAction::Delete(delete_id.clone())),
             )
+            .tooltip(tr(
+                locale,
+                "この検索履歴を削除",
+                "Delete this search history entry",
+            ))
             .disabled(!model.can_submit()),
         );
-    let actions = if let Some(url) = trade_url(entry) {
-        actions.child(Overlay::model_button(
-            cx,
-            ("history-browser", index),
-            tr(locale, "ブラウザで開く", "Open in browser"),
-            move |model| model.open_trade_url(&url),
-        ))
+    let catalog = model
+        .dictionary
+        .as_ref()
+        .map(|(catalog, _)| catalog.as_ref());
+    let actions = if let Some(url) = trade_url(entry, catalog, locale) {
+        actions.child(
+            Overlay::trade_button(
+                cx,
+                ("history-browser", index),
+                tr(locale, "ブラウザで開く", "Open in browser"),
+                move |_| url.clone(),
+            )
+            .tooltip(tr(
+                locale,
+                "公式トレードをブラウザで開く",
+                "Open Official Trade in the browser",
+            )),
+        )
     } else {
         actions
     };
@@ -144,7 +173,7 @@ fn history_row(
         .py_2()
         .border_b_1()
         .border_color(cx.theme().border)
-        .child(div().font_semibold().child(entry.title.clone()))
+        .child(div().font_semibold().child(title))
         .child(hint(
             cx,
             format!(
@@ -163,20 +192,48 @@ fn history_row(
         .child(actions)
 }
 
-fn trade_url(entry: &SearchHistoryEntry) -> Option<String> {
+fn trade_url(
+    entry: &SearchHistoryEntry,
+    catalog: Option<&Catalog>,
+    locale: Locale,
+) -> Option<String> {
     let url = entry.official_trade_url.as_ref()?;
-    [Locale::En, Locale::Ja]
-        .into_iter()
-        .any(|locale| {
-            let prefix = official_trade_url(entry.game, locale, &entry.league, "");
-            url.strip_prefix(&prefix).is_some_and(|id| {
-                !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    for host_locale in [Locale::En, Locale::Ja] {
+        let prefix = official_trade_url(entry.game, host_locale, &entry.league, "");
+        if url.strip_prefix(&prefix).is_some_and(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }) {
+            if host_locale == Locale::Ja
+                && let Some(catalog) = catalog
+            {
+                return Some(entry.query.official_browser_url(
+                    catalog,
+                    locale,
+                    &entry.league,
+                    None,
+                ));
+            }
+            return Some(url.clone());
+        }
+        if url
+            .strip_prefix(prefix.trim_end_matches('/'))
+            .and_then(|suffix| suffix.strip_prefix("?q="))
+            .is_some_and(|payload| {
+                payload.starts_with("%7B")
+                    && payload.ends_with("%7D")
+                    && payload.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'%')
+                    })
             })
-        })
-        .then(|| url.clone())
+        {
+            return Some(url.clone());
+        }
+    }
+    None
 }
 
 fn submit(model: &mut Model, action: HistoryAction) {
@@ -184,4 +241,65 @@ fn submit(model: &mut Model, action: HistoryAction) {
         Job::History(action),
         Message::new("検索履歴を更新中…", "Updating search history…"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use faustx_core::{GameVersion, QueryOptions, build_trade_query, parse_item_text};
+
+    #[test]
+    fn rebuilds_only_legacy_japanese_search_ids_when_catalog_is_available() {
+        let catalog = Catalog::builtin_seed();
+        let game = GameVersion::Poe1;
+        let item = parse_item_text(
+            "Rarity: Unique\nHeadhunter\nLeather Belt",
+            &catalog,
+            Some(game),
+        )
+        .unwrap();
+        let query = build_trade_query(&item, &QueryOptions::default());
+        let league = "Standard";
+        let old_url = official_trade_url(game, Locale::Ja, league, "legacy_ID");
+        let mut entry = SearchHistoryEntry {
+            id: "history".into(),
+            title: "Headhunter".into(),
+            game,
+            league: league.into(),
+            query,
+            pinned: false,
+            searched_at_unix_secs: 0,
+            total_matches: None,
+            summary_label: None,
+            official_trade_url: Some(old_url.clone()),
+        };
+
+        assert_eq!(trade_url(&entry, None, Locale::Ja), Some(old_url));
+        for locale in [Locale::Ja, Locale::En] {
+            let rebuilt = entry
+                .query
+                .official_browser_url(&catalog, locale, league, None);
+            assert!(rebuilt.contains("?q="));
+            assert_eq!(trade_url(&entry, Some(&catalog), locale), Some(rebuilt));
+        }
+
+        entry.official_trade_url = Some(entry.query.official_browser_url(
+            &catalog,
+            Locale::Ja,
+            league,
+            None,
+        ));
+        assert_eq!(
+            trade_url(&entry, Some(&catalog), Locale::En),
+            entry.official_trade_url
+        );
+        entry.official_trade_url = Some(official_trade_url(game, Locale::En, league, "valid_ID"));
+        assert_eq!(
+            trade_url(&entry, Some(&catalog), Locale::Ja),
+            entry.official_trade_url
+        );
+        entry.official_trade_url =
+            Some("https://jp.pathofexile.com.evil/trade/search/Standard/abc".into());
+        assert_eq!(trade_url(&entry, Some(&catalog), Locale::Ja), None);
+    }
 }

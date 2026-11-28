@@ -15,6 +15,10 @@ pub struct EquipmentMetrics {
     pub physical_dps_at_q20: Option<f64>,
     pub total_dps_at_q20: Option<f64>,
     pub critical_chance: Option<f64>,
+    #[serde(default)]
+    pub attacks_per_second: Option<f64>,
+    #[serde(default)]
+    pub block_chance: Option<f64>,
     pub armour: Option<f64>,
     pub evasion: Option<f64>,
     pub energy_shield: Option<f64>,
@@ -71,8 +75,11 @@ impl EquipmentMetrics {
                 .and_then(|(value, q20)| finite((value * q20).round()))
         };
         let critical_chance = scalar("critical_chance", "%");
+        let block_chance = scalar("block_chance", "%");
         (total_dps.is_some()
+            || aps.is_some()
             || critical_chance.is_some()
+            || block_chance.is_some()
             || [armour, evasion, energy_shield, ward]
                 .iter()
                 .any(Option::is_some))
@@ -84,6 +91,8 @@ impl EquipmentMetrics {
             physical_dps_at_q20,
             total_dps_at_q20,
             critical_chance,
+            attacks_per_second: aps,
+            block_chance,
             armour,
             evasion,
             energy_shield,

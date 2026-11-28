@@ -58,8 +58,19 @@ const ALL_ELEMENTAL: &str = "2901986750";
 const GLOBAL_ATTACK_SPEED: &str = "681332047";
 const LOCAL_ATTACK_SPEED: &str = "210067635";
 const PHYSICAL_DAMAGE: &str = "1509134228";
+const FIRE_COLD: &str = "2915988346";
+const FIRE_LIGHTNING: &str = "3441501978";
+const COLD_LIGHTNING: &str = "4277795662";
+const FIRE_CHAOS: &str = "378817135";
+const COLD_CHAOS: &str = "3393628375";
+const LIGHTNING_CHAOS: &str = "3465022881";
+const STRENGTH: &str = "4080418644";
+const STRENGTH_DEXTERITY: &str = "538848803";
+const STRENGTH_INTELLIGENCE: &str = "1535626285";
+const STRENGTH_INTELLIGENCE_ALT: &str = "2543977012";
+const ALL_ATTRIBUTES: &str = "1379411836";
 
-const STATS: [(&str, &str, &str); 9] = [
+const STATS: [(&str, &str, &str); 20] = [
     (LIFE, "最大ライフ +#", "+# to maximum Life"),
     (FIRE, "火耐性 +#%", "+#% to Fire Resistance"),
     (COLD, "冷気耐性 +#%", "+#% to Cold Resistance"),
@@ -85,6 +96,53 @@ const STATS: [(&str, &str, &str); 9] = [
         "物理ダメージが#%増加する",
         "#% increased Physical Damage",
     ),
+    (
+        FIRE_COLD,
+        "火および冷気耐性 +#%",
+        "+#% to Fire and Cold Resistances",
+    ),
+    (
+        FIRE_LIGHTNING,
+        "火および雷耐性 +#%",
+        "+#% to Fire and Lightning Resistances",
+    ),
+    (
+        COLD_LIGHTNING,
+        "冷気および雷耐性 +#%",
+        "+#% to Cold and Lightning Resistances",
+    ),
+    (
+        FIRE_CHAOS,
+        "火および混沌耐性 +#%",
+        "+#% to Fire and Chaos Resistances",
+    ),
+    (
+        COLD_CHAOS,
+        "冷気と混沌耐性 +#%",
+        "+#% to Cold and Chaos Resistances",
+    ),
+    (
+        LIGHTNING_CHAOS,
+        "雷および混沌耐性 +#%",
+        "+#% to Lightning and Chaos Resistances",
+    ),
+    (STRENGTH, "筋力 +#", "+# to Strength"),
+    (
+        STRENGTH_DEXTERITY,
+        "筋力および器用さ +#",
+        "+# to Strength and Dexterity",
+    ),
+    (
+        STRENGTH_INTELLIGENCE,
+        "筋力および知性 +#",
+        "+# to Strength and Intelligence",
+    ),
+    (
+        STRENGTH_INTELLIGENCE_ALT,
+        "筋力および知性 +#",
+        "+# to Strength and Intelligence",
+    ),
+    (ALL_ATTRIBUTES, "全ての能力値 +#", "+# to all Attributes"),
 ];
 
 const MOD_KINDS: [(&str, StatKind); 6] = [
@@ -105,7 +163,15 @@ impl Catalog {
             seed_items(&mut catalog, game);
             seed_stats(&mut catalog, game);
         }
+        catalog.refresh_builtin_pseudos();
         catalog
+    }
+
+    /// Refreshes built-in definitions when opening a catalog saved by an older version.
+    pub fn refresh_builtin_pseudos(&mut self) {
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            seed_pseudos(self, game);
+        }
     }
 }
 
@@ -201,6 +267,11 @@ fn seed_stats(catalog: &mut Catalog, game: GameVersion) {
                 continue;
             }
             let template = if game == GameVersion::Poe2 {
+                let ja = match id {
+                    STRENGTH_DEXTERITY => "筋力と器用さ +#",
+                    STRENGTH_INTELLIGENCE => "筋力と知性 +#",
+                    _ => ja,
+                };
                 LocalizedText::new(ja.replace("+#", "#"), en.replace("+#", "#"))
             } else {
                 LocalizedText::new(ja, en)
@@ -218,12 +289,26 @@ fn seed_stats(catalog: &mut Catalog, game: GameVersion) {
             });
         }
     }
+}
+
+fn seed_pseudos(catalog: &mut Catalog, game: GameVersion) {
+    let strength = match game {
+        GameVersion::Poe1 => 0.5,
+        GameVersion::Poe2 => 2.0,
+    };
     for (id, ja, en, components) in [
         (
             "pseudo_total_life",
             "最大ライフ合計 +#",
             "+# total maximum Life",
-            &[(LIFE, 1.0)][..],
+            &[
+                (LIFE, 1.0),
+                (STRENGTH, strength),
+                (STRENGTH_DEXTERITY, strength),
+                (STRENGTH_INTELLIGENCE, strength),
+                (STRENGTH_INTELLIGENCE_ALT, strength),
+                (ALL_ATTRIBUTES, strength),
+            ][..],
         ),
         (
             "pseudo_total_elemental_resistance",
@@ -234,19 +319,46 @@ fn seed_stats(catalog: &mut Catalog, game: GameVersion) {
                 (COLD, 1.0),
                 (LIGHTNING, 1.0),
                 (ALL_ELEMENTAL, 3.0),
+                (FIRE_COLD, 2.0),
+                (FIRE_LIGHTNING, 2.0),
+                (COLD_LIGHTNING, 2.0),
+                (FIRE_CHAOS, 1.0),
+                (COLD_CHAOS, 1.0),
+                (LIGHTNING_CHAOS, 1.0),
+            ][..],
+        ),
+        (
+            "pseudo_total_chaos_resistance",
+            "混沌耐性合計 +#%",
+            "+#% total to Chaos Resistance",
+            &[
+                (CHAOS, 1.0),
+                (FIRE_CHAOS, 1.0),
+                (COLD_CHAOS, 1.0),
+                (LIGHTNING_CHAOS, 1.0),
             ][..],
         ),
     ] {
         let stat_id = format!("pseudo.{id}");
         let label = LocalizedText::new(ja, en);
-        catalog.stats.push(StatEntry {
-            game,
-            stat_id: stat_id.clone(),
-            template: label.clone(),
-            kind: StatKind::Pseudo,
-            local_categories: Vec::new(),
-        });
-        catalog.pseudo_rules.push(PseudoRule {
+        if !catalog
+            .stats
+            .iter()
+            .any(|stat| stat.game == game && stat.stat_id == stat_id)
+        {
+            catalog.stats.push(StatEntry {
+                game,
+                stat_id: stat_id.clone(),
+                template: label.clone(),
+                kind: StatKind::Pseudo,
+                local_categories: Vec::new(),
+            });
+        }
+        let existing = catalog
+            .pseudo_rules
+            .iter()
+            .position(|rule| rule.game == game && rule.pseudo_stat_id == stat_id);
+        let rule = PseudoRule {
             game,
             pseudo_stat_id: stat_id,
             label,
@@ -262,12 +374,58 @@ fn seed_stats(catalog: &mut Catalog, game: GameVersion) {
                         })
                 })
                 .collect(),
-        });
+        };
+        if let Some(index) = existing {
+            catalog.pseudo_rules[index] = rule;
+        } else {
+            catalog.pseudo_rules.push(rule);
+        }
     }
 }
 
 fn has_seed_variant(game: GameVersion, kind: StatKind, id: &str) -> bool {
+    match id {
+        FIRE_COLD | FIRE_LIGHTNING | COLD_LIGHTNING => {
+            return matches!(kind, StatKind::Explicit | StatKind::Implicit)
+                || game == GameVersion::Poe1
+                    && matches!(kind, StatKind::Crafted | StatKind::Fractured);
+        }
+        FIRE_CHAOS | COLD_CHAOS | LIGHTNING_CHAOS => {
+            return matches!(kind, StatKind::Explicit | StatKind::Fractured)
+                || game == GameVersion::Poe1 && kind == StatKind::Crafted;
+        }
+        STRENGTH_DEXTERITY | STRENGTH_INTELLIGENCE => {
+            return kind == StatKind::Explicit
+                || game == GameVersion::Poe1
+                    && matches!(
+                        kind,
+                        StatKind::Crafted | StatKind::Fractured | StatKind::Implicit
+                    );
+        }
+        STRENGTH_INTELLIGENCE_ALT => {
+            return game == GameVersion::Poe1 && kind == StatKind::Explicit;
+        }
+        ALL_ATTRIBUTES => {
+            return matches!(
+                kind,
+                StatKind::Explicit | StatKind::Implicit | StatKind::Fractured
+            ) || matches!(
+                (game, kind),
+                (GameVersion::Poe1, StatKind::Crafted) | (GameVersion::Poe2, StatKind::Rune)
+            );
+        }
+        STRENGTH => {
+            return matches!(
+                kind,
+                StatKind::Explicit | StatKind::Implicit | StatKind::Fractured | StatKind::Crafted
+            ) || game == GameVersion::Poe2
+                && matches!(kind, StatKind::Enchant | StatKind::Rune);
+        }
+        _ => {}
+    }
     match (game, kind) {
+        (GameVersion::Poe1, StatKind::Crafted) if id == CHAOS => false,
+        (GameVersion::Poe2, StatKind::Crafted) if id == ALL_ELEMENTAL => false,
         (GameVersion::Poe1, StatKind::Enchant) => {
             matches!(id, LOCAL_ATTACK_SPEED | PHYSICAL_DAMAGE)
         }

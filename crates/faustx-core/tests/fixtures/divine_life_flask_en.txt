@@ -1,0 +1,27 @@
+Item Class: Life Flasks
+Rarity: Magic
+Saturated Divine Life Flask of Staunching
+
+--------
+Quality: +21% (augmented)
+Recovers 4501 (augmented) Life over 5.20 (augmented) Seconds
+Consumes 15 of 45 Charges on use
+Currently has 45 Charges
+
+--------
+Requirements:
+Level: 60
+
+--------
+Item Level: 85
+
+--------
+{ Prefix Modifier "Saturated" (Tier: 3) }
+55(53-58)% increased Amount Recovered
+33% reduced Recovery rate
+{ Suffix Modifier "of Staunching" (Tier: 4) }
+Grants Immunity to Bleeding for 6(6-8) seconds if used while Bleeding
+Grants Immunity to Corrupted Blood for 6(6-8) seconds if used while affected by Corrupted Blood
+
+--------
+Right click to drink. Can only hold charges while in belt. Refills as you kill monsters.

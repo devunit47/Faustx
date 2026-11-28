@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs, io, path::Path};
 
-use faustx_core::trade_client::is_trade_league_name;
+use faustx_core::{CorruptedFilter, ListedWithin, TradeStatus, trade_client::is_trade_league_name};
 use faustx_data::{GameVersion, Locale};
 use faustx_win32::CopyMode;
 use gpui_kit::{Bounds, Pixels, Size, point, px, size};
@@ -25,16 +25,38 @@ pub struct Settings {
     pub client_log_path: Option<String>,
     #[serde(default)]
     pub hotkey: Option<String>,
+    #[serde(default)]
+    pub unpinned_hotkey: Option<String>,
     pub window_bounds: Option<SavedWindowBounds>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_window_bounds: Option<SavedWindowBounds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub window_size: Option<WindowSizePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_window_size: Option<PriceWindowSizePreset>,
     pub poe_only_hotkey: bool,
     pub copy_mode: CopyMode,
     pub auto_search_on_hotkey: bool,
     pub auto_hide_on_blur: bool,
+    #[serde(default)]
+    pub minimize_behavior: MinimizeBehavior,
     pub position_mode: OverlayPositionMode,
     pub toast_notifications: bool,
     pub toast_corner: ToastCorner,
+    pub remember_trade_filters: bool,
+    pub saved_trade_status: TradeStatus,
+    pub saved_price_currency: Option<String>,
+    pub saved_listed_within: ListedWithin,
+    pub saved_corrupted: CorruptedFilter,
+    pub saved_mod_margin: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimizeBehavior {
+    #[default]
+    Taskbar,
+    Tray,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -79,6 +101,30 @@ impl WindowSizePreset {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceWindowSizePreset {
+    Compact,
+    #[default]
+    Standard,
+    Wide,
+}
+
+impl PriceWindowSizePreset {
+    pub fn dimensions(self) -> (u16, u16) {
+        match self {
+            Self::Compact => (520, 780),
+            Self::Standard => (580, 900),
+            Self::Wide => (660, 960),
+        }
+    }
+
+    pub fn size(self) -> Size<Pixels> {
+        let (width, height) = self.dimensions();
+        size(px(f32::from(width)), px(f32::from(height)))
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -90,20 +136,34 @@ impl Default for Settings {
             league_lists: BTreeMap::new(),
             client_log_path: None,
             hotkey: None,
+            unpinned_hotkey: None,
             window_bounds: None,
+            price_window_bounds: None,
             window_size: None,
+            price_window_size: None,
             poe_only_hotkey: true,
             copy_mode: CopyMode::default(),
             auto_search_on_hotkey: true,
             auto_hide_on_blur: true,
+            minimize_behavior: MinimizeBehavior::default(),
             position_mode: OverlayPositionMode::default(),
             toast_notifications: true,
             toast_corner: ToastCorner::default(),
+            remember_trade_filters: true,
+            saved_trade_status: TradeStatus::default(),
+            saved_price_currency: None,
+            saved_listed_within: ListedWithin::default(),
+            saved_corrupted: CorruptedFilter::default(),
+            saved_mod_margin: 10,
         }
     }
 }
 
 impl Settings {
+    pub fn initial_price_pin(&self, hotkey_pinned: Option<bool>) -> bool {
+        hotkey_pinned.unwrap_or(!self.auto_hide_on_blur)
+    }
+
     pub fn load(directory: Option<&Path>) -> (Self, Option<String>) {
         let Some(directory) = directory else {
             return (Self::default(), None);
@@ -162,14 +222,27 @@ impl Settings {
         leagues
             .iter()
             .find(|league| {
-                !matches!(league.as_str(), "Standard" | "Ruthless")
+                !is_private_league(league)
+                    && !matches!(league.as_str(), "Standard" | "Ruthless")
                     && !league.starts_with("Hardcore")
                     && !league.ends_with(" Ruthless")
             })
             .or_else(|| leagues.iter().find(|league| league.as_str() == "Standard"))
+            .or_else(|| leagues.iter().find(|league| !is_private_league(league)))
             .or_else(|| leagues.first())
             .map_or("Standard", String::as_str)
     }
+}
+
+pub fn is_private_league(name: &str) -> bool {
+    name.split(|c: char| !c.is_alphanumeric()).any(|token| {
+        token.eq_ignore_ascii_case("private")
+            || token.split_at_checked(2).is_some_and(|(prefix, id)| {
+                prefix.eq_ignore_ascii_case("PL")
+                    && !id.is_empty()
+                    && id.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
 }
 
 pub fn trade_leagues(leagues: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -233,11 +306,25 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn price_pin_defaults_to_settings_and_hotkeys_override_it() {
+        for auto_hide_on_blur in [false, true] {
+            let settings = Settings {
+                auto_hide_on_blur,
+                ..Settings::default()
+            };
+            assert_eq!(settings.initial_price_pin(None), !auto_hide_on_blur);
+            assert!(settings.initial_price_pin(Some(true)));
+            assert!(!settings.initial_price_pin(Some(false)));
+        }
+    }
+
+    #[test]
     fn window_size_presets_round_trip_without_changing_the_schema() -> serde_json::Result<()> {
         let legacy: Settings = serde_json::from_str(
             r#"{"schema_version":1,"window_bounds":{"x":50,"y":60,"width":800,"height":600}}"#,
         )?;
         assert!(legacy.window_size.is_none());
+        assert!(legacy.price_window_bounds.is_none());
         assert_eq!(
             legacy.window_size.unwrap_or_default().size(),
             size(px(760.), px(560.))
@@ -249,12 +336,53 @@ pub(crate) mod tests {
         ] {
             let settings = Settings {
                 window_size: Some(preset),
+                price_window_bounds: Some(SavedWindowBounds {
+                    x: 10.,
+                    y: 20.,
+                    width: 500.,
+                    height: 740.,
+                }),
                 ..legacy.clone()
             };
             let json = serde_json::to_value(&settings)?;
             assert_eq!(json["schema_version"], 1);
             let restored: Settings = serde_json::from_value(json)?;
             assert_eq!(restored, settings);
+            assert_eq!(restored.window_bounds, legacy.window_bounds);
+            assert_eq!(preset.dimensions(), (width, height));
+            assert_eq!(
+                preset.size(),
+                size(px(f32::from(width)), px(f32::from(height)))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn price_window_presets_preserve_schema_one_and_legacy_bounds() -> serde_json::Result<()> {
+        let legacy: Settings = serde_json::from_str(
+            r#"{"schema_version":1,"price_window_bounds":{"x":10,"y":20,"width":500,"height":740}}"#,
+        )?;
+        assert!(legacy.price_window_size.is_none());
+        assert!(legacy.price_window_bounds.is_some());
+        assert_eq!(
+            legacy.price_window_size.unwrap_or_default().size(),
+            size(px(580.), px(900.))
+        );
+        for (preset, width, height) in [
+            (PriceWindowSizePreset::Compact, 520, 780),
+            (PriceWindowSizePreset::Standard, 580, 900),
+            (PriceWindowSizePreset::Wide, 660, 960),
+        ] {
+            let settings = Settings {
+                price_window_size: Some(preset),
+                ..legacy.clone()
+            };
+            let json = serde_json::to_value(&settings)?;
+            assert_eq!(json["schema_version"], 1);
+            let restored: Settings = serde_json::from_value(json)?;
+            assert_eq!(restored, settings);
+            assert_eq!(restored.price_window_bounds, legacy.price_window_bounds);
             assert_eq!(preset.dimensions(), (width, height));
             assert_eq!(
                 preset.size(),
@@ -304,10 +432,12 @@ pub(crate) mod tests {
             .into(),
             client_log_path: Some("logs/Client.txt".into()),
             hotkey: Some("Ctrl+Alt+D".into()),
+            unpinned_hotkey: Some("Alt+D".into()),
             poe_only_hotkey: false,
             copy_mode: CopyMode::ManualOnly,
             auto_search_on_hotkey: false,
             auto_hide_on_blur: false,
+            minimize_behavior: MinimizeBehavior::Tray,
             position_mode: OverlayPositionMode::NearCursor,
             toast_notifications: false,
             toast_corner: ToastCorner::TopLeft,
@@ -333,19 +463,30 @@ pub(crate) mod tests {
     fn reads_legacy_settings_and_normalizes_league_lists_on_load_and_save() -> io::Result<()> {
         let directory = TestDirectory::new()?;
         let path = directory.0.join(FILE);
-        fs::write(&path, r#"{"schema_version":1,"leagues":{"poe2":"Dawn"}}"#)?;
+        fs::write(
+            &path,
+            r#"{"schema_version":1,"leagues":{"poe2":"Dawn"},"hotkey":"Ctrl+Alt+D"}"#,
+        )?;
         let (mut settings, warning) = Settings::load(Some(&directory.0));
         assert!(warning.is_none());
         assert_eq!(settings.league(GameVersion::Poe2), "Dawn");
         assert!(settings.league_lists.is_empty());
-        assert!(settings.hotkey.is_none());
+        assert_eq!(settings.hotkey.as_deref(), Some("Ctrl+Alt+D"));
+        assert!(settings.unpinned_hotkey.is_none());
         assert!(settings.poe_only_hotkey);
         assert!(settings.auto_search_on_hotkey);
         assert!(settings.auto_hide_on_blur);
+        assert_eq!(settings.minimize_behavior, MinimizeBehavior::Taskbar);
         assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);
         assert_eq!(settings.position_mode, OverlayPositionMode::Remembered);
         assert!(settings.toast_notifications);
         assert_eq!(settings.toast_corner, ToastCorner::BottomRight);
+        assert!(settings.remember_trade_filters);
+        assert_eq!(settings.saved_trade_status, TradeStatus::Available);
+        assert_eq!(settings.saved_price_currency, None);
+        assert_eq!(settings.saved_listed_within, ListedWithin::Any);
+        assert_eq!(settings.saved_corrupted, CorruptedFilter::Any);
+        assert_eq!(settings.saved_mod_margin, 10);
 
         let dirty = [" Dawn ", "SSF Dawn", "Dawn", "Standard"].map(str::to_owned);
         settings.league_lists.insert("poe2".into(), dirty.to_vec());

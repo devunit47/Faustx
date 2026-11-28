@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::equipment::EquipmentMetrics;
 use crate::model::{GameVersion, Influence, ItemFlags, ItemRarity, Locale, ParsedItem, PseudoStat};
-use crate::modifier::{is_augment_marker, parse_modifiers, stat_value};
+use crate::modifier::{has_modifier_marker, is_augment_marker, parse_modifiers, take_decimal};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,7 +91,7 @@ pub fn parse_item_text(
         .or_else(|| infer_game(catalog, locale, rarity, &name, &base_type))
         .ok_or(ParseError::AmbiguousGame)?;
     let entry = find_item(catalog, game, locale, rarity, &name, &base_type);
-    let class_category = category_for_class(&item_class);
+    let class_category = category_for_class(game, &item_class);
     let category = match entry {
         Some(item) if !item.category.is_empty() => class_category
             .filter(|class| {
@@ -113,7 +113,9 @@ pub fn parse_item_text(
         base_type,
         item_identity: entry.map(|item| item.id.clone()),
         localized_name: entry.map(|item| item.name.clone()),
+        localized_base_type: entry.and_then(|item| item.base_type.clone()),
         item_level: None,
+        memory_strands: None,
         quality: None,
         sockets: None,
         properties: BTreeMap::new(),
@@ -169,7 +171,8 @@ fn parse_rarity(text: &str, class: &str) -> ItemRarity {
         "Gem" | "ジェム" | "Skill Gem" | "スキルジェム" => ItemRarity::Gem,
         "Divination Card" | "占いカード" => ItemRarity::DivinationCard,
         "Quest" | "Quest Item" | "クエスト" | "クエストアイテム" => ItemRarity::Quest,
-        _ => match category_for_class(class) {
+        // Currency, gem and card classifications are shared by both games.
+        _ => match category_for_class(GameVersion::Poe1, class) {
             Some("currency") => ItemRarity::Currency,
             Some("gem") => ItemRarity::Gem,
             Some("card") => ItemRarity::DivinationCard,
@@ -256,7 +259,7 @@ fn contains_base(text: &str, base: &str, locale: Locale) -> bool {
     })
 }
 
-fn category_for_class(class: &str) -> Option<&'static str> {
+fn category_for_class(game: GameVersion, class: &str) -> Option<&'static str> {
     let root = match normalize(class).as_str() {
         "belts" | "ベルト" => "accessory.belt",
         "rings" | "指輪" | "リング" => "accessory.ring",
@@ -296,6 +299,9 @@ fn category_for_class(class: &str) -> Option<&'static str> {
         "flails" | "フレイル" => "weapon",
         "jewels" | "ジュエル" | "cluster jewels" | "クラスタージュエル" => "jewel",
         "maps" | "waystones" | "マップ" | "ウェイストーン" => "map",
+        "life flasks" | "ライフフラスコ" if game == GameVersion::Poe2 => "flask.life",
+        "mana flasks" | "マナフラスコ" if game == GameVersion::Poe2 => "flask.mana",
+        "charms" | "チャーム" if game == GameVersion::Poe2 => "flask.charm",
         "life flasks"
         | "mana flasks"
         | "utility flasks"
@@ -308,6 +314,7 @@ fn category_for_class(class: &str) -> Option<&'static str> {
         | "フラスコ"
         | "charms"
         | "チャーム" => "flask",
+        "tinctures" | "チンキ" => "tincture",
         "runes"
         | "ルーン"
         | "soul cores"
@@ -378,12 +385,21 @@ fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
     let mut mods = Vec::new();
     let mut requirements = false;
     let mut augment = false;
+    let has_flask_properties = item.category.as_deref().is_some_and(|category| {
+        matches!(
+            category.split('.').next(),
+            Some("flask" | "tincture" | "charm")
+        )
+    });
     for &line in section {
         if line.is_empty() || record_flag(line, &mut item.flags) {
             continue;
         }
         if let Some((label, value)) = field(line) {
-            if matches!(label, "Requirements" | "要求" | "必要条件" | "要求値") {
+            if matches!(
+                label,
+                "Requirements" | "要求" | "必要条件" | "要求値" | "装備要求" | "装備条件"
+            ) {
                 requirements = true;
                 continue;
             }
@@ -398,6 +414,10 @@ fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
         }
         if is_augment_heading(line) {
             augment = true;
+            continue;
+        }
+        if has_flask_properties && let Some(key) = flask_property_key(line, item.source_locale) {
+            record_property(key, line, item);
             continue;
         }
         if !matches!(
@@ -415,6 +435,14 @@ fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
         faustx_data::StatKind::Explicit
     };
     let parsed = parse_modifiers(&mods, item, catalog, default_kind);
+    if item.rarity == ItemRarity::Unique
+        && !item.modifiers.is_empty()
+        && !augment
+        && parsed.iter().all(|modifier| modifier.stat_id.is_none())
+        && !mods.iter().any(|line| has_modifier_marker(line))
+    {
+        return;
+    }
     if item.game == GameVersion::Poe2
         && (augment
             || parsed
@@ -427,6 +455,81 @@ fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
         .iter()
         .any(|modifier| modifier.kind == faustx_data::StatKind::Fractured);
     item.modifiers.extend(parsed);
+}
+
+fn flask_property_key(line: &str, locale: Locale) -> Option<&'static str> {
+    let line = normalize(line);
+    match locale {
+        Locale::Ja => {
+            if let Some(rest) = line
+                .strip_prefix("使用時に")
+                .and_then(after_property_number)
+            {
+                let rest = rest
+                    .strip_prefix('中')
+                    .map_or(Some(rest), after_property_number)?;
+                return (rest == "チャージを消費").then_some("charge_cost");
+            }
+            if let Some(rest) = line.strip_prefix("現在").and_then(after_property_number) {
+                return (rest == "チャージ").then_some("current_charges");
+            }
+            let rest = after_property_number(&line)?;
+            if rest == "秒間持続する" {
+                return Some("duration");
+            }
+            let rest = after_property_number(rest.strip_prefix("秒間で")?)?;
+            matches!(
+                rest,
+                "ライフ回復" | "マナ回復" | "ライフとマナ回復" | "回復"
+            )
+            .then_some("recovers")
+        }
+        Locale::En => {
+            let seconds = |text| {
+                after_property_number(text).is_some_and(|rest| matches!(rest, "second" | "seconds"))
+            };
+            if let Some(rest) = line.strip_prefix("lasts ") {
+                return seconds(rest).then_some("duration");
+            }
+            if let Some(rest) = line
+                .strip_prefix("consumes ")
+                .and_then(after_property_number)
+            {
+                let rest = rest
+                    .strip_prefix("of ")
+                    .map_or(Some(rest), after_property_number)?;
+                return matches!(rest, "charge on use" | "charges on use").then_some("charge_cost");
+            }
+            if let Some(rest) = line
+                .strip_prefix("currently has ")
+                .and_then(after_property_number)
+            {
+                return matches!(rest, "charge" | "charges").then_some("current_charges");
+            }
+            let rest = after_property_number(line.strip_prefix("recovers ")?)?;
+            let (resource, duration) = rest
+                .split_once(" over ")
+                .map_or((rest, None), |(resource, duration)| {
+                    (resource, Some(duration))
+                });
+            (matches!(
+                resource,
+                "" | "life" | "mana" | "life and mana" | "mana and life"
+            ) && duration.is_none_or(seconds))
+            .then_some("recovers")
+        }
+    }
+}
+
+fn after_property_number(text: &str) -> Option<&str> {
+    let (_, rest) = take_decimal(text.trim_start())?;
+    let rest = rest.trim_start();
+    Some(
+        rest.strip_prefix("(augmented)")
+            .or_else(|| rest.strip_prefix("(増加済み)"))
+            .unwrap_or(rest)
+            .trim_start(),
+    )
 }
 
 fn is_augment_heading(line: &str) -> bool {
@@ -443,7 +546,13 @@ fn is_instruction(line: &str) -> bool {
         || line.starts_with('~')
         || line.starts_with("right click")
         || line.starts_with("右クリック")
-        || matches!(line.as_str(), "requirements:" | "要求:" | "必要条件:")
+        || line.starts_with("you cannot use this item")
+        || line.starts_with("このアイテムを使用できません")
+        || (line.starts_with('(') && line.ends_with(')'))
+        || matches!(
+            line.as_str(),
+            "requirements:" | "要求:" | "必要条件:" | "装備要求:" | "装備条件:"
+        )
 }
 
 fn field(line: &str) -> Option<(&str, &str)> {
@@ -456,6 +565,9 @@ fn field(line: &str) -> Option<(&str, &str)> {
 fn property_key(label: &str) -> Option<&'static str> {
     Some(match label {
         "Item Level" | "アイテムレベル" => "item_level",
+        "Memory Strands" | "メモリーストランド" | "メモリーの糸" | "記憶の糸" => {
+            "memory_strands"
+        }
         "Quality" | "品質" => "quality",
         label
             if label.starts_with("Quality (")
@@ -515,6 +627,7 @@ fn record_property(key: &str, value: &str, item: &mut ParsedItem) {
     };
     match key {
         "item_level" => item.item_level = number(),
+        "memory_strands" => item.memory_strands = number(),
         "quality" => item.quality = number(),
         "sockets" => item.sockets = Some(value.to_owned()),
         _ => {}
@@ -524,15 +637,36 @@ fn record_property(key: &str, value: &str, item: &mut ParsedItem) {
 
 fn record_flag(line: &str, flags: &mut ItemFlags) -> bool {
     match normalize(line).as_str() {
-        "corrupted" | "コラプト済み" | "コラプト済" => flags.corrupted = true,
-        "mirrored" | "ミラー済み" | "ミラー済" | "ミラー化" => flags.mirrored = true,
+        "corrupted"
+        | "コラプト済み"
+        | "コラプト済"
+        | "コラプト状態"
+        | "ダブルコラプト状態"
+        | "コラプト" => flags.corrupted = true,
+        "mirrored" | "ミラー済み" | "ミラー済" | "ミラー化" | "ミラー品" | "ミラー状態" =>
+        {
+            flags.mirrored = true;
+        }
         "unidentified" | "未鑑定" => flags.unidentified = true,
         "fractured item" | "fractured" | "フラクチャーアイテム" => flags.fractured = true,
-        "synthesised item" | "synthesized item" | "シンセシスアイテム" | "シンセサイズアイテム" =>
-        {
+        "synthesised item"
+        | "synthesized item"
+        | "シンセシスアイテム"
+        | "シンセサイズアイテム"
+        | "シンセサイズ済みアイテム" => {
             flags.synthesised = true;
         }
-        "split" | "分割済み" | "分割済" | "分割" => flags.split = true,
+        "split" | "分割済み" | "分割済" | "分割" | "スプリット" => flags.split = true,
+        "searing exarch item"
+        | "シアリング・エグザークアイテム"
+        | "シアリング・エグザークのアイテム" => {
+            flags.searing_exarch = true;
+        }
+        "eater of worlds item"
+        | "イーター・オブ・ワールズアイテム"
+        | "イーター・オブ・ワールズのアイテム" => {
+            flags.eater_of_worlds = true;
+        }
         _ => {
             let Some(influence) = influence(line) else {
                 return false;
@@ -547,12 +681,24 @@ fn record_flag(line: &str, flags: &mut ItemFlags) -> bool {
 
 fn influence(line: &str) -> Option<Influence> {
     Some(match line {
-        "Shaper Item" | "シェイパーアイテム" => Influence::Shaper,
-        "Elder Item" | "エルダーアイテム" => Influence::Elder,
-        "Crusader Item" | "クルセイダーアイテム" => Influence::Crusader,
-        "Redeemer Item" | "リディーマーアイテム" => Influence::Redeemer,
-        "Hunter Item" | "ハンターアイテム" => Influence::Hunter,
-        "Warlord Item" | "ウォーロードアイテム" => Influence::Warlord,
+        "Shaper Item" | "シェイパーアイテム" | "シェイパーのアイテム" => {
+            Influence::Shaper
+        }
+        "Elder Item" | "エルダーアイテム" | "エルダーのアイテム" => {
+            Influence::Elder
+        }
+        "Crusader Item" | "クルセイダーアイテム" | "クルセイダーのアイテム" => {
+            Influence::Crusader
+        }
+        "Redeemer Item" | "リディーマーアイテム" | "リディーマーのアイテム" => {
+            Influence::Redeemer
+        }
+        "Hunter Item" | "ハンターアイテム" | "ハンターのアイテム" => {
+            Influence::Hunter
+        }
+        "Warlord Item" | "ウォーロードアイテム" | "ウォーロードのアイテム" => {
+            Influence::Warlord
+        }
         _ => return None,
     })
 }
@@ -563,23 +709,290 @@ fn calculate_pseudos(item: &ParsedItem, catalog: &Catalog) -> Vec<PseudoStat> {
         .iter()
         .filter(|rule| rule.game == item.game)
         .filter_map(|rule| {
-            let mut found = false;
-            let mut value = 0.0;
-            for component in &rule.components {
-                for modifier in item.modifiers.iter().filter(|modifier| {
-                    modifier.stat_id.as_deref() == Some(&component.stat_id) && !modifier.is_local
-                }) {
-                    if let Some(number) = stat_value(&modifier.values) {
-                        found = true;
-                        value += number * component.weight;
-                    }
-                }
-            }
-            (found && value.is_finite()).then(|| PseudoStat {
+            let mut contributions = item
+                .modifiers
+                .iter()
+                .filter_map(|modifier| modifier.pseudo_contribution(rule));
+            let value = contributions.next()? + contributions.sum::<f64>();
+            value.is_finite().then(|| PseudoStat {
                 stat_id: rule.pseudo_stat_id.clone(),
                 label: rule.label.clone(),
                 value,
             })
         })
         .collect()
+}
+
+pub(super) fn count_socket_tokens(value: &str, valid_tokens: &[&str]) -> u32 {
+    value
+        .split(|ch: char| ch == '-' || ch.is_whitespace())
+        .filter(|token| valid_tokens.contains(token))
+        .fold(0u32, |count, _| count.saturating_add(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{QueryOptions, StatFilter, StatKind, build_trade_query};
+    use faustx_data::{LocalizedText, StatEntry};
+
+    const JA_FLASK: &str = include_str!("../tests/fixtures/divine_life_flask_ja.txt");
+    const EN_FLASK: &str = include_str!("../tests/fixtures/divine_life_flask_en.txt");
+    const RATE: &str = "explicit.stat_173226756";
+
+    fn flask_catalog() -> Catalog {
+        Catalog::read_json(&include_bytes!("../tests/fixtures/divine_life_flask_catalog.json")[..])
+            .unwrap()
+    }
+
+    #[test]
+    fn keeps_eldritch_implicits_and_parses_item_markers_and_memory_strands_separately() {
+        let catalog = Catalog::default();
+        for (text, implicit, crafted) in [
+            (
+                "レアリティ: レア\n嵐の兜\n兜\n--------\n\
+                 { 暗黙モッド — シアリング・エグザーク }\n火ダメージが10%増加する\n\
+                 { クラフトモッド }\n最大ライフ +20\n\
+                 シアリング・エグザークアイテム\nイーター・オブ・ワールズアイテム\nメモリーストランド: 56",
+                "火ダメージが10%増加する",
+                "最大ライフ +20",
+            ),
+            (
+                "Rarity: Rare\nStorm Helm\nHelmet\n--------\n\
+                 10% increased Fire Damage (implicit)\n+20 to maximum Life (crafted)\n\
+                 SEARING EXARCH ITEM\nEater of Worlds Item\nMemory Strands: 56",
+                "10% increased Fire Damage (implicit)",
+                "+20 to maximum Life (crafted)",
+            ),
+        ] {
+            let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+            assert!(item.flags.searing_exarch && item.flags.eater_of_worlds);
+            assert_eq!(item.memory_strands, Some(56));
+            assert_eq!(item.modifiers.len(), 2);
+            assert_eq!(item.modifiers[0].kind, StatKind::Implicit);
+            assert_eq!(item.modifiers[0].raw_text, implicit);
+            assert_eq!(item.modifiers[1].kind, StatKind::Crafted);
+            assert_eq!(item.modifiers[1].raw_text, crafted);
+
+            let mut options = QueryOptions::default();
+            let memory_level = |query: &crate::TradeQuery| {
+                query.to_official_payload(&catalog)["query"]["filters"]["misc_filters"]["filters"]
+                    ["memory_level"]
+                    .clone()
+            };
+            assert!(memory_level(&build_trade_query(&item, &options)).is_null());
+            options.min_memory_strands = item.memory_strands;
+            let mut query = build_trade_query(&item, &options);
+            assert_eq!(memory_level(&query), serde_json::json!({ "min": 56 }));
+            query.game = GameVersion::Poe2;
+            assert!(memory_level(&query).is_null());
+        }
+    }
+
+    #[test]
+    fn parses_divine_life_flask_properties_and_signed_recovery_rate() {
+        let catalog = flask_catalog();
+        for (text, base, rate_text) in [
+            (
+                JA_FLASK,
+                "神々しいライフフラスコ",
+                "回復レートが33%減少する",
+            ),
+            (EN_FLASK, "Divine Life Flask", "33% reduced Recovery rate"),
+        ] {
+            let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+            assert_eq!(item.base_type, base);
+            assert_eq!(item.category.as_deref(), Some("flask"));
+            for key in ["recovers", "charge_cost", "current_charges"] {
+                assert!(item.properties.contains_key(key), "{key}");
+            }
+            assert_eq!(item.modifiers.len(), 3);
+            for (modifier, (id, negated)) in item.modifiers.iter().zip([
+                ("explicit.stat_700317374", false),
+                (RATE, true),
+                ("explicit.stat_182714578", false),
+            ]) {
+                assert_eq!(modifier.stat_id.as_deref(), Some(id));
+                assert_eq!(modifier.negated, negated);
+            }
+            assert_eq!(item.modifiers[0].roll_ranges, [Some((53.0, 58.0))]);
+            assert_eq!(item.modifiers[1].raw_text, rate_text);
+            assert_eq!(item.modifiers[1].values, [33.0]);
+            assert_eq!(item.modifiers[2].raw_text.lines().count(), 2);
+            assert!(
+                build_trade_query(&item, &QueryOptions::default())
+                    .stats
+                    .contains(&StatFilter {
+                        stat_id: RATE.into(),
+                        min: None,
+                        max: Some(-29.7),
+                    })
+            );
+        }
+    }
+
+    #[test]
+    fn rows_sharing_a_stat_id_are_aggregated_in_api_direction() {
+        let catalog = flask_catalog();
+        let text = format!("{EN_FLASK}\n--------\n50% increased Recovery rate");
+        let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert!(
+            build_trade_query(&item, &QueryOptions::default())
+                .stats
+                .contains(&StatFilter {
+                    stat_id: RATE.into(),
+                    min: Some(12.0),
+                    max: Some(20.3),
+                })
+        );
+    }
+
+    #[test]
+    fn direct_matches_win_and_tied_directional_matches_remain_unmatched() {
+        let mut catalog = flask_catalog();
+        let extra = |stat_id: &str, ja: &str| StatEntry {
+            game: GameVersion::Poe1,
+            stat_id: stat_id.into(),
+            template: LocalizedText::new(ja, ""),
+            kind: StatKind::Explicit,
+            local_categories: Vec::new(),
+        };
+        catalog
+            .stats
+            .push(extra("explicit.test_rise", "回復レートが#%上昇する"));
+        let text = JA_FLASK.replace("33%減少する", "33%低下する");
+        let parse =
+            |catalog: &Catalog| parse_item_text(&text, catalog, Some(GameVersion::Poe1)).unwrap();
+        let ambiguous = parse(&catalog);
+        assert_eq!(ambiguous.modifiers[1].stat_id, None);
+        assert!(!ambiguous.modifiers[1].negated);
+
+        catalog.stats[3].local_categories.push("flask".into());
+        let local = parse(&catalog);
+        assert_eq!(
+            local.modifiers[1].stat_id.as_deref(),
+            Some("explicit.test_rise")
+        );
+        assert!(local.modifiers[1].negated);
+
+        catalog
+            .stats
+            .push(extra("explicit.test_direct", "回復レートが#%低下する"));
+        let direct = parse(&catalog);
+        assert_eq!(
+            direct.modifiers[1].stat_id.as_deref(),
+            Some("explicit.test_direct")
+        );
+        assert!(!direct.modifiers[1].negated);
+        let mut legacy = serde_json::to_value(&direct.modifiers[1]).unwrap();
+        assert!(legacy.as_object_mut().unwrap().remove("negated").is_some());
+        assert_eq!(
+            serde_json::from_value::<crate::ParsedModifier>(legacy).unwrap(),
+            direct.modifiers[1],
+        );
+    }
+
+    #[test]
+    fn limits_inverse_matching_to_whole_words_and_one_template_value() {
+        let mut catalog = flask_catalog();
+        catalog.stats.push(StatEntry {
+            game: GameVersion::Poe1,
+            stat_id: "explicit.test_multi".into(),
+            template: LocalizedText::new("", "#% faster Recovery for # seconds"),
+            kind: StatKind::Explicit,
+            local_categories: Vec::new(),
+        });
+        let text = "Item Class: Life Flasks\nRarity: Magic\nDivine Life Flask\n--------\n33% slower Recovery for 5 seconds\n33% increasedly Recovery rate";
+        catalog.stats.push(StatEntry {
+            stat_id: "explicit.test_substring".into(),
+            template: LocalizedText::new("", "#% reducedly Recovery rate"),
+            ..catalog.stats[0].clone()
+        });
+        let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(item.modifiers.len(), 2);
+        assert!(
+            item.modifiers
+                .iter()
+                .all(|modifier| modifier.stat_id.is_none())
+        );
+    }
+
+    #[test]
+    fn parses_poe2_flask_categories_and_properties_in_both_locales() {
+        for (class_en, class_ja, category) in [
+            ("Life Flasks", "ライフフラスコ", "flask.life"),
+            ("Mana Flasks", "マナフラスコ", "flask.mana"),
+            ("Charms", "チャーム", "flask.charm"),
+            ("Flasks", "フラスコ", "flask"),
+        ] {
+            for (header, charge_cost) in [
+                (
+                    format!("Item Class: {class_en}\nRarity: Normal\nTest Base"),
+                    "Consumes 10 Charges on use",
+                ),
+                (
+                    format!("アイテムクラス: {class_ja}\nレアリティ: ノーマル\nテストベース"),
+                    "使用時に10チャージを消費",
+                ),
+            ] {
+                let item = parse_item_text(
+                    &format!("{header}\n--------\n{charge_cost}"),
+                    &Catalog::default(),
+                    Some(GameVersion::Poe2),
+                )
+                .unwrap();
+                assert_eq!(item.rarity, ItemRarity::Normal);
+                assert_eq!(item.category.as_deref(), Some(category));
+                assert_eq!(item.properties["charge_cost"], charge_cost);
+                assert!(item.modifiers.is_empty());
+                assert_eq!(
+                    build_trade_query(&item, &QueryOptions::default())
+                        .category
+                        .as_deref(),
+                    Some(category)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn separates_flask_style_properties_from_non_flask_mods() {
+        for (header, lines, first_key, game) in [
+            (
+                "Item Class: Charms\nRarity: Normal\nStone Charm",
+                "Lasts 2.50 Seconds\nConsumes 10 Charges on use",
+                "duration",
+                GameVersion::Poe2,
+            ),
+            (
+                "アイテムクラス: チンキ\nレアリティ: ノーマル\n鉄木のチンキ",
+                "6秒間持続する\n使用時に12チャージを消費",
+                "duration",
+                GameVersion::Poe1,
+            ),
+            (
+                "アイテムクラス: マナフラスコ\nレアリティ: ノーマル\nマナフラスコ",
+                "4秒間で110マナ回復\n使用時に10チャージを消費",
+                "recovers",
+                GameVersion::Poe2,
+            ),
+        ] {
+            let item = parse_item_text(
+                &format!("{header}\n--------\n{lines}"),
+                &Catalog::default(),
+                Some(game),
+            )
+            .unwrap();
+            assert!(item.modifiers.is_empty());
+            assert_eq!(item.properties[first_key], lines.lines().next().unwrap());
+            assert_eq!(
+                item.properties["charge_cost"],
+                lines.lines().nth(1).unwrap()
+            );
+        }
+        let text = "Item Class: Rings\nRarity: Magic\nRing\n--------\nRecovers 20 Life over 4 Seconds\nLasts 2 Seconds";
+        let item = parse_item_text(text, &Catalog::default(), Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(item.modifiers.len(), 2);
+        assert!(item.properties.is_empty());
+    }
 }

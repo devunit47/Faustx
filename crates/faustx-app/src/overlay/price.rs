@@ -1,115 +1,69 @@
+pub(super) mod bounds;
 mod listings;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_core::{
-    AffixKind, CorruptedFilter, EquipmentMetrics, ItemRarity, ListedWithin, Locale, ParsedItem,
-    ParsedModifier, ReferenceError, ReferencePrice, ReferenceSource, TradeStatus,
-    trade_client::PriceCheckResult,
+    AffixKind, CorruptedFilter, EquipmentMetrics, GameVersion, ItemRarity, ListedWithin, Locale,
+    ParsedItem, ParsedModifier, ReferenceError, ReferencePrice, ReferenceSource, StatKind,
+    TradeStatus, trade_client::PriceCheckResult,
 };
 use faustx_win32::CopyMode;
 use gpui_kit::{
-    Context, Div, Focusable, ParentElement, Styled,
+    Anchor, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled,
+    assets::IconName,
     base::{Disableable, StyledExt},
     component::theme::ActiveTheme,
     component::{
-        Sizable,
+        Icon, Sizable,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder,
-    px,
+    px, rgb,
 };
 
-use super::{Field, Overlay, PriceView, SelectionButton, badge, heading, hint, tr};
-use crate::model::{ItemSelection, ModBounds, ModRow, Model};
+use super::{Overlay, PriceView, SelectionButton, badge, heading, hint, tr};
+use crate::model::{
+    AppraisalPreset, HiddenModReason, ItemSelection, MinimumFilter, ModRow, Model,
+    display_base_type, display_item_name, unknown_base_type,
+};
 use crate::theme::{Palette, readable_text};
-use listings::{listing_rows, relative_time};
+use bounds::{Bound, BoundInputs, MinimumInput};
+use listings::listing_rows;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Bound {
-    Min,
-    Max,
-}
-
-impl Bound {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Min => "min",
-            Self::Max => "max",
-        }
-    }
-
-    fn get(self, bounds: ModBounds) -> Option<f64> {
-        match self {
-            Self::Min => bounds.min,
-            Self::Max => bounds.max,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ModEditor {
-    pub(super) revision: u64,
-    row: ModRow,
-    bound: Bound,
-}
+const BOUND_WIDTH: f32 = 56.;
+const KIND_WIDTH: f32 = 70.;
+const TIER_WIDTH: f32 = 32.;
 
 impl Overlay {
     pub(super) fn price_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
-        let locale = model.locale;
         let view = if self.price_view == PriceView::Comparison && model.comparison.is_none() {
             PriceView::Appraisal
         } else {
             self.price_view
         };
-        let views = div().flex().items_center().gap_1().children(
-            [
-                (
-                    PriceView::Appraisal,
-                    "appraisal",
-                    tr(locale, "査定", "Appraisal").to_owned(),
-                ),
-                (
-                    PriceView::Comparison,
-                    "comparison",
-                    tr(locale, "比較", "Compare").to_owned(),
-                ),
-                (
-                    PriceView::History,
-                    "history",
-                    format!(
-                        "{} ({})",
-                        tr(locale, "履歴", "History"),
-                        model.local.history.len()
-                    ),
-                ),
-            ]
-            .into_iter()
-            .filter(|(tab, _, _)| *tab != PriceView::Comparison || model.comparison.is_some())
-            .map(|(tab, id, label)| {
-                Button::new(id)
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .highlight_selected(view == tab)
-                    .on_click(cx.listener(move |overlay, _, window, cx| {
-                        overlay.focus_overlay(window, cx);
-                        overlay.price_view = tab;
-                        overlay.scroll_to_top();
-                        cx.notify();
-                    }))
-            }),
-        );
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(
-                Self::price_actions(model, cx)
-                    .child(div().flex_1())
-                    .child(views),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .children(model.item.as_ref().map(|selection| {
+                        item_heading(selection, model, palette, cx)
+                            .flex_1()
+                            .min_w(px(160.))
+                    }))
+                    .child(Self::price_actions(model, view, cx)),
             )
             .child(match view {
                 PriceView::History => Self::history_panel(model, cx),
@@ -120,7 +74,7 @@ impl Overlay {
 
     fn appraisal_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let mut panel = div().flex().flex_col().gap_3();
+        let mut panel = div().flex().flex_col().gap_2();
         let Some(selection) = &model.item else {
             if let Some(search) = &model.external_search {
                 panel = panel.child(heading(search.title.clone()));
@@ -144,197 +98,300 @@ impl Overlay {
                 };
                 panel = panel.child(hint(cx, instruction));
             }
-            return panel.children(
+            return panel.child(self.search_bar(model, cx)).children(
                 model
                     .prices
                     .as_ref()
-                    .map(|prices| self.price_results(prices, locale, cx)),
+                    .map(|prices| self.price_results(prices, model, cx)),
             );
         };
-        let item = &selection.item;
-        let level = item
-            .item_level
-            .map_or_else(|| "—".to_owned(), |level| level.to_string());
-        let flags = item_flags(item, locale);
-        let panel = panel.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_2()
-                .py_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary)
-                .child(heading(display_item_name(item, locale)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(badge(
-                            rarity_name(item.rarity, locale),
-                            match item.rarity {
-                                ItemRarity::Rare => cx.theme().warning,
-                                ItemRarity::Unique => cx.theme().danger,
-                                ItemRarity::Magic => cx.theme().accent_foreground,
-                                _ => cx.theme().muted_foreground,
-                            },
-                        ))
-                        .child(hint(cx, format!("iLvl {level}")).text_xs())
-                        .children(
-                            flags
-                                .into_iter()
-                                .map(|flag| badge(flag, cx.theme().muted_foreground)),
-                        ),
-                )
-                .children(
-                    item.metrics
-                        .as_ref()
-                        .and_then(|metrics| equipment_badges(metrics, cx)),
-                )
-                .children(
-                    model
-                        .reference_price
-                        .as_ref()
-                        .map(|price| reference_chip(price, locale, palette, cx)),
-                ),
-        );
-        // Keep the results near the search action even when the clipboard has many modifiers.
         panel
-            .child(trade_filters(selection, locale, cx))
+            .children(Self::catalog_hint(&selection.item, model, cx))
+            .child(property_controls(selection, &self.bound_inputs, locale, cx))
+            .child(self.modifiers(selection, locale, palette, cx))
+            .child(self.search_bar(model, cx))
             .children(
                 model
                     .prices
                     .as_ref()
-                    .map(|prices| self.price_results(prices, locale, cx)),
+                    .map(|prices| self.price_results(prices, model, cx)),
             )
-            .child(self.modifiers(selection, locale, model.item_revision, cx))
     }
 
-    fn price_actions(model: &Model, cx: &Context<Self>) -> Div {
+    fn catalog_hint(item: &ParsedItem, model: &Model, cx: &Context<Self>) -> Option<Div> {
+        if !unknown_base_type(item)
+            && item
+                .modifiers
+                .iter()
+                .all(|modifier| modifier.stat_id.is_some())
+        {
+            return None;
+        }
+        let locale = model.locale;
+        let game = item.game;
+        if model.catalog_syncing(game) {
+            return Some(hint(
+                cx,
+                tr(locale, "公式辞書を同期中…", "Syncing official dictionary…"),
+            ));
+        }
+        if !model.catalog_needs_sync(game) || !model.can_sync_catalog(game) {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(hint(
+                    cx,
+                    tr(
+                        locale,
+                        "公式辞書が未同期です",
+                        "Official dictionary unavailable",
+                    ),
+                ))
+                .child(Self::model_button(
+                    cx,
+                    "price-sync-catalog",
+                    tr(locale, "辞書を同期", "Sync dictionary"),
+                    move |model| model.sync_catalog(game),
+                )),
+        )
+    }
+
+    fn price_actions(model: &Model, view: PriceView, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let has_search = model.item.is_some() || model.external_search.is_some();
+        let baseline_set = model.comparison_baseline.is_some();
+        let save = tr(
+            locale,
+            "現在の検索条件を保存トレードに追加",
+            "Save current filters to Saved Trades",
+        );
+        let baseline = if baseline_set {
+            tr(locale, "比較元のセットを解除", "Clear comparison baseline")
+        } else {
+            tr(
+                locale,
+                "このアイテムを比較元にセット",
+                "Set as comparison baseline",
+            )
+        };
+        let count = model.local.history.len();
+        let history = match locale {
+            Locale::Ja => format!("履歴 ({count}件)"),
+            Locale::En => format!("History ({count})"),
+        };
+        let history_target = if view == PriceView::History {
+            PriceView::Appraisal
+        } else {
+            PriceView::History
+        };
         div()
             .flex()
             .items_center()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                Button::new("clipboard")
-                    .small()
-                    .label(tr(locale, "クリップボード読込", "Read clipboard"))
-                    .on_click(cx.listener(|overlay, _, window, cx| {
-                        overlay.update_model(cx, Model::read_clipboard);
-                        overlay.show_appraisal(window, cx);
-                    })),
+            .flex_shrink_0()
+            .gap_1p5()
+            .ml_auto()
+            .when(view == PriceView::History, |row| {
+                row.child(
+                    Self::price_view_button("back-to-appraisal", PriceView::Appraisal, cx)
+                        .label(tr(locale, "査定に戻る", "Back to appraisal")),
+                )
+            })
+            .when(
+                view != PriceView::History && model.comparison.is_some(),
+                |row| {
+                    row.child(
+                        segment(cx).children([
+                            Self::price_view_button("appraisal", PriceView::Appraisal, cx)
+                                .label(tr(locale, "査定", "Appraisal"))
+                                .highlight_selected(view == PriceView::Appraisal),
+                            Self::price_view_button("comparison", PriceView::Comparison, cx)
+                                .label(tr(locale, "比較", "Compare"))
+                                .highlight_selected(view == PriceView::Comparison),
+                        ]),
+                    )
+                },
             )
+            .child(Self::reload_item_button(locale, cx))
             .child(
-                Button::new("search-prices")
-                    .small()
-                    .primary()
-                    .label(tr(locale, "公式 Trade 検索", "Search official Trade"))
+                utility_button(Button::new("save-trade"), IconName::BookmarkPlus)
+                    .tooltip(save)
+                    .accessibility_label(save)
                     .disabled(!has_search || !model.can_submit())
-                    .on_click(cx.listener(|overlay, _, window, cx| {
-                        overlay.update_model(cx, Model::search_prices);
-                        overlay.show_appraisal(window, cx);
+                    .on_click(cx.listener(|overlay, _, _, cx| {
+                        overlay.update_model(cx, Model::save_prices);
                     })),
             )
-            .child(Self::model_button(
-                cx,
-                "browser",
-                tr(locale, "ブラウザ", "Browser"),
-                Model::open_prices,
-            ))
-            .child(
-                Self::model_button(
-                    cx,
-                    "save-trade",
-                    tr(locale, "保存", "Save"),
-                    Model::save_prices,
+            .when(model.item.is_some() || baseline_set, |row| {
+                row.child(
+                    utility_button(Button::new("comparison-baseline"), IconName::Scale)
+                        .tooltip(baseline)
+                        .accessibility_label(baseline)
+                        .highlight_selected(baseline_set)
+                        .on_click(cx.listener(|overlay, _, _, cx| {
+                            overlay.update_model(cx, Model::toggle_comparison_baseline);
+                        })),
                 )
-                .disabled(!has_search || !model.can_submit()),
-            )
+            })
             .child(
-                Button::new("reference-price")
-                    .small()
-                    .label(tr(locale, "参考価格", "Reference price"))
-                    .disabled(model.item.is_none() || !model.can_submit())
-                    .on_click(cx.listener(|overlay, _, window, cx| {
-                        overlay.update_model(cx, Model::search_reference_price);
-                        overlay.show_appraisal(window, cx);
-                    })),
-            )
-            .child(
-                Self::model_button(
-                    cx,
-                    "comparison-baseline",
-                    if model.comparison_baseline.is_some() {
-                        tr(locale, "比較解除", "Clear comparison")
-                    } else {
-                        tr(locale, "比較元に固定", "Pin baseline")
-                    },
-                    Model::toggle_comparison_baseline,
+                utility_button(
+                    Self::price_view_button("history", history_target, cx),
+                    IconName::Clock,
                 )
-                .highlight_selected(model.comparison_baseline.is_some())
-                .disabled(model.item.is_none() && model.comparison_baseline.is_none()),
+                .tooltip(history.clone())
+                .accessibility_label(history)
+                .highlight_selected(view == PriceView::History),
             )
     }
 
-    fn modifier_controls(selection: &ItemSelection, locale: Locale, cx: &Context<Self>) -> Div {
-        let margin = selection.margin;
+    fn reload_item_button(locale: Locale, cx: &Context<Self>) -> Button {
+        let label = tr(
+            locale,
+            "クリップボードから再読込",
+            "Read item from clipboard",
+        );
+        utility_button(Button::new("clipboard"), IconName::ClipboardPaste)
+            .tooltip(label)
+            .accessibility_label(label)
+            .on_click(cx.listener(|_, _, window, cx| {
+                cx.spawn_in(window, async move |overlay, cx| {
+                    let result =
+                        faustx_win32::read_clipboard_text().map_err(|error| error.to_string());
+                    drop(cx.update(|window, cx| {
+                        overlay.update(cx, |overlay, cx| {
+                            overlay.update_model(cx, |model| model.load_manual_clipboard(result));
+                            overlay.show_appraisal(window, cx);
+                        })
+                    }));
+                })
+                .detach();
+            }))
+    }
+
+    fn price_view_button(id: &'static str, view: PriceView, cx: &Context<Self>) -> Button {
+        Button::new(id)
+            .small()
+            .ghost()
+            .on_click(cx.listener(move |overlay, _, window, cx| {
+                overlay.focus_overlay(window, cx);
+                overlay.price_view = view;
+                overlay.scroll_to_top();
+                cx.notify();
+            }))
+    }
+
+    fn search_button(&self, model: &Model, cx: &Context<Self>) -> Button {
+        let locale = model.locale;
+        let has_search = model.item.is_some() || model.external_search.is_some();
+        let pending_bounds = model.item.as_ref().is_some_and(|item| {
+            item.preset == AppraisalPreset::Finished
+                && self.bound_inputs.has_uncommitted_bounds(item)
+        });
+        let pending_minimum = model
+            .item
+            .as_ref()
+            .is_some_and(ItemSelection::has_uncommitted_minimum)
+            || self.bound_inputs.has_pending_minimum();
+        Button::new("search-prices")
+            .small()
+            .primary()
+            .label(tr(locale, "検索", "Search"))
+            .tooltip(if pending_minimum {
+                minimum_input_hint(locale)
+            } else if pending_bounds {
+                tr(
+                    locale,
+                    "最小・最大の入力を確認してください",
+                    "Check the Min and Max inputs",
+                )
+            } else {
+                tr(
+                    locale,
+                    "現在の条件で公式トレードを検索",
+                    "Search Official Trade using the current filters",
+                )
+            })
+            .disabled(!has_search || !model.can_submit() || pending_bounds || pending_minimum)
+            .on_click(cx.listener(|overlay, _, window, cx| {
+                overlay.update_model(cx, Model::search_prices);
+                overlay.focus_overlay(window, cx);
+            }))
+    }
+
+    fn search_bar(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
         div()
             .flex()
-            .items_center()
+            .flex_col()
             .gap_2()
-            .flex_wrap()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .pb_2()
-            .child(heading(tr(locale, "Mod 条件", "Modifier filters")))
-            .children([true, false].map(|enabled| {
-                let (id, label) = if enabled {
-                    ("select-all-mods", tr(locale, "全選択", "Select all"))
-                } else {
-                    ("clear-all-mods", tr(locale, "全解除", "Clear all"))
-                };
-                Self::model_button(cx, id, label, move |model| {
-                    if let Some(selection) = &mut model.item {
-                        selection.set_all_filters(enabled);
-                        model.clear_prices();
-                    }
-                })
-                .disabled(if enabled {
-                    !selection
-                        .mods
-                        .iter()
-                        .zip(&selection.item.modifiers)
-                        .any(|(on, modifier)| !on && modifier.stat_id.is_some())
-                        && selection.pseudos.iter().all(|on| *on)
-                } else {
-                    !selection
-                        .mods
-                        .iter()
-                        .chain(&selection.pseudos)
-                        .any(|on| *on)
-                })
-            }))
-            .child(div().flex_1())
-            .child(hint(
-                cx,
-                format!("{} {margin}%", tr(locale, "下限マージン", "Minimum margin")),
-            ))
             .child(
-                Self::model_button(cx, "margin-down", "−5%", |model| {
-                    adjust_margin(model, false);
-                })
-                .disabled(margin == 0),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        self.search_button(model, cx),
+                    )
+                    .children(
+                        model
+                            .item
+                            .iter()
+                            .flat_map(|selection| trade_filters(selection, locale, cx)),
+                    ),
             )
             .child(
-                Self::model_button(cx, "margin-up", "+5%", |model| adjust_margin(model, true))
-                    .disabled(margin == 100),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when(model.item.is_some(), |row| {
+                        row.child(
+                            Checkbox::new("remember-trade-filters")
+                                .label(tr(locale, "出品条件を記憶", "Remember listing filters"))
+                                .tooltip(tr(
+                                    locale,
+                                    "出品条件と Mod マージンを次回も使用",
+                                    "Reuse listing filters and the modifier margin for the next item",
+                                ))
+                                .checked(model.settings.remember_trade_filters)
+                                .on_click(cx.listener(|overlay, checked, _, cx| {
+                                    overlay.update_model(cx, |model| {
+                                        model.remember_trade_filters(*checked);
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .ml_auto()
+                            .child(
+                                Button::new("reference-price")
+                                    .small()
+                                    .label(estimate_label(locale))
+                                    .tooltip(tr(
+                                        locale,
+                                        "poe.ninja 等から相場目安を取得",
+                                        "Fetch market estimate (poe.ninja)",
+                                    ))
+                                    .disabled(model.item.is_none() || !model.can_submit())
+                                    .on_click(cx.listener(|overlay, _, window, cx| {
+                                        overlay.update_model(cx, Model::search_reference_price);
+                                        overlay.show_appraisal(window, cx);
+                                    })),
+                            )
+                            .child(official_trade_button(locale, cx)),
+                    ),
             )
     }
 
@@ -342,246 +399,265 @@ impl Overlay {
         &self,
         selection: &ItemSelection,
         locale: Locale,
-        revision: u64,
+        palette: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let total = selection.rows().count();
         let mut section = div()
             .flex()
             .flex_col()
-            .child(Self::modifier_controls(selection, locale, cx));
-        if selection.item.modifiers.is_empty() && selection.item.pseudos.is_empty() {
-            section =
-                section.child(hint(cx, tr(locale, "Mod がありません。", "No modifiers.")).py_2());
-        }
-        for (index, modifier) in selection.item.modifiers.iter().enumerate() {
-            let enabled = selection.mods[index];
-            let matched = modifier.stat_id.is_some();
-            let text = modifier.matched_template.as_ref().map_or_else(
-                || modifier.raw_text.clone(),
-                |template| {
-                    let translated = template.get(locale);
-                    if locale == selection.item.source_locale || translated.is_empty() {
-                        modifier.raw_text.clone()
-                    } else {
-                        format!("{}  ·  {translated}", modifier.raw_text)
-                    }
-                },
+            .child(condition_toolbar(selection, locale, cx));
+        if selection.preset == AppraisalPreset::BaseItem {
+            return section.child(
+                hint(
+                    cx,
+                    tr(
+                        locale,
+                        "ベースアイテム検索モード（装備性能・Mod 条件は適用されません）",
+                        "Base item search · Equipment metrics and modifier filters are paused",
+                    ),
+                )
+                .py_2(),
             );
-            let row = ModRow::Modifier(index);
-            let labels = mod_badges(modifier, cx);
-            let controls = if matched {
-                self.mod_bounds_controls(selection, row, modifier.trade_value(), revision, cx)
-            } else {
-                hint(cx, tr(locale, "辞書未照合", "Unmatched")).text_xs()
+        }
+        if selection.conditions_collapsed {
+            return section;
+        }
+        if total == 0 {
+            return section
+                .child(hint(cx, tr(locale, "Mod がありません。", "No modifiers.")).py_2());
+        }
+        let hidden_count = selection.hidden_filter_count();
+        if !selection.show_hidden_mods && hidden_count == total {
+            let message = match locale {
+                Locale::Ja => format!("採用されにくい条件が {hidden_count} 件非表示です"),
+                Locale::En => format!("{hidden_count} low-priority filters hidden"),
             };
-            section = section.child(mod_row(
-                cx,
-                Self::model_button(
-                    cx,
-                    ("modifier", index),
-                    if enabled { "ON" } else { "OFF" },
-                    move |model| toggle(model, index, false),
-                )
-                .highlight_selected(enabled)
-                .disabled(!matched),
-                div().child(text).children(labels),
-                controls,
-            ));
-            section = section.children(self.inline_bound_editor(row, revision, locale, cx));
+            return section.child(hint(cx, message).text_xs().py_2());
         }
-        if !selection.item.pseudos.is_empty() {
-            section = section.child(heading(tr(locale, "Pseudo 集計", "Pseudo totals")).mt_3());
-        }
-        for (index, pseudo) in selection.item.pseudos.iter().enumerate() {
-            let enabled = selection.pseudos[index];
-            let row = ModRow::Pseudo(index);
-            section = section.child(mod_row(
-                cx,
-                Self::model_button(
-                    cx,
-                    ("pseudo", index),
-                    if enabled { "ON" } else { "OFF" },
-                    move |model| toggle(model, index, true),
-                )
-                .highlight_selected(enabled),
-                div().child(format!("{}  ·  {}", pseudo.label.get(locale), pseudo.value)),
-                self.mod_bounds_controls(selection, row, Some(pseudo.value), revision, cx),
-            ));
-            section = section.children(self.inline_bound_editor(row, revision, locale, cx));
+        section = section.child(condition_header(selection, locale, cx));
+        let modifiers = selection.item.modifiers.iter().enumerate();
+        for row in (0..selection.equipment.len())
+            .map(ModRow::Equipment)
+            .chain(
+                modifiers
+                    .clone()
+                    .filter(|(_, modifier)| modifier.kind == StatKind::Implicit)
+                    .map(|(index, _)| ModRow::Modifier(index)),
+            )
+            .chain((0..selection.pseudos.len()).map(ModRow::Pseudo))
+            .chain(
+                modifiers
+                    .filter(|(_, modifier)| modifier.kind != StatKind::Implicit)
+                    .map(|(index, _)| ModRow::Modifier(index)),
+            )
+            .filter(|&row| selection.is_row_visible(row))
+        {
+            section = section.child(self.condition_row(selection, row, locale, palette, cx));
         }
         section
     }
 
-    fn mod_bounds_controls(
+    fn condition_row(
         &self,
         selection: &ItemSelection,
         row: ModRow,
-        roll: Option<f64>,
-        revision: u64,
+        locale: Locale,
+        palette: Palette,
         cx: &Context<Self>,
     ) -> Div {
-        let bounds = selection.bounds(row);
-        let automatic_min = bounds.effective_min(roll, selection.margin);
-        let (prefix, index) = match row {
-            ModRow::Modifier(index) => ("mod", index),
-            ModRow::Pseudo(index) => ("pseudo", index),
+        let reason = selection
+            .hidden_reason(row)
+            .filter(|_| selection.show_hidden_mods)
+            .map(|reason| hidden_reason_text(reason, locale));
+        let (matched, kind, tier, text) = match row {
+            ModRow::Modifier(index) => {
+                let modifier = &selection.item.modifiers[index];
+                (
+                    modifier.stat_id.is_some(),
+                    mod_kind(modifier, locale, cx),
+                    modifier.tier,
+                    mod_text(modifier, selection.item.source_locale, locale, reason, cx),
+                )
+            }
+            ModRow::Pseudo(index) => {
+                let pseudo = &selection.item.pseudos[index];
+                (
+                    true,
+                    hint(cx, tr(locale, "疑似", "Pseudo")).text_color(cx.theme().danger),
+                    None,
+                    div()
+                        .child(format!("{}  ·  {}", pseudo.label.get(locale), pseudo.value))
+                        .children(reason.map(|text| hint(cx, text).text_xs().line_height(px(13.)))),
+                )
+            }
+            ModRow::Equipment(index) => {
+                let metric = &selection.equipment[index];
+                let kind = if metric.weapon {
+                    tr(locale, "武器", "Weapon")
+                } else {
+                    tr(locale, "防具", "Armour")
+                };
+                (
+                    true,
+                    hint(cx, kind),
+                    None,
+                    div()
+                        .child(format!(
+                            "{}  ·  {}",
+                            metric.label(locale),
+                            compact_number(metric.value)
+                        ))
+                        .children(reason.map(|text| hint(cx, text).text_xs().line_height(px(13.)))),
+                )
+            }
         };
+        let (id, name) = match row {
+            ModRow::Modifier(index) => (
+                ("mod-check", index),
+                selection.item.modifiers[index].raw_text.clone(),
+            ),
+            ModRow::Pseudo(index) => (
+                ("pseudo-check", index),
+                selection.item.pseudos[index].label.get(locale).to_owned(),
+            ),
+            ModRow::Equipment(index) => (
+                ("equipment-check", index),
+                selection.equipment[index].label(locale).to_owned(),
+            ),
+        };
+        let check = Checkbox::new(id)
+            .tooltip(tr(locale, "この条件を検索に使う", "Use this search filter"))
+            .accessibility_label(name)
+            .checked(selection.row_selected(row))
+            .disabled(!matched)
+            .on_click(cx.listener(move |overlay, checked, _, cx| {
+                overlay.update_model(cx, |model| {
+                    model.update_trade_filters(|item| item.set_row_selected(row, *checked));
+                });
+            }));
+        table_row(cx)
+            .child(div().w(px(20.)).flex_shrink_0().child(check))
+            .child(kind.w(px(KIND_WIDTH)).flex_shrink_0().text_xs())
+            .child(tier_cell(tier, palette, cx))
+            .child(text.flex_1().min_w_0())
+            .child(self.mod_bounds_controls(row, matched, locale))
+    }
+
+    fn mod_bounds_controls(&self, row: ModRow, matched: bool, locale: Locale) -> Div {
         div()
             .flex()
             .items_center()
             .gap_1()
+            .flex_shrink_0()
             .children([Bound::Min, Bound::Max].map(|bound| {
-                let editor = ModEditor {
-                    revision,
-                    row,
-                    bound,
-                };
-                let explicit = bound.get(bounds);
-                let label = match (bound, explicit, automatic_min) {
-                    (_, Some(value), _) => format!("{} {value}", bound.label()),
-                    (Bound::Min, None, Some(value)) => format!("min ≈{}", compact_number(value)),
-                    _ => format!("{} —", bound.label()),
-                };
-                Button::new(format!("{prefix}-{}-{index}", bound.label()))
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .highlight_selected(self.mod_editor == Some(editor))
-                    .on_click(cx.listener(move |overlay, _, window, cx| {
-                        overlay.focus_overlay(window, cx);
-                        overlay.mod_editor = Some(editor);
-                        let value = explicit.map_or_else(String::new, |value| value.to_string());
-                        overlay.input(Field::ModBound).update(cx, |state, cx| {
-                            state.set_value(value, window, cx);
-                            state.focus_handle(cx).focus(window, cx);
-                        });
-                        cx.notify();
+                div()
+                    .w(px(BOUND_WIDTH))
+                    .children(self.bound_inputs.state(row, bound).map(|input| {
+                        Input::new(input)
+                            .small()
+                            .disabled(!matched)
+                            .aria_label(bound.caption(locale))
                     }))
             }))
     }
-
-    fn inline_bound_editor(
-        &self,
-        row: ModRow,
-        revision: u64,
-        locale: Locale,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        let editor = self
-            .mod_editor
-            .filter(|edit| edit.row == row && edit.revision == revision)?;
-        Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .pl(px(56.))
-                .py_1()
-                .child(hint(cx, editor.bound.label()))
-                .child(
-                    div().w(px(110.)).child(
-                        Input::new(self.input(Field::ModBound))
-                            .small()
-                            .aria_label(editor.bound.label()),
-                    ),
-                )
-                .child(
-                    Button::new("apply-mod-bound")
-                        .small()
-                        .primary()
-                        .label(tr(locale, "適用", "Apply"))
-                        .disabled(self.is_composing(Field::ModBound))
-                        .on_click(cx.listener(move |overlay, _, window, cx| {
-                            if overlay.apply_mod_bound(editor, false, cx) {
-                                overlay.focus_overlay(window, cx);
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("reset-mod-bound")
-                        .small()
-                        .label(tr(locale, "リセット", "Reset"))
-                        .on_click(cx.listener(move |overlay, _, window, cx| {
-                            if overlay.apply_mod_bound(editor, true, cx) {
-                                overlay.focus_overlay(window, cx);
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("cancel-mod-bound")
-                        .small()
-                        .ghost()
-                        .label(tr(locale, "取消", "Cancel"))
-                        .on_click(cx.listener(|overlay, _, window, cx| {
-                            overlay.focus_overlay(window, cx);
-                            cx.notify();
-                        })),
-                ),
-        )
-    }
-
-    fn apply_mod_bound(&self, editor: ModEditor, reset: bool, cx: &mut Context<Self>) -> bool {
-        let text = self.input(Field::ModBound).read(cx).value();
-        let mut applied = false;
-        self.update_model(cx, |model| {
-            if model.item_revision != editor.revision {
-                return;
-            }
-            let Some(selection) = &mut model.item else {
-                return;
-            };
-            let value = if reset || text.trim().is_empty() {
-                None
-            } else if let Ok(value) = text.trim().parse::<f64>() {
-                Some(value)
-            } else {
-                model.status =
-                    crate::model::Message::new("数値を入力してください", "Enter a number");
-                return;
-            };
-            let mut bounds = selection.bounds(editor.row);
-            match editor.bound {
-                Bound::Min => bounds.min = value,
-                Bound::Max => bounds.max = value,
-            }
-            applied = selection.set_bounds(editor.row, bounds);
-            if applied {
-                model.clear_prices();
-                model.status =
-                    crate::model::Message::new("Mod 条件を更新しました", "Modifier filter updated");
-            } else {
-                model.status = crate::model::Message::new(
-                    "有限の数値を入力し、min を max 以下にしてください",
-                    "Use finite numbers and keep min at or below max",
-                );
-            }
-        });
-        applied
-    }
 }
 
-fn display_item_name(item: &ParsedItem, locale: Locale) -> String {
-    let Some(name) = &item.localized_name else {
-        return item.name.clone();
-    };
-    let base_or_name = if name.ja.is_empty() || name.ja == name.en {
-        name.en.clone()
-    } else {
-        let other = if locale == Locale::Ja {
-            Locale::En
+fn item_heading(
+    selection: &ItemSelection,
+    model: &Model,
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Div {
+    let item = &selection.item;
+    let locale = model.locale;
+    let exact_label =
+        if item.rarity == ItemRarity::Unique && selection.preset == AppraisalPreset::Finished {
+            display_item_name(item, locale)
         } else {
-            Locale::Ja
+            display_base_type(item, locale)
         };
-        format!("{}  /  {}", name.get(locale), name.get(other))
-    };
-    if item.name == name.ja || item.name == name.en {
-        base_or_name
+    let name = if let Some(category) = item.category.as_deref() {
+        let category = category_label(item.game, category, locale);
+        let exact_hint = tr(
+            locale,
+            "同じベースタイプまたは固有名で検索",
+            "Match the base type or unique name",
+        );
+        let category_hint = tr(locale, "カテゴリ全体を検索", "Search the entire category");
+        segment(cx)
+            .flex_nowrap()
+            .min_w_0()
+            .max_w_full()
+            .child(
+                segment_button(
+                    cx,
+                    "scope-base",
+                    exact_label.clone(),
+                    selection.scope_base,
+                    |model| {
+                        model.update_trade_filters(|item| item.scope_base = true);
+                    },
+                )
+                .min_w_0()
+                .flex_shrink_1()
+                .max_w(px(272.))
+                .tooltip(format!("{exact_label}\n{exact_hint}")),
+            )
+            .child(
+                segment_button(
+                    cx,
+                    "scope-category",
+                    category.clone(),
+                    !selection.scope_base,
+                    |model| {
+                        model.update_trade_filters(|item| item.scope_base = false);
+                    },
+                )
+                .min_w_0()
+                .flex_shrink_1()
+                .tooltip(format!("{category}\n{category_hint}")),
+            )
     } else {
-        format!("{}  ·  {base_or_name}", item.name)
-    }
+        div().min_w_0().max_w_full().child(
+            heading(exact_label.clone())
+                .truncate()
+                .id("appraised-item-name")
+                .tooltip(move |window, cx| Tooltip::new(exact_label.clone()).build(window, cx)),
+        )
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .min_w_0()
+        .items_center()
+        .gap_1()
+        .child(name)
+        .child(badge(
+            rarity_name(item.rarity, locale),
+            match item.rarity {
+                ItemRarity::Rare => cx.theme().warning,
+                ItemRarity::Unique => cx.theme().danger,
+                ItemRarity::Magic => cx.theme().accent_foreground,
+                _ => cx.theme().muted_foreground,
+            },
+        ))
+        .children(
+            item_flags(item, locale)
+                .into_iter()
+                .map(|flag| badge(flag, cx.theme().muted_foreground)),
+        )
+        .children(
+            item.metrics
+                .as_ref()
+                .and_then(|metrics| equipment_badges(metrics, cx)),
+        )
+        .children(
+            model
+                .reference_price
+                .as_ref()
+                .map(|price| reference_chip(price, locale, palette, cx)),
+        )
 }
 
 fn reference_chip(
@@ -625,7 +701,7 @@ fn reference_chip(
         "{source} · {} {unit}{divine}{trend}",
         compact_number(price.base_amount)
     );
-    let color = gpui_kit::rgb(readable_text(palette.highlight, palette.surface));
+    let color = rgb(readable_text(palette.highlight, palette.surface));
     div()
         .flex()
         .flex_wrap()
@@ -650,7 +726,7 @@ fn comparison_panel(model: &Model, palette: Palette, cx: &Context<Overlay>) -> D
         return div();
     };
     let locale = model.locale;
-    let readable = |color| gpui_kit::rgb(readable_text(color, palette.panel)).into();
+    let readable = |color| rgb(readable_text(color, palette.panel)).into();
     let colors = [
         readable(palette.success),
         readable(palette.danger),
@@ -662,7 +738,8 @@ fn comparison_panel(model: &Model, palette: Palette, cx: &Context<Overlay>) -> D
         .gap_1()
         .child(heading(format!(
             "{} → {}",
-            baseline.name, candidate.item.name
+            display_item_name(baseline, locale),
+            display_item_name(&candidate.item, locale)
         )))
         .child(comparison_columns(
             tr(locale, "項目", "Stat").into(),
@@ -820,363 +897,1030 @@ fn equipment_labels(metrics: &EquipmentMetrics) -> Vec<String> {
     labels
 }
 
-fn trade_filters(selection: &ItemSelection, locale: Locale, cx: &Context<Overlay>) -> Div {
-    let options = &selection.options;
+const TRADE_CATEGORIES: &[(&str, &str, &str)] = &[
+    ("accessory", "アクセサリー", "accessories"),
+    ("accessory.amulet", "アミュレット", "amulets"),
+    ("accessory.belt", "ベルト", "belts"),
+    ("accessory.ring", "指輪", "rings"),
+    ("accessory.trinket", "トリンケット", "trinkets"),
+    ("armour", "防具", "armour"),
+    ("armour.boots", "ブーツ", "boots"),
+    ("armour.buckler", "バックラー", "bucklers"),
+    ("armour.chest", "鎧", "body armours"),
+    ("armour.focus", "フォーカス", "foci"),
+    ("armour.gloves", "手袋", "gloves"),
+    ("armour.helmet", "兜", "helmets"),
+    ("armour.quiver", "矢筒", "quivers"),
+    ("armour.shield", "盾", "shields"),
+    ("card", "占いカード", "divination cards"),
+    ("chart", "海図", "charts"),
+    ("corpse", "死体", "corpses"),
+    ("currency", "通貨", "currencies"),
+    ("currency.fossil", "化石", "fossils"),
+    ("currency.heistobjective", "ハイスト目標", "heist targets"),
+    ("currency.idol", "アイドル", "idols"),
+    ("currency.incubator", "インキュベーター", "incubators"),
+    ("currency.omen", "お告げ", "omens"),
+    ("currency.piece", "ユニークフラグメント", "unique fragments"),
+    ("currency.resonator", "レゾネーター", "resonators"),
+    ("currency.rune", "ルーン", "runes"),
+    ("currency.socketable", "オーグメント", "augments"),
+    ("currency.soulcore", "ソウルコア", "soul cores"),
+    ("currency.tattoo", "タトゥー", "tattoos"),
+    ("enshrouded", "エンシュラウドアイテム", "enshrouded items"),
+    ("flask", "フラスコ", "flasks"),
+    ("flask.charm", "チャーム", "charms"),
+    ("flask.life", "ライフフラスコ", "life flasks"),
+    ("flask.mana", "マナフラスコ", "mana flasks"),
+    ("gem", "ジェム", "gems"),
+    ("gem.activegem", "スキルジェム", "skill gems"),
+    ("gem.metagem", "メタジェム", "meta gems"),
+    ("gem.supportgem", "サポートジェム", "support gems"),
+    (
+        "gem.supportgemplus",
+        "覚醒のサポートジェム",
+        "awakened support gems",
+    ),
+    ("graft", "グラフト", "grafts"),
+    ("heistequipment", "ハイスト装備", "heist equipment"),
+    (
+        "heistequipment.heistreward",
+        "ハイストブローチ",
+        "heist brooches",
+    ),
+    ("heistequipment.heisttool", "ハイストツール", "heist tools"),
+    (
+        "heistequipment.heistutility",
+        "ハイストクローク",
+        "heist cloaks",
+    ),
+    ("heistequipment.heistweapon", "ハイストギア", "heist gear"),
+    ("heistmission", "ハイストミッション", "heist missions"),
+    (
+        "heistmission.blueprint",
+        "ハイスト計画書",
+        "heist blueprints",
+    ),
+    ("heistmission.contract", "ハイスト依頼書", "heist contracts"),
+    ("idol", "アイドル", "idols"),
+    ("jewel", "ジュエル", "jewels"),
+    ("jewel.abyss", "アビスジュエル", "abyss jewels"),
+    ("jewel.base", "ベースジュエル", "base jewels"),
+    ("jewel.cluster", "クラスタージュエル", "cluster jewels"),
+    ("leaguestone", "リーグストーン", "leaguestones"),
+    (
+        "logbook",
+        "エクスペディションログブック",
+        "expedition logbooks",
+    ),
+    ("map", "マップ", "maps"),
+    ("map.barya", "バリャ", "baryas"),
+    ("map.bosskey", "ピナクルキー", "pinnacle keys"),
+    ("map.breachstone", "ブリーチストーン", "breachstones"),
+    ("map.fragment", "マップフラグメント", "map fragments"),
+    (
+        "map.invitation",
+        "メイヴェンの招待状",
+        "Maven's invitations",
+    ),
+    ("map.logbook", "ログブック", "logbooks"),
+    ("map.scarab", "スカラベ", "scarabs"),
+    ("map.tablet", "石板", "tablets"),
+    ("map.ultimatum", "アルティメイタムキー", "ultimatum keys"),
+    ("map.waystone", "ウェイストーン", "waystones"),
+    ("memoryline", "メモリーライン", "memory lines"),
+    ("monster.beast", "捕獲したビースト", "captured beasts"),
+    ("monster.redbeast", "赤ビースト", "red beasts"),
+    ("monster.yellowbeast", "黄色ビースト", "yellow beasts"),
+    ("sanctum.relic", "サンクタムレリック", "sanctum relics"),
+    ("sanctum.research", "サンクタム調査書", "sanctum research"),
+    ("tincture", "チンキ", "tinctures"),
+    ("viscera", "臓器", "viscera"),
+    ("viscera.arm", "腕臓器", "arm viscera"),
+    ("viscera.body", "胴体臓器", "body viscera"),
+    ("viscera.head", "頭部臓器", "head viscera"),
+    ("viscera.leg", "足臓器", "leg viscera"),
+    ("weapon", "武器", "weapons"),
+    ("weapon.basedagger", "ベース短剣", "base daggers"),
+    (
+        "weapon.basemace",
+        "ベース片手メイス",
+        "base one-handed maces",
+    ),
+    ("weapon.basestaff", "ベーススタッフ", "base staves"),
+    ("weapon.basesword", "基本片手剣", "base one-handed swords"),
+    ("weapon.bow", "弓", "bows"),
+    ("weapon.caster", "キャスター武器", "caster weapons"),
+    ("weapon.claw", "鉤爪", "claws"),
+    ("weapon.crossbow", "クロスボウ", "crossbows"),
+    ("weapon.dagger", "短剣", "daggers"),
+    ("weapon.flail", "フレイル", "flails"),
+    ("weapon.one", "片手武器", "one-handed weapons"),
+    ("weapon.oneaxe", "片手斧", "one-handed axes"),
+    ("weapon.onemace", "片手メイス", "one-handed maces"),
+    (
+        "weapon.onemelee",
+        "片手近接武器",
+        "one-handed melee weapons",
+    ),
+    ("weapon.onesword", "片手剣", "one-handed swords"),
+    ("weapon.ranged", "遠距離武器", "ranged weapons"),
+    ("weapon.rapier", "レイピア", "rapiers"),
+    ("weapon.rod", "釣り竿", "fishing rods"),
+    ("weapon.runedagger", "ルーンダガー", "rune daggers"),
+    ("weapon.sceptre", "セプター", "sceptres"),
+    ("weapon.spear", "槍", "spears"),
+    ("weapon.staff", "スタッフ", "staves"),
+    ("weapon.talisman", "タリスマン", "talismans"),
+    ("weapon.twoaxe", "両手斧", "two-handed axes"),
+    ("weapon.twomace", "両手メイス", "two-handed maces"),
+    (
+        "weapon.twomelee",
+        "両手近接武器",
+        "two-handed melee weapons",
+    ),
+    ("weapon.twosword", "両手剣", "two-handed swords"),
+    ("weapon.unarmed", "素手", "unarmed weapons"),
+    ("weapon.wand", "ワンド", "wands"),
+    ("weapon.warstaff", "ウォースタッフ", "warstaves"),
+    ("wombgift", "母胎ギフト", "wombgifts"),
+];
+
+fn category_label(game: GameVersion, category: &str, locale: Locale) -> String {
+    let names = match (game, category) {
+        (GameVersion::Poe2, "weapon.warstaff") => Some(("クォータースタッフ", "quarterstaves")),
+        (GameVersion::Poe2, "map") => Some(("エンドゲームアイテム", "endgame items")),
+        (GameVersion::Poe2, "sanctum.relic") => Some(("レリック", "relics")),
+        _ => TRADE_CATEGORIES
+            .iter()
+            .find(|(code, _, _)| *code == category)
+            .map(|&(_, ja, en)| (ja, en)),
+    };
+    let Some((ja, en)) = names else {
+        return tr(locale, "カテゴリ全体", "Entire category").into();
+    };
+    match locale {
+        Locale::Ja => format!("すべての{ja}"),
+        Locale::En => format!("All {en}"),
+    }
+}
+
+#[cfg(test)]
+mod category_label_tests {
+    use faustx_core::parse_item_text;
+    use faustx_data::Catalog;
+
+    use super::*;
+
+    #[test]
+    fn flask_labels_follow_the_trade_category_in_both_locales() {
+        for (game, class, category, ja, en) in [
+            (
+                GameVersion::Poe1,
+                "ライフフラスコ",
+                "flask",
+                "すべてのフラスコ",
+                "All flasks",
+            ),
+            (
+                GameVersion::Poe2,
+                "ライフフラスコ",
+                "flask.life",
+                "すべてのライフフラスコ",
+                "All life flasks",
+            ),
+            (
+                GameVersion::Poe2,
+                "マナフラスコ",
+                "flask.mana",
+                "すべてのマナフラスコ",
+                "All mana flasks",
+            ),
+            (
+                GameVersion::Poe2,
+                "チャーム",
+                "flask.charm",
+                "すべてのチャーム",
+                "All charms",
+            ),
+        ] {
+            let text = format!("アイテムクラス: {class}\nレアリティ: ノーマル\nテストベース");
+            let item = parse_item_text(&text, &Catalog::default(), Some(game)).unwrap();
+            let actual_category = item.category.as_deref().unwrap();
+            assert_eq!(actual_category, category);
+            assert_eq!(category_label(game, actual_category, Locale::Ja), ja);
+            assert_eq!(category_label(game, actual_category, Locale::En), en);
+        }
+    }
+}
+
+fn utility_button(button: Button, icon: IconName) -> Button {
+    button
+        .secondary()
+        .outline()
+        .with_size(px(28.))
+        .icon(Icon::new(icon).size(px(16.)))
+}
+
+fn minimum_input_hint(locale: Locale) -> &'static str {
+    tr(
+        locale,
+        "下限を半角の整数で入力してください",
+        "Enter the minimum as a whole number using digits 0–9",
+    )
+}
+
+fn minimum_controls(
+    selection: &ItemSelection,
+    filter: MinimumFilter,
+    input: &MinimumInput,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Div {
+    let invalid = selection.invalid_minimum(filter);
+    let (name, label, width) = match filter {
+        MinimumFilter::ItemLevel => (
+            "ilvl",
+            tr(locale, "アイテムレベルの下限", "Minimum item level"),
+            50.,
+        ),
+        MinimumFilter::Sockets => (
+            tr(locale, "ソケット", "Sockets"),
+            tr(locale, "ソケット数の下限", "Minimum sockets"),
+            46.,
+        ),
+        MinimumFilter::Links => (
+            tr(locale, "リンク", "Links"),
+            tr(locale, "リンク数の下限", "Minimum links"),
+            46.,
+        ),
+        MinimumFilter::RuneSockets => (
+            tr(locale, "ルーンソケット", "Rune Sockets"),
+            tr(locale, "ルーンソケット数の下限", "Minimum rune sockets"),
+            46.,
+        ),
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            Checkbox::new(("minimum-toggle", filter as usize))
+                .label(format!("{name}:"))
+                .tooltip(label)
+                .accessibility_label(label)
+                .checked(filter.minimum(&selection.options).is_some())
+                .disabled(
+                    matches!(filter, MinimumFilter::ItemLevel)
+                        && selection.item.item_level.is_none()
+                        && selection
+                            .minimum_text(filter)
+                            .is_none_or(|text| text.trim().is_empty()),
+                )
+                .on_click(cx.listener(move |overlay, checked, _, cx| {
+                    overlay.update_model(cx, |model| {
+                        model.update_trade_filters(|item| {
+                            item.set_minimum_enabled(filter, *checked);
+                        });
+                    });
+                })),
+        )
+        .child(
+            div()
+                .id(("minimum-input", filter as usize))
+                .w(px(width))
+                .when(invalid, |field| {
+                    field.tooltip(move |window, cx| {
+                        Tooltip::new(minimum_input_hint(locale)).build(window, cx)
+                    })
+                })
+                .child(
+                    Input::new(&input.state)
+                        .small()
+                        .aria_label(label)
+                        .when(invalid, |input| input.border_color(cx.theme().danger)),
+                ),
+        )
+}
+
+fn property_controls(
+    selection: &ItemSelection,
+    inputs: &BoundInputs,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Div {
     div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(trade_filter_group(
-            cx,
-            tr(locale, "取引", "Trade"),
-            options.status,
-            [
-                (
-                    TradeStatus::Instant,
-                    "status-instant",
-                    tr(locale, "即時", "Instant"),
-                ),
-                (
-                    TradeStatus::Available,
-                    "status-available",
-                    tr(locale, "取引可能", "Available"),
-                ),
-                (
-                    TradeStatus::Online,
-                    "status-online",
-                    tr(locale, "オンライン", "Online"),
-                ),
-                (TradeStatus::Any, "status-any", tr(locale, "すべて", "Any")),
-            ],
-            |item, value| item.options.status = value,
-        ))
-        .child(trade_filter_group(
-            cx,
-            "Corrupted",
-            options.corrupted,
-            [
-                (
-                    CorruptedFilter::Any,
-                    "corrupt-any",
-                    tr(locale, "任意", "Any"),
-                ),
-                (
-                    CorruptedFilter::No,
-                    "corrupt-no",
-                    tr(locale, "未コラプト", "No"),
-                ),
-                (
-                    CorruptedFilter::Yes,
-                    "corrupt-yes",
-                    tr(locale, "コラプト", "Yes"),
-                ),
-            ],
-            |item, value| item.options.corrupted = value,
-        ))
-        .child(trade_filter_group(
-            cx,
-            tr(locale, "出品期間", "Listed"),
-            options.listed_within,
-            [
-                (ListedWithin::Any, "listed-any", tr(locale, "任意", "Any")),
-                (ListedWithin::OneDay, "listed-day", tr(locale, "1日", "1d")),
-                (
-                    ListedWithin::ThreeDays,
-                    "listed-three-days",
-                    tr(locale, "3日", "3d"),
-                ),
-                (
-                    ListedWithin::OneWeek,
-                    "listed-week",
-                    tr(locale, "1週", "1w"),
-                ),
-            ],
-            |item, value| item.options.listed_within = value,
-        ))
-        .children(selection.item.item_level.map(|level| {
-            Overlay::model_button(cx, "min-ilvl", format!("iLvl ≥ {level}"), move |model| {
-                if let Some(item) = &mut model.item {
-                    item.options.min_item_level = if item.options.min_item_level.is_some() {
-                        None
-                    } else {
-                        item.item.item_level
-                    };
-                    model.clear_prices();
-                }
-            })
-            .highlight_selected(options.min_item_level.is_some())
+        .child(preset_controls(selection, locale, cx))
+        .children(MinimumFilter::ALL.into_iter().filter_map(|filter| {
+            let input = inputs.minimum(filter)?;
+            Some(minimum_controls(selection, filter, input, locale, cx))
         }))
+        .when(selection.item.game == GameVersion::Poe1, |row| {
+            row.children(selection.item.memory_strands.map(|strands| {
+                let tooltip = tr(
+                    locale,
+                    "コピー元のメモリーストランド数を下限にする",
+                    "Use copied Memory Strands as minimum",
+                );
+                Checkbox::new("min-memory-strands")
+                    .label(format!(
+                        "{}: {strands}",
+                        tr(locale, "メモリーストランド", "Memory Strands")
+                    ))
+                    .tooltip(tooltip)
+                    .accessibility_label(tooltip)
+                    .checked(selection.options.min_memory_strands.is_some())
+                    .on_click(cx.listener(|overlay, checked, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.update_trade_filters(|item| {
+                                item.options.min_memory_strands =
+                                    item.item.memory_strands.filter(|_| *checked);
+                            });
+                        });
+                    }))
+            }))
+            .children(selection.item.flags.influences.iter().enumerate().map(
+                |(index, influence)| {
+                    Checkbox::new(("influence", index))
+                        .label(format!("{influence:?}"))
+                        .tooltip(tr(
+                            locale,
+                            "このインフルエンスを必須にする",
+                            "Require this influence",
+                        ))
+                        .checked(selection.influences[index])
+                        .on_click(cx.listener(move |overlay, checked, _, cx| {
+                            overlay.update_model(cx, |model| {
+                                model
+                                    .update_trade_filters(|item| item.influences[index] = *checked);
+                            });
+                        }))
+                },
+            ))
+        })
+        .child(
+            div().ml_auto().child(trade_choice(
+                cx,
+                (
+                    "corruption",
+                    tr(
+                        locale,
+                        "コラプトの検索条件を選択",
+                        "Choose a corruption filter",
+                    ),
+                ),
+                selection.options.corrupted,
+                [
+                    CorruptedFilter::Any,
+                    CorruptedFilter::No,
+                    CorruptedFilter::Yes,
+                ]
+                .map(|value| (value, corruption_label(value, locale))),
+                false,
+                Anchor::TopRight,
+                |item, value| item.options.corrupted = value,
+            )),
+        )
 }
 
-fn trade_filter_group<T: Copy + Eq + 'static>(
-    cx: &Context<Overlay>,
-    label: &'static str,
-    selected: T,
-    choices: impl IntoIterator<Item = (T, &'static str, &'static str)>,
-    apply: fn(&mut ItemSelection, T),
-) -> Div {
+fn corruption_label(value: CorruptedFilter, locale: Locale) -> &'static str {
+    match value {
+        CorruptedFilter::Any => tr(locale, "コラプト: 指定なし", "Corruption: Any"),
+        CorruptedFilter::No => tr(locale, "非コラプト", "Not corrupted"),
+        CorruptedFilter::Yes => tr(locale, "コラプトのみ", "Corrupted only"),
+    }
+}
+
+fn preset_controls(selection: &ItemSelection, locale: Locale, cx: &Context<Overlay>) -> Div {
+    segment(cx).children(
+        [
+            (
+                AppraisalPreset::Finished,
+                "preset-finished",
+                tr(locale, "完成品", "Finished"),
+            ),
+            (
+                AppraisalPreset::BaseItem,
+                "preset-base",
+                tr(locale, "ベース", "Base"),
+            ),
+        ]
+        .map(|(preset, id, label)| {
+            segment_button(cx, id, label, selection.preset == preset, move |model| {
+                model.update_trade_filters(|item| item.preset = preset);
+            })
+            .tooltip(match preset {
+                AppraisalPreset::Finished => tr(
+                    locale,
+                    "選択中の Mod 条件で完成品を検索",
+                    "Search finished items using selected modifiers",
+                ),
+                AppraisalPreset::BaseItem => tr(
+                    locale,
+                    "Mod 条件を外してベースアイテムを検索",
+                    "Search base items without modifier filters",
+                ),
+            })
+        }),
+    )
+}
+
+fn segment(cx: &Context<Overlay>) -> Div {
     div()
         .flex()
         .items_center()
         .gap_1()
-        .child(hint(cx, label).text_xs())
-        .children(choices.into_iter().map(|(value, id, label)| {
-            Overlay::model_button(cx, id, label, move |model| {
-                if value != selected
-                    && let Some(item) = &mut model.item
-                {
-                    apply(item, value);
-                    model.clear_prices();
-                }
+        .flex_wrap()
+        .p_0p5()
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded_sm()
+        .bg(cx.theme().secondary)
+}
+
+fn segment_button(
+    cx: &Context<Overlay>,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    selected: bool,
+    apply: impl Fn(&mut Model) + 'static,
+) -> Button {
+    Overlay::model_button(cx, id, label, move |model| {
+        if !selected {
+            apply(model);
+        }
+    })
+    .ghost()
+    .highlight_selected(selected)
+}
+
+fn trade_filters(
+    selection: &ItemSelection,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> [AnyElement; 3] {
+    [
+        trade_choice(
+            cx,
+            (
+                "trade-status",
+                tr(locale, "取引ステータスを選択", "Choose a trade status"),
+            ),
+            selection.options.status,
+            [
+                TradeStatus::Instant,
+                TradeStatus::Available,
+                TradeStatus::Online,
+                TradeStatus::Any,
+            ]
+            .map(|value| (value, trade_status_label(value, locale))),
+            false,
+            Anchor::TopLeft,
+            |item, value| item.options.status = value,
+        ),
+        trade_choice(
+            cx,
+            (
+                "price-currency",
+                tr(locale, "出品価格の通貨を選択", "Choose a listing currency"),
+            ),
+            selection.price_currency.clone(),
+            price_currency_choices(selection.item.game, locale),
+            false,
+            Anchor::TopLeft,
+            |item, value| item.price_currency = value,
+        ),
+        trade_choice(
+            cx,
+            (
+                "listed-within",
+                tr(
+                    locale,
+                    "出品期間を選択",
+                    "Choose how recently listings were posted",
+                ),
+            ),
+            selection.options.listed_within,
+            [
+                (ListedWithin::Any, tr(locale, "期間指定なし", "Any date")),
+                (ListedWithin::OneDay, tr(locale, "1日", "1 day")),
+                (ListedWithin::ThreeDays, tr(locale, "3日", "3 days")),
+                (ListedWithin::OneWeek, tr(locale, "1週", "1 week")),
+                (ListedWithin::TwoWeeks, tr(locale, "2週", "2 weeks")),
+            ],
+            false,
+            Anchor::TopLeft,
+            |item, value| item.options.listed_within = value,
+        ),
+    ]
+}
+
+fn trade_status_label(value: TradeStatus, locale: Locale) -> &'static str {
+    match value {
+        TradeStatus::Instant => tr(locale, "インスタントバイアウトのみ", "Instant Buyout"),
+        TradeStatus::Available => tr(
+            locale,
+            "インスタントバイアウトおよび対面トレード",
+            "Instant Buyout and In Person",
+        ),
+        TradeStatus::Online => tr(locale, "対面トレード (オンライン)", "In Person (Online)"),
+        TradeStatus::Any => tr(locale, "指定なし", "Any"),
+    }
+}
+
+fn price_currency_choices(
+    game: GameVersion,
+    locale: Locale,
+) -> [(Option<String>, &'static str); 5] {
+    let any = (None, tr(locale, "すべての通貨", "Any currency"));
+    let chaos = (
+        Some("chaos".into()),
+        tr(locale, "カオスオーブ", "Chaos Orb"),
+    );
+    let divine = (
+        Some("divine".into()),
+        tr(locale, "神のオーブ", "Divine Orb"),
+    );
+    let exalted = (
+        Some("exalted".into()),
+        tr(locale, "高貴なオーブ", "Exalted Orb"),
+    );
+    match game {
+        GameVersion::Poe1 => [
+            any,
+            (
+                Some("chaos_divine".into()),
+                tr(locale, "カオスまたは神のオーブ", "Chaos or Divine Orbs"),
+            ),
+            chaos,
+            divine,
+            exalted,
+        ],
+        GameVersion::Poe2 => [
+            any,
+            (
+                Some("exalted_divine".into()),
+                tr(locale, "高貴なまたは神のオーブ", "Exalted or Divine Orbs"),
+            ),
+            exalted,
+            divine,
+            chaos,
+        ],
+    }
+}
+
+fn trade_choice<T: Clone + Eq + 'static, L: Into<SharedString>>(
+    cx: &Context<Overlay>,
+    (id, tooltip): (&'static str, &'static str),
+    selected: T,
+    choices: impl IntoIterator<Item = (T, L)>,
+    disabled: bool,
+    anchor: Anchor,
+    apply: fn(&mut ItemSelection, T),
+) -> AnyElement {
+    let choices: Vec<_> = choices
+        .into_iter()
+        .map(|(value, label)| (value, label.into()))
+        .collect();
+    let label = choices
+        .iter()
+        .find(|(value, _)| *value == selected)
+        .map_or_else(|| id.into(), |(_, label)| label.clone());
+    let trigger = Button::new(id)
+        .small()
+        .label(label)
+        .tooltip(tooltip)
+        .dropdown_caret(true);
+    if disabled {
+        // The popover handles clicks independently of its trigger button.
+        return trigger.disabled(true).into_any_element();
+    }
+    let overlay = cx.weak_entity();
+    trigger
+        .dropdown_menu_with_anchor(anchor, move |menu, _, _| {
+            choices.iter().cloned().fold(menu, |menu, (value, label)| {
+                let current = value == selected;
+                let overlay = overlay.clone();
+                menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(current)
+                        .on_click(move |_, _, cx| {
+                            if !current {
+                                let _updated = overlay.update(cx, |overlay, cx| {
+                                    overlay.update_model(cx, |model| {
+                                        model.update_trade_filters(|item| {
+                                            apply(item, value.clone());
+                                        });
+                                    });
+                                });
+                            }
+                        }),
+                )
             })
-            .highlight_selected(selected == value)
+        })
+        .into_any_element()
+}
+
+fn mod_kind(modifier: &ParsedModifier, locale: Locale, cx: &Context<Overlay>) -> Div {
+    let theme = cx.theme();
+    let (label, color) = match (modifier.kind, modifier.affix_kind) {
+        (StatKind::Implicit, _) => (tr(locale, "暗黙", "Implicit"), theme.accent_foreground),
+        (StatKind::Crafted, _) => (tr(locale, "クラフト", "Crafted"), theme.accent_foreground),
+        (StatKind::Fractured, _) => (tr(locale, "フラクチャー", "Fractured"), theme.warning),
+        (StatKind::Enchant, _) => (tr(locale, "エンチャント", "Enchant"), theme.danger),
+        (StatKind::Rune, _) => (tr(locale, "ルーン", "Rune"), theme.success),
+        (_, Some(AffixKind::Prefix)) => ("P", theme.success),
+        (_, Some(AffixKind::Suffix)) => ("S", theme.accent_foreground),
+        _ => ("Mod", theme.muted_foreground),
+    };
+    hint(cx, label).text_color(color)
+}
+
+fn mod_text(
+    modifier: &ParsedModifier,
+    source: Locale,
+    locale: Locale,
+    reason: Option<&str>,
+    cx: &Context<Overlay>,
+) -> Div {
+    let details = mod_details(modifier, source, locale, reason);
+    div()
+        .child(modifier.raw_text.clone())
+        .when(!details.is_empty(), |cell| {
+            cell.child(hint(cx, details).text_xs().line_height(px(13.)))
+        })
+}
+
+fn mod_details(
+    modifier: &ParsedModifier,
+    source: Locale,
+    locale: Locale,
+    reason: Option<&str>,
+) -> String {
+    let translation = modifier
+        .matched_template
+        .as_ref()
+        .map(|template| template.get(locale))
+        .filter(|text| source != locale && !text.is_empty());
+    [
+        translation,
+        modifier.is_local.then_some("Local"),
+        modifier
+            .stat_id
+            .is_none()
+            .then_some(tr(locale, "辞書未照合", "Unmatched")),
+        reason,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+fn hidden_reason_text(reason: HiddenModReason, locale: Locale) -> &'static str {
+    match reason {
+        HiddenModReason::UniqueFixed => tr(locale, "ユニーク固定値", "Fixed unique"),
+        HiddenModReason::AggregatedByPseudo => tr(locale, "疑似に集約済み", "In pseudo"),
+        HiddenModReason::FlaskUtilityEnchant => {
+            tr(locale, "自動発動エンチャント", "Utility enchant")
+        }
+        HiddenModReason::MapRoll => tr(locale, "マップ通常Mod", "Map mod"),
+        HiddenModReason::ReflectedInEquipment => {
+            tr(locale, "装備性能に反映済み", "In equipment stats")
+        }
+        HiddenModReason::RedundantMetric => tr(locale, "合計 DPS と同じ", "Same as Total DPS"),
+    }
+}
+
+fn tier_cell(tier: Option<u32>, palette: Palette, cx: &Context<Overlay>) -> Div {
+    div()
+        .w(px(TIER_WIDTH))
+        .flex_shrink_0()
+        .children(tier.map(|tier| {
+            let label = format!("T{tier}");
+            if tier == 1 {
+                div()
+                    .w(px(29.))
+                    .text_center()
+                    .rounded_full()
+                    .text_xs()
+                    .font_semibold()
+                    .bg(rgb(palette.warning))
+                    .text_color(rgb(readable_text(palette.canvas, palette.warning)))
+                    .child(label)
+            } else {
+                hint(cx, label).text_xs()
+            }
         }))
 }
 
-fn mod_badges(modifier: &ParsedModifier, cx: &Context<Overlay>) -> Option<Div> {
-    let mut labels = Vec::new();
-    let kind = modifier.affix_kind.map(|kind| match kind {
-        AffixKind::Prefix => "P",
-        AffixKind::Suffix => "S",
-    });
-    match (kind, modifier.tier) {
-        (Some(kind), Some(tier)) => labels.push(format!("{kind} · T{tier}")),
-        (Some(kind), None) => labels.push(kind.into()),
-        (None, Some(tier)) => labels.push(format!("T{tier}")),
-        (None, None) => {}
-    }
-    labels.extend(
-        modifier
-            .affix
-            .iter()
-            .filter(|name| !name.is_empty())
-            .cloned(),
-    );
-    labels.extend(
-        modifier
-            .roll_ranges
-            .iter()
-            .flatten()
-            .map(|(min, max)| format!("{}–{}", compact_number(*min), compact_number(*max))),
-    );
-    if modifier.roll_ranges.is_empty()
-        && let Some((min, max)) = modifier.roll_min.zip(modifier.roll_max)
-    {
-        labels.push(format!("{}–{}", compact_number(min), compact_number(max)));
-    }
-    if modifier.is_local {
-        labels.push("Local".into());
-    }
-    (!labels.is_empty()).then(|| {
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(labels.into_iter().map(|label| {
-                hint(cx, label)
-                    .text_xs()
-                    .px_1()
-                    .rounded_sm()
-                    .bg(cx.theme().secondary)
-            }))
-    })
-}
-
-fn mod_row(cx: &Context<Overlay>, button: Button, text: Div, controls: Div) -> Div {
+fn table_row(cx: &Context<Overlay>) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_3()
-        .min_h(px(32.))
-        .py_1()
+        .gap_2()
+        .px_2()
+        .py_0p5()
         .border_b_1()
         .border_color(cx.theme().border)
-        .child(div().w(px(48.)).flex_shrink_0().child(button))
-        .child(div().flex_1().min_w_0().child(text))
-        .child(controls.flex_shrink_0())
 }
 
-fn toggle(model: &mut Model, index: usize, pseudo: bool) {
-    if let Some(selection) = &mut model.item {
-        let filters = if pseudo {
-            &mut selection.pseudos
-        } else {
-            &mut selection.mods
-        };
-        if let Some(enabled) = filters.get_mut(index) {
-            *enabled = !*enabled;
-            model.clear_prices();
-        }
+const MOD_MARGINS: [u8; 5] = [0, 5, 10, 15, 20];
+
+fn margin_label(margin: u8, locale: Locale) -> String {
+    let caption = tr(locale, "下限", "Min");
+    if margin == 0 {
+        format!("{caption} ±0%")
+    } else {
+        format!("{caption} −{margin}%")
     }
 }
 
-fn adjust_margin(model: &mut Model, increase: bool) {
-    if let Some(selection) = &mut model.item {
-        selection.margin = if increase {
-            selection.margin.saturating_add(5).min(100)
-        } else {
-            selection.margin.saturating_sub(5)
-        };
-        model.clear_prices();
-    }
+fn condition_toolbar(selection: &ItemSelection, locale: Locale, cx: &Context<Overlay>) -> Div {
+    let active = selection
+        .rows()
+        .filter(|&row| selection.row_selected(row))
+        .count();
+    let low_priority_count = selection.hidden_filter_count();
+    // Existing settings may have a selected value outside the offered presets.
+    let margin = selection.margin;
+    let choices = MOD_MARGINS
+        .into_iter()
+        .chain((!MOD_MARGINS.contains(&margin)).then_some(margin))
+        .map(|value| (value, margin_label(value, locale)));
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .pb_1()
+        .child(heading(tr(locale, "検索条件一覧", "Search conditions")))
+        .child(hint(cx, format!("({active} / {})", selection.rows().count())).text_xs())
+        .child(div().ml_auto().child(trade_choice(
+            cx,
+            (
+                "mod-margin",
+                tr(
+                    locale,
+                    "自動下限のマージンを選択",
+                    "Choose a margin for automatic minimums",
+                ),
+            ),
+            margin,
+            choices,
+            selection.preset == AppraisalPreset::BaseItem,
+            Anchor::TopRight,
+            |item, value| item.margin = value,
+        )))
+        .children((low_priority_count > 0).then(|| {
+            let label = match (locale, selection.show_hidden_mods) {
+                (Locale::Ja, false) => format!("他 {low_priority_count} 件を表示"),
+                (Locale::Ja, true) => format!("他 {low_priority_count} 件を隠す"),
+                (Locale::En, false) => format!("Show {low_priority_count} hidden"),
+                (Locale::En, true) => format!("Hide {low_priority_count} low-priority"),
+            };
+            Overlay::model_button(cx, "toggle-hidden-conditions", label, |model| {
+                if let Some(item) = &mut model.item {
+                    item.show_hidden_mods = !item.show_hidden_mods;
+                }
+            })
+            .ghost()
+            .tooltip(if selection.show_hidden_mods {
+                tr(
+                    locale,
+                    "未選択の低優先条件を隠す",
+                    "Hide unchecked low-priority filters",
+                )
+            } else {
+                tr(locale, "低優先条件を表示", "Show low-priority filters")
+            })
+        }))
+        .child(
+            Overlay::model_button(
+                cx,
+                "collapse-conditions",
+                if selection.conditions_collapsed {
+                    tr(locale, "条件を開く", "Expand conditions")
+                } else {
+                    tr(locale, "条件をたたむ", "Collapse conditions")
+                },
+                |model| {
+                    if let Some(item) = &mut model.item {
+                        item.conditions_collapsed = !item.conditions_collapsed;
+                    }
+                },
+            )
+            .tooltip(if selection.conditions_collapsed {
+                tr(locale, "検索条件一覧を表示", "Show the modifier filters")
+            } else {
+                tr(
+                    locale,
+                    "検索条件一覧をたたむ",
+                    "Collapse the modifier filters",
+                )
+            })
+            .icon(if selection.conditions_collapsed {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronUp
+            }),
+        )
+}
+
+fn condition_header(selection: &ItemSelection, locale: Locale, cx: &Context<Overlay>) -> Div {
+    let tooltip = tr(
+        locale,
+        "表示中の条件を一括で選択／すべて解除",
+        "Select visible filters or clear all filters",
+    );
+    let toggle = Checkbox::new("all-conditions")
+        .accessibility_label(tooltip)
+        .tooltip(tooltip)
+        .checked(selection.all_filters_selected())
+        .disabled(selection.selectable_filter_count() == 0)
+        .on_click(cx.listener(|overlay, checked, _, cx| {
+            overlay.update_model(cx, |model| {
+                model.update_trade_filters(|item| item.set_all_filters(*checked));
+            });
+        }));
+    table_row(cx)
+        .bg(cx.theme().secondary)
+        .text_xs()
+        .child(div().w(px(20.)).flex_shrink_0().child(toggle))
+        .child(
+            hint(cx, tr(locale, "種別", "Type"))
+                .w(px(KIND_WIDTH))
+                .flex_shrink_0(),
+        )
+        .child(hint(cx, "Tier").w(px(TIER_WIDTH)).flex_shrink_0())
+        .child(hint(cx, tr(locale, "条件", "Filter")).flex_1().min_w_0())
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .children([Bound::Min, Bound::Max].map(|bound| {
+                    hint(cx, bound.caption(locale))
+                        .w(px(BOUND_WIDTH))
+                        .text_center()
+                        .flex_shrink_0()
+                })),
+        )
+}
+
+fn estimate_label(locale: Locale) -> &'static str {
+    tr(locale, "相場目安", "Estimate")
+}
+
+fn official_trade_button(locale: Locale, cx: &Context<Overlay>) -> Button {
+    Overlay::trade_button(
+        cx,
+        "official-trade",
+        tr(locale, "公式トレード", "Official Trade"),
+        Model::price_browser_url,
+    )
+    .child(Icon::new(IconName::ExternalLink).small())
+    .tooltip(tr(
+        locale,
+        "公式トレードをブラウザで開く",
+        "Open Official Trade in the browser",
+    ))
 }
 
 impl Overlay {
-    fn price_results(&self, prices: &PriceCheckResult, locale: Locale, cx: &Context<Self>) -> Div {
-        let grouped = self.grouped_prices;
+    fn price_results(&self, prices: &PriceCheckResult, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|time| i64::try_from(time.as_secs()).ok())
             .unwrap_or_default();
-        div()
+        let mut section = div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(self.results_heading(prices, locale, cx))
-            .child(div().flex().flex_wrap().gap_2().children(
-                prices.summary.by_currency.iter().map(|(currency, stats)| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .child(div().font_semibold().child(format!(
-                            "{currency} · {} {}",
-                            stats.count,
-                            tr(locale, "件", "listings")
-                        )))
-                        .child(
-                            hint(
-                                cx,
-                                format!(
-                                    "{} {}    {} {}",
-                                    tr(locale, "最安", "Min"),
-                                    stats.minimum,
-                                    tr(locale, "中央値", "Median"),
-                                    stats.median
-                                ),
-                            )
-                            .text_xs(),
-                        )
-                }),
-            ))
-            .children(
-                listing_rows(&prices.listings, grouped)
-                    .into_iter()
-                    .map(|listing| {
-                        let mut price = format!("{} {}", listing.amount, listing.currency);
-                        if grouped {
-                            use std::fmt::Write as _;
-                            let _written = write!(price, "  ×{}", listing.count);
-                        }
-                        let indexed = listing.oldest.map_or_else(
-                            || "—".to_owned(),
-                            |oldest| {
-                                let older = relative_time(oldest, now, locale);
-                                let newer = listing
-                                    .newest
-                                    .map(|newest| relative_time(newest, now, locale));
-                                match newer {
-                                    Some(newer) if newer != older => format!("{older} – {newer}"),
-                                    _ => older,
-                                }
-                            },
-                        );
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .py_1()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .w(px(140.))
-                                    .flex_shrink_0()
-                                    .font_semibold()
-                                    .child(price),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(listing.account.unwrap_or("—").to_owned()),
-                            )
-                            .child(hint(cx, indexed).text_xs())
-                    }),
+            .child(self.results_heading(prices, model, cx));
+        if prices.listings.is_empty() {
+            return section.child(hint(
+                cx,
+                tr(
+                    locale,
+                    "価格付きの出品はありません。",
+                    "No priced listings.",
+                ),
+            ));
+        }
+        section = section.child(
+            result_cells(
+                cx,
+                hint(cx, tr(locale, "価格", "Price")),
+                hint(cx, "ilvl"),
+                hint(cx, tr(locale, "出品日時", "Listed")),
             )
-            .when(prices.listings.is_empty(), |section| {
-                section.child(hint(
-                    cx,
-                    tr(
-                        locale,
-                        "価格付きの出品はありません。",
-                        "No priced listings.",
+            .bg(cx.theme().secondary)
+            .text_xs(),
+        );
+        for listing in listing_rows(&prices.listings, self.grouped_prices) {
+            let mut price = format!("{} × {}", listing.amount, listing.currency);
+            if self.grouped_prices && listing.count > 1 {
+                use std::fmt::Write as _;
+                let _written = write!(price, "  ·  ×{}", listing.count);
+            }
+            section = section.child(result_cells(
+                cx,
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_semibold().child(price))
+                    .children(
+                        listing
+                            .account
+                            .map(|account| hint(cx, account.to_owned()).text_xs()),
                     ),
-                ))
-            })
+                div().child(listing.level_label()),
+                hint(cx, listing.indexed_label(now, locale)),
+            ));
+        }
+        section.child(div().flex().flex_wrap().gap_2().pt_1().children(
+            prices.summary.by_currency.iter().map(|(currency, stats)| {
+                hint(
+                    cx,
+                    format!(
+                        "{currency} · {} {} · {} {} · {} {}",
+                        stats.count,
+                        tr(locale, "件", "listings"),
+                        tr(locale, "最安", "Min"),
+                        stats.minimum,
+                        tr(locale, "中央値", "Median"),
+                        stats.median,
+                    ),
+                )
+                .text_xs()
+            }),
+        ))
     }
 
-    fn results_heading(
-        &self,
-        prices: &PriceCheckResult,
-        locale: Locale,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn results_heading(&self, prices: &PriceCheckResult, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
         let grouped = self.grouped_prices;
         let total = prices
             .total
             .map_or_else(|| "—".to_owned(), |total| total.to_string());
+        let league = &model.market.league;
+        let count = prices.listings.len();
+        let summary = match locale {
+            Locale::Ja => format!("{league}: 候補 {total} 件 / 取得 {count} 件"),
+            Locale::En => format!("{league}: {total} matches / {count} fetched"),
+        };
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(heading(format!(
-                "{}  {} / {total}",
-                tr(
-                    locale,
-                    "価格付き出品 / 検索総数",
-                    "Priced listings / total matches"
-                ),
-                prices.summary.count
-            )))
-            .child(div().flex_1())
+            .child(heading(summary))
             .when(!prices.listings.is_empty(), |row| {
-                row.children(
-                    [
-                        (
-                            true,
-                            "grouped-prices",
-                            tr(locale, "同価格まとめ", "Group by price"),
-                        ),
-                        (
-                            false,
-                            "individual-prices",
-                            tr(locale, "個別一覧", "Individual"),
-                        ),
-                    ]
-                    .map(|(value, id, label)| {
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .label(label)
-                            .highlight_selected(value == grouped)
-                            .on_click(cx.listener(move |overlay, _, _, cx| {
-                                overlay.grouped_prices = value;
-                                cx.notify();
-                            }))
-                    }),
+                row.child(
+                    segment(cx).ml_auto().children(
+                        [
+                            (true, "grouped-prices", tr(locale, "まとめ", "Grouped")),
+                            (false, "individual-prices", tr(locale, "個別", "Individual")),
+                        ]
+                        .map(|(value, id, label)| {
+                            Button::new(id)
+                                .small()
+                                .ghost()
+                                .label(label)
+                                .tooltip(if value {
+                                    tr(
+                                        locale,
+                                        "同じ通貨・価格の出品をまとめる",
+                                        "Group listings with the same currency and price",
+                                    )
+                                } else {
+                                    tr(locale, "出品を1件ずつ表示", "Show individual listings")
+                                })
+                                .highlight_selected(value == grouped)
+                                .on_click(cx.listener(move |overlay, _, _, cx| {
+                                    overlay.grouped_prices = value;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
                 )
             })
     }
+}
+
+fn result_cells(cx: &Context<Overlay>, price: Div, level: Div, indexed: Div) -> Div {
+    table_row(cx)
+        .child(price.flex_1().min_w_0())
+        .child(level.w(px(62.)).flex_shrink_0())
+        .child(indexed.w(px(124.)).flex_shrink_0())
 }
 
 fn item_flags(item: &ParsedItem, locale: Locale) -> Vec<String> {
@@ -1193,12 +1937,6 @@ fn item_flags(item: &ParsedItem, locale: Locale) -> Vec<String> {
         .into_iter()
         .filter(|(flag, _, _)| *flag)
         .map(|(_, ja, en)| tr(locale, ja, en).to_owned())
-        .chain(
-            flags
-                .influences
-                .iter()
-                .map(|influence| format!("{influence:?}")),
-        )
         .collect()
 }
 
@@ -1219,6 +1957,132 @@ fn rarity_name(rarity: ItemRarity, locale: Locale) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn price_filter_choices_and_estimate_use_the_localized_labels() {
+        for (value, ja, en) in [
+            (
+                TradeStatus::Instant,
+                "インスタントバイアウトのみ",
+                "Instant Buyout",
+            ),
+            (
+                TradeStatus::Available,
+                "インスタントバイアウトおよび対面トレード",
+                "Instant Buyout and In Person",
+            ),
+            (
+                TradeStatus::Online,
+                "対面トレード (オンライン)",
+                "In Person (Online)",
+            ),
+            (TradeStatus::Any, "指定なし", "Any"),
+        ] {
+            assert_eq!(trade_status_label(value, Locale::Ja), ja);
+            assert_eq!(trade_status_label(value, Locale::En), en);
+        }
+        for (value, ja, en) in [
+            (
+                CorruptedFilter::Any,
+                "コラプト: 指定なし",
+                "Corruption: Any",
+            ),
+            (CorruptedFilter::No, "非コラプト", "Not corrupted"),
+            (CorruptedFilter::Yes, "コラプトのみ", "Corrupted only"),
+        ] {
+            assert_eq!(corruption_label(value, Locale::Ja), ja);
+            assert_eq!(corruption_label(value, Locale::En), en);
+        }
+        assert_eq!(
+            MOD_MARGINS.map(|value| margin_label(value, Locale::Ja)),
+            [
+                "下限 ±0%",
+                "下限 −5%",
+                "下限 −10%",
+                "下限 −15%",
+                "下限 −20%",
+            ]
+        );
+        assert_eq!(margin_label(10, Locale::En), "Min −10%");
+        assert_eq!(estimate_label(Locale::Ja), "相場目安");
+        assert_eq!(estimate_label(Locale::En), "Estimate");
+    }
+
+    #[test]
+    fn currency_choices_follow_the_game_order_and_official_labels() {
+        let any = (None, "すべての通貨", "Any currency");
+        let chaos = (Some("chaos"), "カオスオーブ", "Chaos Orb");
+        let divine = (Some("divine"), "神のオーブ", "Divine Orb");
+        let exalted = (Some("exalted"), "高貴なオーブ", "Exalted Orb");
+        for (game, expected) in [
+            (
+                GameVersion::Poe1,
+                [
+                    any,
+                    (
+                        Some("chaos_divine"),
+                        "カオスまたは神のオーブ",
+                        "Chaos or Divine Orbs",
+                    ),
+                    chaos,
+                    divine,
+                    exalted,
+                ],
+            ),
+            (
+                GameVersion::Poe2,
+                [
+                    any,
+                    (
+                        Some("exalted_divine"),
+                        "高貴なまたは神のオーブ",
+                        "Exalted or Divine Orbs",
+                    ),
+                    exalted,
+                    divine,
+                    chaos,
+                ],
+            ),
+        ] {
+            for locale in [Locale::Ja, Locale::En] {
+                assert_eq!(
+                    price_currency_choices(game, locale),
+                    expected.map(|(id, ja, en)| (id.map(str::to_owned), tr(locale, ja, en)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modifier_details_hide_the_affix_and_keep_other_annotations() {
+        let item = faustx_core::parse_item_text(
+            "レアリティ: レア\n嵐の弓\n弓\n--------\n{ プレフィックスモッド「雷の」 }\n10から20の雷ダメージを追加する",
+            &faustx_data::Catalog::default(),
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        let mut modifier = item.modifiers[0].clone();
+        assert_eq!(modifier.affix.as_deref(), Some("雷の"));
+        assert_eq!(
+            mod_details(&modifier, Locale::Ja, Locale::Ja, None),
+            "辞書未照合"
+        );
+
+        modifier.stat_id = Some("explicit.test_lightning".into());
+        modifier.is_local = true;
+        modifier.matched_template = Some(faustx_data::LocalizedText::new(
+            "雷ダメージを追加する",
+            "Adds Lightning Damage",
+        ));
+        assert_eq!(
+            mod_details(&modifier, Locale::Ja, Locale::Ja, None),
+            "Local"
+        );
+        assert_eq!(
+            mod_details(&modifier, Locale::Ja, Locale::En, None),
+            "Adds Lightning Damage · Local"
+        );
+    }
 
     #[test]
     fn shows_only_available_equipment_values_and_q20_estimates() {

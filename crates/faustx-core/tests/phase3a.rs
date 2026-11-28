@@ -299,6 +299,10 @@ fn entry() -> LiveSearchEntry {
             listed_within: faustx_core::ListedWithin::Any,
             corrupted: faustx_core::CorruptedFilter::Any,
             min_item_level: None,
+            min_memory_strands: None,
+            equipment: faustx_core::EquipmentFilters::default(),
+            price_currency: None,
+            influences: Vec::new(),
             stats: vec![],
             base_type: Some("Ring".to_owned()),
             name: None,
@@ -320,6 +324,7 @@ fn result(ids: &[&str]) -> PriceCheckResult {
                 account_name: None,
                 indexed_at: None,
                 item_name: "Ring".to_owned(),
+                item_level: None,
             })
             .collect(),
         summary: PriceSummary {

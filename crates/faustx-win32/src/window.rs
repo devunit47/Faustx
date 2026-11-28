@@ -1,4 +1,4 @@
-use std::{num::NonZeroIsize, time::Duration};
+use std::{num::NonZeroIsize, sync::OnceLock, time::Duration};
 
 use faustx_data::GameVersion;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -30,24 +30,53 @@ use windows::{
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-                GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible,
-                MA_NOACTIVATE, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-                SystemParametersInfoW, WM_MOUSEACTIVATE, WM_NCDESTROY, WS_CAPTION,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+                CreateIconFromResourceEx, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+                GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+                GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
+                ICON_SMALL, IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTCOLOR, MA_NOACTIVATE,
+                SM_CXSMICON, SPI_GETWORKAREA, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow,
+                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+                WINDOW_LONG_PTR_INDEX, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETICON, WS_CAPTION,
+                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
+                WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
             },
         },
     },
     core::{BOOL, Result, w},
 };
 
-use crate::MemoryUsage;
+use crate::{MemoryUsage, cursor_position, icon};
 
 // These extended style flags fit in a signed pointer even on 32-bit Windows.
 #[allow(clippy::cast_possible_wrap)]
 const TOAST_EX_STYLE: isize = (WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
+
+const WINDOW_FRAME: u32 = WS_CAPTION.0 | WS_THICKFRAME.0;
+const MAIN_STYLE: u32 = WS_POPUP.0 | WS_MINIMIZEBOX.0 | WS_SYSMENU.0;
+
+pub(crate) fn small_icon_width() -> i32 {
+    // SAFETY: The metric is a scalar constant and requires no pointers.
+    unsafe { GetSystemMetrics(SM_CXSMICON) }
+}
+
+fn app_icon(size: u16, cache: &OnceLock<Result<isize>>) -> Result<isize> {
+    // Keep the handles valid for all windows until process exit.
+    cache
+        .get_or_init(|| {
+            let image = icon::image(size)
+                .filter(|image| image.as_ptr().addr().is_multiple_of(4))
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            let width = i32::from(size);
+            // SAFETY: This is a DWORD-aligned ICO image payload with static storage.
+            unsafe {
+                CreateIconFromResourceEx(image, true, 0x0003_0000, width, width, LR_DEFAULTCOLOR)
+            }
+            .map(|handle| handle.0 as isize)
+        })
+        .clone()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForegroundWindow {
@@ -58,12 +87,25 @@ pub struct ForegroundWindow {
 impl ForegroundWindow {
     #[must_use]
     pub fn capture() -> Option<Self> {
-        Self::current().filter(|window| window.process_id != current_process_id())
+        Self::current().filter(|window| !window.is_current_process())
+    }
+
+    #[must_use]
+    pub fn under_cursor() -> Option<Self> {
+        let (x, y) = cursor_position()?;
+        // SAFETY: The screen point is passed by value. GetAncestor accepts the
+        // HWND returned by Win32, which may be null or become invalid.
+        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        Self::from_hwnd(root).filter(|window| !window.is_current_process())
     }
 
     pub(crate) fn current() -> Option<Self> {
         // SAFETY: This query takes no arguments and can return a null HWND.
         let hwnd = unsafe { GetForegroundWindow() };
+        Self::from_hwnd(hwnd)
+    }
+
+    fn from_hwnd(hwnd: HWND) -> Option<Self> {
         let handle = NonZeroIsize::new(hwnd.0 as isize)?;
         let process_id = window_process_id(hwnd)?;
         Some(Self { handle, process_id })
@@ -92,24 +134,26 @@ impl ForegroundWindow {
         if window_process_id(hwnd) != Some(self.process_id) {
             return None;
         }
+        let executable_game = game_from_process(self.process_id)?;
+        if executable_game == GameVersion::Poe2 {
+            return Some(executable_game);
+        }
 
         let mut title = [0; 256];
         // SAFETY: The slice provides writable UTF-16 storage and its length to Win32.
         let len = unsafe { GetWindowTextW(hwnd, &mut title) };
-        let game = game_from_title(&String::from_utf16_lossy(
-            title.get(..usize::try_from(len).ok()?)?,
-        ))?;
-        is_game_executable(self.process_id).then_some(game)
+        let title = title
+            .get(..usize::try_from(len).unwrap_or_default())
+            .unwrap_or_default();
+        // Some clients use an unversioned executable name for a PoE 2 window.
+        Some(game_from_title(&String::from_utf16_lossy(title)).unwrap_or(executable_game))
     }
 }
 
-fn is_game_executable(process_id: u32) -> bool {
+fn game_from_process(process_id: u32) -> Option<GameVersion> {
     // SAFETY: The query opens a process handle with limited metadata access.
-    let Ok(process) =
-        (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) })
-    else {
-        return false;
-    };
+    let process =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
     let mut path = [0; 1024];
     let mut units = 1024;
     // SAFETY: The handle is live and units describes the writable UTF-16 buffer.
@@ -123,29 +167,28 @@ fn is_game_executable(process_id: u32) -> bool {
     };
     // SAFETY: Close our successfully opened handle exactly once.
     drop(unsafe { CloseHandle(process) });
-    result.is_ok()
-        && path
-            .get(..usize::try_from(units).unwrap_or(0))
-            .is_some_and(|path| game_executable_name(&String::from_utf16_lossy(path)))
+    result.ok()?;
+    let path = path.get(..usize::try_from(units).ok()?)?;
+    game_executable_name(&String::from_utf16_lossy(path))
 }
 
-fn game_executable_name(path: &str) -> bool {
-    std::path::Path::new(path)
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|name| {
-            [
-                "PathOfExile.exe",
-                "PathOfExile_x64.exe",
-                "PathOfExileSteam.exe",
-                "PathOfExile_x64Steam.exe",
-                "PathOfExileEpic.exe",
-                "PathOfExile_x64Epic.exe",
-                "PathOfExile2.exe",
-            ]
-            .iter()
-            .any(|candidate| name.eq_ignore_ascii_case(candidate))
-        })
+fn game_executable_name(path: &str) -> Option<GameVersion> {
+    let name = std::path::Path::new(path)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
+    let variant = name.strip_suffix(".exe")?.strip_prefix("pathofexile")?;
+    if ["crash", "update", "install", "patch", "launcher", "helper"]
+        .iter()
+        .any(|helper| variant.contains(helper))
+    {
+        return None;
+    }
+    Some(if variant.starts_with('2') {
+        GameVersion::Poe2
+    } else {
+        GameVersion::Poe1
+    })
 }
 
 /// Returns the monitor handle as a display ID and its effective DPI.
@@ -170,14 +213,14 @@ fn game_from_title(title: &str) -> Option<GameVersion> {
     }
 }
 
-fn window_process_id(hwnd: HWND) -> Option<u32> {
+pub(crate) fn window_process_id(hwnd: HWND) -> Option<u32> {
     let mut process_id = 0;
     // SAFETY: The output pointer refers to a writable u32. Win32 checks the HWND.
     let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut process_id)) };
     (thread_id != 0 && process_id != 0).then_some(process_id)
 }
 
-fn current_process_id() -> u32 {
+pub(crate) fn current_process_id() -> u32 {
     // SAFETY: This query takes no arguments.
     unsafe { GetCurrentProcessId() }
 }
@@ -193,7 +236,11 @@ impl OverlayWindow {
         }
     }
 
-    fn hwnd(self) -> HWND {
+    pub(crate) fn from_id(id: isize) -> Option<Self> {
+        NonZeroIsize::new(id).map(Self)
+    }
+
+    pub(crate) fn hwnd(self) -> HWND {
         HWND(self.0.get() as _)
     }
 
@@ -204,28 +251,87 @@ impl OverlayWindow {
     /// Applies the overlay's borderless, topmost style and sets its title.
     ///
     /// # Errors
-    /// Returns a Win32 error if a style, title, or position update fails.
+    /// Returns a Win32 error if icon creation or a style, title, or position update fails.
     pub fn configure(self) -> Result<()> {
-        let hwnd = self.hwnd();
-        // SAFETY: The calls use HWND values checked by Win32 and valid style indices;
-        // the title is a static, NUL-terminated UTF-16 string.
+        self.set_app_icons()?;
+        self.configure_borderless(WS_POPUP.0, true)
+    }
+
+    /// Configures the borderless main window as a switchable taskbar application.
+    ///
+    /// # Errors
+    /// Returns a Win32 error if icon creation or a style, title, or position update fails.
+    pub fn configure_main(self, pinned: bool) -> Result<()> {
+        self.set_app_icons()?;
+        let extended = self.style(GWL_EXSTYLE);
+        self.write_style(
+            GWL_EXSTYLE,
+            (extended & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0,
+        )?;
+        self.configure_borderless(MAIN_STYLE, pinned)
+    }
+
+    fn set_app_icons(self) -> Result<()> {
+        static SMALL: OnceLock<Result<isize>> = OnceLock::new();
+        static BIG: OnceLock<Result<isize>> = OnceLock::new();
+        let small = app_icon(16, &SMALL)?;
+        let big = app_icon(32, &BIG)?;
+        // SAFETY: The HWND is being configured on its UI thread and both icon
+        // handles remain valid for the life of the process.
         unsafe {
-            // Windows adds a caption to a top-level window created with style 0.
-            // GWL_STYLE holds 32 flag bits in a signed pointer-sized return value.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let style = (style & !(WS_CAPTION.0 | WS_THICKFRAME.0)) | WS_POPUP.0;
-            // Preserve all 32 flag bits, including the high bit on 32-bit Windows.
-            #[allow(clippy::cast_possible_wrap)]
-            let style = style as isize;
+            SendMessageW(
+                self.hwnd(),
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small)),
+            );
+            SendMessageW(
+                self.hwnd(),
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big)),
+            );
+        }
+        Ok(())
+    }
+
+    fn style(self, index: WINDOW_LONG_PTR_INDEX) -> u32 {
+        // SAFETY: Win32 validates the HWND. The index selects a window style.
+        // Only the low 32 bits represent style flags.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        unsafe {
+            GetWindowLongPtrW(self.hwnd(), index) as u32
+        }
+    }
+
+    fn write_style(self, index: WINDOW_LONG_PTR_INDEX, style: u32) -> Result<()> {
+        // Preserve all 32 flag bits, including the high bit on 32-bit Windows.
+        #[allow(clippy::cast_possible_wrap)]
+        let style = style as isize;
+        // SAFETY: Win32 validates the HWND. The index selects a window style.
+        unsafe {
             SetLastError(ERROR_SUCCESS);
-            if SetWindowLongPtrW(hwnd, GWL_STYLE, style) == 0 && GetLastError() != ERROR_SUCCESS {
+            if SetWindowLongPtrW(self.hwnd(), index, style) == 0 && GetLastError() != ERROR_SUCCESS
+            {
                 return Err(windows::core::Error::from_thread());
             }
+        }
+        Ok(())
+    }
+
+    fn configure_borderless(self, borderless_style: u32, topmost: bool) -> Result<()> {
+        let hwnd = self.hwnd();
+        self.write_style(
+            GWL_STYLE,
+            (self.style(GWL_STYLE) & !WINDOW_FRAME) | borderless_style,
+        )?;
+        // SAFETY: The calls use HWND values checked by Win32, and
+        // the title is a static, NUL-terminated UTF-16 string.
+        unsafe {
             SetWindowTextW(hwnd, w!("Faustx"))?;
             SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                Some(topmost_order(topmost)),
                 0,
                 0,
                 0,
@@ -249,7 +355,7 @@ impl OverlayWindow {
     /// # Errors
     /// Returns a Win32 error if styling or installing the mouse-activation handler fails.
     pub fn configure_toast(self, border_rgb: u32) -> Result<()> {
-        self.configure()?;
+        self.configure_borderless(WS_POPUP.0, true)?;
         let hwnd = self.hwnd();
         // SAFETY: The HWND belongs to the calling UI thread. The static subclass
         // callback has no borrowed state and is removed when the HWND is destroyed.
@@ -359,6 +465,43 @@ impl OverlayWindow {
         unsafe { SetForegroundWindow(self.hwnd()).as_bool() }
     }
 
+    #[must_use]
+    pub fn is_minimized(self) -> bool {
+        // SAFETY: IsIconic validates the HWND.
+        unsafe { IsIconic(self.hwnd()).as_bool() }
+    }
+
+    pub fn minimize(self) {
+        // SAFETY: ShowWindow validates the HWND. Its return value is prior visibility.
+        let _was_visible = unsafe { ShowWindow(self.hwnd(), SW_MINIMIZE) };
+    }
+
+    #[must_use]
+    pub fn restore_and_activate(self) -> bool {
+        // SAFETY: ShowWindow validates the HWND. Its return value is prior visibility.
+        let _was_visible = unsafe { ShowWindow(self.hwnd(), SW_RESTORE) };
+        self.activate()
+    }
+
+    /// Updates the topmost state without activating the window.
+    ///
+    /// # Errors
+    /// Returns a Win32 error if the Z-order update fails.
+    pub fn set_topmost(self, topmost: bool) -> Result<()> {
+        // SAFETY: Win32 validates the HWND and the Z-order constant.
+        unsafe {
+            SetWindowPos(
+                self.hwnd(),
+                Some(topmost_order(topmost)),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        }
+    }
+
     /// Centers the existing HWND on the primary work area in physical pixels.
     ///
     /// # Errors
@@ -425,6 +568,12 @@ impl OverlayWindow {
     }
 
     #[must_use]
+    pub fn is_foreground(self) -> bool {
+        // SAFETY: This query takes no arguments.
+        (unsafe { GetForegroundWindow() }) == self.hwnd()
+    }
+
+    #[must_use]
     pub fn can_restore_focus(self) -> bool {
         // SAFETY: This query takes no arguments and can return a null HWND.
         let current = unsafe { GetForegroundWindow() };
@@ -434,25 +583,40 @@ impl OverlayWindow {
 
     #[must_use]
     pub fn is_visible_borderless_topmost(self) -> bool {
-        let hwnd = self.hwnd();
-        // SAFETY: These queries use valid style indices and Win32 checks the HWND.
-        unsafe {
-            // Win32 stores the 32 style flag bits in a signed pointer-sized return value.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            IsWindowVisible(hwnd).as_bool()
-                && style & (WS_CAPTION.0 | WS_THICKFRAME.0) == 0
-                && style & WS_POPUP.0 != 0
-                && extended & WS_EX_TOPMOST.0 != 0
-        }
+        self.is_visible_borderless(WS_POPUP.0) && self.is_topmost()
+    }
+
+    #[must_use]
+    pub fn is_visible_borderless_app_window(self) -> bool {
+        let extended = self.style(GWL_EXSTYLE);
+        self.is_visible_borderless(MAIN_STYLE)
+            && extended & (WS_EX_APPWINDOW.0 | WS_EX_TOOLWINDOW.0) == WS_EX_APPWINDOW.0
+    }
+
+    #[must_use]
+    pub fn is_topmost(self) -> bool {
+        self.style(GWL_EXSTYLE) & WS_EX_TOPMOST.0 != 0
+    }
+
+    fn is_visible_borderless(self, required: u32) -> bool {
+        let style = self.style(GWL_STYLE);
+        // SAFETY: IsWindowVisible validates the HWND.
+        (unsafe { IsWindowVisible(self.hwnd()).as_bool() })
+            && style & (WINDOW_FRAME | required) == required
     }
 
     #[must_use]
     pub fn exists(self) -> bool {
         // SAFETY: IsWindow checks the HWND value without dereferencing it as a pointer.
         unsafe { IsWindow(Some(self.hwnd())).as_bool() }
+    }
+}
+
+fn topmost_order(topmost: bool) -> HWND {
+    if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
     }
 }
 
@@ -538,6 +702,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn creates_and_caches_native_icons_from_embedded_data() -> Result<()> {
+        for size in [16, 32] {
+            let cache = OnceLock::new();
+            let handle = app_icon(size, &cache)?;
+            let cached_handle = app_icon(size, &cache);
+            // SAFETY: This test owns the HICON and never associates it with an HWND.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::DestroyIcon(
+                    windows::Win32::UI::WindowsAndMessaging::HICON(handle as _),
+                )?;
+            }
+            assert_ne!(handle, 0);
+            assert_eq!(cached_handle?, handle);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn main_window_replaces_tool_style_and_preserves_app_style_when_pinned() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+
+        // SAFETY: STATIC is a built-in window class and both strings are static UTF-16
+        // constants. The window is created and destroyed on this test thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Faustx test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let result: Result<_> = (|| {
+            let native = OverlayWindow(
+                NonZeroIsize::new(hwnd.0 as isize).ok_or_else(windows::core::Error::from_thread)?,
+            );
+            native.configure_main(false)?;
+            let configured = native.is_visible_borderless_app_window() && !native.is_topmost();
+            native.set_topmost(true)?;
+            let pinned = native.is_visible_borderless_app_window() && native.is_topmost();
+            native.set_topmost(false)?;
+            let unpinned = native.is_visible_borderless_app_window() && !native.is_topmost();
+            Ok((configured, pinned, unpinned))
+        })();
+        // SAFETY: The HWND was created by this thread and is still owned by it.
+        unsafe { DestroyWindow(hwnd)? };
+        assert_eq!(result?, (true, true, true));
+        Ok(())
+    }
+
+    #[test]
     fn converts_rgb_to_colorref_byte_order() {
         assert_eq!(rgb_to_colorref(0x12_34_56), 0x56_34_12);
         assert_eq!(rgb_to_colorref(0xff_00_00), 0x00_00_ff);
@@ -553,13 +777,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_game_executables_even_if_window_titles_match() {
-        assert!(game_executable_name(
-            r"C:\Games\Path of Exile 2\PathOfExileSteam.exe"
-        ));
-        assert!(game_executable_name(
-            r"C:\Games\Path of Exile\PathOfExile_x64.exe"
-        ));
-        assert!(!game_executable_name(r"C:\Apps\msedge.exe"));
+    fn recognizes_official_client_variants_and_excludes_helpers() {
+        for name in [
+            "PathOfExile.exe",
+            "PathOfExile_x64Steam.exe",
+            "PATHOFEXILE_KG.EXE",
+        ] {
+            assert_eq!(game_executable_name(name), Some(GameVersion::Poe1));
+        }
+        for name in [
+            r"C:\Games\Path of Exile 2\PathOfExile2Steam.exe",
+            "PathOfExile2_x64Steam.exe",
+            "PathOfExile2_x64.exe",
+            "PathOfExile2Epic.exe",
+        ] {
+            assert_eq!(game_executable_name(name), Some(GameVersion::Poe2));
+        }
+        for name in [
+            "PathOfExile2CrashReporter.exe",
+            "PathOfExileUpdater.exe",
+            "PathOfExile_Uninstaller.exe",
+            "PathOfExile2.dll",
+            "msedge.exe",
+        ] {
+            assert_eq!(game_executable_name(name), None);
+        }
     }
 }

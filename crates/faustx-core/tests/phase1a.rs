@@ -2,10 +2,84 @@ use faustx_core::service::LookupRequest;
 use faustx_core::{
     CoreService, GameVersion, Influence, ItemRarity, Locale, ParseError, ParseItemRequest,
     QueryOptions, SavedTradeBookmark, SavedTradeError, SavedTradeFolder, SavedTradeStore, StatKind,
-    TradeStatus, detect_game_version, detect_locale, official_trade_url, parse_item_text,
+    TradeQuery, TradeStatus, detect_game_version, detect_locale, official_trade_url,
+    parse_item_text,
 };
 use faustx_data::{Catalog, LocalizedText, LookupKind, StatEntry};
 use serde_json::json;
+
+#[test]
+fn appraisal_filters_switch_between_exact_and_category_in_both_games() {
+    let catalog = Catalog::builtin_seed();
+    let influences = [
+        (Influence::Shaper, "shaper_item"),
+        (Influence::Elder, "elder_item"),
+        (Influence::Crusader, "crusader_item"),
+        (Influence::Hunter, "hunter_item"),
+        (Influence::Redeemer, "redeemer_item"),
+        (Influence::Warlord, "warlord_item"),
+    ];
+    for (game, base, currency) in [
+        (GameVersion::Poe1, "Leather Belt", "chaos"),
+        (GameVersion::Poe2, "Utility Belt", "exalted"),
+    ] {
+        let text = format!("Item Class: Belts\nRarity: Rare\nExample Belt\n{base}");
+        let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+        let mut options = QueryOptions {
+            price_currency: Some(currency.into()),
+            influences: influences.iter().map(|(influence, _)| *influence).collect(),
+            ..QueryOptions::default()
+        };
+        let exact = faustx_core::build_trade_query(&item, &options).to_official_payload(&catalog);
+        assert_eq!(exact["query"]["type"], base);
+        options.match_base_type = false;
+        let broad = faustx_core::build_trade_query(&item, &options).to_official_payload(&catalog);
+        assert!(broad["query"].get("type").is_none());
+        let filters = &broad["query"]["filters"];
+        assert_eq!(
+            filters["type_filters"]["filters"]["category"]["option"],
+            "accessory.belt"
+        );
+        assert_eq!(
+            filters["trade_filters"]["filters"]["price"]["option"],
+            currency
+        );
+        if game == GameVersion::Poe1 {
+            for (_, key) in influences {
+                assert_eq!(filters["misc_filters"]["filters"][key]["option"], "true");
+            }
+        } else {
+            assert!(filters.get("misc_filters").is_none());
+        }
+        let text = format!("Item Class: Belts\nRarity: Unique\nHeadhunter\n{base}");
+        let unique = parse_item_text(&text, &catalog, Some(game)).unwrap();
+        assert!(faustx_core::build_trade_query(&unique, &options)
+            .to_official_payload(&catalog)["query"].get("name").is_none());
+        options.match_base_type = true;
+        assert_eq!(
+            faustx_core::build_trade_query(&unique, &options).to_official_payload(&catalog)["query"]
+                ["name"],
+            "Headhunter"
+        );
+    }
+}
+
+#[test]
+fn legacy_trade_queries_and_options_keep_their_defaults() {
+    let query: TradeQuery = serde_json::from_value(json!({
+        "game":"poe1", "status":"available", "stats":[], "base_type":"Leather Belt"
+    }))
+    .unwrap();
+    let options: QueryOptions = serde_json::from_value(json!({"status":"online"})).unwrap();
+    assert!(options.match_base_type);
+    assert!(options.price_currency.is_none() && options.influences.is_empty());
+    assert!(query.price_currency.is_none() && query.influences.is_empty());
+    assert_eq!(options.min_memory_strands, None);
+    assert_eq!(query.min_memory_strands, None);
+    let payload = query.to_official_payload(&Catalog::builtin_seed());
+    assert_eq!(payload["query"]["type"], "Leather Belt");
+    assert!(payload["query"].get("filters").is_none());
+}
 
 #[test]
 fn detects_locale_and_preserves_shared_game_ambiguity() {

@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use faustx_data::{Catalog, ItemKind, LookupHit, LookupKind};
+use faustx_data::{Catalog, CurrencyEntry, ItemEntry, ItemKind, LookupHit, LookupKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    CorruptedFilter, GameVersion, ItemRarity, ListedWithin, Locale, ParsedItem, StatFilter,
-    TradeQuery, TradeStatus,
+    CorruptedFilter, EquipmentFilters, GameVersion, Influence, ItemRarity, ListedWithin, Locale,
+    ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeStatus,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -17,6 +17,11 @@ pub struct QueryOptions {
     pub listed_within: ListedWithin,
     pub corrupted: CorruptedFilter,
     pub min_item_level: Option<u32>,
+    pub min_memory_strands: Option<u32>,
+    pub equipment: EquipmentFilters,
+    pub match_base_type: bool,
+    pub price_currency: Option<String>,
+    pub influences: Vec<Influence>,
     /// Fraction subtracted from the magnitude of the displayed roll (0.10 is 10%).
     pub min_margin: f64,
     /// Absent selects matched mods for magic and rare items. An empty list selects none.
@@ -31,8 +36,56 @@ impl Default for QueryOptions {
             listed_within: ListedWithin::Any,
             corrupted: CorruptedFilter::Any,
             min_item_level: None,
+            min_memory_strands: None,
+            equipment: EquipmentFilters::default(),
+            match_base_type: true,
+            price_currency: None,
+            influences: Vec::new(),
             min_margin: 0.1,
             selected_stat_ids: None,
+        }
+    }
+}
+
+/// Combines selected rows that share a trade stat ID.
+#[derive(Debug, Default)]
+pub struct StatBounds {
+    min: f64,
+    max: f64,
+    has_min: bool,
+    has_max: bool,
+}
+
+impl StatBounds {
+    /// Converts a row to API bounds before adding its contribution.
+    pub fn add(&mut self, min: Option<f64>, max: Option<f64>, roll: Option<f64>, negated: bool) {
+        let (min, max, roll) = if negated {
+            (
+                max.map(|value| -value),
+                min.map(|value| -value),
+                roll.map(|value| -value),
+            )
+        } else {
+            (min, max, roll)
+        };
+        // When another row supplies a bound, this row contributes its copied roll
+        // to that side. Clamp the fallback to any bound supplied by this row.
+        let roll = roll.map(|roll| {
+            let roll = min.map_or(roll, |min| roll.max(min));
+            max.map_or(roll, |max| roll.min(max))
+        });
+        self.min += min.or(roll).or(max).unwrap_or_default();
+        self.max += max.or(roll).or(min).unwrap_or_default();
+        self.has_min |= min.is_some();
+        self.has_max |= max.is_some();
+    }
+
+    #[must_use]
+    pub fn into_filter(self, stat_id: String) -> StatFilter {
+        StatFilter {
+            stat_id,
+            min: (self.has_min && self.min.is_finite()).then_some(self.min),
+            max: (self.has_max && self.max.is_finite()).then_some(self.max),
         }
     }
 }
@@ -44,7 +97,8 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
     } else {
         QueryOptions::default().min_margin
     };
-    let mut selected: BTreeMap<&str, Option<f64>> = BTreeMap::new();
+    let displayed_min = |value: f64| value - value.abs() * margin;
+    let mut selected: BTreeMap<&str, StatBounds> = BTreeMap::new();
     for modifier in &item.modifiers {
         if let Some(id) = modifier.stat_id.as_deref()
             && options.selected_stat_ids.as_ref().map_or_else(
@@ -52,33 +106,38 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
                 |ids| ids.iter().any(|selected| selected == id),
             )
         {
-            let total = selected.entry(id).or_default();
-            if let Some(value) = modifier.trade_value() {
-                *total = Some(total.unwrap_or_default() + value);
-            }
+            let roll = modifier.trade_value();
+            selected.entry(id).or_default().add(
+                roll.map(displayed_min),
+                None,
+                roll,
+                modifier.negated,
+            );
         }
     }
     if let Some(ids) = &options.selected_stat_ids {
         for pseudo in &item.pseudos {
             if ids.contains(&pseudo.stat_id) {
-                selected.insert(&pseudo.stat_id, Some(pseudo.value));
+                let mut bounds = StatBounds::default();
+                bounds.add(
+                    Some(displayed_min(pseudo.value)),
+                    None,
+                    Some(pseudo.value),
+                    false,
+                );
+                selected.insert(&pseudo.stat_id, bounds);
             }
         }
     }
     let stats = selected
         .into_iter()
-        .map(|(id, value)| StatFilter {
-            stat_id: id.to_owned(),
-            min: value
-                .map(|value| value - value.abs() * margin)
-                .filter(|value| value.is_finite()),
-            max: None,
-        })
+        .map(|(id, bounds)| bounds.into_filter(id.to_owned()))
         .collect();
-    let english = item.source_locale == Locale::En && item.item_identity.is_none();
+    let exact = options.match_base_type || item.category.is_none();
+    let english = exact && item.source_locale == Locale::En && item.item_identity.is_none();
     TradeQuery {
         game: item.game,
-        item_identity: item.item_identity.clone(),
+        item_identity: item.item_identity.clone().filter(|_| exact),
         category: item.category.clone(),
         rarity: match item.rarity {
             ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare | ItemRarity::Unique => {
@@ -90,6 +149,10 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
         listed_within: options.listed_within,
         corrupted: options.corrupted,
         min_item_level: options.min_item_level,
+        min_memory_strands: options.min_memory_strands,
+        equipment: options.equipment.clone(),
+        price_currency: options.price_currency.clone(),
+        influences: options.influences.clone(),
         stats,
         base_type: (english
             && !item.base_type.is_empty()
@@ -112,6 +175,10 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<Trade
         listed_within: ListedWithin::default(),
         corrupted: CorruptedFilter::default(),
         min_item_level: None,
+        min_memory_strands: None,
+        equipment: EquipmentFilters::default(),
+        price_currency: None,
+        influences: Vec::new(),
         stats: Vec::new(),
         base_type: None,
         name: None,
@@ -150,23 +217,23 @@ impl TradeQuery {
     pub(crate) fn has_valid_stat_filters(&self) -> bool {
         self.stats.iter().all(|filter| {
             !filter.stat_id.trim().is_empty()
-                && filter.min.is_none_or(f64::is_finite)
-                && filter.max.is_none_or(f64::is_finite)
-                && filter
-                    .min
-                    .zip(filter.max)
-                    .is_none_or(|(min, max)| min <= max)
-        })
+                && RangeFilter {
+                    min: filter.min,
+                    max: filter.max,
+                }
+                .is_valid()
+        }) && self
+            .equipment
+            .ranges()
+            .into_iter()
+            .flatten()
+            .all(|(_, range)| range.is_valid())
     }
 
     /// Builds the request body for the corresponding game's official Trade search endpoint.
     #[must_use]
     pub fn to_official_payload(&self, catalog: &Catalog) -> Value {
-        let matches = |id: &str| self.item_identity.as_deref() == Some(id);
-        let item = catalog
-            .items
-            .iter()
-            .find(|entry| entry.game == self.game && matches(&entry.id));
+        let item = self.catalog_item(catalog);
         let mut query = json!({
             "status": { "option": match self.status {
                 TradeStatus::Instant => "securable",
@@ -187,11 +254,7 @@ impl TradeQuery {
                 "type"
             };
             query[key] = selector;
-        } else if let Some(currency) = catalog
-            .currencies
-            .iter()
-            .find(|entry| entry.game == self.game && matches(&entry.id))
-        {
+        } else if let Some(currency) = self.catalog_currency(catalog) {
             query["type"] = json!(currency.name.en);
         } else if let Some(name) = &self.name {
             query["name"] = json!(name);
@@ -220,7 +283,120 @@ impl TradeQuery {
         json!({ "query": query, "sort": { "price": "asc" } })
     }
 
+    /// Builds a browser link using an English-host search ID or a localized query payload.
+    #[must_use]
+    pub fn official_browser_url(
+        &self,
+        catalog: &Catalog,
+        locale: Locale,
+        league: &str,
+        en_search_id: Option<&str>,
+    ) -> String {
+        let mut payload = self.to_official_payload(catalog);
+        if locale == Locale::Ja && self.localize_selector(catalog, &mut payload["query"]) {
+            return official_trade_query_url(self.game, Locale::Ja, league, &payload);
+        }
+        if let Some(id) = en_search_id.filter(|id| !id.trim().is_empty()) {
+            return official_trade_url(self.game, Locale::En, league, id);
+        }
+        official_trade_query_url(self.game, Locale::En, league, &payload)
+    }
+
+    fn catalog_item<'a>(&self, catalog: &'a Catalog) -> Option<&'a ItemEntry> {
+        let id = self.item_identity.as_deref()?;
+        catalog
+            .items
+            .iter()
+            .find(|entry| entry.game == self.game && entry.id == id)
+    }
+
+    fn catalog_currency<'a>(&self, catalog: &'a Catalog) -> Option<&'a CurrencyEntry> {
+        let id = self.item_identity.as_deref()?;
+        catalog
+            .currencies
+            .iter()
+            .find(|entry| entry.game == self.game && entry.id == id)
+    }
+
+    fn localize_selector(&self, catalog: &Catalog, query: &mut Value) -> bool {
+        let is_name = query.get("name").is_some();
+        let Some(selector) = query.get_mut(if is_name { "name" } else { "type" }) else {
+            return true;
+        };
+        let japanese = if let Some(entry) = self.catalog_item(catalog) {
+            Some(entry.name.ja.as_str())
+        } else if let Some(entry) = self.catalog_currency(catalog) {
+            Some(entry.name.ja.as_str())
+        } else {
+            selector
+                .as_str()
+                .and_then(|english| self.translate_raw_selector(catalog, english, is_name))
+        };
+        let Some(japanese) = japanese.filter(|name| !name.trim().is_empty()) else {
+            return false;
+        };
+        if let Some(option) = selector.get_mut("option") {
+            *option = json!(japanese);
+        } else {
+            *selector = json!(japanese);
+        }
+        true
+    }
+
+    fn translate_raw_selector<'a>(
+        &self,
+        catalog: &'a Catalog,
+        english: &str,
+        is_name: bool,
+    ) -> Option<&'a str> {
+        let items = catalog
+            .items
+            .iter()
+            .filter(|entry| entry.game == self.game && (entry.kind == ItemKind::Unique) == is_name)
+            .map(|entry| &entry.name);
+        let currencies = catalog
+            .currencies
+            .iter()
+            .filter(|entry| !is_name && entry.game == self.game)
+            .map(|entry| &entry.name);
+        let mut translations = items
+            .chain(currencies)
+            .filter(|name| name.en == english)
+            .map(|name| name.ja.as_str());
+        let japanese = translations.next()?;
+        translations
+            .all(|other| other == japanese)
+            .then_some(japanese)
+    }
+
     fn apply_trade_filters(&self, query: &mut Value) {
+        let groups = match self.game {
+            GameVersion::Poe1 => ["weapon_filters", "armour_filters"],
+            GameVersion::Poe2 => ["equipment_filters"; 2],
+        };
+        for (group, ranges) in groups.into_iter().zip(self.equipment.ranges()) {
+            for (key, range) in ranges {
+                if !range.is_empty() && range.is_valid() {
+                    query["filters"][group]["filters"][key] = json!(range);
+                }
+            }
+        }
+        let counts: &[(&str, &str, Option<u32>)] = match self.game {
+            GameVersion::Poe1 => &[
+                ("socket_filters", "sockets", self.equipment.min_sockets),
+                ("socket_filters", "links", self.equipment.min_links),
+            ],
+            GameVersion::Poe2 => &[(
+                "equipment_filters",
+                "rune_sockets",
+                self.equipment.min_rune_sockets,
+            )],
+        };
+        for &(group, key, min) in counts {
+            if let Some(min) = min {
+                query["filters"][group]["filters"][key] = json!({ "min": min });
+            }
+        }
         let indexed = match self.listed_within {
             ListedWithin::Any => None,
             ListedWithin::OneDay => Some("1day"),
@@ -230,6 +406,26 @@ impl TradeQuery {
         };
         if let Some(indexed) = indexed {
             query["filters"]["trade_filters"]["filters"]["indexed"] = json!({ "option": indexed });
+        }
+        if let Some(currency) = &self.price_currency {
+            query["filters"]["trade_filters"]["filters"]["price"] = json!({ "option": currency });
+        }
+        if self.game == GameVersion::Poe1 {
+            if let Some(level) = self.min_memory_strands {
+                query["filters"]["misc_filters"]["filters"]["memory_level"] =
+                    json!({ "min": level });
+            }
+            for influence in &self.influences {
+                let key = match influence {
+                    Influence::Shaper => "shaper_item",
+                    Influence::Elder => "elder_item",
+                    Influence::Crusader => "crusader_item",
+                    Influence::Hunter => "hunter_item",
+                    Influence::Redeemer => "redeemer_item",
+                    Influence::Warlord => "warlord_item",
+                };
+                query["filters"]["misc_filters"]["filters"][key] = json!({ "option": "true" });
+            }
         }
         let corrupted = match self.corrupted {
             CorruptedFilter::Any => None,
@@ -247,6 +443,27 @@ impl TradeQuery {
             };
             query["filters"][group]["filters"]["ilvl"] = json!({ "min": level });
         }
+    }
+}
+
+impl EquipmentFilters {
+    fn ranges(&self) -> [[(&'static str, RangeFilter); 5]; 2] {
+        [
+            [
+                ("dps", self.dps),
+                ("pdps", self.pdps),
+                ("edps", self.edps),
+                ("aps", self.aps),
+                ("crit", self.crit),
+            ],
+            [
+                ("ar", self.armour),
+                ("ev", self.evasion),
+                ("es", self.energy_shield),
+                ("ward", self.ward),
+                ("block", self.block),
+            ],
+        ]
     }
 }
 
@@ -328,6 +545,191 @@ mod tests {
     use super::*;
 
     const OLD_QUERY: &str = r#"{"game":"poe1","rarity":"rare","status":"available","stats":[]}"#;
+
+    #[test]
+    fn equipment_filters_use_game_specific_groups_and_integer_socket_minima() {
+        let catalog = Catalog::default();
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY).unwrap();
+        assert_eq!(query.equipment, EquipmentFilters::default());
+        let only_min = |min| RangeFilter {
+            min: Some(min),
+            max: None,
+        };
+        query.equipment = EquipmentFilters {
+            dps: RangeFilter {
+                min: Some(300.5),
+                max: Some(600.5),
+            },
+            pdps: only_min(210.0),
+            edps: RangeFilter {
+                min: None,
+                max: Some(120.5),
+            },
+            aps: only_min(1.6),
+            crit: only_min(6.5),
+            armour: only_min(800.0),
+            evasion: only_min(900.0),
+            energy_shield: only_min(200.0),
+            ward: only_min(340.0),
+            block: only_min(25.0),
+            min_sockets: Some(6),
+            min_links: Some(5),
+            min_rune_sockets: Some(2),
+        };
+        let poe1 = query.to_official_payload(&catalog);
+        let poe1 = &poe1["query"]["filters"];
+        let weapon = json!({
+            "dps": {"min": 300.5, "max": 600.5}, "pdps": {"min": 210.0},
+            "edps": {"max": 120.5}, "aps": {"min": 1.6}, "crit": {"min": 6.5}
+        });
+        let armour = json!({
+            "ar": {"min": 800.0}, "ev": {"min": 900.0}, "es": {"min": 200.0},
+            "ward": {"min": 340.0}, "block": {"min": 25.0}
+        });
+        assert_eq!(poe1["weapon_filters"]["filters"], weapon);
+        assert_eq!(poe1["armour_filters"]["filters"], armour);
+        assert_eq!(
+            poe1["socket_filters"]["filters"],
+            json!({"sockets":{"min":6}, "links":{"min":5}})
+        );
+        assert!(poe1.get("equipment_filters").is_none());
+        query.game = GameVersion::Poe2;
+        let poe2 = query.to_official_payload(&catalog);
+        let poe2 = &poe2["query"]["filters"];
+        let mut combined = weapon;
+        combined
+            .as_object_mut()
+            .unwrap()
+            .extend(armour.as_object().unwrap().clone());
+        combined["rune_sockets"] = json!({"min": 2});
+        assert_eq!(poe2["equipment_filters"]["filters"], combined);
+        for group in ["weapon_filters", "armour_filters", "socket_filters"] {
+            assert!(poe2.get(group).is_none());
+        }
+        assert!(query.has_valid_stat_filters());
+        assert_eq!(
+            serde_json::from_value::<TradeQuery>(serde_json::to_value(&query).unwrap()).unwrap(),
+            query
+        );
+    }
+
+    #[test]
+    fn invalid_equipment_bounds_fail_saved_query_validation() {
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY).unwrap();
+        for bounds in [
+            RangeFilter {
+                min: Some(f64::NAN),
+                max: None,
+            },
+            RangeFilter {
+                min: None,
+                max: Some(f64::INFINITY),
+            },
+            RangeFilter {
+                min: Some(100.0),
+                max: Some(99.0),
+            },
+        ] {
+            query.equipment.armour = bounds;
+            assert!(!query.has_valid_stat_filters());
+        }
+    }
+
+    #[test]
+    fn browser_links_use_japanese_selectors_and_preserve_filters_for_both_games() {
+        let mut catalog = Catalog::builtin_seed();
+        for item in &mut catalog.items {
+            if item.name.en == "Headhunter" {
+                item.discriminator = Some("variant".into());
+            }
+        }
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY).unwrap();
+        query.min_item_level = Some(84);
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            query.game = game;
+            let ring = match game {
+                GameVersion::Poe1 => "二つ石の指輪",
+                GameVersion::Poe2 => "ツーストーンリング",
+            };
+            for (english, key, selector) in [
+                ("Two-Stone Ring", "type", json!(ring)),
+                ("Mageblood", "name", json!("メイジブラッド")),
+                (
+                    "Headhunter",
+                    "name",
+                    json!({"option": "ヘッドハンター", "discriminator": "variant"}),
+                ),
+            ] {
+                let item = catalog
+                    .items
+                    .iter()
+                    .find(|entry| entry.game == game && entry.name.en == english)
+                    .unwrap();
+                query.item_identity = Some(item.id.clone());
+                let mut expected = query.to_official_payload(&catalog);
+                expected["query"][key] = selector;
+                assert_eq!(
+                    query.official_browser_url(&catalog, Locale::Ja, "A/B League", Some("www-id")),
+                    official_trade_query_url(game, Locale::Ja, "A/B League", &expected),
+                );
+            }
+            let currency = catalog
+                .currencies
+                .iter()
+                .find(|entry| entry.game == game && entry.name.en == "Chaos Orb")
+                .unwrap();
+            query.item_identity = Some(currency.id.clone());
+            let mut expected = query.to_official_payload(&catalog);
+            expected["query"]["type"] = json!("カオスオーブ");
+            assert_eq!(
+                query.official_browser_url(&catalog, Locale::Ja, "Standard", Some("www-id")),
+                official_trade_query_url(game, Locale::Ja, "Standard", &expected),
+            );
+        }
+    }
+
+    #[test]
+    fn browser_links_choose_host_by_id_and_translation_availability() {
+        let mut catalog = Catalog::builtin_seed();
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY).unwrap();
+        query.category = Some("accessory.belt".into());
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            query.game = game;
+            query.item_identity = None;
+            query.base_type = None;
+            let payload = query.to_official_payload(&catalog);
+            assert_eq!(
+                query.official_browser_url(&catalog, Locale::Ja, "Standard", Some("www-id")),
+                official_trade_query_url(game, Locale::Ja, "Standard", &payload),
+            );
+            let item = catalog
+                .items
+                .iter_mut()
+                .find(|entry| entry.game == game && entry.name.en == "Headhunter")
+                .unwrap();
+            item.name.ja.clear();
+            for (identity, base_type) in [
+                (Some(item.id.clone()), None),
+                (None, Some("An Uncatalogued Belt".into())),
+            ] {
+                query.item_identity = identity;
+                query.base_type = base_type;
+                let payload = query.to_official_payload(&catalog);
+                for locale in [Locale::Ja, Locale::En] {
+                    assert_eq!(
+                        query.official_browser_url(&catalog, locale, "Standard", Some("www-id")),
+                        official_trade_url(game, Locale::En, "Standard", "www-id"),
+                    );
+                    for id in [None, Some("")] {
+                        assert_eq!(
+                            query.official_browser_url(&catalog, locale, "Standard", id),
+                            official_trade_query_url(game, Locale::En, "Standard", &payload),
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn legacy_query_omits_new_filters() -> serde_json::Result<()> {

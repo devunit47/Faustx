@@ -69,10 +69,47 @@ fn valid_url_tail(tail: &str) -> bool {
     true
 }
 
+#[cfg(windows)]
+struct ShellApartment(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(windows)]
+impl ShellApartment {
+    #[allow(unsafe_code)]
+    fn initialize() -> std::io::Result<Option<Self>> {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+        };
+
+        // SAFETY: The reserved pointer is null, and the flags request an STA.
+        let result =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self::from_result(result)
+    }
+
+    fn from_result(result: windows::core::HRESULT) -> std::io::Result<Option<Self>> {
+        if result == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            return Ok(None);
+        }
+        result.ok().map_err(std::io::Error::other)?;
+        Ok(Some(Self(std::marker::PhantomData)))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ShellApartment {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: This thread-bound guard owns one successful CoInitializeEx call.
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+    }
+}
+
 /// Opens a validated absolute HTTP(S) URL in the Windows default browser.
 ///
+/// Call this off the UI thread because the shell can pump Windows messages.
+///
 /// # Errors
-/// Returns an error for a malformed or unsupported URL or a shell launch failure.
+/// Returns an error for an invalid URL, COM initialization failure, or shell launch failure.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn open_url_in_browser(url: &str) -> std::io::Result<()> {
@@ -87,6 +124,7 @@ pub fn open_url_in_browser(url: &str) -> std::io::Result<()> {
             "expected an absolute HTTP(S) URL",
         ));
     }
+    let _apartment = ShellApartment::initialize()?;
     let wide: Vec<u16> = url.encode_utf16().chain([0]).collect();
     // SAFETY: The verb and URL are NUL-terminated strings live for the call. The
     // validated URL is supplied as a single target with no parameters or directory.
@@ -112,6 +150,25 @@ pub fn open_url_in_browser(url: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::valid_web_url;
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_invalid_urls_before_shell_launch() {
+        let error = super::open_url_in_browser("file:///C:/test").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn handles_com_initialization_errors_without_owning_an_apartment() {
+        use windows::Win32::Foundation::{E_OUTOFMEMORY, RPC_E_CHANGED_MODE};
+
+        assert!(
+            super::ShellApartment::from_result(RPC_E_CHANGED_MODE)
+                .is_ok_and(|guard| guard.is_none())
+        );
+        assert!(super::ShellApartment::from_result(E_OUTOFMEMORY).is_err());
+    }
 
     #[test]
     fn accepts_absolute_http_and_https_urls() {

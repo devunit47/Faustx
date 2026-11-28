@@ -1,5 +1,5 @@
 use std::{
-    fmt,
+    fmt, io,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -14,35 +14,47 @@ use tray_icon::{
 };
 
 use crate::{
-    ForegroundWindow, HotkeyPress, OverlayWindow,
+    ForegroundWindow, HotkeyPress, OverlayWindow, icon,
     input::{HookShortcut, KeyboardHook},
+    window::small_icon_width,
 };
 
-const HOTKEYS: [&str; 3] = ["Alt+D", "Ctrl+Alt+Space", "Ctrl+Alt+Shift+Space"];
+pub const DEFAULT_PINNED_HOTKEY: &str = "Alt+D";
+pub const DEFAULT_UNPINNED_HOTKEY: &str = "Ctrl+Alt+D";
+const DEFAULT_HOTKEYS: [&str; 2] = [DEFAULT_PINNED_HOTKEY, DEFAULT_UNPINNED_HOTKEY];
 const SELF_TEST_HOTKEY: &str = "Ctrl+Alt+Shift+F11";
 
 #[derive(Clone, Debug)]
 pub enum Command {
     Hotkey(HotkeyPress),
     OverlayBlurred(OverlayWindow),
+    OutsideClick(OverlayWindow),
     Toggle(Option<ForegroundWindow>),
     ShowOverlay,
+    ShowPriceCheck,
     SyncToast,
     RefreshMemory,
     ResetOverlayPosition,
     SetHotkey(Option<String>),
+    SetUnpinnedHotkey(Option<String>),
+    SwapHotkeys,
     SetPoeOnly(bool),
-    Hide,
+    SetTopmost(OverlayWindow, bool),
+    SetPricePinned(OverlayWindow, bool),
+    MinimizeMain,
+    HideWindow(OverlayWindow),
     Quit,
 }
 
-/// Owns the tray on the GUI thread and the keyboard hook on its input thread.
+/// Owns the tray on the GUI thread and the hooks on their input thread.
 pub struct Resident {
     tray: Option<TrayIcon>,
     hook: Option<KeyboardHook>,
     _self_test_hotkeys: Option<GlobalHotKeyManager>,
+    shortcuts: Option<[Shortcut; 2]>,
     pub tray_ready: bool,
     pub hotkey: Option<String>,
+    pub unpinned_hotkey: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -51,6 +63,7 @@ impl fmt::Debug for Resident {
         f.debug_struct("Resident")
             .field("tray_ready", &self.tray_ready)
             .field("hotkey", &self.hotkey)
+            .field("unpinned_hotkey", &self.unpinned_hotkey)
             .field("warnings", &self.warnings)
             .finish_non_exhaustive()
     }
@@ -58,8 +71,9 @@ impl fmt::Debug for Resident {
 
 impl Resident {
     #[must_use]
-    pub fn start_with_hotkey(
-        preferred: Option<&str>,
+    pub fn start_with_hotkeys(
+        pinned: Option<&str>,
+        unpinned: Option<&str>,
         poe_only: bool,
     ) -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
         let (sender, events) = unbounded();
@@ -71,27 +85,27 @@ impl Resident {
                 ));
             })
             .ok();
-        let hotkey = hook.as_ref().and_then(|hook| {
-            preferred.into_iter().chain(HOTKEYS).find_map(|spec| {
-                match parse_hotkey(spec)
-                    .and_then(|key| Ok((HookShortcut::try_from(key)?, hotkey_label(key))))
-                {
-                    Ok((shortcut, label)) => {
-                        hook.set_shortcut(shortcut);
-                        Some(label)
-                    }
-                    Err(error) => {
-                        warnings.push(format!("{spec} を設定できませんでした ({error})"));
-                        None
-                    }
+        let shortcuts = hook.as_ref().and_then(|hook| {
+            match startup_shortcuts(pinned, unpinned, &mut warnings) {
+                Ok(pair) => {
+                    hook.set_shortcuts(pair[0].hook, Some(pair[1].hook));
+                    Some(pair)
                 }
-            })
+                Err(error) => {
+                    warnings.push(error);
+                    None
+                }
+            }
         });
-        let resident = Self::with_tray(&sender, hook, None, hotkey, warnings);
+        let labels =
+            shortcuts.map(|pair| (hotkey_label(pair[0].key), Some(hotkey_label(pair[1].key))));
+        let mut resident = Self::with_tray(&sender, hook, None, labels, warnings);
+        resident.shortcuts = shortcuts;
         (resident, sender, events)
     }
 
-    /// Checks native registration using a dedicated test key and no input hook.
+    /// Checks native registration with a dedicated test key and leaves the
+    /// input thread's appraisal shortcuts unset.
     #[must_use]
     pub fn start_for_self_test() -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
         let (sender, events) = unbounded();
@@ -111,7 +125,16 @@ impl Resident {
                 (None, None)
             }
         };
-        let resident = Self::with_tray(&sender, None, manager, hotkey, warnings);
+        let hook = KeyboardHook::start(sender.clone(), true)
+            .map_err(|error| warnings.push(format!("入力フックを初期化できませんでした ({error})")))
+            .ok();
+        let resident = Self::with_tray(
+            &sender,
+            hook,
+            manager,
+            hotkey.map(|label| (label, None)),
+            warnings,
+        );
         (resident, sender, events)
     }
 
@@ -119,10 +142,14 @@ impl Resident {
         sender: &UnboundedSender<Command>,
         hook: Option<KeyboardHook>,
         test_hotkeys: Option<GlobalHotKeyManager>,
-        hotkey: Option<String>,
+        hotkeys: Option<(String, Option<String>)>,
         mut warnings: Vec<String>,
     ) -> Self {
-        let tray = match create_tray(sender, hotkey.as_deref()) {
+        let (hotkey, unpinned_hotkey) = hotkeys.map_or((None, None), |(primary, companion)| {
+            (Some(primary), companion)
+        });
+        let tooltip = tray_tooltip(hotkey.as_deref(), unpinned_hotkey.as_deref());
+        let tray = match create_tray(sender, tooltip) {
             Ok(tray) => Some(tray),
             Err(error) => {
                 warnings.push(format!("タスクトレイを初期化できませんでした ({error})"));
@@ -135,7 +162,9 @@ impl Resident {
             tray,
             hook,
             _self_test_hotkeys: test_hotkeys,
+            shortcuts: None,
             hotkey,
+            unpinned_hotkey,
             warnings,
         }
     }
@@ -146,36 +175,115 @@ impl Resident {
         }
     }
 
-    pub fn set_overlay(&self, overlay: Option<OverlayWindow>) {
+    pub fn set_overlays(&self, main: Option<OverlayWindow>, price: Option<OverlayWindow>) {
         if let Some(hook) = &self.hook {
-            hook.set_overlay(overlay.map_or(0, OverlayWindow::id));
+            hook.set_overlays([main, price].map(|window| window.map_or(0, OverlayWindow::id)));
         }
+    }
+
+    pub fn set_outside_click_watch(&self, target: Option<OverlayWindow>) {
+        if let Some(hook) = &self.hook {
+            hook.set_outside_click_watch(target);
+        }
+    }
+
+    #[must_use]
+    pub fn is_outside_click_watch_active(&self) -> bool {
+        self.hook
+            .as_ref()
+            .is_some_and(KeyboardHook::is_outside_click_watch_active)
     }
 
     /// # Errors
     /// Returns an error if the shortcut is invalid or the hook is unavailable.
-    pub fn set_hotkey(&mut self, spec: &str) -> Result<String, String> {
-        let key = parse_hotkey(spec)?;
-        let shortcut = HookShortcut::try_from(key)?;
-        let label = hotkey_label(key);
+    pub fn set_hotkey(&mut self, pinned: bool, spec: Option<&str>) -> Result<(), String> {
+        let mut shortcuts = self.shortcuts.ok_or("Keyboard shortcuts unavailable")?;
+        let slot = usize::from(!pinned);
+        let other = 1 - slot;
+        let shortcut = Shortcut::parse(spec.unwrap_or(DEFAULT_HOTKEYS[slot]))?;
+        if shortcut.hook == shortcuts[other].hook {
+            shortcuts.swap(slot, other);
+        }
+        shortcuts[slot] = shortcut;
+        self.apply_shortcuts(shortcuts)
+    }
+
+    /// # Errors
+    /// Returns an error if the shortcut pair or keyboard hook is unavailable.
+    pub fn swap_hotkeys(&mut self) -> Result<(), String> {
+        let [pinned, unpinned] = self.shortcuts.ok_or("Keyboard shortcuts unavailable")?;
+        self.apply_shortcuts([unpinned, pinned])
+    }
+
+    fn apply_shortcuts(&mut self, shortcuts: [Shortcut; 2]) -> Result<(), String> {
         let hook = self.hook.as_ref().ok_or("Keyboard hook unavailable")?;
-        hook.set_shortcut(shortcut);
-        self.hotkey = Some(label.clone());
+        let [pinned, unpinned] = shortcuts;
+        hook.set_shortcuts(pinned.hook, Some(unpinned.hook));
+        self.shortcuts = Some(shortcuts);
+        self.hotkey = Some(hotkey_label(pinned.key));
+        self.unpinned_hotkey = Some(hotkey_label(unpinned.key));
         if let Some(tray) = &self.tray
-            && let Err(error) = tray.set_tooltip(Some(tray_tooltip(Some(&label))))
+            && let Err(error) = tray.set_tooltip(Some(tray_tooltip(
+                self.hotkey.as_deref(),
+                self.unpinned_hotkey.as_deref(),
+            )))
         {
             let warning = format!("トレイのツールチップを更新できませんでした ({error})");
             eprintln!("{warning}");
             self.warnings.push(warning);
         }
-        Ok(label)
+        Ok(())
     }
+}
 
-    /// # Errors
-    /// Returns an error if the default shortcut could not be configured.
-    pub fn reset_hotkey(&mut self) -> Result<String, String> {
-        self.set_hotkey(HOTKEYS[0])
+#[derive(Clone, Copy)]
+struct Shortcut {
+    key: HotKey,
+    hook: HookShortcut,
+}
+
+impl Shortcut {
+    fn parse(spec: &str) -> Result<Self, String> {
+        let key = parse_hotkey(spec)?;
+        Ok(Self {
+            key,
+            hook: HookShortcut::try_from(key)?,
+        })
     }
+}
+
+fn startup_shortcuts(
+    pinned: Option<&str>,
+    unpinned: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<[Shortcut; 2], String> {
+    let defaults = [
+        Shortcut::parse(DEFAULT_HOTKEYS[0])?,
+        Shortcut::parse(DEFAULT_HOTKEYS[1])?,
+    ];
+    let configured = [pinned, unpinned].map(|spec| {
+        spec.and_then(|spec| match Shortcut::parse(spec) {
+            Ok(shortcut) => Some(shortcut),
+            Err(error) => {
+                warnings.push(format!("{spec} を設定できませんでした ({error})"));
+                None
+            }
+        })
+    });
+    let mut pair = [
+        configured[0].unwrap_or(defaults[0]),
+        configured[1].unwrap_or(defaults[1]),
+    ];
+    if pair[0].hook == pair[1].hook {
+        let kept = usize::from(configured[0].is_none());
+        let other = 1 - kept;
+        pair[other] = if pair[kept].hook == defaults[other].hook {
+            defaults[kept]
+        } else {
+            defaults[other]
+        };
+    }
+    Ok(pair)
 }
 
 /// Validates and normalizes a shortcut for display and persistence.
@@ -183,9 +291,7 @@ impl Resident {
 /// # Errors
 /// Returns an error for invalid syntax or a shortcut without modifiers.
 pub fn validate_hotkey_spec(spec: &str) -> Result<String, String> {
-    let key = parse_hotkey(spec)?;
-    HookShortcut::try_from(key)?;
-    Ok(hotkey_label(key))
+    Ok(hotkey_label(Shortcut::parse(spec)?.key))
 }
 
 fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
@@ -220,13 +326,17 @@ fn hotkey_label(key: HotKey) -> String {
     label
 }
 
-fn tray_tooltip(hotkey: Option<&str>) -> String {
-    format!("Faustx | {}", hotkey.unwrap_or("ホットキー未登録"))
+fn tray_tooltip(hotkey: Option<&str>, unpinned_hotkey: Option<&str>) -> String {
+    let Some(hotkey) = hotkey else {
+        return "Faustx | ホットキー未登録".into();
+    };
+    let unpinned = unpinned_hotkey.unwrap_or("無効");
+    format!("Faustx\nピン留め起動: {hotkey}\nピン留めなし起動: {unpinned}")
 }
 
 fn create_tray(
     sender: &UnboundedSender<Command>,
-    hotkey: Option<&str>,
+    tooltip: String,
 ) -> Result<TrayIcon, Box<dyn std::error::Error>> {
     let menu = Menu::new();
     let toggle = MenuItem::new("表示／非表示切替", true, None);
@@ -237,7 +347,7 @@ fn create_tray(
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip(tray_tooltip(hotkey))
+        .with_tooltip(tooltip)
         .with_icon(make_icon()?)
         .build()?;
 
@@ -296,19 +406,10 @@ fn create_tray(
     Ok(tray)
 }
 
-fn make_icon() -> Result<Icon, tray_icon::BadIcon> {
-    let mut pixels = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32 {
-        for x in 0..32 {
-            let rgba = match (x, y) {
-                (8..=12, 7..=25) | (13..=23, 7..=11) | (13..=20, 15..=19) => [245, 250, 255, 255],
-                (2..=29, 2..=29) => [26, 85, 125, 255],
-                _ => [0, 0, 0, 0],
-            };
-            pixels.extend(rgba);
-        }
-    }
-    Icon::from_rgba(pixels, 32, 32)
+fn make_icon() -> Result<Icon, Box<dyn std::error::Error>> {
+    let (size, rgba) = icon::tray_rgba(small_icon_width())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing tray icon"))?;
+    Ok(Icon::from_rgba(rgba, size, size)?)
 }
 
 #[cfg(test)]
@@ -316,9 +417,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolves_startup_shortcuts_independently() -> Result<(), String> {
+        for (pinned, unpinned, expected) in [
+            (None, None, DEFAULT_HOTKEYS),
+            (Some("Ctrl+Alt+D"), None, ["Ctrl+Alt+D", "Alt+D"]),
+            (None, Some("Alt+D"), ["Ctrl+Alt+D", "Alt+D"]),
+            (Some("Ctrl+F8"), Some("Alt+F9"), ["Ctrl+F8", "Alt+F9"]),
+            (Some("Alt+D"), Some("option+keyD"), DEFAULT_HOTKEYS),
+        ] {
+            let pair = startup_shortcuts(pinned, unpinned, &mut Vec::new())?;
+            assert_eq!(pair.map(|shortcut| hotkey_label(shortcut.key)), expected);
+            assert_ne!(pair[0].hook, pair[1].hook);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parses_two_distinct_hotkeys() -> Result<(), String> {
-        let primary = parse_hotkey(HOTKEYS[0])?;
-        let fallback = parse_hotkey(HOTKEYS[1])?;
+        let primary = parse_hotkey(DEFAULT_HOTKEYS[0])?;
+        let fallback = parse_hotkey(DEFAULT_HOTKEYS[1])?;
         assert_ne!(primary.id(), fallback.id());
         Ok(())
     }
@@ -347,15 +464,31 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_active_shortcut_on_invalid_input() -> Result<(), String> {
+    fn reconfigures_and_swaps_resident_shortcuts() -> Result<(), String> {
         let first = "Ctrl+Alt+Shift+F18";
-        let (mut resident, _, _) = Resident::start_with_hotkey(Some(first), true);
+        let second = "Alt+F19";
+        let (mut resident, _, _) = Resident::start_with_hotkeys(Some(first), Some(second), true);
         assert_eq!(resident.hotkey.as_deref(), Some(first));
-        assert_eq!(resident.set_hotkey("shift+alt+control+f18")?, first);
-        assert!(resident.set_hotkey("Ctrl+").is_err());
+        assert_eq!(resident.unpinned_hotkey.as_deref(), Some(second));
+        assert!(resident.set_hotkey(true, Some("Ctrl+")).is_err());
         assert_eq!(resident.hotkey.as_deref(), Some(first));
-        assert_eq!(resident.set_hotkey("Ctrl+D")?, "Ctrl+D");
-        assert_eq!(resident.reset_hotkey()?, "Alt+D");
+        resident.set_hotkey(true, Some("option+f19"))?;
+        assert_eq!(resident.hotkey.as_deref(), Some(second));
+        assert_eq!(resident.unpinned_hotkey.as_deref(), Some(first));
+        resident.set_hotkey(false, Some(second))?;
+        assert_eq!(resident.hotkey.as_deref(), Some(first));
+        assert_eq!(resident.unpinned_hotkey.as_deref(), Some(second));
+        resident.swap_hotkeys()?;
+        assert_eq!(resident.hotkey.as_deref(), Some(second));
+        assert_eq!(resident.unpinned_hotkey.as_deref(), Some(first));
+        resident.set_hotkey(true, None)?;
+        assert_eq!(resident.hotkey.as_deref(), Some(DEFAULT_PINNED_HOTKEY));
+        assert_eq!(resident.unpinned_hotkey.as_deref(), Some(first));
+        resident.set_hotkey(false, None)?;
+        assert_eq!(
+            resident.unpinned_hotkey.as_deref(),
+            Some(DEFAULT_UNPINNED_HOTKEY)
+        );
         Ok(())
     }
 }

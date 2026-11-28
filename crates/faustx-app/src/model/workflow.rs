@@ -5,7 +5,6 @@ use faustx_core::{
     live_search::LiveSearchNotification,
     whisper::{ClientLogEvent, TradeWhisper, WhisperAction, WhisperDirection, format_chat_command},
 };
-use faustx_win32::{read_clipboard_text, write_clipboard_text};
 
 use super::{Message, Model, PendingResult, conditions_changed};
 use crate::worker::{
@@ -188,26 +187,20 @@ impl Model {
         );
     }
 
-    pub fn copy_whisper_command(&mut self, id: usize, action: WhisperAction) {
-        if let Some(result) = self.copy_whisper(id, action) {
-            self.status = match result {
-                Ok(()) => Message::new(
-                    "コピーしました。ゲーム内チャットへ手動で貼り付けて送信してください",
-                    "Copied. Paste and send it manually in game chat.",
-                ),
-                Err(error) => Message::new(
-                    format!("コピーに失敗しました · {error}"),
-                    format!("Could not copy the command · {error}"),
-                ),
-            };
-        }
+    pub fn report_whisper_copy(&mut self, result: Result<(), String>) {
+        self.status = match result {
+            Ok(()) => Message::new(
+                "コピーしました。ゲーム内チャットへ手動で貼り付けて送信してください",
+                "Copied. Paste and send it manually in game chat.",
+            ),
+            Err(error) => Message::new(
+                format!("コピーに失敗しました · {error}"),
+                format!("Could not copy the command · {error}"),
+            ),
+        };
     }
 
-    pub fn copy_whisper(
-        &self,
-        id: usize,
-        action: WhisperAction,
-    ) -> Option<Result<(), Box<dyn std::error::Error>>> {
+    pub fn whisper_command(&self, id: usize, action: WhisperAction) -> Option<String> {
         let trade = &self
             .workflow
             .whispers
@@ -215,7 +208,7 @@ impl Model {
             .find(|row| row.id == id)?
             .trade;
         let command = format_chat_command(&trade.player, action, trade.locale);
-        (!command.is_empty()).then(|| write_clipboard_text(&command))
+        (!command.is_empty()).then_some(command)
     }
 
     pub fn watch_bookmark(&mut self, id: String) {
@@ -254,9 +247,9 @@ impl Model {
         }
     }
 
-    pub fn assess_bulk_clipboard(&mut self) {
+    pub fn assess_bulk_clipboard(&mut self, result: Result<Option<String>, String>) {
         if self.can_submit() {
-            match read_clipboard_text() {
+            match result {
                 Ok(Some(text)) if !text.trim().is_empty() => self.assess_bulk(&text),
                 Ok(_) => {
                     self.status = Message::new(

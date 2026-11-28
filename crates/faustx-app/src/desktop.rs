@@ -6,28 +6,84 @@ use std::{
     time::{Duration, Instant},
 };
 
+use faustx_data::GameVersion;
 use faustx_win32::{
-    Command, ForegroundWindow, HotkeyPress, MemoryUsage, OverlayWindow, Resident,
+    Command, CopyMode, ForegroundWindow, HotkeyPress, MemoryUsage, OverlayWindow, Resident,
     app_data_directory, cursor_monitor, cursor_position, process_cpu_time, process_memory,
     validate_hotkey_spec,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, DisplayId, Entity, Pixels, Point, QuitMode,
-    Size, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, AssetSource, AsyncApp, Bounds, DisplayId, Entity, Pixels,
+    Point, QuitMode, Size, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::{
-    model::{ClipboardLoad, Message, Model},
+    model::{ClipboardLoad, Message, ModBounds, ModRow, Model},
     overlay::{
         Overlay, OverlayInfo,
         toast::{self, Toast},
     },
-    settings::{OverlayPositionMode, SavedWindowBounds, ToastCorner, WindowSizePreset},
+    settings::{
+        MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset, SavedWindowBounds, Settings,
+        ToastCorner, WindowSizePreset,
+    },
     theme, worker,
 };
 
-pub fn run(self_test: bool, show: bool) -> ExitCode {
+gpui_kit::assets::icon_assets!(
+    OverlayIcons,
+    [Pin, Minus, ClipboardPaste, BookmarkPlus, Scale, Clock]
+);
+
+struct AppAssets;
+
+pub(crate) const HEADER_ICON: &str = "icons/faustx-16.png";
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == HEADER_ICON {
+            return Ok(Some(
+                include_bytes!("../../../assets/icons/faustx-16.png")
+                    .as_slice()
+                    .into(),
+            ));
+        }
+        match OverlayIcons.load(path)? {
+            Some(icon) => Ok(Some(icon)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(OverlayIcons.list(path)?);
+        Ok(paths)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn header_icon_loads_as_a_multicolor_png() -> gpui_kit::Result<()> {
+    use gpui_kit::{Image, ImageFormat, SvgRenderer};
+    use std::sync::Arc;
+
+    let bytes = AppAssets
+        .load(HEADER_ICON)?
+        .ok_or_else(|| std::io::Error::other("missing header icon"))?;
+    let image = Image::from_bytes(ImageFormat::Png, bytes.into_owned())
+        .to_image_data(SvgRenderer::new(Arc::new(AppAssets)))?;
+    assert_eq!(image.size(0), size(16_u32.into(), 16_u32.into()));
+    let pixels = image.as_bytes(0).unwrap_or_default();
+    assert_eq!(pixels.len(), 16 * 16 * 4);
+    assert!(pixels[3] < 255);
+    let (pixels, _) = pixels.as_chunks::<4>();
+    assert!(pixels.contains(&[255; 4]));
+    assert!(pixels.contains(&[255, 249, 126, 255]));
+    Ok(())
+}
+
+pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
     let outcome = Rc::new(Cell::new(ExitCode::FAILURE));
     let (watchdog_done, done) = mpsc::channel::<()>();
     if self_test {
@@ -41,40 +97,32 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
 
     let app_outcome = outcome.clone();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             cx.set_quit_mode(QuitMode::Explicit);
             gpui_kit::init(cx);
             // Absence of a data directory also disables the worker's startup sync.
             let data_dir = (!self_test).then(app_data_directory);
-            let (jobs, updates) = start_worker(data_dir.clone());
-            let mut state = Model::new(jobs, data_dir);
-            let preferred = state.settings.hotkey.as_deref();
+            let settings = Settings::load(data_dir.as_deref());
+            let (jobs, updates) = start_worker(data_dir.clone(), settings.0.game);
+            let mut state = Model::with_settings(jobs, data_dir, settings);
+            let pinned = state.settings.hotkey.as_deref();
+            let unpinned = state.settings.unpinned_hotkey.as_deref();
             let (resident, commands, events) = if self_test {
                 Resident::start_for_self_test()
             } else {
-                Resident::start_with_hotkey(preferred, state.settings.poe_only_hotkey)
+                Resident::start_with_hotkeys(pinned, unpinned, state.settings.poe_only_hotkey)
             };
             report_resident(&resident);
 
-            if let Some(spec) = preferred
-                && !validate_hotkey_spec(spec)
-                    .is_ok_and(|label| resident.hotkey.as_ref() == Some(&label))
-            {
-                let reason = resident.warnings.first().map_or(spec, String::as_str);
-                state.hotkey_status = Some(Message::new(
-                    format!("保存済みホットキーを使えません · {reason}"),
-                    format!("Saved hotkey unavailable · {reason}"),
-                ));
+            if !self_test {
+                state.hotkey_status = startup_hotkey_status(&state.settings, &resident);
             }
             state.active_hotkey.clone_from(&resident.hotkey);
+            state.unpinned_hotkey.clone_from(&resident.unpinned_hotkey);
             let model = cx.new(|_| state);
             let state = model.read(cx);
             let palette = state.themes.palette(state.selected_theme_id());
-            let last_bounds = state
-                .settings
-                .window_bounds
-                .and_then(SavedWindowBounds::bounds);
             theme::apply(palette, cx);
             if let Some(updates) = updates {
                 observe_worker(&model, updates, cx);
@@ -89,10 +137,9 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
             let mut desktop = Desktop {
                 resident,
                 commands,
-                open: None,
+                windows: [None, None],
                 toast: None,
-                last_bounds: last_bounds.map(WindowBounds::Windowed),
-                last_display: None,
+                last_display: [None, None],
                 last_game: None,
                 idle_memory: process_memory().ok(),
                 model,
@@ -107,12 +154,15 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
                     } else {
                         ExitCode::FAILURE
                     });
-                    cx.update(|cx| desktop.handle(&Command::Quit, cx));
-                } else if show || desktop.resident.tray_ready || desktop.resident.hotkey.is_some() {
-                    if show {
-                        cx.update(|cx| desktop.show(ForegroundWindow::capture(), true, cx));
+                    desktop.handle(&Command::Quit, cx);
+                } else if startup.is_some()
+                    || desktop.resident.tray_ready
+                    || desktop.resident.hotkey.is_some()
+                {
+                    if let Some(surface) = startup {
+                        desktop.show(surface, ForegroundWindow::capture(), true, None, cx);
                     }
-                    if desktop.open.is_none()
+                    if desktop.windows.iter().all(Option::is_none)
                         && !desktop.resident.tray_ready
                         && desktop.resident.hotkey.is_none()
                     {
@@ -133,6 +183,28 @@ pub fn run(self_test: bool, show: bool) -> ExitCode {
     outcome.get()
 }
 
+fn startup_hotkey_status(settings: &Settings, resident: &Resident) -> Option<Message> {
+    [
+        (settings.hotkey.as_deref(), &resident.hotkey),
+        (
+            settings.unpinned_hotkey.as_deref(),
+            &resident.unpinned_hotkey,
+        ),
+    ]
+    .into_iter()
+    .any(|(spec, active)| {
+        spec.is_some_and(|spec| {
+            !validate_hotkey_spec(spec).is_ok_and(|label| active.as_ref() == Some(&label))
+        })
+    })
+    .then(|| {
+        Message::new(
+            "保存済みのキーと現在の割り当てが異なります",
+            "Current shortcuts differ from the saved assignments",
+        )
+    })
+}
+
 fn report_resident(resident: &Resident) {
     if resident.tray_ready {
         println!("Faustx はトレイ常駐中です。トレイを左クリックすると表示を切り替えます。");
@@ -140,8 +212,12 @@ fn report_resident(resident: &Resident) {
         println!("Faustx のトレイは利用できません。");
     }
     println!(
-        "表示切替キー · {}",
+        "ピン留め起動: {}",
         resident.hotkey.as_deref().unwrap_or("未登録")
+    );
+    println!(
+        "ピン留めなし起動: {}",
+        resident.unpinned_hotkey.as_deref().unwrap_or("無効")
     );
     if resident.hotkey.is_some() {
         println!("PoE で査定キーを押すと、設定したコピー方式でアイテムを査定します。");
@@ -153,11 +229,12 @@ fn report_resident(resident: &Resident) {
 
 fn start_worker(
     directory: Option<std::path::PathBuf>,
+    initial_game: GameVersion,
 ) -> (
-    Option<mpsc::Sender<worker::Job>>,
+    Option<worker::Jobs>,
     Option<futures::channel::mpsc::UnboundedReceiver<worker::Event>>,
 ) {
-    match worker::start(directory) {
+    match worker::start(directory, initial_game) {
         Ok((jobs, updates)) => (Some(jobs), Some(updates)),
         Err(error) => {
             eprintln!("ワーカーを起動できませんでした ({error})");
@@ -192,6 +269,12 @@ fn observe_worker(
     .detach();
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Surface {
+    Main,
+    Price,
+}
+
 struct OpenOverlay {
     window: AnyWindowHandle,
     view: Entity<Overlay>,
@@ -211,11 +294,10 @@ struct OpenToast {
 struct Desktop {
     resident: Resident,
     commands: UnboundedSender<Command>,
-    open: Option<OpenOverlay>,
+    windows: [Option<OpenOverlay>; 2],
     toast: Option<OpenToast>,
-    last_bounds: Option<WindowBounds>,
-    last_display: Option<DisplayId>,
-    last_game: Option<faustx_data::GameVersion>,
+    last_display: [Option<DisplayId>; 2],
+    last_game: Option<GameVersion>,
     idle_memory: Option<MemoryUsage>,
     model: Entity<Model>,
 }
@@ -231,7 +313,7 @@ impl Desktop {
                 Command::Hotkey(press) => self.handle_hotkey(press, cx).await,
                 Command::SyncToast => self.sync_toast(cx),
                 _ => {
-                    if cx.update(|cx| self.handle(&command, cx)) {
+                    if self.handle(&command, cx) {
                         break;
                     }
                 }
@@ -239,46 +321,131 @@ impl Desktop {
         }
     }
 
-    fn handle(&mut self, command: &Command, cx: &mut App) -> bool {
+    fn handle(&mut self, command: &Command, cx: &mut AsyncApp) -> bool {
+        // Native window changes can dispatch GPUI events synchronously. Keep
+        // them outside App updates, including when reading model settings below.
         match command {
             Command::Hotkey(_) | Command::SyncToast => {}
             Command::ShowOverlay => {
-                if let Some(open) = &self.open {
-                    let _activated = open.native.activate();
+                if let Some(open) = self.open(Surface::Main) {
+                    let _activated = if open.native.is_minimized() {
+                        open.native.restore_and_activate()
+                    } else {
+                        open.native.activate()
+                    };
                 } else {
-                    self.show(ForegroundWindow::capture(), true, cx);
+                    self.show(Surface::Main, ForegroundWindow::capture(), true, None, cx);
                 }
             }
-            Command::Toggle(previous) if self.open.is_none() => {
-                self.show(*previous, true, cx);
+            Command::ShowPriceCheck => self.show_price_check(ForegroundWindow::capture(), None, cx),
+            Command::Toggle(previous) => match self.open(Surface::Main) {
+                Some(open) if open.native.is_minimized() => {
+                    let _activated = open.native.restore_and_activate();
+                }
+                Some(_) => self.hide(Surface::Main, true, cx),
+                None => self.show(Surface::Main, *previous, true, None, cx),
+            },
+            Command::MinimizeMain => {
+                if let Some(open) = self.open(Surface::Main) {
+                    let behavior = cx.update(|cx| self.model.read(cx).settings.minimize_behavior);
+                    if behavior == MinimizeBehavior::Tray && self.resident.tray_ready {
+                        self.hide(Surface::Main, true, cx);
+                    } else {
+                        open.native.minimize();
+                    }
+                }
             }
-            Command::Hide if !self.resident.tray_ready && self.resident.hotkey.is_none() => {
-                return self.handle(&Command::Quit, cx);
-            }
-            Command::Toggle(_) | Command::Hide => self.hide(cx),
-            Command::OverlayBlurred(native) => {
-                if self
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| open.native == *native && !open.view.read(cx).is_pinned())
-                    && self.model.read(cx).settings.auto_hide_on_blur
-                    && !native.can_restore_focus()
+            Command::SetTopmost(native, pinned) => {
+                if self.surface_for(*native) == Some(Surface::Main)
+                    && let Err(error) = native.set_topmost(*pinned)
                 {
-                    return self.handle(&Command::Hide, cx);
+                    eprintln!("メイン画面の最前面設定を変更できませんでした ({error})");
                 }
             }
-            Command::RefreshMemory => self.refresh_memory(cx),
+            Command::SetPricePinned(native, pinned) => {
+                if self.open(Surface::Price).is_some_and(|open| {
+                    open.native == *native
+                        && cx.update(|cx| open.view.read(cx).is_pinned() == *pinned)
+                }) {
+                    self.sync_outside_click_watch(cx);
+                }
+            }
+            Command::HideWindow(native) => {
+                if let Some(surface) = self.surface_for(*native) {
+                    self.hide(surface, true, cx);
+                }
+            }
+            Command::OverlayBlurred(native) => {
+                // Focus can move to a native popup without leaving Price Check.
+                if self.outside_click_target(cx) == Some(*native)
+                    && (!native.can_restore_focus()
+                        || self
+                            .open(Surface::Main)
+                            .is_some_and(|main| main.native.is_foreground()))
+                {
+                    self.hide(Surface::Price, false, cx);
+                }
+            }
+            Command::OutsideClick(native) => {
+                if self.outside_click_target(cx) == Some(*native) {
+                    self.hide(Surface::Price, false, cx);
+                }
+            }
+            Command::RefreshMemory => cx.update(|cx| self.refresh_memory(cx)),
             Command::ResetOverlayPosition => self.reset_position(cx),
-            Command::SetHotkey(spec) => self.set_hotkey(spec.as_deref(), cx),
+            Command::SetHotkey(spec) | Command::SetUnpinnedHotkey(spec) => {
+                let pinned = matches!(command, Command::SetHotkey(_));
+                let result = self.resident.set_hotkey(pinned, spec.as_deref());
+                self.save_hotkeys(result, cx);
+            }
+            Command::SwapHotkeys => {
+                let result = self.resident.swap_hotkeys();
+                self.save_hotkeys(result, cx);
+            }
             Command::SetPoeOnly(value) => self.resident.set_poe_only(*value),
             Command::Quit => {
-                self.close_toast(cx);
-                self.hide(cx);
-                cx.quit();
+                cx.update(|cx| self.close_toast(cx));
+                self.hide(Surface::Price, true, cx);
+                self.hide(Surface::Main, true, cx);
+                cx.update(|cx| cx.quit());
                 return true;
             }
         }
+        if self.windows.iter().all(Option::is_none)
+            && !self.resident.tray_ready
+            && self.resident.hotkey.is_none()
+        {
+            return self.handle(&Command::Quit, cx);
+        }
         false
+    }
+
+    fn open(&self, surface: Surface) -> Option<&OpenOverlay> {
+        self.windows[surface as usize].as_ref()
+    }
+
+    fn surface_for(&self, native: OverlayWindow) -> Option<Surface> {
+        [Surface::Main, Surface::Price]
+            .into_iter()
+            .find(|&surface| self.open(surface).is_some_and(|open| open.native == native))
+    }
+
+    fn sync_hook_windows(&self, cx: &mut AsyncApp) {
+        self.resident.set_overlays(
+            self.open(Surface::Main).map(|open| open.native),
+            self.open(Surface::Price).map(|open| open.native),
+        );
+        self.sync_outside_click_watch(cx);
+    }
+
+    fn outside_click_target(&self, cx: &mut AsyncApp) -> Option<OverlayWindow> {
+        let open = self.open(Surface::Price)?;
+        cx.update(|cx| (!open.view.read(cx).is_pinned()).then_some(open.native))
+    }
+
+    fn sync_outside_click_watch(&self, cx: &mut AsyncApp) {
+        self.resident
+            .set_outside_click_watch(self.outside_click_target(cx));
     }
 
     fn sync_toast(&mut self, cx: &mut AsyncApp) {
@@ -298,7 +465,7 @@ impl Desktop {
         };
         let bounds = toast_bounds(area, dpi, corner, height);
         if self.toast.is_none() {
-            self.toast = cx.update(|cx| self.open_toast(height, border, cx));
+            self.toast = self.open_toast(height, border, cx);
         }
         let Some(open) = &mut self.toast else { return };
         if open.border != border {
@@ -317,11 +484,12 @@ impl Desktop {
         open.view.update(cx, |_, cx| cx.notify());
     }
 
-    fn open_toast(&self, height: u16, border: u32, cx: &mut App) -> Option<OpenToast> {
+    fn open_toast(&self, height: u16, border: u32, cx: &mut AsyncApp) -> Option<OpenToast> {
         let preferred = size(px(f32::from(toast::WIDTH)), px(f32::from(height)));
+        let bounds = cx.update(|cx| WindowBounds::centered(None, preferred, cx));
         let options = WindowOptions {
             kind: WindowKind::PopUp,
-            window_bounds: Some(WindowBounds::centered(None, preferred, cx)),
+            window_bounds: Some(bounds),
             titlebar: None,
             focus: false,
             show: false,
@@ -333,20 +501,23 @@ impl Desktop {
         let model = self.model.clone();
         let commands = self.commands.clone();
         let mut native = None;
-        let (window, view) = gpui_kit::open_window(options, cx, |window, cx| {
-            native = OverlayWindow::from_window(window);
-            let close_model = model.clone();
-            window.on_window_should_close(cx, move |_, cx| {
-                close_model.update(cx, |model, cx| {
-                    model.workflow.dismiss_toasts();
-                    cx.notify();
-                });
-                false
-            });
-            cx.new(|_| Toast::new(model, commands))
-        })
-        .map_err(|error| eprintln!("ミニ通知バーを開けませんでした ({error:#})"))
-        .ok()?;
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    native = OverlayWindow::from_window(window);
+                    let close_model = model.clone();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        close_model.update(cx, |model, cx| {
+                            model.workflow.dismiss_toasts();
+                            cx.notify();
+                        });
+                        false
+                    });
+                    cx.new(|_| Toast::new(model, commands))
+                })
+            })
+            .map_err(|error| eprintln!("ミニ通知バーを開けませんでした ({error:#})"))
+            .ok()?;
         let configured = native.and_then(|native| match native.configure_toast(border) {
             Ok(()) => Some(native),
             Err(error) => {
@@ -377,12 +548,33 @@ impl Desktop {
         }
     }
 
-    async fn handle_hotkey(&mut self, press: HotkeyPress, cx: &mut AsyncApp) {
-        if press.game.is_none() && self.open.is_some() {
-            cx.update(|cx| self.hide(cx));
-            return;
+    async fn handle_hotkey(&mut self, mut press: HotkeyPress, cx: &mut AsyncApp) {
+        let mut resume_price = None;
+        if press.game.is_none()
+            && let Some(open) = self.open(Surface::Price)
+        {
+            let Some((target, game)) = ForegroundWindow::under_cursor()
+                .and_then(|window| Some((window, window.game_version()?)))
+            else {
+                if open.native.is_foreground() {
+                    self.hide(Surface::Price, true, cx);
+                } else {
+                    self.show_price_check(press.previous, Some(press.pinned), cx);
+                }
+                return;
+            };
+            if open.native.is_foreground() {
+                resume_price = Some(open.native);
+                open.view.update(cx, |view, _| view.preserve_on_next_blur());
+            }
+            if !focus_for_copy(target, cx).await {
+                return;
+            }
+            press.previous = Some(target);
+            press.game = Some(game);
         }
         let mode = cx.update(|cx| self.model.read(cx).settings.copy_mode);
+        let in_game_auto_copy = press.game.is_some() && mode != CopyMode::ManualOnly;
         let result = cx
             .background_executor()
             .spawn(async move { press.copy_item(mode) })
@@ -390,44 +582,53 @@ impl Desktop {
         if press.game.is_some() && ForegroundWindow::capture() != press.previous {
             return;
         }
-        cx.update(|cx| {
-            let loaded = self.model.update(cx, |model, cx| {
-                let loaded = model.apply_hotkey_copy(result, press.game);
-                model.persist_settings();
-                cx.notify();
-                loaded
-            });
-            match hotkey_action(self.open.is_some(), loaded) {
-                HotkeyAction::Show => self.show(press.previous, true, cx),
-                HotkeyAction::Hide => self.hide(cx),
-                HotkeyAction::Refresh => {
-                    if let Some(open) = &mut self.open {
-                        self.last_game = press.game;
-                        open.previous = press.previous;
-                        drop(open.window.update(cx, |_, window, cx| {
-                            open.view.update(cx, |view, cx| {
-                                view.refresh_appraisal(press.game, window, cx);
-                            });
-                        }));
-                        let _activated = open.native.activate();
-                    }
-                }
-                HotkeyAction::Keep => {}
-            }
+        let loaded = self.model.update(cx, |model, cx| {
+            let loaded = model.apply_hotkey_copy(result, press.game);
+            model.persist_settings();
+            cx.notify();
+            loaded
         });
+        let current_pinned = self
+            .open(Surface::Price)
+            .map(|open| cx.update(|cx| open.view.read(cx).is_pinned()));
+        match hotkey_action(current_pinned, loaded, in_game_auto_copy, press.pinned) {
+            HotkeyAction::Show | HotkeyAction::Refresh => {
+                self.show_price_check(press.previous, Some(press.pinned), cx);
+            }
+            HotkeyAction::SetPin => {
+                if let Some(open) = &mut self.windows[Surface::Price as usize] {
+                    open.previous = press.previous;
+                    open.view
+                        .update(cx, |view, cx| view.set_pinned(press.pinned, cx));
+                    let _activated = open.native.activate();
+                }
+                self.sync_outside_click_watch(cx);
+            }
+            HotkeyAction::Hide => self.hide(Surface::Price, true, cx),
+            HotkeyAction::Keep => {
+                if let Some(native) = resume_price {
+                    let _activated = native.activate();
+                }
+            }
+        }
     }
 
-    fn set_hotkey(&mut self, spec: Option<&str>, cx: &mut App) {
-        let result = match spec {
-            Some(spec) => self.resident.set_hotkey(spec),
-            None => self.resident.reset_hotkey(),
-        };
+    fn save_hotkeys(&self, result: Result<(), String>, cx: &mut AsyncApp) {
         self.model.update(cx, |model, cx| {
             let message = match result {
-                Ok(label) => {
-                    model.active_hotkey = Some(label.clone());
-                    model.settings.hotkey = spec.map(|_| label.clone());
+                Ok(()) => {
+                    model.active_hotkey.clone_from(&self.resident.hotkey);
+                    model
+                        .unpinned_hotkey
+                        .clone_from(&self.resident.unpinned_hotkey);
+                    model.settings.hotkey.clone_from(&model.active_hotkey);
+                    model
+                        .settings
+                        .unpinned_hotkey
+                        .clone_from(&model.unpinned_hotkey);
                     model.persist_settings();
+                    let pinned = model.active_hotkey.as_deref().unwrap_or_default();
+                    let unpinned = model.unpinned_hotkey.as_deref().unwrap_or_default();
                     if let Some(warning) = &model.settings_save_warning {
                         Message::new(
                             format!("ホットキーを変更しました · 保存に失敗しました ({warning})"),
@@ -435,8 +636,8 @@ impl Desktop {
                         )
                     } else {
                         Message::new(
-                            format!("ホットキーを変更しました · {label}"),
-                            format!("Hotkey updated · {label}"),
+                            format!("ピン留め {pinned} · ピン留めなし {unpinned}"),
+                            format!("Pinned {pinned} · Unpinned {unpinned}"),
                         )
                     }
                 }
@@ -451,37 +652,60 @@ impl Desktop {
         });
     }
 
-    fn show(&mut self, previous: Option<ForegroundWindow>, focus: bool, cx: &mut App) {
-        self.idle_memory = process_memory().ok();
-        let preset = self.model.read(cx).settings.window_size;
-        let preferred = preset.unwrap_or_default().size();
-        let overlay_size = cx.primary_display().map_or(preferred, |display| {
-            let work_area = display.visible_bounds().size;
-            size(
-                preferred.width.min(work_area.width),
-                preferred.height.min(work_area.height),
-            )
-        });
-        let remember_position =
-            self.model.read(cx).settings.position_mode == OverlayPositionMode::Remembered;
-        let bounds = if remember_position {
-            self.restored_bounds(preset, cx)
+    fn show_price_check(
+        &mut self,
+        previous: Option<ForegroundWindow>,
+        pinned: Option<bool>,
+        cx: &mut AsyncApp,
+    ) {
+        let game = previous.and_then(ForegroundWindow::game_version);
+        if game.is_some() {
+            self.last_game = game;
+        }
+        if let Some(open) = &mut self.windows[Surface::Price as usize] {
+            if !open.native.is_foreground() {
+                open.previous = previous;
+            }
+            drop(open.window.update(cx, |_, window, cx| {
+                open.view.update(cx, |view, cx| {
+                    if let Some(pinned) = pinned {
+                        view.set_pinned(pinned, cx);
+                    }
+                    view.refresh_appraisal(self.last_game, window, cx);
+                });
+            }));
+            let _activated = open.native.activate();
+            self.sync_outside_click_watch(cx);
         } else {
-            cursor_bounds(preferred, cx)
-        };
-        let (window_bounds, display_id) = bounds.map_or_else(
-            || (WindowBounds::centered(None, overlay_size, cx), None),
-            |(bounds, display)| (WindowBounds::Windowed(bounds), Some(display)),
-        );
+            self.show(Surface::Price, previous, true, pinned, cx);
+        }
+    }
+
+    fn show(
+        &mut self,
+        surface: Surface,
+        previous: Option<ForegroundWindow>,
+        focus: bool,
+        pinned: Option<bool>,
+        cx: &mut AsyncApp,
+    ) {
+        self.idle_memory = process_memory().ok();
+        let (window_bounds, display_id, remember_position) =
+            cx.update(|cx| self.placement(surface, cx));
+        let is_main = surface == Surface::Main;
         let options = WindowOptions {
-            kind: WindowKind::PopUp,
+            kind: if is_main {
+                WindowKind::Normal
+            } else {
+                WindowKind::PopUp
+            },
             window_bounds: Some(window_bounds),
             display_id,
             titlebar: None,
             focus: false,
             is_movable: true,
             is_resizable: false,
-            is_minimizable: false,
+            is_minimizable: is_main,
             ..Default::default()
         };
 
@@ -490,13 +714,18 @@ impl Desktop {
             self.last_game = game;
         }
         let info = OverlayInfo {
+            surface,
+            initial_pinned: !is_main
+                && cx.update(|cx| self.model.read(cx).settings.initial_price_pin(pinned)),
             tray_ready: self.resident.tray_ready,
             idle_memory: self.idle_memory,
             game: self.last_game,
         };
         let model = self.model.clone();
         model.update(cx, |model, cx| {
-            model.clear_conversion();
+            if surface == Surface::Main {
+                model.clear_conversion();
+            }
             if let Some(game) = game {
                 model.switch_game(game);
                 model.persist_settings();
@@ -505,39 +734,57 @@ impl Desktop {
         });
         let commands = self.commands.clone();
         let mut native = None;
-        let result = gpui_kit::open_window(options, cx, |window, cx| {
-            native = OverlayWindow::from_window(window);
-            let close_commands = commands.clone();
-            window.on_window_should_close(cx, move |_, _| {
-                // The command receiver may already be closed during shutdown.
-                drop(close_commands.unbounded_send(Command::Hide));
-                false
-            });
-            cx.new(|cx| Overlay::new(info, model, commands, native, window, cx))
+        let result = cx.update(|cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
+                native = OverlayWindow::from_window(window);
+                let close_commands = commands.clone();
+                window.on_window_should_close(cx, move |_, _| {
+                    // The command receiver may already be closed during shutdown.
+                    if let Some(native) = native {
+                        drop(close_commands.unbounded_send(Command::HideWindow(native)));
+                    }
+                    false
+                });
+                cx.new(|cx| Overlay::new(info, model, commands, native, window, cx))
+            })
         });
 
         match (result, native) {
             (Ok((window, view)), Some(native)) => {
-                if let Err(error) = native.configure() {
-                    eprintln!("オーバーレイを枠なし最前面にできませんでした ({error})");
+                let configuration = if is_main {
+                    let pinned = cx.update(|cx| view.read(cx).is_pinned());
+                    native.configure_main(pinned)
+                } else {
+                    native.configure()
+                };
+                if let Err(error) = configuration {
+                    eprintln!("ウィンドウを枠なしで表示できませんでした ({error})");
                     drop(window.update(cx, |_, window, _| window.remove_window()));
                     return;
                 }
-                let model = self.model.read(cx);
-                let palette = model.themes.palette(model.selected_theme_id());
+                if surface == Surface::Price {
+                    // GPUI's initial HWND includes a non-client frame in its
+                    // outer size. Apply the requested size after stripping it.
+                    let preset = cx.update(|cx| self.model.read(cx).price_window_size());
+                    resize_price_overlay(native, preset);
+                }
+                let palette = cx.update(|cx| {
+                    let model = self.model.read(cx);
+                    model.themes.palette(model.selected_theme_id())
+                });
                 native.apply_frame_appearance(palette.window_border);
-                self.resident.set_overlay(Some(native));
                 if focus && !native.activate() {
                     eprintln!("Windows がオーバーレイのフォーカス移動を許可しませんでした。");
                 }
-                self.open = Some(OpenOverlay {
+                self.windows[surface as usize] = Some(OpenOverlay {
                     window,
                     view,
                     native,
                     previous,
                     remember_position,
                 });
-                self.refresh_memory(cx);
+                self.sync_hook_windows(cx);
+                cx.update(|cx| self.refresh_memory(cx));
             }
             (Ok((window, _)), None) => {
                 eprintln!("オーバーレイの HWND を取得できませんでした。");
@@ -547,32 +794,76 @@ impl Desktop {
         }
     }
 
+    fn placement(&self, surface: Surface, cx: &App) -> (WindowBounds, Option<DisplayId>, bool) {
+        let settings = &self.model.read(cx).settings;
+        let preferred = match surface {
+            Surface::Main => settings.window_size.unwrap_or_default().size(),
+            Surface::Price => settings.price_window_size.unwrap_or_default().size(),
+        };
+        let remembered = match surface {
+            Surface::Main => settings.window_bounds,
+            Surface::Price => settings.price_window_bounds,
+        };
+        let remember_position = settings.position_mode == OverlayPositionMode::Remembered;
+        let restored = remember_position
+            .then(|| {
+                self.restored_bounds(
+                    remembered,
+                    (surface == Surface::Price || settings.window_size.is_some())
+                        .then_some(preferred),
+                    surface,
+                    cx,
+                )
+            })
+            .flatten();
+        let bounds = restored.or_else(|| {
+            (surface == Surface::Price || !remember_position)
+                .then(|| cursor_bounds(preferred, cx))
+                .flatten()
+        });
+        let centered_size = cx.primary_display().map_or(preferred, |display| {
+            let area = display.visible_bounds().size;
+            size(
+                preferred.width.min(area.width),
+                preferred.height.min(area.height),
+            )
+        });
+        let (window_bounds, display_id) = bounds.map_or_else(
+            || (WindowBounds::centered(None, centered_size, cx), None),
+            |(bounds, display)| (WindowBounds::Windowed(bounds), Some(display)),
+        );
+        (window_bounds, display_id, remember_position)
+    }
+
     fn restored_bounds(
         &self,
-        preset: Option<WindowSizePreset>,
+        remembered: Option<SavedWindowBounds>,
+        preferred: Option<Size<Pixels>>,
+        surface: Surface,
         cx: &App,
     ) -> Option<(Bounds<Pixels>, DisplayId)> {
-        let Some(WindowBounds::Windowed(mut bounds)) = self.last_bounds else {
-            return None;
-        };
+        let mut bounds = remembered.and_then(SavedWindowBounds::bounds)?;
         let mut displays = cx.displays();
         // Window coordinates on Windows are scaled for the window's display.
-        displays.sort_by_key(|display| Some(display.id()) != self.last_display);
+        displays.sort_by_key(|display| Some(display.id()) != self.last_display[surface as usize]);
         displays.into_iter().find_map(|display| {
             let area = display.visible_bounds();
             let mut fitted = fit_saved_bounds(bounds, area)?;
-            if let Some(preset) = preset {
-                bounds.size = preset.size();
+            if let Some(preferred) = preferred {
+                bounds.size = preferred;
                 fitted = fit_saved_bounds(bounds, area)?;
             }
             Some((fitted, display.id()))
         })
     }
 
-    fn hide(&mut self, cx: &mut App) {
-        let Some(open) = self.open.take() else { return };
-        self.resident.set_overlay(None);
-        if open.native.can_restore_focus()
+    fn hide(&mut self, surface: Surface, restore_previous: bool, cx: &mut AsyncApp) {
+        let Some(open) = self.windows[surface as usize].take() else {
+            return;
+        };
+        self.sync_hook_windows(cx);
+        if restore_previous
+            && open.native.is_foreground()
             && let Some(previous) = open.previous
         {
             if previous.restore() {
@@ -581,16 +872,18 @@ impl Desktop {
                 eprintln!("直前のウィンドウにフォーカスを戻せませんでした。");
             }
         }
+        let remember_position = open.remember_position && !open.native.is_minimized();
         // A window already removed by GPUI needs no further cleanup.
         drop(open.window.update(cx, |_, window, cx| {
             let bounds = window.window_bounds();
-            if open.remember_position
-                && let WindowBounds::Windowed(bounds) = bounds
-            {
-                self.last_bounds = Some(WindowBounds::Windowed(bounds));
-                self.last_display = window.display(cx).map(|display| display.id());
+            if remember_position && let WindowBounds::Windowed(bounds) = bounds {
+                self.last_display[surface as usize] =
+                    window.display(cx).map(|display| display.id());
                 self.model.update(cx, |model, cx| {
-                    model.settings.window_bounds = Some(bounds.into());
+                    match surface {
+                        Surface::Main => model.settings.window_bounds = Some(bounds.into()),
+                        Surface::Price => model.settings.price_window_bounds = Some(bounds.into()),
+                    }
                     model.persist_settings();
                     cx.notify();
                 });
@@ -598,16 +891,20 @@ impl Desktop {
             window.remove_window();
         }));
         // Defer sampling until GPUI releases the window and its renderer.
-        cx.defer(|_| println!("idle after hide: {}", memory_label(process_memory().ok())));
+        cx.update(|cx| {
+            cx.defer(|_| println!("idle after hide: {}", memory_label(process_memory().ok())));
+        });
     }
 
-    fn reset_position(&mut self, cx: &mut App) {
-        let Some(open) = &self.open else { return };
+    fn reset_position(&mut self, cx: &mut AsyncApp) {
+        let Some(open) = &self.windows[Surface::Main as usize] else {
+            return;
+        };
+        let result = open.native.center_on_primary_work_area();
         self.model.update(cx, |model, cx| {
-            model.status = match open.native.center_on_primary_work_area() {
+            model.status = match result {
                 Ok(()) => {
-                    self.last_bounds = None;
-                    self.last_display = None;
+                    self.last_display[Surface::Main as usize] = None;
                     model.settings.window_bounds = None;
                     model.persist_settings();
                     Message::new("位置をリセットしました", "Window position reset")
@@ -623,14 +920,24 @@ impl Desktop {
 
     fn refresh_memory(&mut self, cx: &mut App) {
         let usage = process_memory().ok();
-        if let Some(open) = &self.open {
-            println!("visible: {}", memory_label(usage));
-            open.view
-                .update(cx, |overlay, cx| overlay.set_visible_memory(usage, cx));
-        } else {
+        if self.windows.iter().all(Option::is_none) {
             self.idle_memory = usage;
             println!("idle: {}", memory_label(usage));
+        } else {
+            println!("visible: {}", memory_label(usage));
+            for open in self.windows.iter().flatten() {
+                open.view
+                    .update(cx, |overlay, cx| overlay.set_visible_memory(usage, cx));
+            }
         }
+    }
+}
+
+pub fn resize_price_overlay(native: OverlayWindow, preset: PriceWindowSizePreset) {
+    // SetWindowPos delivers WM_SIZE synchronously. Call outside GPUI's AppCell borrow.
+    let (width, height) = preset.dimensions();
+    if let Err(error) = native.resize_in_work_area(width, height) {
+        eprintln!("査定ウィンドウのサイズを設定できませんでした ({error})");
     }
 }
 
@@ -699,17 +1006,42 @@ pub fn resize_overlay(
 enum HotkeyAction {
     Show,
     Refresh,
+    SetPin,
     Hide,
     Keep,
 }
 
-fn hotkey_action(open: bool, loaded: ClipboardLoad) -> HotkeyAction {
-    match (open, loaded) {
-        (false, _) => HotkeyAction::Show,
-        (true, ClipboardLoad::New) => HotkeyAction::Refresh,
-        (true, ClipboardLoad::Same) => HotkeyAction::Hide,
-        (true, ClipboardLoad::Ignored) => HotkeyAction::Keep,
+fn hotkey_action(
+    current_pinned: Option<bool>,
+    loaded: ClipboardLoad,
+    in_game_auto_copy: bool,
+    requested_pinned: bool,
+) -> HotkeyAction {
+    match (current_pinned, loaded) {
+        (None, ClipboardLoad::Ignored) if in_game_auto_copy => HotkeyAction::Keep,
+        (None, _) => HotkeyAction::Show,
+        (Some(_), ClipboardLoad::New) => HotkeyAction::Refresh,
+        (Some(current), ClipboardLoad::Same) if current != requested_pinned => HotkeyAction::SetPin,
+        (Some(_), ClipboardLoad::Same) => HotkeyAction::Hide,
+        (Some(_), ClipboardLoad::Ignored) => HotkeyAction::Keep,
     }
+}
+
+async fn focus_for_copy(target: ForegroundWindow, cx: &AsyncApp) -> bool {
+    if ForegroundWindow::capture() == Some(target) {
+        return true;
+    }
+    let _requested = target.restore();
+    let started = Instant::now();
+    while ForegroundWindow::capture() != Some(target) {
+        if started.elapsed() >= Duration::from_millis(150) {
+            return false;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    true
 }
 
 #[allow(clippy::cast_precision_loss)] // Win32 screen coordinates fit in f32 at desktop resolutions.
@@ -776,31 +1108,238 @@ pub fn memory_label(usage: Option<MemoryUsage>) -> String {
 }
 
 async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
+    let directory = app_data_directory();
+    let directory_existed = directory.exists();
     let idle_ok = sample("idle", cx).await;
-    cx.update(|cx| desktop.show(None, false, cx));
+    desktop.show(Surface::Main, None, false, None, cx);
 
-    let native = desktop.open.as_ref().map(|open| open.native);
-    let style_ok = native.is_some_and(OverlayWindow::is_visible_borderless_topmost);
-    println!("visible HWND is borderless and topmost: {style_ok}");
+    let native = desktop.open(Surface::Main).map(|open| open.native);
+    let style_ok = native
+        .is_some_and(|native| native.is_visible_borderless_app_window() && !native.is_topmost());
+    println!("main HWND is borderless, taskbar eligible and initially unpinned: {style_ok}");
     let presets_ok = verify_window_presets(desktop, cx);
-    println!("window presets resize the same borderless and topmost HWND: {presets_ok}");
+    println!("window presets resize the same borderless app HWND: {presets_ok}");
+    desktop.handle(&Command::ResetOverlayPosition, cx);
+    let reset_ok = cx.update(|cx| {
+        desktop.model.read(cx).status.text(faustx_data::Locale::En) == "Window position reset"
+    });
+    println!("window position reset: {reset_ok}");
+    let message = Model::open_trade_url(
+        desktop.model.downgrade(),
+        "file:///invalid-trade-url".into(),
+        cx,
+    )
+    .await;
+    let browser_error_ok = cx.update(|cx| {
+        let status = desktop.model.read(cx).status.text(faustx_data::Locale::En);
+        status.starts_with("Could not open the browser")
+            && status == message.text(faustx_data::Locale::En)
+    });
+    println!("invalid browser URL is reported in GPUI: {browser_error_ok}");
     let visible_ok = sample("visible", cx).await;
 
-    cx.update(|cx| desktop.handle(&Command::Hide, cx));
+    let price_ok = verify_price_window(desktop, cx).await;
+    let main_ok = verify_main_window(desktop, cx);
     let hidden_ok = sample("idle after hide", cx).await;
     let destroyed = native.is_some_and(|native| !native.exists());
     println!("overlay HWND destroyed: {destroyed}");
     let toast_ok = verify_toast(desktop, cx).await;
+    let isolation_ok = cx.update(|cx| desktop.model.read(cx).data_dir.is_none())
+        && (directory_existed || !directory.exists());
+    println!("self-test data is isolated: {isolation_ok}");
 
     desktop.resident.tray_ready
         && desktop.resident.hotkey.is_some()
         && idle_ok
         && style_ok
         && presets_ok
+        && reset_ok
+        && browser_error_ok
         && visible_ok
         && hidden_ok
         && destroyed
+        && price_ok
+        && main_ok
         && toast_ok
+        && isolation_ok
+}
+
+fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
+    let Some(native) = desktop.open(Surface::Main).map(|open| open.native) else {
+        return false;
+    };
+    let same_main = |desktop: &Desktop| {
+        desktop
+            .open(Surface::Main)
+            .is_some_and(|open| open.native == native)
+    };
+
+    desktop.handle(&Command::OverlayBlurred(native), cx);
+    let blur_keeps_main = same_main(desktop);
+    desktop.handle(&Command::SetTopmost(native, true), cx);
+    let pinned = native.is_topmost() && native.is_visible_borderless_app_window();
+    desktop.handle(&Command::SetTopmost(native, false), cx);
+    let pin_ok = pinned && !native.is_topmost() && native.is_visible_borderless_app_window();
+
+    desktop.handle(&Command::MinimizeMain, cx);
+    let taskbar_ok = native.is_minimized() && native.is_visible_borderless_app_window();
+    desktop.handle(&Command::Toggle(None), cx);
+    let tray_restores = same_main(desktop) && !native.is_minimized();
+
+    let set_behavior = |behavior, cx: &mut AsyncApp| {
+        desktop.model.update(cx, |model, cx| {
+            model.settings.minimize_behavior = behavior;
+            cx.notify();
+        });
+    };
+    set_behavior(MinimizeBehavior::Tray, cx);
+    let tray_ready = desktop.resident.tray_ready;
+    desktop.resident.tray_ready = false;
+    desktop.handle(&Command::MinimizeMain, cx);
+    desktop.resident.tray_ready = tray_ready;
+    let fallback_ok = same_main(desktop) && native.is_minimized();
+    desktop.handle(&Command::ShowOverlay, cx);
+    let show_restores = same_main(desktop) && !native.is_minimized();
+
+    let saved = Some(
+        Bounds {
+            origin: point(px(42.), px(32.)),
+            size: size(px(760.), px(560.)),
+        }
+        .into(),
+    );
+    desktop.model.update(cx, |model, cx| {
+        model.settings.window_bounds = saved;
+        model.settings.minimize_behavior = MinimizeBehavior::Taskbar;
+        cx.notify();
+    });
+    desktop.handle(&Command::MinimizeMain, cx);
+    let minimized = native.is_minimized();
+    desktop.model.update(cx, |model, cx| {
+        model.settings.minimize_behavior = MinimizeBehavior::Tray;
+        cx.notify();
+    });
+    desktop.handle(&Command::MinimizeMain, cx);
+    let tray_hides = !same_main(desktop);
+    let bounds_preserved =
+        minimized && cx.update(|cx| desktop.model.read(cx).settings.window_bounds == saved);
+    println!(
+        "main blur keeps window: {blur_keeps_main}, pin toggle: {pin_ok}, taskbar minimize: {taskbar_ok}, tray click restores: {tray_restores}, no-tray fallback: {fallback_ok}, show restores: {show_restores}, tray minimizes: {tray_hides}, saved bounds preserved: {bounds_preserved}"
+    );
+    blur_keeps_main
+        && pin_ok
+        && taskbar_ok
+        && tray_restores
+        && fallback_ok
+        && show_restores
+        && tray_hides
+        && bounds_preserved
+}
+
+async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
+    let loaded = desktop.model.update(cx, |model, cx| {
+        model.dictionary = Some(faustx_core::CoreService::default().dictionary());
+        let item = "Item Class: Bows\nRarity: Rare\nStorm Volley\nSpine Bow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 1.5\n--------\nSockets: W-W-W-W-W W\n--------\nItem Level: 84\n--------\n+80 to maximum Life";
+        let loaded = model.apply_hotkey_copy(Ok(Some(item.to_owned())), Some(GameVersion::Poe1));
+        cx.notify();
+        loaded == ClipboardLoad::New
+    });
+    desktop.show(Surface::Price, None, false, Some(true), cx);
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let native = open.native;
+    let size_ok = viewport_matches(open, PriceWindowSizePreset::default().size(), cx);
+    let mut presets_ok = true;
+    for preset in [
+        PriceWindowSizePreset::Compact,
+        PriceWindowSizePreset::Wide,
+        PriceWindowSizePreset::Standard,
+    ] {
+        desktop.model.update(cx, |model, cx| {
+            model.settings.price_window_size = Some(preset);
+            model.persist_settings();
+            cx.notify();
+        });
+        // Let the overlay's observer run the native resize outside the app borrow.
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        presets_ok &= viewport_matches(open, preset.size(), cx);
+    }
+    let style_ok = native.is_visible_borderless_topmost();
+    let inputs_ok = loaded
+        && open
+            .window
+            .update(cx, |_, window, cx| {
+                open.view
+                    .update(cx, |view, cx| view.self_test_edit_price_inputs(window, cx))
+            })
+            .unwrap_or(false)
+        && cx.update(|cx| {
+            desktop.model.read(cx).item.as_ref().is_some_and(|item| {
+                let query = item.query();
+                query.min_item_level == Some(83)
+                    && query.equipment.min_sockets == Some(5)
+                    && query.equipment.min_links == Some(4)
+                    && query.equipment.dps.min == Some(190.)
+                    && query.equipment.dps.max == Some(240.)
+                    && item.bounds(ModRow::Modifier(0))
+                        == ModBounds {
+                            min: Some(70.),
+                            max: Some(90.),
+                        }
+            })
+        });
+    let pin_ok = verify_price_watch(desktop, native, cx).await;
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    let destroyed = !native.exists();
+    let main_preserved = desktop
+        .open(Surface::Main)
+        .is_some_and(|main| main.native.exists());
+    println!(
+        "price HWND size: {size_ok}, live presets: {presets_ok}, borderless/topmost: {style_ok}, pin state: {pin_ok}, inline bounds and minimums: {inputs_ok}, destroyed: {destroyed}, main preserved: {main_preserved}"
+    );
+    size_ok && presets_ok && style_ok && pin_ok && inputs_ok && destroyed && main_preserved
+}
+
+async fn verify_price_watch(
+    desktop: &mut Desktop,
+    native: OverlayWindow,
+    cx: &mut AsyncApp,
+) -> bool {
+    let initially_pinned = desktop.outside_click_target(cx).is_none()
+        && !desktop.resident.is_outside_click_watch_active();
+    desktop.handle(&Command::OutsideClick(native), cx);
+    desktop.handle(&Command::OverlayBlurred(native), cx);
+    let mut pin_ok = initially_pinned;
+    for pinned in [false, true, false] {
+        let Some(open) = desktop.open(Surface::Price) else {
+            return false;
+        };
+        open.view.update(cx, |view, cx| view.set_pinned(pinned, cx));
+        desktop.handle(&Command::SetPricePinned(native, pinned), cx);
+        pin_ok &= wait_for_price_watch(&desktop.resident, !pinned, cx).await;
+    }
+    desktop.handle(&Command::OutsideClick(native), cx);
+    let removed = wait_for_price_watch(&desktop.resident, false, cx).await;
+    println!("price mouse hook follows pin: {pin_ok}, removed after outside close: {removed}");
+    pin_ok && removed && desktop.open(Surface::Price).is_none()
+}
+
+async fn wait_for_price_watch(resident: &Resident, active: bool, cx: &AsyncApp) -> bool {
+    let start = Instant::now();
+    while resident.is_outside_click_watch_active() != active {
+        if start.elapsed() >= Duration::from_secs(1) {
+            return false;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    true
 }
 
 async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
@@ -858,7 +1397,7 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
 }
 
 fn verify_window_presets(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
-    let Some(open) = &desktop.open else {
+    let Some(open) = desktop.open(Surface::Main) else {
         return false;
     };
     [
@@ -871,22 +1410,29 @@ fn verify_window_presets(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
         resize_overlay(&desktop.model, open.native, preset, cx);
         let settings_match =
             cx.update(|cx| desktop.model.read(cx).settings.window_size == Some(preset));
-        let bounds_match = open
-            .window
-            .update(cx, |_, window, cx| {
-                let preferred = preset.size();
-                let actual = window.viewport_size();
-                let work_area = window
-                    .display(cx)
-                    .map_or(preferred, |display| display.visible_bounds().size);
-                let width = preferred.width.min(work_area.width);
-                let height = preferred.height.min(work_area.height);
-                (width - px(1.)..=width + px(1.)).contains(&actual.width)
-                    && (height - px(1.)..=height + px(1.)).contains(&actual.height)
-            })
-            .unwrap_or(false);
-        settings_match && bounds_match && open.native.is_visible_borderless_topmost()
+        settings_match
+            && viewport_matches(open, preset.size(), cx)
+            && open.native.is_visible_borderless_app_window()
     })
+}
+
+fn viewport_matches(open: &OpenOverlay, preferred: Size<Pixels>, cx: &mut AsyncApp) -> bool {
+    open.window
+        .update(cx, |_, window, cx| {
+            let actual = window.viewport_size();
+            let work_area = window
+                .display(cx)
+                .map_or(preferred, |display| display.visible_bounds().size);
+            let width = preferred.width.min(work_area.width);
+            let height = preferred.height.min(work_area.height);
+            let matches = (width - px(1.)..=width + px(1.)).contains(&actual.width)
+                && (height - px(1.)..=height + px(1.)).contains(&actual.height);
+            if !matches {
+                eprintln!("viewport: expected {width:?} × {height:?}, got {actual:?}");
+            }
+            matches
+        })
+        .unwrap_or(false)
 }
 
 async fn sample(label: &str, cx: &AsyncApp) -> bool {
@@ -1023,16 +1569,77 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_open_overlay_for_a_new_item_and_toggles_for_a_duplicate() {
-        assert_eq!(hotkey_action(false, ClipboardLoad::New), HotkeyAction::Show);
+    fn clamps_price_window_size_and_position_to_the_work_area() {
+        let area = rect(100., 50., 1200., 1000.);
         assert_eq!(
-            hotkey_action(true, ClipboardLoad::New),
+            near_cursor_bounds(
+                point(px(1290.), px(940.)),
+                PriceWindowSizePreset::Standard.size(),
+                area,
+            ),
+            rect(698., 150., 580., 900.)
+        );
+        let small = rect(-480., 40., 480., 680.);
+        for preset in [
+            PriceWindowSizePreset::Compact,
+            PriceWindowSizePreset::Standard,
+            PriceWindowSizePreset::Wide,
+        ] {
+            let preferred = preset.size();
+            assert_eq!(
+                near_cursor_bounds(point(px(-4.), px(700.)), preferred, small),
+                small
+            );
+            assert_eq!(
+                fit_saved_bounds(
+                    Bounds {
+                        origin: point(px(-450.), px(200.)),
+                        size: preferred
+                    },
+                    small
+                ),
+                Some(small)
+            );
+        }
+    }
+
+    #[test]
+    fn refreshes_open_overlay_for_a_new_item_and_toggles_for_a_duplicate() {
+        assert_eq!(
+            hotkey_action(None, ClipboardLoad::New, true, true),
+            HotkeyAction::Show
+        );
+        assert_eq!(
+            hotkey_action(Some(true), ClipboardLoad::New, true, false),
             HotkeyAction::Refresh
         );
-        assert_eq!(hotkey_action(true, ClipboardLoad::Same), HotkeyAction::Hide);
         assert_eq!(
-            hotkey_action(true, ClipboardLoad::Ignored),
-            HotkeyAction::Keep
+            hotkey_action(None, ClipboardLoad::Same, true, true),
+            HotkeyAction::Show
+        );
+        for pinned in [false, true] {
+            assert_eq!(
+                hotkey_action(Some(pinned), ClipboardLoad::Same, true, pinned),
+                HotkeyAction::Hide
+            );
+            assert_eq!(
+                hotkey_action(Some(pinned), ClipboardLoad::Same, true, !pinned),
+                HotkeyAction::SetPin
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_in_game_copy_keeps_price_window_in_its_current_state() {
+        for current in [None, Some(false), Some(true)] {
+            assert_eq!(
+                hotkey_action(current, ClipboardLoad::Ignored, true, true),
+                HotkeyAction::Keep
+            );
+        }
+        assert_eq!(
+            hotkey_action(None, ClipboardLoad::Ignored, false, true),
+            HotkeyAction::Show
         );
     }
 }

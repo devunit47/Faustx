@@ -3,7 +3,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -14,40 +14,48 @@ use futures::channel::mpsc::UnboundedSender;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use serde::{Deserialize, Serialize};
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::PtInRect,
     System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_BROWSER_BACK,
-            VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,
-            VK_BROWSER_SEARCH, VK_BROWSER_STOP, VK_C, VK_CANCEL, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
-            VK_CONVERT, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
-            VK_HELP, VK_HOME, VK_INSERT, VK_KANA, VK_LAUNCH_APP1, VK_LAUNCH_APP2, VK_LAUNCH_MAIL,
-            VK_LAUNCH_MEDIA_SELECT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MEDIA_NEXT_TRACK,
-            VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_MULTIPLY, VK_NEXT,
-            VK_NONCONVERT, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
-            VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_NEC_EQUAL,
-            VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PLAY, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN,
-            VK_SCROLL, VK_SEPARATOR, VK_SHIFT, VK_SLEEP, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT,
-            VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+            KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_ADD,
+            VK_APPS, VK_BACK, VK_BROWSER_BACK, VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD,
+            VK_BROWSER_HOME, VK_BROWSER_REFRESH, VK_BROWSER_SEARCH, VK_BROWSER_STOP, VK_C,
+            VK_CANCEL, VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_CONVERT, VK_DECIMAL, VK_DELETE,
+            VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HELP, VK_HOME, VK_INSERT, VK_KANA,
+            VK_LAUNCH_APP1, VK_LAUNCH_APP2, VK_LAUNCH_MAIL, VK_LAUNCH_MEDIA_SELECT, VK_LCONTROL,
+            VK_LEFT, VK_LMENU, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+            VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NONCONVERT,
+            VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
+            VK_OEM_7, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_NEC_EQUAL, VK_OEM_PERIOD,
+            VK_OEM_PLUS, VK_PAUSE, VK_PLAY, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SCROLL,
+            VK_SEPARATOR, VK_SHIFT, VK_SLEEP, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+            VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, GetCursorPos, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP,
-            MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_QUIT,
+            CallNextHookEx, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetCursorPos, GetMessageW,
+            GetWindowRect, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG,
+            MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN,
+            WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WindowFromPoint,
         },
     },
 };
 
 use crate::{
-    Command, ForegroundWindow, GameVersion, clipboard_sequence_number, read_clipboard_text,
+    Command, ForegroundWindow, GameVersion, OverlayWindow, clipboard_sequence_number,
+    read_clipboard_text,
+    window::{current_process_id, window_process_id},
 };
 
-const POLL: Duration = Duration::from_millis(15);
-const COPY_WAIT: Duration = Duration::from_millis(150);
-const RELEASE_WAIT: Duration = Duration::from_millis(600);
+const POLL: Duration = Duration::from_millis(10);
+const COPY_WAIT: Duration = Duration::from_millis(300);
+const CLIPBOARD_READ_WAIT: Duration = Duration::from_millis(50);
+const RELEASE_WAIT: Duration = Duration::from_millis(250);
 const COPY_MARKER: usize = 0x4658_4350;
+const SYNC_MOUSE_HOOK: u32 = WM_APP + 1;
 static COPY_TARGET: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,6 +82,7 @@ impl CopyMode {
 pub struct HotkeyPress {
     pub previous: Option<ForegroundWindow>,
     pub game: Option<GameVersion>,
+    pub pinned: bool,
     trigger: u16,
 }
 
@@ -84,16 +93,12 @@ impl HotkeyPress {
     /// # Errors
     /// Returns an error if the clipboard could not be read.
     pub fn copy_item(self, mode: CopyMode) -> Result<Option<String>, String> {
-        fn read() -> Result<Option<String>, String> {
-            read_clipboard_text().map_err(|error| error.to_string())
-        }
-
         // Global hotkeys can still read a manual copy outside the game.
         let (Some(target), Some(game)) = (self.previous, self.game) else {
-            return read();
+            return read_copy();
         };
         if mode == CopyMode::ManualOnly {
-            return read();
+            return read_copy();
         }
         if !wait_for_release(target, self.trigger) || target.game_version() != Some(game) {
             return Ok(None);
@@ -104,31 +109,44 @@ impl HotkeyPress {
         let generation = clipboard_sequence_number();
         for (attempt, &advanced) in mode.attempts().iter().enumerate() {
             if attempt > 0 && clipboard_sequence_number() != generation {
-                return read();
+                return read_updated_copy(target);
             }
-            if !copy_keys_released(self.trigger) || !send_copy(target, advanced) {
+            if !send_copy(target, advanced) {
                 return Ok(None);
             }
             let started = Instant::now();
             loop {
-                if clipboard_sequence_number() != generation {
-                    // The writer may still hold the clipboard when the sequence first changes.
-                    match read() {
-                        Ok(Some(text)) => return Ok(Some(text)),
-                        result if started.elapsed() >= COPY_WAIT => return result,
-                        _ => {}
-                    }
-                } else if started.elapsed() >= COPY_WAIT {
-                    break;
-                }
                 if ForegroundWindow::current() != Some(target) {
                     return Ok(None);
+                }
+                if clipboard_sequence_number() != generation {
+                    return read_updated_copy(target);
+                }
+                if started.elapsed() >= COPY_WAIT {
+                    break;
                 }
                 thread::sleep(POLL);
             }
         }
         Ok(None)
     }
+}
+
+fn read_copy() -> Result<Option<String>, String> {
+    read_clipboard_text().map_err(|error| error.to_string())
+}
+
+fn read_updated_copy(target: ForegroundWindow) -> Result<Option<String>, String> {
+    let started = Instant::now();
+    while ForegroundWindow::current() == Some(target) {
+        // The writer may still hold the clipboard when its sequence changes.
+        let result = read_copy();
+        if matches!(result, Ok(Some(_))) || started.elapsed() >= CLIPBOARD_READ_WAIT {
+            return result;
+        }
+        thread::sleep(POLL);
+    }
+    Ok(None)
 }
 
 struct CopyTarget;
@@ -187,31 +205,30 @@ fn has_keyup(trigger: u16) -> bool {
 fn wait_for_release(target: ForegroundWindow, trigger: u16) -> bool {
     let start = Instant::now();
     while ForegroundWindow::current() == Some(target) {
-        if copy_keys_released(trigger) {
+        if copy_keys_released(trigger) || start.elapsed() >= RELEASE_WAIT {
             return true;
-        }
-        if start.elapsed() >= RELEASE_WAIT {
-            break;
         }
         thread::sleep(POLL);
     }
     false
 }
 
-fn copy_chord(advanced: bool) -> &'static [VIRTUAL_KEY] {
-    if advanced {
-        &[VK_LCONTROL, VK_LMENU, VK_C]
-    } else {
-        &[VK_LCONTROL, VK_C]
-    }
+fn copy_modifiers(advanced: bool, control_held: bool, alt_held: bool) -> [Option<VIRTUAL_KEY>; 2] {
+    [
+        (!control_held).then_some(VK_LCONTROL),
+        (advanced && !alt_held).then_some(VK_LMENU),
+    ]
 }
 
 fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    // SAFETY: MapVirtualKeyW takes a virtual-key code and a mapping mode by value.
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) };
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
+                wScan: u16::try_from(scan).unwrap_or_default(),
                 dwFlags: flags,
                 dwExtraInfo: copy_marker(),
                 ..Default::default()
@@ -235,42 +252,52 @@ fn inject(inputs: &[INPUT]) -> usize {
 }
 
 fn send_copy(target: ForegroundWindow, advanced: bool) -> bool {
-    let chord = copy_chord(advanced);
-    let inputs: Vec<_> = chord
-        .iter()
-        .copied()
-        .map(|vk| key_input(vk, KEYBD_EVENT_FLAGS::default()))
-        .chain(
-            chord
-                .iter()
-                .rev()
-                .copied()
-                .map(|vk| key_input(vk, KEYEVENTF_KEYUP)),
-        )
-        .collect();
-    if ForegroundWindow::current() != Some(target) {
-        return false;
-    }
-    let inserted = inject(&inputs);
-    if inserted == inputs.len() {
-        return true;
-    }
-    // The batch queues downs followed by ups in reverse order. Release only
-    // the keys whose downs were queued without their corresponding ups.
-    let held = inserted.min(inputs.len().saturating_sub(inserted));
-    for &key in chord[..held].iter().rev() {
-        let release = [key_input(key, KEYEVENTF_KEYUP)];
-        if inject(&release) == 0 {
-            let _retried = inject(&release);
+    let press = |key| {
+        ForegroundWindow::current() == Some(target)
+            && inject(&[key_input(key, KEYBD_EVENT_FLAGS::default())]) == 1
+    };
+    let release = |key| {
+        let input = [key_input(key, KEYEVENTF_KEYUP)];
+        inject(&input) == 1 || inject(&input) == 1
+    };
+    let mut held = Vec::with_capacity(2);
+    let modifiers_pressed = copy_modifiers(advanced, key_down(VK_CONTROL.0), key_down(VK_MENU.0))
+        .into_iter()
+        .flatten()
+        .all(|key| {
+            if press(key) {
+                held.push(key);
+                true
+            } else {
+                false
+            }
+        });
+    let mut copied = false;
+    if modifiers_pressed {
+        thread::sleep(POLL);
+        if press(VK_C) {
+            thread::sleep(Duration::from_millis(20));
+            copied = release(VK_C);
+            thread::sleep(POLL);
         }
     }
-    false
+    // Release our keys even if another window gained focus during the chord.
+    for key in held.into_iter().rev() {
+        copied &= release(key);
+    }
+    copied
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct HookShortcut {
     vk: u16,
     modifiers: Modifiers,
+}
+
+impl HookShortcut {
+    fn encode(vk: u16, modifiers: Modifiers) -> u64 {
+        (u64::from(vk) << 16) | u64::from(modifiers.bits())
+    }
 }
 
 impl TryFrom<HotKey> for HookShortcut {
@@ -396,9 +423,36 @@ fn virtual_key(code: Code, modifiers: Modifiers) -> Option<u16> {
 
 #[derive(Default)]
 struct HookConfig {
-    shortcut: AtomicU32,
+    // Publish both shortcuts together so reconfiguration cannot mix the old and new pair.
+    shortcuts: AtomicU64,
     poe_only: AtomicBool,
-    overlay: AtomicIsize,
+    overlays: [AtomicIsize; 2],
+    outside_click_target: AtomicIsize,
+    mouse_hook_active: AtomicBool,
+}
+
+impl HookConfig {
+    fn set_shortcuts(&self, shortcut: HookShortcut, unpinned_shortcut: Option<HookShortcut>) {
+        let primary = HookShortcut::encode(shortcut.vk, shortcut.modifiers);
+        let companion =
+            unpinned_shortcut.map_or(0, |key| HookShortcut::encode(key.vk, key.modifiers));
+        self.shortcuts.store(primary | (companion << 32), Relaxed);
+    }
+
+    fn match_pin_mode(&self, vk: u16, modifiers: Modifiers) -> Option<bool> {
+        let shortcuts = self.shortcuts.load(Relaxed);
+        let input = HookShortcut::encode(vk, modifiers);
+        if input == 0 {
+            return None;
+        }
+        if input == shortcuts & u64::from(u32::MAX) {
+            Some(true)
+        } else if input == shortcuts >> 32 {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) struct KeyboardHook {
@@ -416,7 +470,7 @@ impl KeyboardHook {
         let thread = thread::Builder::new()
             .name("faustx-hotkey".into())
             .spawn(move || {
-                run_hook(thread_config, sender, &ready);
+                run_hook(&thread_config, sender, &ready);
             })?;
         let thread_id = result.recv().map_err(io::Error::other)??;
         Ok(Self {
@@ -426,18 +480,39 @@ impl KeyboardHook {
         })
     }
 
-    pub(crate) fn set_shortcut(&self, key: HookShortcut) {
-        self.config
-            .shortcut
-            .store((u32::from(key.vk) << 16) | key.modifiers.bits(), Relaxed);
+    pub(crate) fn set_shortcuts(
+        &self,
+        shortcut: HookShortcut,
+        unpinned_shortcut: Option<HookShortcut>,
+    ) {
+        self.config.set_shortcuts(shortcut, unpinned_shortcut);
     }
 
     pub(crate) fn set_poe_only(&self, value: bool) {
         self.config.poe_only.store(value, Relaxed);
     }
 
-    pub(crate) fn set_overlay(&self, hwnd: isize) {
-        self.config.overlay.store(hwnd, Relaxed);
+    pub(crate) fn set_overlays(&self, windows: [isize; 2]) {
+        for (slot, hwnd) in self.config.overlays.iter().zip(windows) {
+            slot.store(hwnd, Relaxed);
+        }
+    }
+
+    pub(crate) fn set_outside_click_watch(&self, target: Option<OverlayWindow>) {
+        let target = target.map_or(0, OverlayWindow::id);
+        if self.config.outside_click_target.swap(target, Relaxed) != target {
+            // SAFETY: The thread created its message queue before publishing its ID.
+            let posted = unsafe {
+                PostThreadMessageW(self.thread_id, SYNC_MOUSE_HOOK, WPARAM(0), LPARAM(0))
+            };
+            if let Err(error) = posted {
+                eprintln!("外側クリック監視を更新できませんでした ({error})");
+            }
+        }
+    }
+
+    pub(crate) fn is_outside_click_watch_active(&self) -> bool {
+        self.config.mouse_hook_active.load(Relaxed)
     }
 }
 
@@ -463,13 +538,13 @@ thread_local! {
 }
 
 fn run_hook(
-    config: Arc<HookConfig>,
+    config: &Arc<HookConfig>,
     sender: UnboundedSender<Command>,
     ready: &mpsc::SyncSender<io::Result<u32>>,
 ) {
     HOOK_STATE.with_borrow_mut(|state| {
         *state = Some(HookState {
-            config,
+            config: Arc::clone(config),
             sender,
             captured: None,
         });
@@ -483,17 +558,100 @@ fn run_hook(
     };
     match hook {
         Ok(hook) => {
-            // SAFETY: The ID is that of this thread. GetMessage receives a
-            // writable MSG and services low-level callbacks until WM_QUIT.
-            unsafe {
-                if ready.send(Ok(GetCurrentThreadId())).is_ok() {
-                    while GetMessageW(&raw mut message, None, 0, 0).0 > 0 {}
+            let mut mouse_hook = None;
+            // SAFETY: This query takes no arguments and returns this thread's ID.
+            if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
+                // SAFETY: GetMessage receives a writable MSG and services low-level callbacks.
+                while unsafe { GetMessageW(&raw mut message, None, 0, 0) }.0 > 0 {
+                    if message.message == SYNC_MOUSE_HOOK {
+                        sync_mouse_hook(config, &mut mouse_hook);
+                    }
                 }
-                drop(UnhookWindowsHookEx(hook));
             }
+            config.outside_click_target.store(0, Relaxed);
+            sync_mouse_hook(config, &mut mouse_hook);
+            // SAFETY: This handle was installed on this thread above.
+            drop(unsafe { UnhookWindowsHookEx(hook) });
         }
         Err(error) => drop(ready.send(Err(io::Error::other(error)))),
     }
+}
+
+fn sync_mouse_hook(config: &HookConfig, hook: &mut Option<HHOOK>) {
+    match (config.outside_click_target.load(Relaxed) != 0, *hook) {
+        (true, None) => {
+            // SAFETY: Install a static low-level callback on this thread's desktop.
+            match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) } {
+                Ok(installed) => *hook = Some(installed),
+                Err(error) => eprintln!("外側クリック監視を開始できませんでした ({error})"),
+            }
+        }
+        (false, Some(installed)) => {
+            // SAFETY: This handle was installed on this thread by the branch above.
+            match unsafe { UnhookWindowsHookEx(installed) } {
+                Ok(()) => *hook = None,
+                Err(error) => eprintln!("外側クリック監視を解除できませんでした ({error})"),
+            }
+        }
+        _ => {}
+    }
+    config.mouse_hook_active.store(hook.is_some(), Relaxed);
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+    if code == 0
+        && matches!(
+            u32::try_from(message.0),
+            Ok(WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+        )
+    {
+        // SAFETY: HC_ACTION supplies a valid MSLLHOOKSTRUCT for this callback.
+        let event = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
+        if event.flags & LLMHF_INJECTED == 0 {
+            HOOK_STATE.with(|state| {
+                if let Ok(state) = state.try_borrow()
+                    && let Some(state) = state.as_ref()
+                    && let Some(target) =
+                        OverlayWindow::from_id(state.config.outside_click_target.load(Relaxed))
+                    && is_outside_click(target, event.pt, state.config.overlays[0].load(Relaxed))
+                {
+                    drop(state.sender.unbounded_send(Command::OutsideClick(target)));
+                }
+            });
+        }
+    }
+    // SAFETY: Forward every mouse event unchanged so the clicked window receives it.
+    unsafe { CallNextHookEx(None, code, message, data) }
+}
+
+fn is_outside_click(target: OverlayWindow, point: POINT, main: isize) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: Win32 validates the HWND and receives a writable RECT.
+    if unsafe { GetWindowRect(target.hwnd(), &raw mut rect) }.is_err() {
+        return false;
+    }
+    is_outside_click_point(rect, point, || {
+        // SAFETY: The point is passed by value. Win32 accepts a possibly null hit HWND.
+        let (hit, root, owner) = unsafe {
+            let hit = WindowFromPoint(point);
+            (
+                hit,
+                GetAncestor(hit, GA_ROOT),
+                GetAncestor(hit, GA_ROOTOWNER),
+            )
+        };
+        // Main is another surface, even though it belongs to the same process.
+        let current_process = current_process_id();
+        (main == 0 || main != root.0 as isize)
+            && [hit, owner]
+                .into_iter()
+                .any(|hwnd| window_process_id(hwnd) == Some(current_process))
+    })
+}
+
+fn is_outside_click_point(rect: RECT, point: POINT, hits_popup: impl FnOnce() -> bool) -> bool {
+    // SAFETY: PtInRect receives a valid rectangle and the point by value.
+    !(unsafe { PtInRect(&raw const rect, point) }.as_bool() || hits_popup())
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
@@ -503,7 +661,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, message: WPARAM, data: LPARAM
         let up = event.flags.contains(LLKHF_UP);
         let suppress = if event.flags.contains(LLKHF_INJECTED) {
             // Injected events never trigger appraisal. Also drop our copy key
-            // downs if focus moved since SendInput queued the batch, allowing
+            // downs if focus moved since SendInput queued the event, allowing
             // releases through so no injected key can remain held.
             !up && event.dwExtraInfo == copy_marker()
                 && ForegroundWindow::current()
@@ -540,8 +698,7 @@ impl HookState {
             }
             return true;
         }
-        let shortcut = self.config.shortcut.load(Relaxed);
-        if up || self.captured.is_some() || vk != shortcut >> 16 {
+        if up || self.captured.is_some() {
             return false;
         }
         let Ok(trigger) = u16::try_from(vk) else {
@@ -549,20 +706,32 @@ impl HookState {
         };
         // The callback sees the async state preceding this event, which lets
         // modifiers match exactly and lets passed-through repeats keep passing.
-        if (has_keyup(trigger) && key_down(trigger)) || modifiers().bits() != shortcut & 0xffff {
+        if has_keyup(trigger) && key_down(trigger) {
             return false;
         }
+        self.capture_press(trigger, modifiers())
+    }
+
+    fn capture_press(&mut self, trigger: u16, modifiers: Modifiers) -> bool {
+        let Some(pinned) = self.config.match_pin_mode(trigger, modifiers) else {
+            return false;
+        };
         let foreground = ForegroundWindow::current();
         let previous = foreground.filter(|window| !window.is_current_process());
         let game = previous.and_then(ForegroundWindow::game_version);
-        let own_overlay =
-            foreground.is_some_and(|current| current.id() == self.config.overlay.load(Relaxed));
+        let own_overlay = foreground.is_some_and(|current| {
+            self.config
+                .overlays
+                .iter()
+                .any(|slot| slot.load(Relaxed) == current.id())
+        });
         if !allowed_foreground(self.config.poe_only.load(Relaxed), game, own_overlay) {
             return false;
         }
         let press = HotkeyPress {
             previous,
             game,
+            pinned,
             trigger,
         };
         if has_keyup(trigger) {
@@ -580,6 +749,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detects_clicks_outside_price_window_and_its_popups() {
+        let rect = RECT {
+            left: -100,
+            top: 20,
+            right: 100,
+            bottom: 400,
+        };
+        let inside = POINT { x: -100, y: 20 };
+        let outside = POINT { x: 100, y: 20 };
+        assert!(!is_outside_click_point(rect, inside, || false));
+        assert!(is_outside_click_point(rect, outside, || false));
+        assert!(!is_outside_click_point(rect, outside, || true));
+    }
+
+    #[test]
+    fn emits_the_pin_mode_for_the_exact_shortcut() -> Result<(), String> {
+        let (sender, mut commands) = futures::channel::mpsc::unbounded();
+        let mut state = HookState {
+            config: Arc::new(HookConfig::default()),
+            sender,
+            captured: None,
+        };
+        let alt = Modifiers::ALT;
+        let ctrl_alt = Modifiers::CONTROL | alt;
+        let shortcut = |modifiers| HookShortcut::try_from(HotKey::new(Some(modifiers), Code::KeyD));
+        state
+            .config
+            .set_shortcuts(shortcut(alt)?, Some(shortcut(ctrl_alt)?));
+        let trigger = u16::from(b'D');
+        assert!(!state.capture_press(trigger, ctrl_alt | Modifiers::SHIFT));
+        assert!(!state.capture_press(u16::from(b'E'), alt));
+        for (modifiers, pinned) in [(alt, true), (ctrl_alt, false)] {
+            assert!(state.capture_press(trigger, modifiers));
+            assert!(state.handle(u32::from(trigger), true));
+            assert!(
+                matches!(commands.try_recv(), Ok(Command::Hotkey(press)) if press.pinned == pinned)
+            );
+        }
+        state.config.set_shortcuts(shortcut(alt)?, None);
+        assert!(!state.capture_press(trigger, ctrl_alt));
+        Ok(())
+    }
+
+    #[test]
     fn conditional_capture_accepts_both_games_and_overlay_only() {
         for game in [GameVersion::Poe1, GameVersion::Poe2] {
             assert!(allowed_foreground(true, Some(game), false));
@@ -594,7 +807,17 @@ mod tests {
         assert_eq!(CopyMode::AdvancedWithFallback.attempts(), [true, false]);
         assert_eq!(CopyMode::Normal.attempts(), [false]);
         assert!(CopyMode::ManualOnly.attempts().is_empty());
-        assert_eq!(copy_chord(true), [VK_LCONTROL, VK_LMENU, VK_C]);
-        assert_eq!(copy_chord(false), [VK_LCONTROL, VK_C]);
+        assert_eq!(
+            copy_modifiers(true, false, false),
+            [Some(VK_LCONTROL), Some(VK_LMENU)]
+        );
+        assert_eq!(copy_modifiers(true, false, true), [Some(VK_LCONTROL), None]);
+        assert_eq!(copy_modifiers(true, true, false), [None, Some(VK_LMENU)]);
+        assert_eq!(copy_modifiers(true, true, true), [None, None]);
+        assert_eq!(
+            copy_modifiers(false, false, false),
+            [Some(VK_LCONTROL), None]
+        );
+        assert_eq!(copy_modifiers(false, true, true), [None, None]);
     }
 }

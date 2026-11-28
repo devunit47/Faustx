@@ -42,6 +42,10 @@ pub struct ItemFlags {
     pub fractured: bool,
     pub synthesised: bool,
     pub split: bool,
+    #[serde(default)]
+    pub searing_exarch: bool,
+    #[serde(default)]
+    pub eater_of_worlds: bool,
     pub influences: Vec<Influence>,
 }
 
@@ -63,6 +67,9 @@ pub struct ParsedModifier {
     pub raw_text: String,
     pub kind: StatKind,
     pub values: Vec<f64>,
+    /// The trade stat uses the opposite direction from the displayed modifier.
+    #[serde(default)]
+    pub negated: bool,
     pub tier: Option<u32>,
     pub affix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,15 +82,43 @@ pub struct ParsedModifier {
     pub roll_min: Option<f64>,
     pub roll_max: Option<f64>,
     pub stat_id: Option<String>,
+    /// Equally ranked global stat IDs for a single line with no unique match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_stat_ids: Vec<String>,
     pub matched_template: Option<LocalizedText>,
     pub is_local: bool,
 }
 
 impl ParsedModifier {
-    /// Scalar roll used by the trade API, including for multi-value modifiers.
+    /// Scalar displayed roll, including for multi-value modifiers.
     #[must_use]
     pub fn trade_value(&self) -> Option<f64> {
         crate::modifier::stat_value(&self.values)
+    }
+
+    /// Ambiguous IDs contribute only when every candidate has the same weight.
+    #[must_use]
+    pub fn pseudo_contribution(&self, rule: &faustx_data::PseudoRule) -> Option<f64> {
+        if self.is_local {
+            return None;
+        }
+        let weight_for = |id: &str| {
+            rule.components
+                .iter()
+                .find(|component| component.stat_id == id)
+                .map(|component| component.weight)
+        };
+        if let Some(id) = self.stat_id.as_deref() {
+            return Some(weight_for(id)? * self.trade_value()?);
+        }
+        let [value] = self.values.as_slice() else {
+            return None;
+        };
+        let (first, rest) = self.ambiguous_stat_ids.split_first()?;
+        let weight = weight_for(first)?;
+        rest.iter()
+            .all(|id| weight_for(id).map(f64::to_bits) == Some(weight.to_bits()))
+            .then_some(value * weight)
     }
 }
 
@@ -105,7 +140,11 @@ pub struct ParsedItem {
     pub base_type: String,
     pub item_identity: Option<String>,
     pub localized_name: Option<LocalizedText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub localized_base_type: Option<LocalizedText>,
     pub item_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_strands: Option<u32>,
     pub quality: Option<u32>,
     pub sockets: Option<String>,
     pub properties: BTreeMap<String, String>,
@@ -118,6 +157,36 @@ pub struct ParsedItem {
     pub pseudos: Vec<PseudoStat>,
     pub flags: ItemFlags,
     pub raw_text: String,
+}
+
+impl ParsedItem {
+    fn socket_groups(&self) -> impl Iterator<Item = u32> + '_ {
+        self.sockets
+            .iter()
+            .flat_map(|sockets| sockets.split_whitespace())
+            .map(|group| crate::parser::count_socket_tokens(group, &["R", "G", "B", "W", "A", "D"]))
+            .filter(|&count| count > 0)
+    }
+
+    #[must_use]
+    pub fn socket_count(&self) -> Option<u32> {
+        let count: u32 = self.socket_groups().sum();
+        (count > 0).then_some(count)
+    }
+
+    #[must_use]
+    pub fn max_links(&self) -> Option<u32> {
+        self.socket_groups().max()
+    }
+
+    #[must_use]
+    pub fn rune_socket_count(&self) -> Option<u32> {
+        let value = self.properties.get("rune_sockets")?.trim();
+        value.parse().ok().or_else(|| {
+            let count = crate::parser::count_socket_tokens(value, &["S"]);
+            (count > 0).then_some(count)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -157,6 +226,60 @@ pub struct StatFilter {
     pub max: Option<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct RangeFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+}
+
+impl RangeFilter {
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.min.is_none_or(f64::is_finite)
+            && self.max.is_none_or(f64::is_finite)
+            && self.min.zip(self.max).is_none_or(|(min, max)| min <= max)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.min.is_none() && self.max.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct EquipmentFilters {
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub dps: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub pdps: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub edps: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub aps: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub crit: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub armour: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub evasion: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub energy_shield: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub ward: RangeFilter,
+    #[serde(skip_serializing_if = "RangeFilter::is_empty")]
+    pub block: RangeFilter,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_sockets: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_links: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_rune_sockets: Option<u32>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TradeQuery {
     pub game: GameVersion,
@@ -170,6 +293,14 @@ pub struct TradeQuery {
     pub corrupted: CorruptedFilter,
     #[serde(default)]
     pub min_item_level: Option<u32>,
+    #[serde(default)]
+    pub min_memory_strands: Option<u32>,
+    #[serde(default)]
+    pub equipment: EquipmentFilters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub influences: Vec<Influence>,
     pub stats: Vec<StatFilter>,
     /// English base name for equipment outside the catalog.
     #[serde(default)]

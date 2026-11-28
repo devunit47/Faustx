@@ -197,15 +197,20 @@ impl Toast {
                 ]
                 .map(|(action, key, label)| {
                     Self::button(cx, (key, id), label, move |toast, cx| {
-                        let message = match toast.model.read(cx).copy_whisper(id, action) {
-                            Some(Ok(())) => Message::new("コピーしました", "Copied"),
-                            Some(Err(error)) => Message::new(
-                                format!("コピーに失敗しました · {error}"),
-                                format!("Could not copy · {error}"),
-                            ),
-                            None => return,
+                        let Some(command) = toast.model.read(cx).whisper_command(id, action) else {
+                            return;
                         };
-                        toast.show_feedback(message, cx);
+                        cx.spawn(async move |toast, cx| {
+                            let message = match faustx_win32::write_clipboard_text(&command) {
+                                Ok(()) => Message::new("コピーしました", "Copied"),
+                                Err(error) => Message::new(
+                                    format!("コピーに失敗しました · {error}"),
+                                    format!("Could not copy · {error}"),
+                                ),
+                            };
+                            drop(toast.update(cx, |toast, cx| toast.show_feedback(message, cx)));
+                        })
+                        .detach();
                     })
                 }),
             )
@@ -258,12 +263,13 @@ impl Toast {
                 ("toast-open-live", id),
                 tr(locale, "ブラウザで開く", "Open in browser"),
                 move |toast, cx| {
-                    let message = toast.model.update(cx, |model, cx| {
-                        model.open_trade_url(&url);
-                        cx.notify();
-                        model.status.clone()
-                    });
-                    toast.show_feedback(message, cx);
+                    let model = toast.model.downgrade();
+                    let url = url.clone();
+                    cx.spawn(async move |toast, cx| {
+                        let message = Model::open_trade_url(model, url, cx).await;
+                        drop(toast.update(cx, |toast, cx| toast.show_feedback(message, cx)));
+                    })
+                    .detach();
                 },
             ))
             .child(Self::button(

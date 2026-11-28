@@ -6,6 +6,8 @@ mod saved;
 pub(crate) mod toast;
 mod workflow;
 
+use std::time::{Duration, Instant};
+
 use faustx_data::{Catalog, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
 use faustx_win32::{Command, MemoryUsage, OverlayWindow};
 use futures::channel::mpsc::UnboundedSender;
@@ -22,15 +24,17 @@ use gpui_kit::{
         input::{Input, InputState, TextareaState},
         scroll::ScrollableElement,
         theme::ActiveTheme,
+        tooltip::Tooltip,
     },
-    deferred, div, point,
+    deferred, div, img, point,
     prelude::FluentBuilder,
     px, rgb,
 };
 
 use crate::{
-    desktop::memory_label,
+    desktop::{HEADER_ICON, Surface, memory_label, resize_price_overlay},
     model::{Message, Model},
+    settings::{MinimizeBehavior, is_private_league},
     theme,
     worker::{Job, Search},
 };
@@ -73,6 +77,12 @@ enum PriceView {
     History,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SavedView {
+    Bookmarks,
+    History,
+}
+
 #[derive(Clone, Copy)]
 enum Field {
     Lookup,
@@ -90,7 +100,7 @@ enum Field {
     RateNote,
     ClientLogPath,
     Hotkey,
-    ModBound,
+    UnpinnedHotkey,
     BulkText,
 }
 
@@ -99,6 +109,8 @@ const FIELDS: usize = SINGLE_LINE_FIELDS + 1;
 const CONVERSION_FIELDS: [Field; 3] = [Field::From, Field::To, Field::Amount];
 
 pub struct OverlayInfo {
+    pub surface: Surface,
+    pub initial_pinned: bool,
     pub tray_ready: bool,
     pub game: Option<GameVersion>,
     pub idle_memory: Option<MemoryUsage>,
@@ -109,12 +121,14 @@ pub struct Overlay {
     bulk_input: Entity<TextareaState>,
     values: [SharedString; FIELDS],
     preedit: [Option<String>; FIELDS],
+    synced_hotkeys: [Option<String>; 2],
     original_fields: [SharedString; saved::EDIT_FIELDS.len()],
     edit_folder: Option<String>,
     confirming_folder: Option<String>,
     trend_currency: Option<String>,
     model: Entity<Model>,
     native: Option<OverlayWindow>,
+    frame_border: Option<u32>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     commands: UnboundedSender<Command>,
@@ -122,9 +136,11 @@ pub struct Overlay {
     tab: Tab,
     league_picker_open: bool,
     pinned: bool,
+    ignore_blur_until: Option<Instant>,
     price_view: PriceView,
     grouped_prices: bool,
-    mod_editor: Option<price::ModEditor>,
+    bound_inputs: price::bounds::BoundInputs,
+    saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     lookup_kind: Option<LookupKind>,
     exchange_view: ExchangeView,
@@ -142,45 +158,35 @@ impl Overlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        model.update(cx, |model, _| model.editing_bookmark = None);
+        let initial_tab = if info.surface == Surface::Price {
+            Tab::Price
+        } else {
+            Tab::Lookup
+        };
+        if info.surface == Surface::Main {
+            model.update(cx, |model, _| model.editing_bookmark = None);
+        }
         let log_path = SharedString::from(model.read(cx).workflow.log_path.clone());
-        let inputs = [
-            "Headhunter, maximum Life, カオスオーブ…",
-            "Divine Orb / 神のオーブ",
-            "Chaos Orb / カオスオーブ",
-            "1.5",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "Divine Orb / 神のオーブ",
-            "",
-            "",
-            r"C:\…\logs\Client.txt",
-            "Ctrl+Alt+D",
-            "",
-        ]
-        .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
-        inputs[Field::ClientLogPath as usize].update(cx, |state, cx| {
-            state.set_value(log_path.clone(), window, cx);
-        });
-        let bulk_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(4)
-                .placeholder("Chaos Orb 20\n神のオーブ × 2")
-        });
+        let (inputs, bulk_input) = Self::create_fields(log_path.clone(), window, cx);
         let mut subscriptions =
             vec![cx.observe_in(&model, window, |overlay, model, window, cx| {
                 overlay.model_changed(&model, window, cx);
             })];
-        if let Some(native) = native {
+        if info.surface == Surface::Price
+            && let Some(native) = native
+        {
+            subscriptions.push(Self::observe_price_size(&model, native, cx));
             let mut was_active = window.is_window_active();
             subscriptions.push(
                 cx.observe_window_activation(window, move |overlay, window, _| {
                     let active = window.is_window_active();
-                    if was_active && !active && !overlay.pinned {
+                    if should_hide_on_blur(
+                        was_active,
+                        active,
+                        overlay.pinned,
+                        &mut overlay.ignore_blur_until,
+                        Instant::now(),
+                    ) {
                         drop(
                             overlay
                                 .commands
@@ -211,34 +217,109 @@ impl Overlay {
         values[Field::ClientLogPath as usize] = log_path;
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        Self {
+        let state = model.read(cx);
+        let frame_border = state
+            .themes
+            .palette(state.selected_theme_id())
+            .window_border;
+        let mut overlay = Self {
             inputs,
             bulk_input,
             values,
             preedit: Default::default(),
+            synced_hotkeys: [None, None],
             original_fields: Default::default(),
             edit_folder: None,
             confirming_folder: None,
             trend_currency: None,
             model,
             native,
+            frame_border: Some(frame_border),
             focus,
             scroll: ScrollHandle::new(),
             commands,
+            pinned: info.initial_pinned,
             info,
-            tab: Tab::Price,
+            tab: initial_tab,
             league_picker_open: false,
-            pinned: false,
+            ignore_blur_until: None,
             price_view: PriceView::Appraisal,
             grouped_prices: true,
-            mod_editor: None,
+            bound_inputs: price::bounds::BoundInputs::default(),
+            saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
             lookup_kind: None,
             exchange_view: ExchangeView::Trend,
-            return_tab: Tab::Price,
+            return_tab: initial_tab,
             visible_memory: None,
             _subscriptions: subscriptions,
-        }
+        };
+        let model = overlay.model.clone();
+        overlay.model_changed(&model, window, cx);
+        overlay
+    }
+
+    fn observe_price_size(
+        model: &Entity<Model>,
+        native: OverlayWindow,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let mut current = model.read(cx).price_window_size();
+        cx.observe(model, move |_, model, cx| {
+            let preset = model.read(cx).price_window_size();
+            if preset != current {
+                current = preset;
+                cx.spawn(async move |overlay, cx| {
+                    let still_selected = overlay
+                        .read_with(cx, |overlay, cx| {
+                            overlay.model.read(cx).price_window_size() == preset
+                        })
+                        .unwrap_or(false);
+                    if still_selected {
+                        resize_price_overlay(native, preset);
+                    }
+                })
+                .detach();
+            }
+        })
+    }
+
+    fn create_fields(
+        log_path: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        [Entity<InputState>; SINGLE_LINE_FIELDS],
+        Entity<TextareaState>,
+    ) {
+        let inputs = [
+            "Headhunter, maximum Life, カオスオーブ…",
+            "Divine Orb / 神のオーブ",
+            "Chaos Orb / カオスオーブ",
+            "1.5",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "Divine Orb / 神のオーブ",
+            "",
+            "",
+            r"C:\…\logs\Client.txt",
+            faustx_win32::DEFAULT_PINNED_HOTKEY,
+            faustx_win32::DEFAULT_UNPINNED_HOTKEY,
+        ]
+        .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
+        inputs[Field::ClientLogPath as usize].update(cx, |state, cx| {
+            state.set_value(log_path, window, cx);
+        });
+        let bulk_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("Chaos Orb 20\n神のオーブ × 2")
+        });
+        (inputs, bulk_input)
     }
 
     fn model_changed(
@@ -247,13 +328,52 @@ impl Overlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .mod_editor
-            .is_some_and(|editor| editor.revision != model.read(cx).item_revision)
-        {
-            self.focus_overlay(window, cx);
+        if self.info.surface == Surface::Price {
+            self.sync_bound_inputs(model, window, cx);
+        } else {
+            self.sync_hotkey_inputs(model, window, cx);
+        }
+        if let Some(native) = self.native {
+            let model = model.read(cx);
+            let border = model
+                .themes
+                .palette(model.selected_theme_id())
+                .window_border;
+            if self.frame_border != Some(border) {
+                cx.spawn(async move |_, _| native.apply_frame_appearance(border))
+                    .detach();
+                self.frame_border = Some(border);
+            }
         }
         cx.notify();
+    }
+
+    fn sync_hotkey_inputs(
+        &mut self,
+        model: &Entity<Model>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hotkeys = {
+            let model = model.read(cx);
+            [model.active_hotkey.clone(), model.unpinned_hotkey.clone()]
+        };
+        for (slot, (field, active)) in [Field::Hotkey, Field::UnpinnedHotkey]
+            .into_iter()
+            .zip(hotkeys)
+            .enumerate()
+        {
+            if self.synced_hotkeys[slot] == active {
+                continue;
+            }
+            let text = SharedString::from(active.clone().unwrap_or_default());
+            self.synced_hotkeys[slot] = active;
+            self.values[field as usize] = text.clone();
+            self.preedit[field as usize] = None;
+            self.inputs[field as usize].update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+            });
+        }
     }
 
     fn input_changed(
@@ -301,7 +421,7 @@ impl Overlay {
     }
 
     fn focus_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mod_editor = None;
+        self.bound_inputs.unmark(window, cx);
         self.focus.focus(window, cx);
         for (input, preedit) in self.inputs.iter().zip(&mut self.preedit) {
             if preedit.take().is_some() {
@@ -330,12 +450,36 @@ impl Overlay {
     }
 
     fn show_appraisal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.price_view = PriceView::Appraisal;
-        self.change_tab(Tab::Price, window, cx);
+        if self.info.surface == Surface::Price {
+            self.price_view = PriceView::Appraisal;
+            self.change_tab(Tab::Price, window, cx);
+        } else {
+            drop(self.commands.unbounded_send(Command::ShowPriceCheck));
+        }
     }
 
     pub fn is_pinned(&self) -> bool {
         self.pinned
+    }
+
+    pub fn set_pinned(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.pinned == pinned {
+            return;
+        }
+        self.pinned = pinned;
+        if self.info.surface == Surface::Main
+            && let Some(native) = self.native
+        {
+            drop(
+                self.commands
+                    .unbounded_send(Command::SetTopmost(native, pinned)),
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn preserve_on_next_blur(&mut self) {
+        self.ignore_blur_until = Instant::now().checked_add(Duration::from_secs(3));
     }
 
     pub fn refresh_appraisal(
@@ -361,6 +505,11 @@ impl Overlay {
         Button::new(id)
             .small()
             .label(tr(model.locale, "検索", "Search"))
+            .tooltip(tr(
+                model.locale,
+                "この条件で再検索",
+                "Search again using these filters",
+            ))
             .disabled(!model.can_submit())
             .on_click(cx.listener(move |overlay, _, window, cx| {
                 overlay.update_model(cx, |model| model.replay_search(search.clone()));
@@ -379,9 +528,6 @@ impl Overlay {
         });
         if let Some(palette) = palette {
             theme::apply(palette, cx);
-            if let Some(native) = self.native {
-                native.apply_frame_appearance(palette.window_border);
-            }
         }
     }
 
@@ -404,12 +550,57 @@ impl Overlay {
             }))
     }
 
+    fn clipboard_button(
+        cx: &Context<Self>,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        action: fn(&mut Model, Result<Option<String>, String>),
+    ) -> Button {
+        Button::new(id)
+            .label(label)
+            .small()
+            .on_click(cx.listener(move |overlay, _, _, cx| {
+                if !overlay.model.read(cx).can_submit() {
+                    return;
+                }
+                cx.spawn(async move |overlay, cx| {
+                    let result =
+                        faustx_win32::read_clipboard_text().map_err(|error| error.to_string());
+                    drop(overlay.update(cx, |overlay, cx| {
+                        overlay.update_model(cx, |model| action(model, result));
+                    }));
+                })
+                .detach();
+            }))
+    }
+
+    fn trade_button(
+        cx: &Context<Self>,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        url: impl Fn(&Model) -> String + 'static,
+    ) -> Button {
+        Button::new(id)
+            .label(label)
+            .small()
+            .on_click(cx.listener(move |overlay, _, _, cx| {
+                overlay.preserve_on_next_blur();
+                let url = url(overlay.model.read(cx));
+                let model = overlay.model.downgrade();
+                cx.spawn(async move |_, cx| {
+                    Model::open_trade_url(model, url, cx).await;
+                })
+                .detach();
+            }))
+    }
+
     fn toolbar(&self, model: &Model, palette: theme::Palette, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let pin_label = if self.pinned {
-            tr(locale, "ピン留めを解除", "Unpin overlay")
+        let is_main = self.info.surface == Surface::Main;
+        let close_label = if is_main && self.info.tray_ready {
+            tr(locale, "トレイへ閉じる", "Close to tray")
         } else {
-            tr(locale, "オーバーレイをピン留め", "Pin overlay")
+            tr(locale, "ウィンドウを閉じる", "Close window")
         };
         let drag = || {
             div()
@@ -431,64 +622,112 @@ impl Overlay {
                 drag()
                     .font_semibold()
                     .px_1()
+                    .gap_1()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|overlay, _, window, cx| overlay.focus.focus(window, cx)),
                     )
+                    .child(img(HEADER_ICON).size(px(16.)).flex_shrink_0())
                     .child("Faustx"),
             )
-            .child(Self::game_switch(model, palette, cx))
+            .child(if self.info.surface == Surface::Price {
+                badge(game_label(model.market.game), cx.theme().muted_foreground)
+            } else {
+                Self::game_switch(model, palette, cx)
+            })
             .child(drag().flex_1().min_w(px(8.)))
             .child(self.league_trigger(model, palette, cx))
-            .child(
-                Button::new("pin-overlay")
-                    .small()
-                    .ghost()
-                    .label(tr(locale, "ピン", "Pin"))
-                    .tooltip(pin_label)
-                    .accessibility_label(pin_label)
-                    .highlight_selected(self.pinned)
-                    .on_click(cx.listener(|overlay, _, _, cx| {
-                        overlay.pinned = !overlay.pinned;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("settings")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Settings)
-                    .tooltip(tr(locale, "設定", "Settings"))
-                    .accessibility_label(tr(locale, "設定", "Settings"))
-                    .highlight_selected(self.tab == Tab::Settings)
-                    .aria_expanded(self.tab == Tab::Settings)
-                    .on_click(cx.listener(|overlay, _, window, cx| {
-                        let tab = if overlay.tab == Tab::Settings {
-                            overlay.return_tab
-                        } else {
-                            Tab::Settings
-                        };
-                        overlay.change_tab(tab, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("close")
-                    .accessibility_label(tr(locale, "閉じる", "Close"))
-                    .small()
-                    .ghost()
-                    .label("×")
-                    .on_click(cx.listener(|overlay, _, _, _| overlay.close())),
-            )
-            .when(!self.info.tray_ready, |bar| {
+            .when(is_main, |bar| {
                 bar.child(
-                    Button::new("quit")
+                    Button::new("settings")
                         .small()
-                        .label(tr(locale, "終了", "Quit"))
-                        .on_click(cx.listener(|overlay, _, _, _| {
-                            drop(overlay.commands.unbounded_send(Command::Quit));
+                        .ghost()
+                        .icon(IconName::Settings)
+                        .tooltip(tr(locale, "設定", "Settings"))
+                        .accessibility_label(tr(locale, "設定", "Settings"))
+                        .highlight_selected(self.tab == Tab::Settings)
+                        .aria_expanded(self.tab == Tab::Settings)
+                        .on_click(cx.listener(|overlay, _, window, cx| {
+                            let tab = if overlay.tab == Tab::Settings {
+                                overlay.return_tab
+                            } else {
+                                Tab::Settings
+                            };
+                            overlay.change_tab(tab, window, cx);
                         })),
                 )
             })
+            .child(self.pin_button(locale, cx))
+            .when(is_main, |bar| bar.child(self.minimize_button(model, cx)))
+            .child(
+                Button::new("close")
+                    .accessibility_label(close_label)
+                    .small()
+                    .ghost()
+                    .label("×")
+                    .tooltip(close_label)
+                    .on_click(cx.listener(|overlay, _, _, _| overlay.close())),
+            )
+            .when(
+                !self.info.tray_ready && self.info.surface == Surface::Main,
+                |bar| {
+                    bar.child(
+                        Button::new("quit")
+                            .small()
+                            .label(tr(locale, "終了", "Quit"))
+                            .tooltip(tr(locale, "Faustx を終了する", "Quit Faustx"))
+                            .on_click(cx.listener(|overlay, _, _, _| {
+                                drop(overlay.commands.unbounded_send(Command::Quit));
+                            })),
+                    )
+                },
+            )
+    }
+
+    fn pin_button(&self, locale: Locale, cx: &Context<Self>) -> Button {
+        let label = if self.pinned {
+            tr(locale, "最前面の固定を解除", "Unpin from front")
+        } else {
+            tr(locale, "最前面に固定", "Pin to front")
+        };
+        Button::new("pin-overlay")
+            .small()
+            .ghost()
+            .icon(IconName::Pin)
+            .tooltip(label)
+            .accessibility_label(label)
+            .highlight_selected(self.pinned)
+            .on_click(cx.listener(|overlay, _, _, cx| {
+                overlay.set_pinned(!overlay.pinned, cx);
+                if overlay.info.surface == Surface::Price
+                    && let Some(native) = overlay.native
+                {
+                    drop(
+                        overlay
+                            .commands
+                            .unbounded_send(Command::SetPricePinned(native, overlay.pinned)),
+                    );
+                }
+            }))
+    }
+
+    fn minimize_button(&self, model: &Model, cx: &Context<Self>) -> Button {
+        let locale = model.locale;
+        let label =
+            if self.info.tray_ready && model.settings.minimize_behavior == MinimizeBehavior::Tray {
+                tr(locale, "タスクトレイに最小化", "Minimize to tray")
+            } else {
+                tr(locale, "タスクバーに最小化", "Minimize to taskbar")
+            };
+        Button::new("minimize")
+            .small()
+            .ghost()
+            .icon(IconName::Minus)
+            .tooltip(label)
+            .accessibility_label(label)
+            .on_click(cx.listener(|overlay, _, _, _| {
+                drop(overlay.commands.unbounded_send(Command::MinimizeMain));
+            }))
     }
 
     fn league_trigger(&self, model: &Model, palette: theme::Palette, cx: &Context<Self>) -> Div {
@@ -496,12 +735,18 @@ impl Overlay {
         div()
             .relative()
             .min_w_0()
+            .max_w(px(184.))
             .child(
                 Button::new("league-picker")
                     .small()
                     .ghost()
+                    .max_w_full()
                     .accessibility_label(tr(model.locale, "リーグを選択", "Select league"))
-                    .when(!open, |button| button.tooltip(model.market.league.clone()))
+                    .tooltip(format!(
+                        "{} · {}",
+                        tr(model.locale, "リーグを選択", "Select league"),
+                        model.market.league
+                    ))
                     .when(open, |button| {
                         button
                             .bg(rgb(palette.surface))
@@ -532,24 +777,18 @@ impl Overlay {
             GameVersion::Poe1 => tr(model.locale, "PoE 1 リーグ", "PoE 1 Leagues"),
             GameVersion::Poe2 => tr(model.locale, "PoE 2 リーグ", "PoE 2 Leagues"),
         };
-        let (challenge, permanent) = partition_leagues(model.available_leagues());
-        let has_divider = !challenge.is_empty() && !permanent.is_empty();
-        let make_option = |league: String| {
-            let selected = league == model.market.league;
-            Button::new(SharedString::from(format!("league-option-{league}")))
-                .small()
-                .ghost()
-                .w_full()
-                .accessibility_label(league.clone())
-                .child(div().flex_1().min_w_0().truncate().child(league.clone()))
-                .when(selected, |button| button.child("✓"))
-                .highlight_selected(selected)
-                .on_click(cx.listener(move |overlay, _, window, cx| {
-                    overlay.league_picker_open = false;
-                    overlay.focus_overlay(window, cx);
-                    overlay.update_model(cx, |model| model.select_league(league.clone()));
-                }))
+        let (challenge, permanent, private) = partition_leagues(model.available_leagues());
+        let before_permanent = !challenge.is_empty() && !permanent.is_empty();
+        let before_private =
+            (!challenge.is_empty() || !permanent.is_empty()) && !private.is_empty();
+        let divider = || {
+            div()
+                .my_1()
+                .mx_1()
+                .border_t_1()
+                .border_color(rgb(palette.border_strong))
         };
+        let make_option = |league| Self::league_option(league, model, cx);
         div()
             .absolute()
             .top_full()
@@ -585,16 +824,10 @@ impl Overlay {
                     .px_1()
                     .pb_1()
                     .children(challenge.into_iter().map(&make_option))
-                    .when(has_divider, |list| {
-                        list.child(
-                            div()
-                                .my_1()
-                                .mx_1()
-                                .border_t_1()
-                                .border_color(rgb(palette.border_strong)),
-                        )
-                    })
-                    .children(permanent.into_iter().map(make_option)),
+                    .when(before_permanent, |list| list.child(divider()))
+                    .children(permanent.into_iter().map(&make_option))
+                    .when(before_private, |list| list.child(divider()))
+                    .children(private.into_iter().map(make_option)),
             )
             .child(
                 div()
@@ -616,11 +849,34 @@ impl Overlay {
                             },
                         )
                         .ghost()
+                        .tooltip(tr(
+                            model.locale,
+                            "取引可能なリーグ一覧を更新",
+                            "Refresh trade leagues",
+                        ))
                         .child("↻")
                         .text_color(rgb(theme::readable_text(palette.highlight, palette.panel)))
                         .disabled(!model.can_submit()),
                     ),
             )
+    }
+
+    fn league_option(league: String, model: &Model, cx: &Context<Self>) -> Button {
+        let selected = league == model.market.league;
+        Button::new(SharedString::from(format!("league-option-{league}")))
+            .small()
+            .ghost()
+            .w_full()
+            .accessibility_label(league.clone())
+            .tooltip(league.clone())
+            .child(div().flex_1().min_w_0().truncate().child(league.clone()))
+            .when(selected, |button| button.child("✓"))
+            .highlight_selected(selected)
+            .on_click(cx.listener(move |overlay, _, window, cx| {
+                overlay.league_picker_open = false;
+                overlay.focus_overlay(window, cx);
+                overlay.update_model(cx, |model| model.select_league(league.clone()));
+            }))
     }
 
     fn game_switch(model: &Model, palette: theme::Palette, cx: &Context<Self>) -> Div {
@@ -638,6 +894,10 @@ impl Overlay {
                         .small()
                         .ghost()
                         .label(name)
+                        .tooltip(format!(
+                            "{} {name}",
+                            tr(model.locale, "ゲームを切り替え", "Switch game to")
+                        ))
                         .when(model.market.game != game, |button| {
                             button.text_color(rgb(theme::readable_text(
                                 palette.secondary,
@@ -654,7 +914,9 @@ impl Overlay {
     }
 
     fn close(&self) {
-        drop(self.commands.unbounded_send(Command::Hide));
+        if let Some(native) = self.native {
+            drop(self.commands.unbounded_send(Command::HideWindow(native)));
+        }
     }
 
     fn tabs(&self, locale: Locale, palette: theme::Palette, cx: &Context<Self>) -> Div {
@@ -667,11 +929,6 @@ impl Overlay {
             .border_b_1()
             .border_color(cx.theme().border);
         for (tab, id, label) in [
-            (
-                Tab::Price,
-                "price-tab",
-                tr(locale, "プライスチェック", "Price check"),
-            ),
             (
                 Tab::Lookup,
                 "lookup-tab",
@@ -693,11 +950,13 @@ impl Overlay {
                 tr(locale, "ウィスパー", "Whispers"),
             ),
         ] {
-            let button = Button::new(id).small().label(label).on_click(cx.listener(
-                move |overlay, _, window, cx| {
+            let button = Button::new(id)
+                .small()
+                .label(label)
+                .tooltip(label)
+                .on_click(cx.listener(move |overlay, _, window, cx| {
                     overlay.change_tab(tab, window, cx);
-                },
-            ));
+                }));
             let selected = self.tab == tab;
             tabs = tabs.child(
                 div()
@@ -750,7 +1009,7 @@ impl Overlay {
             || "WS —".to_owned(),
             |usage| format!("WS {} MB", usage.working_set_bytes / 1_000_000),
         );
-        let status = model.status.text(locale);
+        let status = model.status.text(locale).to_owned();
         let rate_limited = status.contains("429");
         let warnings = model.warnings.len()
             + model.themes.warnings.len()
@@ -774,7 +1033,9 @@ impl Overlay {
                     .min_w_0()
                     .truncate()
                     .when(rate_limited, |row| row.text_color(cx.theme().warning))
-                    .child(status.to_owned()),
+                    .child(status.clone())
+                    .id("status-message")
+                    .tooltip(move |window, cx| Tooltip::new(status.clone()).build(window, cx)),
             )
             .when(rate_limited, |row| {
                 row.child(badge("429", cx.theme().warning))
@@ -788,7 +1049,11 @@ impl Overlay {
             .child(
                 div()
                     .flex_shrink_0()
-                    .child(format!("{shortcut}  ·  {memory}")),
+                    .child(if self.info.surface == Surface::Price {
+                        shortcut.to_owned()
+                    } else {
+                        format!("{shortcut}  ·  {memory}")
+                    }),
             )
     }
 
@@ -913,7 +1178,7 @@ impl Render for Overlay {
         let (scroll_id, content) = match self.tab {
             Tab::Price => ("price-content", self.price_panel(model, palette, cx)),
             Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
-            Tab::Saved => ("saved-content", self.saved_panel(model, cx)),
+            Tab::Saved => ("saved-content", self.saved_and_history(model, cx)),
             Tab::Exchange => ("exchange-content", self.exchange_panel(model, cx)),
             Tab::Whispers => ("whispers-content", self.whisper_panel(model, cx)),
             Tab::Settings => ("settings-content", self.settings_panel(model, cx)),
@@ -931,6 +1196,7 @@ impl Render for Overlay {
                 let composing = overlay.preedit.iter().any(Option::is_some);
                 if event.keystroke.key == "escape"
                     && !composing
+                    && !overlay.bound_inputs.is_editing(window, cx)
                     && !overlay
                         .bulk_input
                         .read(cx)
@@ -961,7 +1227,9 @@ impl Render for Overlay {
             .font_family("Yu Gothic UI")
             .text_sm()
             .child(self.toolbar(model, palette, cx))
-            .child(self.tabs(model.locale, palette, cx))
+            .when(self.info.surface == Surface::Main, |root| {
+                root.child(self.tabs(model.locale, palette, cx))
+            })
             .child(
                 div()
                     .min_h_0()
@@ -1116,27 +1384,70 @@ fn is_permanent_league(name: &str) -> bool {
         })
 }
 
-fn partition_leagues(leagues: Vec<String>) -> (Vec<String>, Vec<String>) {
+fn partition_leagues(leagues: Vec<String>) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut challenge = Vec::new();
     let mut permanent = Vec::new();
+    let mut private = Vec::new();
     for league in leagues {
-        if is_permanent_league(&league) {
+        if is_private_league(&league) {
+            private.push(league);
+        } else if is_permanent_league(&league) {
             permanent.push(league);
         } else {
             challenge.push(league);
         }
     }
-    (challenge, permanent)
+    (challenge, permanent, private)
+}
+
+fn should_hide_on_blur(
+    was_active: bool,
+    active: bool,
+    pinned: bool,
+    ignore_blur_until: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if active {
+        *ignore_blur_until = None;
+        return false;
+    }
+    if !was_active || pinned {
+        return false;
+    }
+    ignore_blur_until.take().is_none_or(|until| now > until)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::partition_leagues;
+    use std::time::{Duration, Instant};
+
+    use super::{partition_leagues, should_hide_on_blur};
 
     #[test]
-    fn separates_challenge_and_permanent_leagues() {
-        let (challenge, permanent) = partition_leagues(vec![
+    fn keeps_overlay_open_when_browser_launch_causes_blur() {
+        let now = Instant::now();
+        let mut ignore = now.checked_add(Duration::from_secs(3));
+        assert!(!should_hide_on_blur(true, false, false, &mut ignore, now));
+        assert!(ignore.is_none());
+        // After re-activating and blurring normally, auto-hide resumes.
+        assert!(!should_hide_on_blur(false, true, false, &mut ignore, now));
+        assert!(should_hide_on_blur(true, false, false, &mut ignore, now));
+        // An expired suppression window no longer blocks blur auto-hide.
+        let mut expired = Some(now);
+        assert!(should_hide_on_blur(
+            true,
+            false,
+            false,
+            &mut expired,
+            now + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn separates_challenge_permanent_and_private_leagues() {
+        let (challenge, permanent, private) = partition_leagues(vec![
             "Standard".into(),
+            "My League (PL12345)".into(),
             "Hardcore".into(),
             "Mirage".into(),
             "Hardcore Mirage".into(),
@@ -1145,6 +1456,11 @@ mod tests {
             "Ruthless Mirage".into(),
             "Dawn of the Hunt".into(),
             "HC Dawn of the Hunt".into(),
+            "Standard (PL999)".into(),
+            "Private Gauntlet".into(),
+            "pl98765".into(),
+            "PL123abc".into(),
+            "Privately Hosted".into(),
         ]);
         assert_eq!(
             challenge,
@@ -1154,11 +1470,22 @@ mod tests {
                 "Ruthless Mirage",
                 "Dawn of the Hunt",
                 "HC Dawn of the Hunt",
+                "PL123abc",
+                "Privately Hosted",
             ]
         );
         assert_eq!(
             permanent,
             vec!["Standard", "Hardcore", "Ruthless", "HC Ruthless"]
+        );
+        assert_eq!(
+            private,
+            [
+                "My League (PL12345)",
+                "Standard (PL999)",
+                "Private Gauntlet",
+                "pl98765"
+            ]
         );
     }
 }

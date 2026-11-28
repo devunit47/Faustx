@@ -1,6 +1,6 @@
 use faustx_data::{Catalog, StatEntry, normalize};
 
-use crate::model::{AffixKind, GameVersion, ParsedItem, ParsedModifier, StatKind};
+use crate::model::{AffixKind, GameVersion, Locale, ParsedItem, ParsedModifier, StatKind};
 
 #[derive(Clone, Debug, Default)]
 struct Annotation {
@@ -41,10 +41,7 @@ pub(super) fn parse_modifiers(
     };
     let mut index = 0;
     while let Some(line) = lines.get(index) {
-        if let Some(inner) = line
-            .strip_prefix('{')
-            .and_then(|line| line.strip_suffix('}'))
-        {
+        if let Some(inner) = annotation_text(line) {
             annotation = parse_annotation(inner, default_kind);
             index += 1;
             continue;
@@ -64,7 +61,13 @@ pub(super) fn parse_modifiers(
             index += 1;
             continue;
         };
-        let (match_result, consumed) = resolve(&group, item, catalog, kind);
+        let (mut match_result, mut consumed, ambiguous_stat_ids) =
+            resolve(&group, item, catalog, kind, false);
+        let mut negated = false;
+        if match_result.is_none() {
+            (match_result, consumed, _) = resolve(&group, item, catalog, kind, true);
+            negated = match_result.is_some();
+        }
         let (stat, numbers) = match_result.map_or_else(
             || (None, extract_numbers(&normalize(text))),
             |(entry, numbers)| (Some(entry), numbers),
@@ -74,9 +77,14 @@ pub(super) fn parse_modifiers(
             .find_map(|number| number.roll)
             .map_or((None, None), |(min, max)| (Some(min), Some(max)));
         modifiers.push(ParsedModifier {
-            raw_text: lines[index..index + consumed].join("\n"),
+            raw_text: lines[index..index + consumed]
+                .iter()
+                .map(|line| without_unscalable_suffix(line))
+                .collect::<Vec<_>>()
+                .join("\n"),
             kind,
             values: numbers.iter().map(|number| number.value).collect(),
+            negated,
             tier: annotation.tier,
             affix: annotation.affix.clone(),
             affix_kind: annotation.affix_kind,
@@ -89,6 +97,11 @@ pub(super) fn parse_modifiers(
             roll_min,
             roll_max,
             stat_id: stat.map(|entry| entry.stat_id.clone()),
+            ambiguous_stat_ids: if stat.is_none() {
+                ambiguous_stat_ids.into_iter().map(str::to_owned).collect()
+            } else {
+                Vec::new()
+            },
             matched_template: stat.map(|entry| entry.template.clone()),
             is_local: stat.is_some_and(|entry| stat_locality(entry, item) == Some(true)),
         });
@@ -189,7 +202,11 @@ fn kind_marker(text: &str) -> Option<StatKind> {
 
 fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKind) {
     let mut kind = None;
-    while let Some((text, marker)) = trailing_tag(line) {
+    loop {
+        line = without_unscalable_suffix(line);
+        let Some((text, marker)) = trailing_tag(line) else {
+            break;
+        };
         // Keep the underlying fractured or rune ID when another tag marks its origin.
         if kind.is_none() || kind == Some(StatKind::Crafted) {
             kind = Some(marker);
@@ -197,6 +214,23 @@ fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKind) {
         line = text;
     }
     (line, kind.unwrap_or(default))
+}
+
+fn without_unscalable_suffix(line: &str) -> &str {
+    line.rsplit_once(['—', '-'])
+        .filter(|(_, suffix)| {
+            let suffix = suffix.trim();
+            suffix == "スケールできない値" || suffix.eq_ignore_ascii_case("Unscalable Value")
+        })
+        .map_or(line, |(text, _)| text.trim_end())
+}
+
+fn annotation_text(line: &str) -> Option<&str> {
+    line.strip_prefix('{')?.strip_suffix('}')
+}
+
+pub(super) fn has_modifier_marker(line: &str) -> bool {
+    annotation_text(line).is_some() || trailing_tag(without_unscalable_suffix(line)).is_some()
 }
 
 fn trailing_tag(line: &str) -> Option<(&str, StatKind)> {
@@ -225,21 +259,40 @@ pub(super) fn is_augment_marker(line: &str) -> bool {
 }
 
 type Resolved<'a> = Option<(&'a StatEntry, Vec<Number>)>;
+type Resolution<'a> = (Resolved<'a>, usize, Vec<&'a str>);
 
 fn resolve<'a>(
     lines: &[(&str, StatKind)],
     item: &ParsedItem,
     catalog: &'a Catalog,
     kind: StatKind,
-) -> (Resolved<'a>, usize) {
-    let Some((first, _)) = lines.first() else {
-        return (None, 1);
-    };
-    let first = normalize(first);
+    inverse: bool,
+) -> Resolution<'a> {
+    let candidates: Vec<_> = (1..=lines.len())
+        .map(|count| {
+            let text = normalize(
+                &lines[..count]
+                    .iter()
+                    .map(|(line, _)| *line)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            if inverse {
+                flip_directions(&text, item.source_locale)
+            } else {
+                vec![text]
+            }
+        })
+        .collect();
+    if candidates.iter().all(Vec::is_empty) {
+        return (None, 1, Vec::new());
+    }
+    let first = normalize(lines[0].0);
     let marked = locality_marker(&first).map(|(_, local)| local);
     let mut best = None;
     let mut best_score = (0, 0);
     let mut ambiguous = false;
+    let mut tied = Vec::new();
     for entry in catalog
         .stats
         .iter()
@@ -262,39 +315,76 @@ fn resolve<'a>(
         if count == 0 || count > lines.len() || score < best_score {
             continue;
         }
-        let additional;
-        let text = if count == 1 {
-            first.as_str()
-        } else {
-            additional = normalize(
-                &lines[..count]
-                    .iter()
-                    .map(|(line, _)| *line)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
-            &additional
-        };
         let template = normalize(template);
         let template = without_locality_marker(&template).replace("+#", "#");
-        if let Some(values) = match_template(without_locality_marker(text), &template) {
+        if inverse && template.split('#').count() != 2 {
+            continue;
+        }
+        if let Some(values) = candidates[count - 1]
+            .iter()
+            .find_map(|text| match_template(without_locality_marker(text), &template))
+        {
             if score > best_score {
                 best = Some((entry, values));
                 best_score = score;
                 ambiguous = false;
-            } else if best
-                .as_ref()
-                .is_some_and(|(best, _)| best.stat_id != entry.stat_id)
+                tied.clear();
+            } else if let Some((best, _)) = &best
+                && best.stat_id != entry.stat_id
             {
                 ambiguous = true;
+                if !inverse && !local && count == 1 {
+                    if tied.is_empty() {
+                        tied.push(best.stat_id.as_str());
+                    }
+                    tied.push(entry.stat_id.as_str());
+                }
             }
         }
     }
     if ambiguous || best.is_none() {
-        (None, 1)
+        (None, 1, tied)
     } else {
-        (best, best_score.0)
+        (best, best_score.0, tied)
     }
+}
+
+fn flip_directions(text: &str, locale: Locale) -> Vec<String> {
+    let pairs: &[(&str, &str)] = match locale {
+        Locale::Ja => &[
+            ("減少する", "増加する"),
+            ("低下する", "増加する"),
+            ("低下する", "上昇する"),
+            ("遅く", "速く"),
+            ("短く", "長く"),
+            ("少なく", "多く"),
+            ("低く", "高く"),
+            ("減る", "増える"),
+        ],
+        Locale::En => &[
+            ("reduced", "increased"),
+            ("less", "more"),
+            ("slower", "faster"),
+            ("shorter", "longer"),
+            ("fewer", "more"),
+        ],
+    };
+    let mut candidates = Vec::new();
+    let word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+    for &(left, right) in pairs {
+        for (from, to) in [(left, right), (right, left)] {
+            for (start, _) in text.match_indices(from) {
+                let (before, after) = (&text[..start], &text[start + from.len()..]);
+                if locale == Locale::En
+                    && (before.ends_with(word_char) || after.starts_with(word_char))
+                {
+                    continue;
+                }
+                candidates.push(format!("{before}{to}{after}"));
+            }
+        }
+    }
+    candidates
 }
 
 fn locality_marker(text: &str) -> Option<(&str, bool)> {
@@ -409,7 +499,7 @@ fn parse_range(text: &str) -> Option<(f64, f64, &str)> {
         .strip_prefix(['-', '–', '−', '〜', '~', '～'])?;
     let (max, rest) = take_decimal(rest.trim_start())?;
     let rest = rest.trim_start().strip_prefix(')')?;
-    (min <= max).then_some((min, max, rest))
+    Some((min.min(max), min.max(max), rest))
 }
 
 pub(super) fn take_decimal(text: &str) -> Option<(f64, &str)> {
@@ -436,6 +526,19 @@ pub(super) fn stat_value(values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_mutated_tags_from_matching_text_in_both_widths() {
+        for line in [
+            "Grants a Skill (mutated) — Unscalable Value",
+            "Grants a Skill — Unscalable Value（mutated）",
+        ] {
+            assert_eq!(
+                modifier_text(line, StatKind::Explicit),
+                ("Grants a Skill", StatKind::Other),
+            );
+        }
+    }
 
     #[test]
     fn matches_fixed_literals_and_extracts_signed_decimal_rolls() {

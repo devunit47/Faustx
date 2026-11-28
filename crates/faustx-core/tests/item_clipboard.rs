@@ -1,13 +1,93 @@
 use faustx_core::{
     AffixKind, EquipmentMetrics, GameVersion, ItemRarity, ParsedItem, StatKind, parse_item_text,
 };
-use faustx_data::{Catalog, LocalizedText, StatEntry};
+use faustx_data::{Catalog, LocalizedText, StatEntry, TradeData};
 
 fn check_number(actual: Option<f64>, expected: f64) {
     assert!(
         actual.is_some_and(|value| (value - expected).abs() < 0.000_001),
         "{actual:?} != {expected}"
     );
+}
+
+#[test]
+fn counts_socket_groups_and_rune_socket_formats() {
+    let catalog = Catalog::default();
+    for (sockets, expected) in [
+        ("W-W-W-W-W W", (Some(6), Some(5))),
+        ("R-G-B-W-R-G", (Some(6), Some(6))),
+        ("R-G B", (Some(3), Some(2))),
+        ("R G B", (Some(3), Some(1))),
+        ("  ", (None, None)),
+    ] {
+        let text = format!("Item Class: Bows\nRarity: Normal\nBow\n--------\nSockets: {sockets}");
+        let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert_eq!((item.socket_count(), item.max_links()), expected);
+        assert_eq!(item.rune_socket_count(), None);
+    }
+    for (runes, expected) in [
+        ("S S", Some(2)),
+        ("S-S", Some(2)),
+        ("2", Some(2)),
+        ("", None),
+        ("0", Some(0)),
+    ] {
+        let text =
+            format!("Item Class: Bows\nRarity: Normal\nBow\n--------\nRune Sockets: {runes}");
+        let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe2)).unwrap();
+        assert_eq!(item.rune_socket_count(), expected);
+    }
+}
+
+#[test]
+fn hybrid_resistances_and_strength_contribute_to_their_totals() {
+    let catalog = Catalog::builtin_seed();
+    for (game, sign, strength_weight) in
+        [(GameVersion::Poe1, "+", 0.5), (GameVersion::Poe2, "", 2.0)]
+    {
+        let text = format!(
+            "アイテムクラス: 指輪\nレアリティ: レア\n嵐の指輪\nルビーの指輪\n--------\n\
+             火耐性 {sign}47%\n雷耐性 {sign}44%\n火および混沌耐性 {sign}15%\n最大ライフ {sign}60\n筋力 {sign}20"
+        );
+        let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+        let value = |id| {
+            item.pseudos
+                .iter()
+                .find(|row| row.stat_id == id)
+                .map(|row| row.value)
+        };
+        check_number(value("pseudo.pseudo_total_elemental_resistance"), 106.0);
+        check_number(value("pseudo.pseudo_total_chaos_resistance"), 15.0);
+        check_number(
+            value("pseudo.pseudo_total_life"),
+            60.0 + 20.0 * strength_weight,
+        );
+        let text = format!("{text}\n火および冷気耐性 {sign}10%");
+        let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+        check_number(
+            item.pseudos
+                .iter()
+                .find(|row| row.stat_id == "pseudo.pseudo_total_elemental_resistance")
+                .map(|row| row.value),
+            126.0,
+        );
+        let conjunction = if game == GameVersion::Poe1 {
+            "および"
+        } else {
+            "と"
+        };
+        let text = format!(
+            "{text}\n筋力{conjunction}器用さ {sign}8\n筋力{conjunction}知性 {sign}6\n全ての能力値 {sign}4"
+        );
+        let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+        check_number(
+            item.pseudos
+                .iter()
+                .find(|row| row.stat_id == "pseudo.pseudo_total_life")
+                .map(|row| row.value),
+            60.0 + 38.0 * strength_weight,
+        );
+    }
 }
 
 #[test]
@@ -27,6 +107,7 @@ fn computes_weapon_dps_and_only_scales_physical_damage_at_q20() {
             check_number(metrics.physical_dps_at_q20, 270.0);
             check_number(metrics.total_dps_at_q20, 367.5);
             check_number(metrics.critical_chance, 6.5);
+            check_number(metrics.attacks_per_second, 1.5);
         }
     }
 }
@@ -50,6 +131,7 @@ fn computes_defences_from_displayed_values_in_both_languages() {
             (m.evasion, 224.0),
             (m.energy_shield, 112.0),
             (m.ward, 56.0),
+            (m.block_chance, 20.0),
             (m.armour_at_q20, 600.0),
             (m.evasion_at_q20, 240.0),
             (m.energy_shield_at_q20, 120.0),
@@ -59,6 +141,13 @@ fn computes_defences_from_displayed_values_in_both_languages() {
         }
         assert!(item.modifiers.is_empty());
     }
+    let shield = parse_item_text(
+        "Item Class: Shields\nRarity: Normal\nShield\n--------\nChance to Block: 25%",
+        &Catalog::default(),
+        Some(GameVersion::Poe1),
+    )
+    .unwrap();
+    check_number(shield.metrics.unwrap().block_chance, 25.0);
 }
 
 #[test]
@@ -85,10 +174,15 @@ fn handles_zero_quality_high_quality_and_quality_that_affects_another_stat() {
 #[test]
 fn skips_unusable_equipment_values_and_reads_legacy_json() {
     let text = "Item Class: Bows\nRarity: Normal\nBow\n--------\nPhysical Damage: 20-10\nAttacks per Second: 1.00";
-    let item = parse_item_text(text, &Catalog::default(), Some(GameVersion::Poe1)).unwrap();
-    assert!(item.metrics.is_none());
+    let mut item = parse_item_text(text, &Catalog::default(), Some(GameVersion::Poe1)).unwrap();
+    let parsed_metrics = item.metrics.take().unwrap();
+    assert!(parsed_metrics.total_dps.is_none());
     let mut legacy = serde_json::to_value(&item).unwrap();
     assert!(legacy.as_object_mut().unwrap().remove("metrics").is_some());
+    let legacy_flags = legacy["flags"].as_object_mut().unwrap();
+    legacy_flags.remove("searing_exarch").unwrap();
+    legacy_flags.remove("eater_of_worlds").unwrap();
+    assert!(legacy.get("memory_strands").is_none());
     assert!(
         legacy
             .as_object_mut()
@@ -101,9 +195,12 @@ fn skips_unusable_equipment_values_and_reads_legacy_json() {
         total_dps: Some(123.0),
         ..EquipmentMetrics::default()
     };
+    let mut legacy_metrics = serde_json::to_value(&metrics).unwrap();
+    let fields = legacy_metrics.as_object_mut().unwrap();
+    fields.remove("attacks_per_second");
+    fields.remove("block_chance");
     assert_eq!(
-        serde_json::from_value::<EquipmentMetrics>(serde_json::to_value(&metrics).unwrap())
-            .unwrap(),
+        serde_json::from_value::<EquipmentMetrics>(legacy_metrics).unwrap(),
         metrics
     );
 }
@@ -330,6 +427,159 @@ fn stat(game: GameVersion, id: &str, ja: &str, en: &str) -> StatEntry {
 }
 
 #[test]
+fn beacon_of_madness_matches_unscalable_mods_and_omits_flavour_text() {
+    const GRANTS: &str = "explicit.effect_2338856567";
+    const POISON: &str = "explicit.stat_3359218839";
+    let catalog = Catalog {
+        stats: [
+            (GRANTS, "エンブレースマッドネスを付与", "Grants Embrace Madness"),
+            ("explicit.stat_736967255", "混沌ダメージが#%増加する", "#% increased Chaos Damage"),
+            ("explicit.stat_2250533757", "移動スピードが#%増加する", "#% increased Movement Speed"),
+            (POISON, "栄光の狂気の影響を受けている時に全てのダメージが毒を付与する", "All Damage inflicts Poison while affected by Glorious Madness"),
+            ("explicit.stat_2780297117", "栄光の狂気の影響を受けている時にプレイヤーが倒した敵は#%の確率で爆発し、そのライフの4分の1を混沌ダメージとして与える", "Enemies you Kill while affected by Glorious Madness have a #% chance to Explode, dealing a quarter of their Life as Chaos Damage"),
+        ].into_iter().map(|(id, ja, en)| StatEntry {
+            stat_id: id.into(),
+            ..stat(GameVersion::Poe1, "", ja, en)
+        }).collect(),
+        ..Catalog::default()
+    };
+    let ja = "アイテムクラス: 靴
+レアリティ: ユニーク
+狂気ののろし
+ツートンカラーブーツ
+--------
+{ ユニークモッド }
+エンブレースマッドネスを付与 — スケールできない値
+{ ユニークモッド — ダメージ, 混沌 }
+混沌ダメージが39(20-40)%増加する
+{ ユニークモッド — スピード }
+移動スピードが30%増加する
+{ ユニークモッド — 混沌, 状態異常 }
+栄光の狂気の影響を受けている時に全てのダメージが毒を付与する — スケールできない値
+(Poison: ...)
+{ ユニークモッド — ダメージ, 混沌 }
+栄光の狂気の影響を受けている時にプレイヤーが倒した敵は40%の確率で爆発し、そのライフの4分の1を混沌ダメージとして与える
+--------
+思想ほど速く広がるものはない。";
+    let en = "Item Class: Boots
+Rarity: Unique
+Beacon of Madness
+Two-Toned Boots
+--------
+Grants Embrace Madness — Unscalable Value
+39(20-40)% increased Chaos Damage
+30% increased Movement Speed
+All Damage inflicts Poison while affected by Glorious Madness - Unscalable Value
+Enemies you Kill while affected by Glorious Madness have a 40% chance to Explode, dealing a quarter of their Life as Chaos Damage
+--------
+Nothing spreads faster than an idea.
+An additional line of flavour text.";
+    for text in [
+        ja.to_owned(),
+        ja.replace(" — スケールできない値", " - スケールできない値"),
+        en.into(),
+    ] {
+        let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(item.modifiers.len(), 5);
+        for (row, entry) in item.modifiers.iter().zip(&catalog.stats) {
+            assert_eq!(row.stat_id.as_deref(), Some(entry.stat_id.as_str()));
+            assert!(!row.raw_text.contains("スケールできない値"));
+            assert!(!row.raw_text.contains("Unscalable Value"));
+        }
+    }
+    // Plain Ctrl+C has neither annotation headers nor roll ranges.
+    let plain = en
+        .replace(" — Unscalable Value", "")
+        .replace(" - Unscalable Value", "")
+        .replace("(20-40)", "");
+    let item = parse_item_text(&plain, &catalog, Some(GameVersion::Poe1)).unwrap();
+    assert_eq!(item.modifiers.len(), 5);
+    assert!(item.modifiers.iter().all(|row| row.stat_id.is_some()));
+}
+
+#[test]
+fn slink_gloves_match_the_descending_withered_roll_with_other_eldritch_fields() {
+    let game = GameVersion::Poe1;
+    let catalog = Catalog {
+        stats: vec![
+            StatEntry {
+                stat_id: "implicit.stat_1625982517".into(),
+                kind: StatKind::Implicit,
+                ..stat(
+                    game,
+                    "",
+                    "プレイヤーが付与した衰弱は#%速く消える",
+                    "Withered you Inflict expires #% faster",
+                )
+            },
+            StatEntry {
+                stat_id: "implicit.stat_681332047".into(),
+                kind: StatKind::Implicit,
+                ..stat(
+                    game,
+                    "",
+                    "アタックスピードが#%増加する",
+                    "#% increased Attack Speed",
+                )
+            },
+            StatEntry {
+                stat_id: "crafted.stat_3299347043".into(),
+                kind: StatKind::Crafted,
+                ..stat(game, "", "最大ライフ +#", "+# to maximum Life")
+            },
+        ],
+        ..Catalog::default()
+    };
+    let ja = "アイテムクラス: 手袋
+レアリティ: レア
+嵐の手
+スリンクグローブ
+--------
+メモリーストランド: 78
+--------
+{ イーター・オブ・ワールズ 暗黙モッド 「小」 }
+プレイヤーが付与した衰弱は11(12-10)%遅く消える
+{ シアリング・エグザーク 暗黙モッド 「小」 }
+アタックスピードが5%増加する
+--------
+{ クラフトモッド }
+最大ライフ +20
+--------
+シアリング・エグザークアイテム
+イーター・オブ・ワールズアイテム";
+    let en = "Item Class: Gloves
+Rarity: Rare
+Storm Hand
+Slink Gloves
+--------
+Memory Strands: 78
+--------
+Withered you Inflict expires 11(12-10)% slower (implicit)
+5% increased Attack Speed (implicit)
+--------
++20 to maximum Life (crafted)
+--------
+Searing Exarch Item
+Eater of Worlds Item";
+    for text in [ja, en] {
+        let item = parse_item_text(text, &catalog, Some(game)).unwrap();
+        assert_eq!(item.memory_strands, Some(78));
+        assert!(item.flags.searing_exarch && item.flags.eater_of_worlds);
+        assert_eq!(item.modifiers.len(), 3);
+        for (row, entry) in item.modifiers.iter().zip(&catalog.stats) {
+            assert_eq!(row.stat_id.as_deref(), Some(entry.stat_id.as_str()));
+            assert_eq!(row.kind, entry.kind);
+        }
+        let withered = &item.modifiers[0];
+        assert!(withered.negated);
+        assert_eq!(withered.values, [11.0]);
+        assert_eq!(withered.roll_min, Some(10.0));
+        assert_eq!(withered.roll_max, Some(12.0));
+        assert_eq!(withered.roll_ranges, [Some((10.0, 12.0))]);
+    }
+}
+
+#[test]
 fn resolves_official_local_ids_without_seed_metadata() {
     let game = GameVersion::Poe1;
     let catalog = Catalog {
@@ -415,5 +665,120 @@ fn resolves_official_local_ids_without_seed_metadata() {
             "{text}"
         );
         assert_eq!(row.is_local, local, "{text}");
+    }
+}
+#[test]
+fn parses_japanese_syndicate_garb_with_official_catalog_entries() {
+    let mut catalog = Catalog::builtin_seed();
+    catalog.merge_trade_data(
+        GameVersion::Poe1,
+        TradeData {
+            items: r#"{"result":[{"id":"armour","entries":[{"type":"Syndicate's Garb"}]}]}"#,
+            stats: r#"{"result":[{"id":"explicit","entries":[{"id":"explicit.stat_53045048","text":"+# to Evasion Rating (Local)"},{"id":"explicit.stat_2144192055","text":"+# to Evasion Rating"}]}]}"#,
+            static_data: r#"{"result":[]}"#,
+        },
+        TradeData {
+            items: r#"{"result":[{"id":"armour","entries":[{"type":"シンジケートの服"}]}]}"#,
+            stats: r#"{"result":[{"id":"explicit","entries":[{"id":"explicit.stat_53045048","text":"回避力 +# (ローカル)"},{"id":"explicit.stat_2144192055","text":"回避力 +#"}]}]}"#,
+            static_data: r#"{"result":[]}"#,
+        },
+    ).unwrap();
+    let text = "アイテムクラス: 鎧
+レアリティ: マジック
+逃亡する シンジケートの服
+
+--------
+品質: +22% (augmented)
+回避力: 2105 (augmented)
+
+--------
+装備要求:
+レベル: 84
+器用さ: 293
+
+--------
+ソケット: W-W-W-W-W W
+
+--------
+アイテムレベル: 85
+
+--------
+{ プレフィックスモッド「逃亡する」 (ティア: 1) — 防御, 回避力 }
+回避力 +462(401-500)";
+    let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+    assert_eq!(item.rarity, ItemRarity::Magic);
+    assert_eq!(item.base_type, "シンジケートの服");
+    assert_eq!(item.localized_name.unwrap().en, "Syndicate's Garb");
+    assert_eq!(item.properties["required_level"], "84");
+    assert_eq!(item.properties["dexterity"], "293");
+    assert_eq!(item.modifiers.len(), 1);
+    let modifier = &item.modifiers[0];
+    assert_eq!(modifier.stat_id.as_deref(), Some("explicit.stat_53045048"));
+    assert!(modifier.is_local);
+    assert_eq!(modifier.tier, Some(1));
+    assert_eq!(modifier.affix.as_deref(), Some("逃亡する"));
+    assert_eq!(modifier.affix_kind, Some(AffixKind::Prefix));
+    assert_eq!(modifier.values, [462.0]);
+    assert_eq!(modifier.roll_min, Some(401.0));
+    assert_eq!(modifier.roll_max, Some(500.0));
+}
+
+#[test]
+fn japanese_requirements_help_and_flags_are_not_modifiers() {
+    use faustx_core::Influence;
+
+    let catalog = Catalog::builtin_seed();
+    for (game, header, corrupted, mirrored) in [
+        (GameVersion::Poe1, "装備要求:", "コラプト状態", "ミラー品"),
+        (
+            GameVersion::Poe2,
+            "装備条件：",
+            "ダブルコラプト状態",
+            "ミラー状態",
+        ),
+        (GameVersion::Poe2, "装備条件:", "コラプト", "ミラー品"),
+    ] {
+        let text = format!(
+            "アイテムクラス: 鎧\nレアリティ: マジック\n中立の テスト鎧
+--------
+{header}
+レベル: 84
+--------
+このアイテムを使用できません。条件を満たしていません。
+You cannot use this item. Its requirements are not met.
+(アーマー、回避力、エナジーシールドは標準的な防御力である)
+（キーワード: 説明）
+--------
+{corrupted}
+{mirrored}
+スプリット
+シンセサイズ済みアイテム
+シェイパーのアイテム
+エルダーのアイテム
+クルセイダーのアイテム
+リディーマーのアイテム
+ハンターのアイテム
+ウォーロードのアイテム"
+        );
+        let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+        assert_eq!(item.properties["required_level"], "84");
+        assert!(item.modifiers.is_empty(), "{:?}", item.modifiers);
+        assert!(
+            item.flags.corrupted
+                && item.flags.mirrored
+                && item.flags.split
+                && item.flags.synthesised
+        );
+        assert_eq!(
+            item.flags.influences,
+            [
+                Influence::Shaper,
+                Influence::Elder,
+                Influence::Crusader,
+                Influence::Redeemer,
+                Influence::Hunter,
+                Influence::Warlord,
+            ]
+        );
     }
 }

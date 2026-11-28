@@ -29,7 +29,9 @@ use crate::saved_trade::{
     BookmarkPatch, ImportSummary, SavedTradeBookmark, SavedTradeError, SavedTradeFolder,
     SavedTradeStore,
 };
-use crate::trade_client::{PriceCheckResult, TradeClient, TradeClientError, TradeLeague};
+use crate::trade_client::{
+    OfficialTradeData, PriceCheckResult, TradeClient, TradeClientError, TradeLeague,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ParseItemRequest {
@@ -504,7 +506,19 @@ impl CoreService {
         &mut self,
         game: GameVersion,
     ) -> Result<ImportReport, TradeClientError> {
-        let (catalog, report) = self.trade.import_official_catalog(game, &self.catalog)?;
+        self.merge_official_trade_data(self.trade.fetch_official_trade_data(game)?)
+    }
+
+    /// Merges a fetched snapshot into the current catalog and refreshes its lookup index.
+    ///
+    /// # Errors
+    /// Returns an error if the official snapshot cannot be imported.
+    pub fn merge_official_trade_data(
+        &mut self,
+        data: OfficialTradeData,
+    ) -> Result<ImportReport, TradeClientError> {
+        let mut catalog = (*self.catalog).clone();
+        let report = data.merge(&mut catalog)?;
         self.lookup = Arc::new(CrossLocaleIndex::new(&catalog));
         self.catalog = Arc::new(catalog);
         self.trade.set_catalog(Arc::clone(&self.catalog));

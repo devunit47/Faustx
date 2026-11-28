@@ -14,10 +14,14 @@ mod worker;
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    desktop::run(
-        args.iter().any(|arg| arg == "--self-test"),
-        args.iter().any(|arg| arg == "--show"),
-    )
+    let startup = if args.iter().any(|arg| arg == "--price-check") {
+        Some(desktop::Surface::Price)
+    } else if args.iter().any(|arg| arg == "--show") {
+        Some(desktop::Surface::Main)
+    } else {
+        None
+    };
+    desktop::run(args.iter().any(|arg| arg == "--self-test"), startup)
 }
 
 #[cfg(not(windows))]

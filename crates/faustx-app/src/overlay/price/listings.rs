@@ -12,6 +12,28 @@ pub(super) struct ListingRow<'a> {
     pub account: Option<&'a str>,
     pub oldest: Option<i64>,
     pub newest: Option<i64>,
+    levels: Option<(u32, u32)>,
+}
+
+impl ListingRow<'_> {
+    pub fn level_label(&self) -> String {
+        match self.levels {
+            None => "—".into(),
+            Some((min, max)) if min == max => min.to_string(),
+            Some((min, max)) => format!("{min}–{max}"),
+        }
+    }
+
+    pub fn indexed_label(&self, now: i64, locale: Locale) -> String {
+        let Some(oldest) = self.oldest else {
+            return "—".into();
+        };
+        let older = relative_time(oldest, now, locale);
+        match self.newest.map(|time| relative_time(time, now, locale)) {
+            Some(newer) if newer != older => format!("{older} – {newer}"),
+            _ => older,
+        }
+    }
 }
 
 pub(super) fn listing_rows(listings: &[PriceListing], grouped: bool) -> Vec<ListingRow<'_>> {
@@ -29,6 +51,11 @@ pub(super) fn listing_rows(listings: &[PriceListing], grouped: bool) -> Vec<List
             let row: &mut ListingRow<'_> = &mut rows[position];
             row.count += 1;
             row.account = row.account.or(account);
+            if let Some(level) = listing.item_level {
+                row.levels = Some(row.levels.map_or((level, level), |(min, max)| {
+                    (min.min(level), max.max(level))
+                }));
+            }
             if let Some(time) = indexed_at {
                 row.oldest = Some(row.oldest.map_or(time, |oldest| oldest.min(time)));
                 row.newest = Some(row.newest.map_or(time, |newest| newest.max(time)));
@@ -44,6 +71,7 @@ pub(super) fn listing_rows(listings: &[PriceListing], grouped: bool) -> Vec<List
                 account,
                 oldest: indexed_at,
                 newest: indexed_at,
+                levels: listing.item_level.map(|level| (level, level)),
             });
         }
     }
@@ -201,20 +229,34 @@ mod tests {
 
     #[test]
     fn groups_by_exact_amount_and_currency_in_first_seen_order() {
-        let listing = |amount, currency: &str, account: Option<&str>, time: &str| PriceListing {
-            id: String::new(),
-            amount,
-            currency: currency.into(),
-            account_name: account.map(str::to_owned),
-            indexed_at: Some(time.into()),
-            item_name: String::new(),
-        };
+        let listing =
+            |amount, currency: &str, account: Option<&str>, time: &str, item_level| PriceListing {
+                id: String::new(),
+                amount,
+                currency: currency.into(),
+                account_name: account.map(str::to_owned),
+                indexed_at: Some(time.into()),
+                item_name: String::new(),
+                item_level,
+            };
         let listings = [
-            listing(50.0, "chaos", None, "unknown"),
-            listing(50.0, "divine", Some("Divine"), "1970-01-01T00:00:02Z"),
-            listing(50.0, "chaos", Some("Seller"), "1970-01-01T00:00:05Z"),
-            listing(50.5, "chaos", None, "1970-01-01T00:00:00Z"),
-            listing(50.0, "chaos", Some("Earlier"), "1970-01-01T09:00:01+09:00"),
+            listing(50.0, "chaos", None, "unknown", None),
+            listing(50.0, "divine", Some("Divine"), "1970-01-01T00:00:02Z", None),
+            listing(
+                50.0,
+                "chaos",
+                Some("Seller"),
+                "1970-01-01T00:00:05Z",
+                Some(85),
+            ),
+            listing(50.5, "chaos", None, "1970-01-01T00:00:00Z", Some(77)),
+            listing(
+                50.0,
+                "chaos",
+                Some("Earlier"),
+                "1970-01-01T09:00:01+09:00",
+                Some(83),
+            ),
         ];
         let rows = listing_rows(&listings, true);
         assert_eq!(
@@ -225,12 +267,19 @@ mod tests {
                 count: 3,
                 account: Some("Seller"),
                 oldest: Some(1),
-                newest: Some(5)
+                newest: Some(5),
+                levels: Some((83, 85)),
             }
         );
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].currency, "divine");
         assert_eq!(rows[2].amount.to_bits(), 50.5_f64.to_bits());
-        assert_eq!(listing_rows(&listings, false).len(), 5);
+        assert_eq!(rows[0].level_label(), "83–85");
+        assert_eq!(rows[0].indexed_label(3601, Locale::Ja), "1時間前 – 59分前");
+        let rows = listing_rows(&listings, false);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].level_label(), "—");
+        assert_eq!(rows[0].indexed_label(3601, Locale::Ja), "—");
+        assert_eq!(rows[2].level_label(), "85");
     }
 }

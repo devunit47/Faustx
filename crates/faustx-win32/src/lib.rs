@@ -4,6 +4,8 @@ mod browser;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
+mod icon;
+#[cfg(windows)]
 #[allow(unsafe_code)]
 mod input;
 #[cfg(windows)]
@@ -19,7 +21,9 @@ pub use clipboard::{clipboard_sequence_number, read_clipboard_text, write_clipbo
 #[cfg(windows)]
 pub use input::{CopyMode, HotkeyPress, cursor_position};
 #[cfg(windows)]
-pub use resident::{Command, Resident, validate_hotkey_spec};
+pub use resident::{
+    Command, DEFAULT_PINNED_HOTKEY, DEFAULT_UNPINNED_HOTKEY, Resident, validate_hotkey_spec,
+};
 #[cfg(windows)]
 pub use window::{
     ForegroundWindow, OverlayWindow, cursor_monitor, process_cpu_time, process_memory,

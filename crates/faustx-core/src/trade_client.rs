@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::http::{HttpError, HttpTransport};
 use crate::model::{GameVersion, Locale, TradeQuery};
-use crate::query::{encode_segment, official_trade_url};
+use crate::query::encode_segment;
 pub use crate::rate_limit::{RateLimitHeaders, RateLimitWindow, RateLimiter};
 use crate::statistics::median;
 
@@ -69,6 +69,8 @@ pub struct PriceListing {
     pub account_name: Option<String>,
     pub indexed_at: Option<String>,
     pub item_name: String,
+    #[serde(default)]
+    pub item_level: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -257,9 +259,8 @@ impl TradeClient {
             Vec::new()
         } else {
             let query_id = encode_segment(&result.id);
-            let host = locale_host(result_locale);
             let url = format!(
-                "{host}/api/{api}/fetch/{}?query={query_id}{realm}",
+                "{EN_HOST}/api/{api}/fetch/{}?query={query_id}{realm}",
                 ids.join(",")
             );
             let fetched: Envelope<Option<FetchedListing>> = self.get_json(fetch_policy, url)?;
@@ -272,7 +273,12 @@ impl TradeClient {
         };
         let summary = summarize(&listings);
         Ok(PriceCheckResult {
-            official_trade_url: official_trade_url(query.game, result_locale, league, &result.id),
+            official_trade_url: query.official_browser_url(
+                &self.catalog,
+                result_locale,
+                league,
+                Some(&result.id),
+            ),
             search_id: result.id,
             total: result.total,
             listings,
@@ -288,21 +294,25 @@ impl TradeClient {
         &self,
         game: GameVersion,
     ) -> Result<(Catalog, ImportReport), TradeClientError> {
-        self.import_official_catalog(game, &Catalog::builtin_seed())
+        let data = self.fetch_official_trade_data(game)?;
+        let mut catalog = Catalog::builtin_seed();
+        let report = data.merge(&mut catalog)?;
+        Ok((catalog, report))
     }
 
-    pub(crate) fn import_official_catalog(
+    /// Fetches the English and Japanese snapshots for a game.
+    ///
+    /// # Errors
+    /// Returns an error if an official data endpoint fails.
+    pub fn fetch_official_trade_data(
         &self,
         game: GameVersion,
-        existing: &Catalog,
-    ) -> Result<(Catalog, ImportReport), TradeClientError> {
-        let en = self.fetch_trade_data(game, Locale::En)?;
-        let ja = self.fetch_trade_data(game, Locale::Ja)?;
-        let mut catalog = existing.clone();
-        let report = catalog
-            .merge_trade_data(game, en.borrowed(), ja.borrowed())
-            .map_err(TradeClientError::Json)?;
-        Ok((catalog, report))
+    ) -> Result<OfficialTradeData, TradeClientError> {
+        Ok(OfficialTradeData {
+            game,
+            en: self.fetch_trade_data(game, Locale::En)?,
+            ja: self.fetch_trade_data(game, Locale::Ja)?,
+        })
     }
 
     fn fetch_trade_data(
@@ -462,6 +472,22 @@ impl ResponseCache {
     }
 }
 
+#[derive(Debug)]
+pub struct OfficialTradeData {
+    game: GameVersion,
+    en: OwnedTradeData,
+    ja: OwnedTradeData,
+}
+
+impl OfficialTradeData {
+    pub(crate) fn merge(self, catalog: &mut Catalog) -> Result<ImportReport, TradeClientError> {
+        catalog
+            .merge_trade_data(self.game, self.en.borrowed(), self.ja.borrowed())
+            .map_err(TradeClientError::Json)
+    }
+}
+
+#[derive(Debug)]
 struct OwnedTradeData {
     items: Arc<str>,
     stats: Arc<str>,
@@ -521,6 +547,7 @@ struct ItemData {
     name: Option<String>,
     type_line: Option<String>,
     base_type: Option<String>,
+    ilvl: Option<u32>,
 }
 
 impl FetchedListing {
@@ -541,6 +568,7 @@ impl FetchedListing {
             account_name: self.listing.account.and_then(|account| account.name),
             indexed_at: self.listing.indexed,
             item_name,
+            item_level: self.item.ilvl,
         })
     }
 }

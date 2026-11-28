@@ -19,9 +19,10 @@ use super::{Field, Overlay, SelectionButton, game_label, heading, hint, localize
 use crate::{
     desktop::resize_overlay,
     model::{Message, Model},
-    settings::{OverlayPositionMode, ToastCorner, WindowSizePreset},
+    settings::{
+        MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset, ToastCorner, WindowSizePreset,
+    },
     theme,
-    worker::Job,
 };
 
 impl Overlay {
@@ -117,9 +118,8 @@ impl Overlay {
 
     fn hotkey_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let active = model.active_hotkey.as_deref();
-        let field = Field::Hotkey;
-        let label = tr(locale, "カスタムホットキー", "Custom hotkey");
+        let pinned = model.active_hotkey.as_deref();
+        let unpinned = model.unpinned_hotkey.as_deref();
         div()
             .flex()
             .flex_col()
@@ -128,28 +128,47 @@ impl Overlay {
             .border_t_1()
             .border_color(cx.theme().border)
             .child(heading(tr(locale, "ホットキー", "Hotkey")))
+            .child(self.hotkey_field(Field::Hotkey, pinned, locale, cx))
+            .child(self.hotkey_field(Field::UnpinnedHotkey, unpinned, locale, cx))
+            .children(
+                model
+                    .hotkey_status
+                    .as_ref()
+                    .map(|message| hint(cx, message.text(locale).to_owned())),
+            )
+    }
+
+    fn hotkey_field(
+        &self,
+        field: Field,
+        active: Option<&str>,
+        locale: Locale,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (label, command): (_, fn(Option<String>) -> Command) = if matches!(field, Field::Hotkey)
+        {
+            (
+                tr(locale, "ピン留め起動キー", "Pinned launch hotkey"),
+                Command::SetHotkey,
+            )
+        } else {
+            (
+                tr(locale, "ピン留めなし起動キー", "Unpinned launch hotkey"),
+                Command::SetUnpinnedHotkey,
+            )
+        };
+        let draft = self.value(field).trim();
+        let unchanged = active == Some(draft);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
             .child(hint(
                 cx,
                 format!(
-                    "{} · {}",
-                    tr(locale, "現在のキー", "Active shortcut"),
-                    active.unwrap_or(tr(locale, "未登録", "Unregistered")),
+                    "{label} · {}",
+                    active.unwrap_or(tr(locale, "未登録", "Unregistered"))
                 ),
-            ))
-            .child(div().flex().flex_wrap().gap_2().children(
-                ["Alt+D", "Ctrl+D", "Ctrl+Alt+Space", "Ctrl+Alt+Shift+Space"].map(|spec| {
-                    Button::new(spec)
-                        .small()
-                        .label(spec)
-                        .highlight_selected(active == Some(spec))
-                        .on_click(cx.listener(move |overlay, _, _, _| {
-                            drop(
-                                overlay
-                                    .commands
-                                    .unbounded_send(Command::SetHotkey(Some(spec.into()))),
-                            );
-                        }))
-                }),
             ))
             .child(
                 div()
@@ -164,36 +183,35 @@ impl Overlay {
                             .child(Input::new(self.input(field)).small().aria_label(label)),
                     )
                     .child(
-                        Button::new("apply-hotkey")
+                        Button::new(("apply-hotkey", field as usize))
                             .small()
                             .label(tr(locale, "適用", "Apply"))
-                            .disabled(
-                                self.value(field).trim().is_empty() || self.is_composing(field),
-                            )
-                            .on_click(cx.listener(|overlay, _, _, _| {
-                                let spec = overlay.value(Field::Hotkey).to_owned();
-                                drop(
-                                    overlay
-                                        .commands
-                                        .unbounded_send(Command::SetHotkey(Some(spec))),
-                                );
+                            .disabled(draft.is_empty() || unchanged || self.is_composing(field))
+                            .on_click(cx.listener(move |overlay, _, _, _| {
+                                let spec = overlay.value(field).to_owned();
+                                drop(overlay.commands.unbounded_send(command(Some(spec))));
                             })),
                     )
                     .child(
-                        Button::new("reset-hotkey")
+                        Button::new(("reset-hotkey", field as usize))
                             .small()
                             .label(tr(locale, "既定に戻す", "Restore default"))
-                            .on_click(cx.listener(|overlay, _, _, _| {
-                                drop(overlay.commands.unbounded_send(Command::SetHotkey(None)));
+                            .on_click(cx.listener(move |overlay, _, _, _| {
+                                drop(overlay.commands.unbounded_send(command(None)));
                             })),
                     ),
             )
-            .children(
-                model
-                    .hotkey_status
-                    .as_ref()
-                    .map(|message| hint(cx, message.text(locale).to_owned())),
-            )
+            .child(div().flex().flex_wrap().gap_1().children(
+                ["Alt+D", "Ctrl+Alt+D", "Ctrl+D", "Ctrl+Alt+Space"].map(|spec| {
+                    Button::new((spec, field as usize))
+                        .small()
+                        .label(spec)
+                        .highlight_selected(active == Some(spec))
+                        .on_click(cx.listener(move |overlay, _, _, _| {
+                            drop(overlay.commands.unbounded_send(command(Some(spec.into()))));
+                        }))
+                }),
+            ))
     }
 
     fn appraisal_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -238,6 +256,8 @@ impl Overlay {
                     ),
             )
             .child(self.window_size_controls(model, cx))
+            .child(Self::price_window_size_controls(model, cx))
+            .child(Self::minimize_behavior_controls(model, cx))
             .child(
                 div()
                     .flex()
@@ -268,6 +288,36 @@ impl Overlay {
             )
     }
 
+    fn minimize_behavior_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(hint(cx, tr(locale, "最小化時の動作", "Minimize behavior")))
+            .children(
+                [
+                    (
+                        MinimizeBehavior::Taskbar,
+                        "minimize-taskbar",
+                        tr(locale, "タスクバーに残す", "Keep on taskbar"),
+                    ),
+                    (
+                        MinimizeBehavior::Tray,
+                        "minimize-tray",
+                        tr(locale, "タスクトレイに格納", "Minimize to system tray"),
+                    ),
+                ]
+                .map(|(behavior, id, label)| {
+                    Self::model_button(cx, id, label, move |model| {
+                        model.settings.minimize_behavior = behavior;
+                    })
+                    .highlight_selected(model.settings.minimize_behavior == behavior)
+                }),
+            )
+    }
+
     fn window_size_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let settings = &model.settings;
@@ -276,7 +326,10 @@ impl Overlay {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(hint(cx, tr(locale, "ウィンドウサイズ", "Window size")))
+            .child(hint(
+                cx,
+                tr(locale, "メイン画面のサイズ", "Main window size"),
+            ))
             .children(
                 [
                     (
@@ -316,6 +369,45 @@ impl Overlay {
             )
     }
 
+    fn price_window_size_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(hint(
+                cx,
+                tr(locale, "査定画面のサイズ", "Price Check window size"),
+            ))
+            .children(
+                [
+                    (
+                        PriceWindowSizePreset::Compact,
+                        "price-window-compact",
+                        tr(locale, "小", "Compact"),
+                    ),
+                    (
+                        PriceWindowSizePreset::Standard,
+                        "price-window-standard",
+                        tr(locale, "標準", "Standard"),
+                    ),
+                    (
+                        PriceWindowSizePreset::Wide,
+                        "price-window-wide",
+                        tr(locale, "大", "Wide"),
+                    ),
+                ]
+                .map(|(preset, id, name)| {
+                    let (width, height) = preset.dimensions();
+                    Self::model_button(cx, id, format!("{name} ({width}×{height})"), move |model| {
+                        model.settings.price_window_size = Some(preset);
+                    })
+                    .highlight_selected(model.price_window_size() == preset)
+                }),
+            )
+    }
+
     fn appraisal_switches(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         div()
@@ -350,7 +442,11 @@ impl Overlay {
             .child(
                 Switch::new("auto-hide")
                     .small()
-                    .label(tr(locale, "フォーカスが外れたら隠す", "Hide on focus loss"))
+                    .label(tr(
+                        locale,
+                        "ホットキー以外ではピン留めなしで査定を開く",
+                        "Open Price Check unpinned from menus or startup",
+                    ))
                     .checked(model.settings.auto_hide_on_blur)
                     .on_change(cx.listener(|overlay, enabled, _, cx| {
                         overlay
@@ -528,15 +624,16 @@ impl Overlay {
                     cx,
                     "sync-catalog",
                     tr(locale, "公式日英辞書を同期", "Sync official dictionary"),
-                    |model| {
-                        model.submit(
-                            Job::Catalog(model.market.game),
-                            Message::new("公式日英辞書を同期中…", "Syncing official dictionary…"),
-                        );
-                    },
+                    |model| model.sync_catalog(model.market.game),
                 )
-                .disabled(!model.can_submit()),
+                .disabled(!model.can_sync_catalog(model.market.game)),
             )
+            .when(model.catalog_syncing(model.market.game), |panel| {
+                panel.child(hint(
+                    cx,
+                    tr(locale, "公式辞書を同期中…", "Syncing official dictionary…"),
+                ))
+            })
             .children(model.data_dir.as_ref().map(|path| {
                 hint(
                     cx,

@@ -3,11 +3,17 @@ use gpui_kit::{
     Context, Div, Focusable, ParentElement, Styled, Window,
     base::Disableable,
     component::theme::ActiveTheme,
-    component::{Sizable, button::Button, input::Input},
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+        input::Input,
+    },
     div,
 };
 
-use super::{Field, Overlay, SelectionButton, badge, game_label, heading, hint, preview, tr};
+use super::{
+    Field, Overlay, SavedView, SelectionButton, badge, game_label, heading, hint, preview, tr,
+};
 use crate::{
     model::Model,
     worker::{SavedAction, Search},
@@ -21,7 +27,51 @@ pub(super) const EDIT_FIELDS: [Field; 4] = [
 ];
 
 impl Overlay {
-    pub(super) fn saved_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn saved_and_history(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let history = format!(
+            "{} ({})",
+            tr(locale, "履歴", "History"),
+            model.local.history.len()
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div().flex().gap_1().children(
+                    [
+                        (
+                            SavedView::Bookmarks,
+                            "saved-bookmarks",
+                            tr(locale, "保存", "Saved").to_owned(),
+                        ),
+                        (SavedView::History, "saved-history", history),
+                    ]
+                    .map(|(view, id, label)| {
+                        Button::new(id)
+                            .small()
+                            .ghost()
+                            .tooltip(label.clone())
+                            .label(label)
+                            .highlight_selected(self.saved_view == view)
+                            .on_click(cx.listener(move |overlay, _, window, cx| {
+                                overlay.focus_overlay(window, cx);
+                                overlay.saved_view = view;
+                                overlay.scroll_to_top();
+                                cx.notify();
+                            }))
+                    }),
+                ),
+            )
+            .child(if self.saved_view == SavedView::History {
+                Self::history_panel(model, cx)
+            } else {
+                self.saved_panel(model, cx)
+            })
+    }
+
+    fn saved_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let matches: Vec<_> = model
             .saved_bookmarks(self.value(Field::BookmarkFilter))
@@ -64,7 +114,7 @@ impl Overlay {
                         .disabled(!model.can_submit()),
                     )
                     .child(
-                        Self::model_button(
+                        Self::clipboard_button(
                             cx,
                             "import-bookmarks",
                             tr(locale, "インポート", "Import"),

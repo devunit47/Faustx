@@ -220,9 +220,25 @@ impl Overlay {
                     (WhisperAction::Kick, "kick", tr(locale, "キック", "Kick")),
                 ]
                 .map(|(action, key, label)| {
-                    Self::model_button(cx, row_id(key, id), label, move |model| {
-                        model.copy_whisper_command(id, action);
-                    })
+                    Button::new(row_id(key, id))
+                        .label(label)
+                        .small()
+                        .on_click(cx.listener(move |overlay, _, _, cx| {
+                            let Some(command) = overlay.model.read(cx).whisper_command(id, action)
+                            else {
+                                return;
+                            };
+                            let model = overlay.model.downgrade();
+                            cx.spawn(async move |_, cx| {
+                                let result = faustx_win32::write_clipboard_text(&command)
+                                    .map_err(|error| error.to_string());
+                                drop(model.update(cx, |model, cx| {
+                                    model.report_whisper_copy(result);
+                                    cx.notify();
+                                }));
+                            })
+                            .detach();
+                        }))
                 }),
             )
             .child(Self::model_button(
@@ -368,11 +384,11 @@ impl Overlay {
                     listing.account_name.as_deref().unwrap_or("—")
                 ))
             }))
-            .child(Self::model_button(
+            .child(Self::trade_button(
                 cx,
                 row_id("open-live", index),
                 tr(locale, "公式 Trade を開く", "Open official Trade"),
-                move |model| model.open_trade_url(&url),
+                move |_| url.clone(),
             ))
     }
 
@@ -418,7 +434,7 @@ impl Overlay {
                             })),
                     )
                     .child(
-                        Self::model_button(
+                        Self::clipboard_button(
                             cx,
                             "assess-clipboard",
                             tr(locale, "クリップボードから査定", "Appraise clipboard"),

@@ -1,0 +1,480 @@
+use gpui_kit::{
+    AppContext, Context, Entity, EntityInputHandler, Focusable, SharedString, Subscription, Window,
+    component::input::InputState,
+};
+
+use super::{Overlay, compact_number, tr};
+use crate::model::{
+    AppraisalPreset, ItemSelection, Message, MinimumFilter, ModBounds, ModRow, Model,
+};
+use faustx_core::Locale;
+
+#[derive(Clone, Copy)]
+pub(super) enum Bound {
+    Min,
+    Max,
+}
+
+impl Bound {
+    fn get(self, bounds: ModBounds) -> Option<f64> {
+        match self {
+            Self::Min => bounds.min,
+            Self::Max => bounds.max,
+        }
+    }
+
+    pub(super) fn caption(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Min => tr(locale, "最小", "Min"),
+            Self::Max => tr(locale, "最大", "Max"),
+        }
+    }
+}
+
+struct BoundInput {
+    state: Entity<InputState>,
+    value: SharedString,
+    spec: BoundSpec,
+    showing_automatic: bool,
+    composing: bool,
+    _subscription: Subscription,
+}
+
+struct BoundSpec {
+    explicit: Option<f64>,
+    automatic: SharedString,
+    caption: &'static str,
+}
+
+impl BoundSpec {
+    fn display(&self) -> SharedString {
+        self.explicit.map_or_else(
+            || self.automatic.clone(),
+            |number| number.to_string().into(),
+        )
+    }
+}
+
+impl BoundInput {
+    fn new(
+        revision: u64,
+        row: ModRow,
+        bound: Bound,
+        spec: BoundSpec,
+        window: &mut Window,
+        cx: &mut Context<Overlay>,
+    ) -> Self {
+        let value = spec.display();
+        let state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder(spec.caption);
+            state.set_value(value.clone(), window, cx);
+            state
+        });
+        let subscription = cx.observe_in(&state, window, move |overlay, state, window, cx| {
+            overlay.bound_changed(revision, row, bound, &state, window, cx);
+        });
+        Self {
+            state,
+            value,
+            showing_automatic: spec.explicit.is_none() && !spec.automatic.is_empty(),
+            spec,
+            composing: false,
+            _subscription: subscription,
+        }
+    }
+
+    fn sync(&mut self, spec: BoundSpec, window: &mut Window, cx: &mut Context<Overlay>) {
+        let refresh_value = self.spec.explicit != spec.explicit
+            || (self.spec.automatic != spec.automatic
+                && spec.explicit.is_none()
+                && (self.showing_automatic || self.value.is_empty())
+                && !self.composing);
+        if refresh_value {
+            self.showing_automatic = spec.explicit.is_none() && !spec.automatic.is_empty();
+            self.value = spec.display();
+            self.state.update(cx, |state, cx| {
+                state.set_value(self.value.clone(), window, cx);
+            });
+        }
+        if self.spec.caption != spec.caption {
+            self.state.update(cx, |state, cx| {
+                state.set_placeholder(spec.caption, window, cx);
+            });
+        }
+        self.spec = spec;
+    }
+
+    fn explicit_text(&self) -> &str {
+        if self.showing_automatic {
+            ""
+        } else {
+            &self.value
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::overlay) struct BoundInputs {
+    revision: Option<u64>,
+    minimums: [Option<MinimumInput>; 4],
+    mod_count: usize,
+    pseudo_count: usize,
+    rows: Vec<BoundRow>,
+}
+
+pub(super) struct MinimumInput {
+    pub(super) state: Entity<InputState>,
+    pub(super) composing: bool,
+    _subscription: Subscription,
+}
+
+impl MinimumInput {
+    fn new(
+        revision: u64,
+        filter: MinimumFilter,
+        value: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Overlay>,
+    ) -> Self {
+        let state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx);
+            state.set_value(value, window, cx);
+            state
+        });
+        let subscription = cx.observe_in(&state, window, move |overlay, state, window, cx| {
+            overlay.minimum_changed(revision, filter, &state, window, cx);
+        });
+        Self {
+            state,
+            composing: false,
+            _subscription: subscription,
+        }
+    }
+}
+
+struct BoundRow {
+    inputs: [BoundInput; 2],
+    invalid: bool,
+    pending: bool,
+}
+
+impl BoundInputs {
+    fn index(&self, row: ModRow) -> usize {
+        match row {
+            ModRow::Modifier(index) => index,
+            ModRow::Pseudo(index) => self.mod_count + index,
+            ModRow::Equipment(index) => self.mod_count + self.pseudo_count + index,
+        }
+    }
+
+    pub(super) fn minimum(&self, filter: MinimumFilter) -> Option<&MinimumInput> {
+        self.minimums[filter as usize].as_ref()
+    }
+
+    pub(super) fn has_pending_minimum(&self) -> bool {
+        self.minimums.iter().flatten().any(|input| input.composing)
+    }
+
+    pub(super) fn state(&self, row: ModRow, bound: Bound) -> Option<&Entity<InputState>> {
+        self.rows
+            .get(self.index(row))
+            .map(|row| &row.inputs[bound as usize].state)
+    }
+
+    pub(super) fn has_uncommitted_bounds(&self, selection: &ItemSelection) -> bool {
+        selection.rows().zip(&self.rows).any(|(row, inputs)| {
+            selection.is_row_visible(row)
+                && (inputs.invalid || inputs.inputs.iter().any(|input| input.composing))
+        })
+    }
+
+    pub(in crate::overlay) fn is_editing(&self, window: &Window, cx: &Context<Overlay>) -> bool {
+        self.is_editing_mods(window, cx)
+            || self.minimums.iter().flatten().any(|input| {
+                input.composing || input.state.read(cx).focus_handle(cx).is_focused(window)
+            })
+    }
+
+    fn is_editing_mods(&self, window: &Window, cx: &Context<Overlay>) -> bool {
+        self.rows.iter().flat_map(|row| &row.inputs).any(|input| {
+            input.composing || input.state.read(cx).focus_handle(cx).is_focused(window)
+        })
+    }
+
+    pub(in crate::overlay) fn unmark(&mut self, window: &mut Window, cx: &mut Context<Overlay>) {
+        for input in self
+            .minimums
+            .iter()
+            .flatten()
+            .filter(|input| input.composing)
+        {
+            input
+                .state
+                .update(cx, |state, cx| state.unmark_text(window, cx));
+        }
+        for input in self
+            .rows
+            .iter_mut()
+            .flat_map(|row| &mut row.inputs)
+            .filter(|input| input.composing)
+        {
+            input
+                .state
+                .update(cx, |state, cx| state.unmark_text(window, cx));
+        }
+    }
+}
+
+impl Overlay {
+    pub(crate) fn self_test_edit_price_inputs(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let row = ModRow::Modifier(0);
+        let (Some(min), Some(max), Some(level)) = (
+            self.bound_inputs.state(row, Bound::Min),
+            self.bound_inputs.state(row, Bound::Max),
+            self.bound_inputs
+                .minimum(MinimumFilter::ItemLevel)
+                .map(|input| &input.state),
+        ) else {
+            return false;
+        };
+        min.update(cx, |state, cx| state.set_value("70", window, cx));
+        max.update(cx, |state, cx| state.set_value("90", window, cx));
+        if level.read(cx).value().as_ref() != "84" {
+            return false;
+        }
+        level.update(cx, |state, cx| state.set_value("83", window, cx));
+        let equipment = ModRow::Equipment(0);
+        for (bound, value) in [(Bound::Min, "190"), (Bound::Max, "240")] {
+            let Some(input) = self.bound_inputs.state(equipment, bound) else {
+                return false;
+            };
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        for (filter, initial, edited) in [
+            (MinimumFilter::Sockets, "6", "5"),
+            (MinimumFilter::Links, "5", "4"),
+        ] {
+            let Some(input) = self.bound_inputs.minimum(filter) else {
+                return false;
+            };
+            if input.state.read(cx).value().as_ref() != initial {
+                return false;
+            }
+            input
+                .state
+                .update(cx, |state, cx| state.set_value(edited, window, cx));
+            input.state.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        self.bound_inputs.is_editing(window, cx)
+    }
+
+    pub(in crate::overlay) fn sync_bound_inputs(
+        &mut self,
+        model: &Entity<Model>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = model.read(cx);
+        let revision = state.item_revision;
+        let locale = state.locale;
+        let Some(selection) = &state.item else {
+            if self.bound_inputs.is_editing(window, cx) {
+                self.focus_overlay(window, cx);
+            }
+            self.bound_inputs = BoundInputs::default();
+            return;
+        };
+        let reset = self.bound_inputs.revision != Some(revision);
+        let minimum_texts = reset.then(|| {
+            MinimumFilter::ALL.map(|filter| selection.minimum_text(filter).map(SharedString::from))
+        });
+        let visible =
+            !selection.conditions_collapsed && selection.preset == AppraisalPreset::Finished;
+        let mod_count = selection.mods.len();
+        let pseudo_count = selection.pseudos.len();
+        let desired: Vec<_> = selection
+            .rows()
+            .map(|row| {
+                let (roll, negated) = selection.row_roll(row);
+                let bounds = selection.bounds(row);
+                let automatic_min = ModBounds {
+                    min: None,
+                    ..bounds
+                }
+                .effective_min(roll, selection.margin, negated);
+                (row, bounds, automatic_min)
+            })
+            .collect();
+        let hiding_edited_row = !reset
+            && selection
+                .rows()
+                .zip(&self.bound_inputs.rows)
+                .any(|(row, inputs)| {
+                    !selection.is_row_visible(row)
+                        && inputs.inputs.iter().any(|input| {
+                            input.composing
+                                || input.state.read(cx).focus_handle(cx).is_focused(window)
+                        })
+                });
+        if hiding_edited_row
+            || (reset && self.bound_inputs.is_editing(window, cx))
+            || (!visible && self.bound_inputs.is_editing_mods(window, cx))
+        {
+            self.focus_overlay(window, cx);
+        }
+        if let Some(mut values) = minimum_texts {
+            self.bound_inputs = BoundInputs {
+                revision: Some(revision),
+                minimums: MinimumFilter::ALL.map(|filter| {
+                    values[filter as usize]
+                        .take()
+                        .map(|value| MinimumInput::new(revision, filter, value, window, cx))
+                }),
+                mod_count,
+                pseudo_count,
+                rows: Vec::new(),
+            };
+        }
+        for (row, bounds, automatic_min) in desired {
+            let values = [Bound::Min, Bound::Max].map(|bound| {
+                let explicit = bound.get(bounds);
+                let automatic = match (bound, automatic_min) {
+                    (Bound::Min, Some(value)) => compact_number(value).into(),
+                    _ => SharedString::default(),
+                };
+                (
+                    bound,
+                    BoundSpec {
+                        explicit,
+                        automatic,
+                        caption: bound.caption(locale),
+                    },
+                )
+            });
+            if reset {
+                self.bound_inputs.rows.push(BoundRow {
+                    inputs: values.map(|(bound, spec)| {
+                        BoundInput::new(revision, row, bound, spec, window, cx)
+                    }),
+                    invalid: false,
+                    pending: false,
+                });
+            } else {
+                let index = self.bound_inputs.index(row);
+                for (input, (_, spec)) in
+                    self.bound_inputs.rows[index].inputs.iter_mut().zip(values)
+                {
+                    input.sync(spec, window, cx);
+                }
+            }
+        }
+    }
+
+    fn minimum_changed(
+        &mut self,
+        revision: u64,
+        filter: MinimumFilter,
+        state: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bound_inputs.revision != Some(revision)
+            || self.model.read(cx).item_revision != revision
+        {
+            return;
+        }
+        let Some(input) = self.bound_inputs.minimums[filter as usize].as_mut() else {
+            return;
+        };
+        let composing = state.update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        });
+        if input.composing != composing {
+            input.composing = composing;
+            cx.notify();
+        }
+        if composing {
+            return;
+        }
+        let value = state.read(cx).value();
+        if self
+            .model
+            .read(cx)
+            .item
+            .as_ref()
+            .is_some_and(|item| item.minimum_text(filter) != Some(value.as_ref()))
+        {
+            self.update_model(cx, |model| {
+                if let Some(item) = model.item.as_mut()
+                    && item.edit_minimum(filter, &value)
+                {
+                    model.clear_prices();
+                }
+            });
+        }
+    }
+
+    fn bound_changed(
+        &mut self,
+        revision: u64,
+        row: ModRow,
+        bound: Bound,
+        state: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bound_inputs.revision != Some(revision)
+            || self.model.read(cx).item_revision != revision
+        {
+            return;
+        }
+        let index = self.bound_inputs.index(row);
+        let inputs = &mut self.bound_inputs.rows[index];
+        let input = &mut inputs.inputs[bound as usize];
+        let composing = state.update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        });
+        let value = state.read(cx).value();
+        let composition_changed = input.composing != composing;
+        input.composing = composing;
+        let committed = !composing && input.value != value;
+        if committed {
+            input.value = value;
+            input.showing_automatic = false;
+            inputs.pending = true;
+        }
+        if !inputs.pending || inputs.inputs.iter().any(|input| input.composing) {
+            if composition_changed {
+                cx.notify();
+            }
+            return;
+        }
+        inputs.pending = false;
+        let [min, max] = &inputs.inputs;
+        let explicit = self.model.update(cx, |model, cx| {
+            let selection = model.item.as_mut()?;
+            let updated = selection.edit_bounds(row, min.explicit_text(), max.explicit_text());
+            let explicit = updated.then(|| selection.bounds(row));
+            if updated {
+                model.clear_prices();
+                model.status = Message::new("検索条件を更新しました", "Search filter updated");
+            } else {
+                model.status = Message::new(
+                    "有限の数値を入力し、最小を最大以下にしてください",
+                    "Use finite numbers and keep Min at or below Max",
+                );
+            }
+            cx.notify();
+            explicit
+        });
+        inputs.invalid = explicit.is_none();
+        if let Some(bounds) = explicit {
+            inputs.inputs[Bound::Min as usize].spec.explicit = bounds.min;
+            inputs.inputs[Bound::Max as usize].spec.explicit = bounds.max;
+        }
+    }
+}

@@ -1,26 +1,32 @@
+mod equipment;
+#[cfg(test)]
+mod hidden_mod_tests;
 mod workflow;
 
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::mpsc,
     time::{Duration, Instant},
 };
 
+use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
     GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope, ParsedItem,
-    QueryOptions, ReferenceError, ReferencePrice, SavedTradeBookmark, SavedTradeFolder,
-    SavedTradeStore, TradeQuery, build_trade_query, compare_items,
+    QueryOptions, RangeFilter, ReferenceError, ReferencePrice, SavedTradeBookmark,
+    SavedTradeFolder, SavedTradeStore, StatKind, TradeQuery, build_trade_query, compare_items,
     exchange::{CurrencyConversion, ExchangeSnapshot},
     official_trade_url, parse_item_text,
+    query::StatBounds,
     service::LookupHit,
     trade_client::{PriceCheckResult, is_trade_league_name},
 };
-use faustx_win32::{open_url_in_browser, read_clipboard_text, write_clipboard_text};
+use faustx_data::Catalog;
+use faustx_win32::open_url_in_browser;
+use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
 use crate::worker::{
-    Dictionary, Event, HISTORY_FILE, Job, JobError, LocalData, Output, PricesOutput, RATES_FILE,
-    SAVED_FILE, SavedAction, Search,
+    Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, Output, PricesOutput,
+    RATES_FILE, SAVED_FILE, SavedAction, Search, catalog_needs_sync,
 };
 use crate::{
     settings::{Settings, game_key, trade_leagues},
@@ -28,6 +34,61 @@ use crate::{
 };
 use workflow::WorkflowModel;
 pub use workflow::{LiveNotice, WhisperRow};
+
+pub fn display_item_name(item: &ParsedItem, locale: Locale) -> String {
+    if matches!(
+        item.rarity,
+        ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare
+    ) {
+        display_base_type(item, locale)
+    } else {
+        bilingual_name(item.localized_name.as_ref(), &item.name, locale)
+    }
+}
+
+pub fn display_base_type(item: &ParsedItem, locale: Locale) -> String {
+    let localized = if item.rarity == ItemRarity::Unique {
+        item.localized_base_type.as_ref()
+    } else {
+        item.localized_base_type
+            .as_ref()
+            .or(item.localized_name.as_ref())
+    };
+    let fallback = if unknown_base_type(item) {
+        match locale {
+            Locale::Ja => "ベースタイプ不明",
+            Locale::En => "Unknown base type",
+        }
+    } else {
+        &item.base_type
+    };
+    bilingual_name(localized, fallback, locale)
+}
+
+pub fn unknown_base_type(item: &ParsedItem) -> bool {
+    item.localized_base_type.is_none()
+        && item.localized_name.is_none()
+        && item.rarity == ItemRarity::Magic
+        && item.base_type == item.name
+}
+
+fn bilingual_name(
+    name: Option<&faustx_data::LocalizedText>,
+    fallback: &str,
+    locale: Locale,
+) -> String {
+    let Some(name) = name else {
+        return fallback.to_owned();
+    };
+    match (name.ja.as_str(), name.en.as_str()) {
+        ("", "") => fallback.to_owned(),
+        ("", en) => en.to_owned(),
+        (ja, "") => ja.to_owned(),
+        (ja, en) if ja == en => ja.to_owned(),
+        (ja, en) if locale == Locale::Ja => format!("{ja} / {en}"),
+        (ja, en) => format!("{en} / {ja}"),
+    }
+}
 
 #[derive(Clone)]
 pub struct Message {
@@ -55,16 +116,191 @@ pub struct ItemSelection {
     pub item: ParsedItem,
     pub mods: Vec<bool>,
     pub pseudos: Vec<bool>,
+    pub equipment: Vec<EquipmentRow>,
     pub margin: u8,
     pub options: QueryOptions,
+    pub scope_base: bool,
+    pub preset: AppraisalPreset,
+    pub influences: Vec<bool>,
+    pub price_currency: Option<String>,
+    pub conditions_collapsed: bool,
+    pub show_hidden_mods: bool,
+    minimum_texts: [Option<String>; 4],
+    mod_hidden: Vec<Option<HiddenModReason>>,
     mod_bounds: Vec<ModBounds>,
     pseudo_bounds: Vec<ModBounds>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppraisalPreset {
+    Finished,
+    BaseItem,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModRow {
     Modifier(usize),
     Pseudo(usize),
+    Equipment(usize),
+}
+
+#[derive(Clone, Copy)]
+pub enum MinimumFilter {
+    ItemLevel,
+    Sockets,
+    Links,
+    RuneSockets,
+}
+
+impl MinimumFilter {
+    pub const ALL: [Self; 4] = [
+        Self::ItemLevel,
+        Self::Sockets,
+        Self::Links,
+        Self::RuneSockets,
+    ];
+
+    fn initial_text(self, item: &ParsedItem) -> Option<String> {
+        let count = match (self, item.game) {
+            (Self::ItemLevel, _) => {
+                return Some(item.item_level.map_or_else(String::new, |n| n.to_string()));
+            }
+            (Self::Sockets, GameVersion::Poe1) => item.socket_count().filter(|&n| n > 0),
+            (Self::Links, GameVersion::Poe1) => item.max_links().filter(|&n| n >= 2),
+            (Self::RuneSockets, GameVersion::Poe2) => item.rune_socket_count().filter(|&n| n > 0),
+            _ => None,
+        };
+        count.map(|n| n.to_string())
+    }
+
+    pub fn minimum(self, options: &QueryOptions) -> Option<u32> {
+        match self {
+            Self::ItemLevel => options.min_item_level,
+            Self::Sockets => options.equipment.min_sockets,
+            Self::Links => options.equipment.min_links,
+            Self::RuneSockets => options.equipment.min_rune_sockets,
+        }
+    }
+
+    fn set_minimum(self, options: &mut QueryOptions, value: Option<u32>) {
+        match self {
+            Self::ItemLevel => options.min_item_level = value,
+            Self::Sockets => options.equipment.min_sockets = value,
+            Self::Links => options.equipment.min_links = value,
+            Self::RuneSockets => options.equipment.min_rune_sockets = value,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HiddenModReason {
+    UniqueFixed,
+    AggregatedByPseudo,
+    FlaskUtilityEnchant,
+    MapRoll,
+    ReflectedInEquipment,
+    RedundantMetric,
+}
+
+fn classify_modifiers(
+    item: &ParsedItem,
+    equipment: &[EquipmentRow],
+) -> Vec<Option<HiddenModReason>> {
+    let unique = item.rarity == ItemRarity::Unique;
+    let advanced = unique
+        && item.raw_text.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with('{') && line.ends_with('}')
+        });
+    let category = item.category.as_deref().unwrap_or_default();
+    let flask = category == "flask" || category.starts_with("flask.");
+    let map = matches!(category, "map" | "map.waystone");
+    let reflected = item.rarity == ItemRarity::Rare
+        && equipment.iter().any(|row| {
+            let family = if row.weapon { "weapon" } else { "armour" };
+            category == family
+                || category
+                    .split_once('.')
+                    .is_some_and(|(root, _)| root == family)
+        });
+    item.modifiers
+        .iter()
+        .map(|modifier| match modifier.kind {
+            StatKind::Explicit
+                if unique
+                    && (modifier.values.is_empty()
+                        || (advanced
+                            && modifier.roll_min.is_none()
+                            && modifier.roll_max.is_none())) =>
+            {
+                Some(HiddenModReason::UniqueFixed)
+            }
+            StatKind::Explicit if map && !unique => Some(HiddenModReason::MapRoll),
+            StatKind::Explicit if reflected && modifier.is_local => {
+                Some(HiddenModReason::ReflectedInEquipment)
+            }
+            StatKind::Enchant if flask && is_flask_automation(&modifier.raw_text) => {
+                Some(HiddenModReason::FlaskUtilityEnchant)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_flask_automation(text: &str) -> bool {
+    if ["時に使用される", "効果終了時に再使用される"]
+        .iter()
+        .any(|pattern| text.contains(pattern))
+    {
+        return true;
+    }
+    let text = text.to_ascii_lowercase();
+    text.starts_with("used when ") || text.starts_with("reused at the end of this flask")
+}
+
+fn hide_aggregated_modifiers(
+    item: &ParsedItem,
+    catalog: Option<&Catalog>,
+    mod_hidden: &mut [Option<HiddenModReason>],
+) {
+    let Some(catalog) = catalog else { return };
+    for pseudo in &item.pseudos {
+        let pure_ids: &[&str] = match pseudo.stat_id.as_str() {
+            "pseudo.pseudo_total_elemental_resistance" => &[
+                "explicit.stat_3372524247",
+                "explicit.stat_4220027924",
+                "explicit.stat_1671376347",
+                "explicit.stat_2901986750",
+            ],
+            "pseudo.pseudo_total_chaos_resistance" => &["explicit.stat_2923486259"],
+            _ => continue,
+        };
+        let Some(rule) = catalog
+            .pseudo_rules
+            .iter()
+            .find(|rule| rule.game == item.game && rule.pseudo_stat_id == pseudo.stat_id)
+        else {
+            continue;
+        };
+        let mut contributors = item
+            .modifiers
+            .iter()
+            .enumerate()
+            .filter(|(_, modifier)| modifier.pseudo_contribution(rule).is_some());
+        let (Some(first), Some(second)) = (contributors.next(), contributors.next()) else {
+            continue;
+        };
+        for (index, modifier) in [first, second].into_iter().chain(contributors) {
+            if modifier.kind == StatKind::Explicit
+                && modifier
+                    .stat_id
+                    .as_deref()
+                    .is_some_and(|id| pure_ids.contains(&id))
+            {
+                mod_hidden[index].get_or_insert(HiddenModReason::AggregatedByPseudo);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -73,8 +309,21 @@ pub struct ModBounds {
     pub max: Option<f64>,
 }
 
+fn parse_minimum(text: &str) -> Result<Option<u32>, ()> {
+    match text.trim() {
+        "" => Ok(None),
+        digits if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+            digits.parse().map(Some).map_err(|_| ())
+        }
+        _ => Err(()),
+    }
+}
+
 impl ModBounds {
-    pub fn effective_min(self, roll: Option<f64>, margin: u8) -> Option<f64> {
+    pub fn effective_min(self, roll: Option<f64>, margin: u8, negated: bool) -> Option<f64> {
+        if negated && self.max.is_some() {
+            return self.min;
+        }
         self.min.or_else(|| {
             roll.map(|value| {
                 let auto = value - value.abs() * (f64::from(margin) / 100.0);
@@ -85,32 +334,120 @@ impl ModBounds {
 }
 
 impl ItemSelection {
-    fn new(item: ParsedItem) -> Self {
+    fn new(item: ParsedItem, catalog: Option<&Catalog>) -> Self {
+        let equipment = equipment_rows(&item);
+        let mut mod_hidden = classify_modifiers(&item, &equipment);
+        hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
         Self {
             mods: vec![false; item.modifiers.len()],
             pseudos: vec![false; item.pseudos.len()],
+            equipment,
             margin: 10,
             options: QueryOptions::default(),
+            scope_base: true,
+            preset: AppraisalPreset::Finished,
+            influences: vec![false; item.flags.influences.len()],
+            price_currency: None,
+            conditions_collapsed: false,
+            show_hidden_mods: false,
+            minimum_texts: MinimumFilter::ALL.map(|filter| filter.initial_text(&item)),
+            mod_hidden,
             mod_bounds: vec![ModBounds::default(); item.modifiers.len()],
             pseudo_bounds: vec![ModBounds::default(); item.pseudos.len()],
             item,
         }
     }
 
+    fn refresh_item(&mut self, item: ParsedItem, catalog: Option<&Catalog>) -> bool {
+        let mut equipment = equipment_rows(&item);
+        self.mod_hidden = classify_modifiers(&item, &equipment);
+        hide_aggregated_modifiers(&item, catalog, &mut self.mod_hidden);
+        if item == self.item {
+            return false;
+        }
+        let mut previous = 0;
+        let mut mods = vec![false; item.modifiers.len()];
+        let mut mod_bounds = vec![ModBounds::default(); item.modifiers.len()];
+        for (index, modifier) in item.modifiers.iter().enumerate() {
+            if modifier.stat_id.is_none() {
+                continue;
+            }
+            let Some(offset) = self.item.modifiers[previous..].iter().position(|old| {
+                old.kind == modifier.kind
+                    && old.raw_text == modifier.raw_text
+                    && old.stat_id == modifier.stat_id
+            }) else {
+                continue;
+            };
+            let old_index = previous + offset;
+            mods[index] = self.mods[old_index];
+            mod_bounds[index] = self.mod_bounds[old_index];
+            previous = old_index + 1;
+        }
+        let mut pseudos = vec![false; item.pseudos.len()];
+        let mut pseudo_bounds = vec![ModBounds::default(); item.pseudos.len()];
+        for (index, pseudo) in item.pseudos.iter().enumerate() {
+            if let Some(old_index) = self
+                .item
+                .pseudos
+                .iter()
+                .position(|old| old.stat_id == pseudo.stat_id)
+            {
+                pseudos[index] = self.pseudos[old_index];
+                pseudo_bounds[index] = self.pseudo_bounds[old_index];
+            }
+        }
+        self.mods = mods;
+        self.mod_bounds = mod_bounds;
+        self.pseudos = pseudos;
+        self.pseudo_bounds = pseudo_bounds;
+        for row in &mut equipment {
+            if let Some(old) = self.equipment.iter().find(|old| old.label == row.label) {
+                row.enabled = old.enabled;
+                row.bounds = old.bounds;
+            }
+        }
+        self.equipment = equipment;
+        self.item = item;
+        true
+    }
+
+    fn restore_trade_filters(&mut self, settings: &Settings) {
+        self.options.status = settings.saved_trade_status;
+        self.price_currency = match (self.item.game, settings.saved_price_currency.as_deref()) {
+            (GameVersion::Poe1, Some("exalted_divine")) => Some("chaos_divine".into()),
+            (GameVersion::Poe2, Some("chaos_divine")) => Some("exalted_divine".into()),
+            (_, currency) => currency.map(str::to_owned),
+        };
+        self.options.listed_within = settings.saved_listed_within;
+        self.options.corrupted = settings.saved_corrupted;
+        self.margin = settings.saved_mod_margin.min(100);
+    }
+
+    fn save_trade_filters(&self, settings: &mut Settings) {
+        settings.saved_trade_status = self.options.status;
+        settings
+            .saved_price_currency
+            .clone_from(&self.price_currency);
+        settings.saved_listed_within = self.options.listed_within;
+        settings.saved_corrupted = self.options.corrupted;
+        settings.saved_mod_margin = self.margin;
+    }
+
     pub fn bounds(&self, row: ModRow) -> ModBounds {
         match row {
             ModRow::Modifier(index) => self.mod_bounds[index],
             ModRow::Pseudo(index) => self.pseudo_bounds[index],
+            ModRow::Equipment(index) => self.equipment[index].bounds,
         }
     }
 
     pub fn set_bounds(&mut self, row: ModRow, bounds: ModBounds) -> bool {
-        if bounds.min.is_some_and(|value| !value.is_finite())
-            || bounds.max.is_some_and(|value| !value.is_finite())
-            || bounds
-                .min
-                .zip(bounds.max)
-                .is_some_and(|(min, max)| min > max)
+        if !(RangeFilter {
+            min: bounds.min,
+            max: bounds.max,
+        })
+        .is_valid()
         {
             return false;
         }
@@ -122,6 +459,10 @@ impl ItemSelection {
                 (&mut self.mod_bounds[index], &mut self.mods[index])
             }
             ModRow::Pseudo(index) => (&mut self.pseudo_bounds[index], &mut self.pseudos[index]),
+            ModRow::Equipment(index) => {
+                let row = &mut self.equipment[index];
+                (&mut row.bounds, &mut row.enabled)
+            }
         };
         *stored = bounds;
         if bounds != ModBounds::default() {
@@ -130,14 +471,170 @@ impl ItemSelection {
         true
     }
 
-    pub fn set_all_filters(&mut self, enabled: bool) {
-        for (selected, modifier) in self.mods.iter_mut().zip(&self.item.modifiers) {
-            *selected = enabled && modifier.stat_id.is_some();
+    pub fn edit_bounds(&mut self, row: ModRow, min: &str, max: &str) -> bool {
+        let parse = |text: &str| {
+            let text = text.trim();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                text.parse::<f64>().map(Some)
+            }
+        };
+        let (Ok(min), Ok(max)) = (parse(min), parse(max)) else {
+            return false;
+        };
+        self.set_bounds(row, ModBounds { min, max })
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = ModRow> + use<> {
+        (0..self.mods.len())
+            .map(ModRow::Modifier)
+            .chain((0..self.pseudos.len()).map(ModRow::Pseudo))
+            .chain((0..self.equipment.len()).map(ModRow::Equipment))
+    }
+
+    pub fn row_roll(&self, row: ModRow) -> (Option<f64>, bool) {
+        match row {
+            ModRow::Modifier(index) => {
+                let modifier = &self.item.modifiers[index];
+                (modifier.trade_value(), modifier.negated)
+            }
+            ModRow::Pseudo(index) => (Some(self.item.pseudos[index].value), false),
+            ModRow::Equipment(index) => (Some(self.equipment[index].value), false),
         }
-        self.pseudos.fill(enabled);
+    }
+
+    pub fn minimum_text(&self, filter: MinimumFilter) -> Option<&str> {
+        self.minimum_texts[filter as usize].as_deref()
+    }
+
+    pub fn edit_minimum(&mut self, filter: MinimumFilter, text: &str) -> bool {
+        let Some(stored) = &mut self.minimum_texts[filter as usize] else {
+            return false;
+        };
+        text.clone_into(stored);
+        let Ok(minimum) = parse_minimum(text) else {
+            return false;
+        };
+        filter.set_minimum(&mut self.options, minimum);
+        true
+    }
+
+    pub fn set_minimum_enabled(&mut self, filter: MinimumFilter, enabled: bool) {
+        let value = self.minimum_text(filter).and_then(|text| {
+            parse_minimum(text)
+                .ok()
+                .flatten()
+                .or_else(|| filter.initial_text(&self.item)?.parse().ok())
+        });
+        filter.set_minimum(&mut self.options, value.filter(|_| enabled));
+    }
+
+    pub fn invalid_minimum(&self, filter: MinimumFilter) -> bool {
+        self.minimum_text(filter)
+            .is_some_and(|text| parse_minimum(text).is_err())
+    }
+
+    pub fn has_uncommitted_minimum(&self) -> bool {
+        MinimumFilter::ALL
+            .into_iter()
+            .any(|filter| self.invalid_minimum(filter))
+    }
+
+    pub fn hidden_reason(&self, row: ModRow) -> Option<HiddenModReason> {
+        match row {
+            ModRow::Modifier(index) => self.mod_hidden[index],
+            ModRow::Pseudo(_) => None,
+            ModRow::Equipment(index) => self.equipment[index].hidden,
+        }
+    }
+
+    pub fn row_selected(&self, row: ModRow) -> bool {
+        match row {
+            ModRow::Modifier(index) => self.mods[index],
+            ModRow::Pseudo(index) => self.pseudos[index],
+            ModRow::Equipment(index) => self.equipment[index].enabled,
+        }
+    }
+
+    pub fn is_row_visible(&self, row: ModRow) -> bool {
+        self.show_hidden_mods || self.row_selected(row) || self.hidden_reason(row).is_none()
+    }
+
+    // Count unchecked low-priority rows in either toggle state.
+    pub fn hidden_filter_count(&self) -> usize {
+        self.rows()
+            .filter(|&row| self.hidden_reason(row).is_some() && !self.row_selected(row))
+            .count()
+    }
+
+    fn is_visible_selectable(&self, row: ModRow) -> bool {
+        self.is_row_visible(row)
+            && match row {
+                ModRow::Modifier(index) => self.item.modifiers[index].stat_id.is_some(),
+                ModRow::Pseudo(_) | ModRow::Equipment(_) => true,
+            }
+    }
+
+    fn visible_selectable_rows(&self) -> impl Iterator<Item = ModRow> {
+        self.rows().filter(|&row| self.is_visible_selectable(row))
+    }
+
+    pub fn selectable_filter_count(&self) -> usize {
+        self.visible_selectable_rows().count()
+    }
+
+    pub fn all_filters_selected(&self) -> bool {
+        let mut rows = self.visible_selectable_rows().peekable();
+        rows.peek().is_some() && rows.all(|row| self.row_selected(row))
+    }
+
+    pub fn set_all_filters(&mut self, enabled: bool) {
+        for row in self.rows() {
+            let selected = enabled && self.is_visible_selectable(row);
+            self.set_row_selected(row, selected);
+        }
+    }
+
+    pub fn set_row_selected(&mut self, row: ModRow, selected: bool) {
+        match row {
+            ModRow::Modifier(index) => self.mods[index] = selected,
+            ModRow::Pseudo(index) => self.pseudos[index] = selected,
+            ModRow::Equipment(index) => self.equipment[index].enabled = selected,
+        }
     }
 
     pub fn query(&self) -> TradeQuery {
+        let options = QueryOptions {
+            match_base_type: self.scope_base,
+            price_currency: self.price_currency.clone(),
+            influences: self
+                .item
+                .flags
+                .influences
+                .iter()
+                .zip(&self.influences)
+                .filter_map(|(&influence, &enabled)| enabled.then_some(influence))
+                .collect(),
+            min_margin: f64::from(self.margin) / 100.0,
+            ..self.options.clone()
+        };
+        if self.preset == AppraisalPreset::BaseItem {
+            let mut query = build_trade_query(
+                &self.item,
+                &QueryOptions {
+                    selected_stat_ids: Some(Vec::new()),
+                    ..options
+                },
+            );
+            query.rarity = None;
+            if self.item.rarity == ItemRarity::Unique {
+                query.item_identity = None;
+                query.name = None;
+                query.base_type = self.scope_base.then(|| self.english_base_type()).flatten();
+            }
+            return query;
+        }
         let mut item = self.item.clone();
         item.modifiers = item
             .modifiers
@@ -160,13 +657,33 @@ impl ItemSelection {
         let mut query = build_trade_query(
             &item,
             &QueryOptions {
-                min_margin: f64::from(self.margin) / 100.0,
                 selected_stat_ids: Some(selected_stat_ids),
-                ..self.options.clone()
+                ..options
             },
         );
         self.apply_bounds(&mut query);
+        for row in self.equipment.iter().filter(|row| row.enabled) {
+            *(row.filter)(&mut query.equipment) = RangeFilter {
+                min: row
+                    .bounds
+                    .effective_min(Some(row.value), self.margin, false),
+                max: row.bounds.max,
+            };
+        }
         query
+    }
+
+    fn english_base_type(&self) -> Option<String> {
+        self.item
+            .localized_base_type
+            .as_ref()
+            .map(|name| name.en.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                (self.item.source_locale == Locale::En && self.item.base_type != self.item.name)
+                    .then_some(self.item.base_type.as_str())
+            })
+            .map(str::to_owned)
     }
 
     fn apply_bounds(&self, query: &mut TradeQuery) {
@@ -186,7 +703,7 @@ impl ItemSelection {
             .zip(&self.mod_bounds)
             .filter_map(|((modifier, selected), bounds)| {
                 let id = modifier.stat_id.as_deref().filter(|_| *selected)?;
-                Some((id, modifier.trade_value(), *bounds))
+                Some((id, modifier.trade_value(), *bounds, modifier.negated))
             })
             .chain(
                 self.item
@@ -196,37 +713,27 @@ impl ItemSelection {
                     .zip(&self.pseudo_bounds)
                     .filter(|((_, selected), _)| **selected)
                     .map(|((pseudo, _), bounds)| {
-                        (pseudo.stat_id.as_str(), Some(pseudo.value), *bounds)
+                        (pseudo.stat_id.as_str(), Some(pseudo.value), *bounds, false)
                     }),
             );
         for filter in &mut query.stats {
-            let matching = rows.clone().filter(|(id, _, _)| *id == filter.stat_id);
+            let matching = rows.clone().filter(|(id, _, _, _)| *id == filter.stat_id);
             if !matching
                 .clone()
-                .any(|(_, _, bounds)| bounds != ModBounds::default())
+                .any(|(_, _, bounds, _)| bounds != ModBounds::default())
             {
                 continue;
             }
-            let mut min = None;
-            let mut max = None;
-            let mut has_max = false;
-            // The API accepts one bound pair per stat ID. Other selected rows with
-            // that ID contribute their copied rolls to a custom aggregate maximum.
-            for (_, roll, bounds) in matching {
-                let row_min = bounds.effective_min(roll, self.margin);
-                has_max |= bounds.max.is_some();
-                if let Some(value) = row_min {
-                    min = Some(min.unwrap_or(0.0) + value);
-                }
-                if let Some(value) = bounds.max.or_else(|| match (roll, row_min) {
-                    (Some(roll), Some(min)) => Some(roll.max(min)),
-                    (roll, min) => roll.or(min),
-                }) {
-                    max = Some(max.unwrap_or(0.0) + value);
-                }
+            let mut total = StatBounds::default();
+            for (_, roll, bounds, negated) in matching {
+                total.add(
+                    bounds.effective_min(roll, self.margin, negated),
+                    bounds.max,
+                    roll,
+                    negated,
+                );
             }
-            filter.min = min.filter(|value| value.is_finite());
-            filter.max = max.filter(|value| has_max && value.is_finite());
+            *filter = total.into_filter(filter.stat_id.clone());
         }
     }
 }
@@ -266,6 +773,7 @@ pub struct Model {
     pub warnings: Vec<String>,
     pub status: Message,
     pub active_hotkey: Option<String>,
+    pub unpinned_hotkey: Option<String>,
     pub hotkey_status: Option<Message>,
     pub data_dir: Option<PathBuf>,
     pub settings: Settings,
@@ -277,7 +785,8 @@ pub struct Model {
     leagues: HashMap<GameVersion, Vec<String>>,
     manual_league_updates: HashSet<GameVersion>,
     snapshots: HashMap<MarketScope, ExchangeSnapshot>,
-    jobs: Option<mpsc::Sender<Job>>,
+    jobs: Option<Jobs>,
+    catalog_syncing: HashSet<GameVersion>,
     clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
     hotkey_search_pending: bool,
     trade_retry_at: Option<Instant>,
@@ -285,8 +794,17 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(jobs: Option<mpsc::Sender<Job>>, data_dir: Option<PathBuf>) -> Self {
-        let (settings, settings_warning) = Settings::load(data_dir.as_deref());
+    #[cfg(test)]
+    pub fn new(jobs: Option<Jobs>, data_dir: Option<PathBuf>) -> Self {
+        let loaded_settings = Settings::load(data_dir.as_deref());
+        Self::with_settings(jobs, data_dir, loaded_settings)
+    }
+
+    pub fn with_settings(
+        jobs: Option<Jobs>,
+        data_dir: Option<PathBuf>,
+        (settings, settings_warning): (Settings, Option<String>),
+    ) -> Self {
         let themes = Themes::load(data_dir.as_deref());
         for warning in settings_warning.iter().chain(&themes.warnings) {
             eprintln!("{warning}");
@@ -324,6 +842,7 @@ impl Model {
             warnings: Vec::new(),
             status,
             active_hotkey: None,
+            unpinned_hotkey: None,
             hotkey_status: None,
             data_dir,
             saved_settings: settings.clone(),
@@ -336,6 +855,7 @@ impl Model {
             manual_league_updates: HashSet::new(),
             snapshots: HashMap::new(),
             jobs,
+            catalog_syncing: HashSet::new(),
             clipboard_pending: None,
             hotkey_search_pending: false,
             trade_retry_at: None,
@@ -353,7 +873,43 @@ impl Model {
             self.clear_comparison();
             self.clipboard_pending = None;
             self.clear_market_results();
+            if self.catalog_needs_sync(game) {
+                self.sync_catalog(game);
+            }
         }
+    }
+
+    pub fn catalog_syncing(&self, game: GameVersion) -> bool {
+        self.catalog_syncing.contains(&game)
+    }
+
+    pub fn catalog_needs_sync(&self, game: GameVersion) -> bool {
+        self.dictionary
+            .as_ref()
+            .is_some_and(|(catalog, _)| catalog_needs_sync(catalog, game))
+    }
+
+    pub fn can_sync_catalog(&self, game: GameVersion) -> bool {
+        self.jobs.is_some() && self.data_dir.is_some() && !self.catalog_syncing(game)
+    }
+
+    pub fn sync_catalog(&mut self, game: GameVersion) {
+        if !self.can_sync_catalog(game) {
+            return;
+        }
+        if self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(Job::Catalog(game)).is_ok())
+        {
+            self.catalog_syncing.insert(game);
+        } else {
+            self.worker_stopped();
+        }
+    }
+
+    pub fn price_window_size(&self) -> crate::settings::PriceWindowSizePreset {
+        self.settings.price_window_size.unwrap_or_default()
     }
 
     pub fn persist_settings(&mut self) {
@@ -442,13 +998,59 @@ impl Model {
         }
     }
 
+    fn refresh_item_from_dictionary(&mut self, game: GameVersion) {
+        if let Some((catalog, _)) = &self.dictionary
+            && let Some(selection) = &mut self.item
+            && selection.item.game == game
+            && let Ok(item) = parse_item_text(&selection.item.raw_text, catalog, Some(game))
+        {
+            if !selection.refresh_item(item, Some(catalog)) {
+                return;
+            }
+            self.item_revision = self.item_revision.wrapping_add(1);
+            self.clear_prices();
+            self.clear_reference_price();
+            self.update_comparison();
+        }
+    }
+
     fn set_item(&mut self, item: Option<ParsedItem>) {
-        self.item = item.map(ItemSelection::new);
+        self.item = item.map(|item| {
+            let catalog = self
+                .dictionary
+                .as_ref()
+                .map(|(catalog, _)| catalog.as_ref());
+            let mut selection = ItemSelection::new(item, catalog);
+            if self.settings.remember_trade_filters {
+                selection.restore_trade_filters(&self.settings);
+            }
+            selection
+        });
         self.item_revision = self.item_revision.wrapping_add(1);
         self.clear_reference_price();
         self.update_comparison();
     }
 
+    pub fn remember_trade_filters(&mut self, enabled: bool) {
+        self.settings.remember_trade_filters = enabled;
+        self.capture_trade_filters();
+    }
+
+    pub fn update_trade_filters(&mut self, update: impl FnOnce(&mut ItemSelection)) {
+        if let Some(selection) = &mut self.item {
+            update(selection);
+            self.capture_trade_filters();
+            self.clear_prices();
+        }
+    }
+
+    fn capture_trade_filters(&mut self) {
+        if self.settings.remember_trade_filters
+            && let Some(selection) = &self.item
+        {
+            selection.save_trade_filters(&mut self.settings);
+        }
+    }
     pub fn toggle_comparison_baseline(&mut self) {
         if self.comparison_baseline.is_some() {
             self.clear_comparison();
@@ -507,12 +1109,8 @@ impl Model {
         self.snapshots.get(&self.market)
     }
 
-    pub fn read_clipboard(&mut self) {
-        self.apply_clipboard(
-            read_clipboard_text().map_err(|error| error.to_string()),
-            None,
-            false,
-        );
+    pub fn load_manual_clipboard(&mut self, result: Result<Option<String>, String>) {
+        self.apply_clipboard(result, None, false);
     }
 
     pub fn apply_hotkey_copy(
@@ -533,11 +1131,10 @@ impl Model {
             Ok(Some(text)) if !text.trim().is_empty() => {
                 self.parse_clipboard(text, game, automatic)
             }
-            Ok(_) if automatic && game.is_none() => ClipboardLoad::Ignored,
             Ok(_) if automatic => {
                 self.status = Message::new(
-                    "アイテムをコピーできませんでした",
-                    "Could not copy the item",
+                    "コピーできませんでした。PoE でアイテムにカーソルを合わせて再試行してください。PoE を管理者として実行している場合、Windows が自動コピーをブロックします。Faustx も同じ権限で起動するか、手動コピーを使ってください。",
+                    "Could not copy the item. Hover over an item in PoE and try again. If PoE runs as administrator, Windows blocks automatic copy unless Faustx runs with matching privileges. You can also use Manual Copy mode.",
                 );
                 ClipboardLoad::Ignored
             }
@@ -600,7 +1197,6 @@ impl Model {
                 self.run_pending_hotkey_search();
                 ClipboardLoad::New
             }
-            Err(_) if automatic => ClipboardLoad::Ignored,
             Err(error) => {
                 self.status = Message::new(
                     format!("PoE アイテムを読み込めませんでした · {error}"),
@@ -674,7 +1270,12 @@ impl Model {
     }
 
     pub fn search_prices(&mut self) {
-        if let Some(search) = self.current_search() {
+        if !self
+            .item
+            .as_ref()
+            .is_some_and(ItemSelection::has_uncommitted_minimum)
+            && let Some(search) = self.current_search()
+        {
             self.submit(Job::Prices(search, self.locale), searching());
         }
     }
@@ -695,10 +1296,35 @@ impl Model {
                 Some(Search {
                     query: item.query(),
                     league: self.market.league.clone(),
-                    title: item.item.name.clone(),
+                    title: display_item_name(&item.item, self.locale),
                 })
             },
         )
+    }
+
+    pub fn history_title(&self, entry: &faustx_core::SearchHistoryEntry) -> String {
+        let query = &entry.query;
+        if matches!(
+            query.rarity,
+            Some(ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare)
+        ) {
+            if let Some(id) = &query.item_identity
+                && let Some((catalog, _)) = &self.dictionary
+                && let Some(base) = catalog.items.iter().find(|item| {
+                    item.game == query.game
+                        && item.id == *id
+                        && item.kind == faustx_data::ItemKind::BaseType
+                })
+            {
+                return bilingual_name(Some(&base.name), &entry.title, self.locale);
+            }
+            if let Some(base) = &query.base_type
+                && !entry.title.contains(" / ")
+            {
+                return base.clone();
+            }
+        }
+        entry.title.clone()
     }
 
     pub fn replay_search(&mut self, search: Search) {
@@ -742,17 +1368,30 @@ impl Model {
         );
     }
 
-    pub fn open_prices(&mut self) {
+    pub fn price_browser_url(&self) -> String {
+        if let Some(prices) = &self.prices {
+            return prices.official_trade_url.clone();
+        }
+        if let Some((catalog, _)) = &self.dictionary
+            && let Some(search) = self.current_search()
+        {
+            return search
+                .query
+                .official_browser_url(catalog, self.locale, &search.league, None);
+        }
         let page = official_trade_url(self.market.game, self.locale, &self.market.league, "");
-        let url = self.prices.as_ref().map_or_else(
-            || page.trim_end_matches('/').to_owned(),
-            |prices| prices.official_trade_url.clone(),
-        );
-        self.open_trade_url(&url);
+        page.trim_end_matches('/').to_owned()
     }
 
-    pub fn open_trade_url(&mut self, url: &str) {
-        self.status = match open_url_in_browser(url) {
+    pub async fn open_trade_url(
+        model: WeakEntity<Self>,
+        url: String,
+        cx: &mut AsyncApp,
+    ) -> Message {
+        // The shell can dispatch Windows messages while it resolves the default
+        // browser. Keep it off GPUI's thread, even when called from a click handler.
+        let result = Self::launch_browser(cx.background_executor(), url, open_url_in_browser).await;
+        let message = match result {
             Ok(()) => Message::new(
                 "公式 Trade をブラウザで開きました",
                 "Opened official Trade in the browser",
@@ -762,6 +1401,19 @@ impl Model {
                 format!("Could not open the browser · {error}"),
             ),
         };
+        drop(model.update(cx, |model, cx| {
+            model.status = message.clone();
+            cx.notify();
+        }));
+        message
+    }
+
+    fn launch_browser(
+        executor: &BackgroundExecutor,
+        url: String,
+        open: impl FnOnce(&str) -> std::io::Result<()> + Send + 'static,
+    ) -> Task<std::io::Result<()>> {
+        executor.spawn(async move { open(&url) })
     }
 
     pub fn save_prices(&mut self) {
@@ -788,9 +1440,9 @@ impl Model {
         );
     }
 
-    pub fn import_clipboard(&mut self) {
+    pub fn import_clipboard(&mut self, result: Result<Option<String>, String>) {
         if self.can_submit() {
-            match read_clipboard_text() {
+            match result {
                 Ok(Some(text)) if !text.trim().is_empty() => {
                     self.save_action(SavedAction::Import(text));
                 }
@@ -812,6 +1464,7 @@ impl Model {
 
     pub fn worker_stopped(&mut self) {
         self.jobs = None;
+        self.catalog_syncing.clear();
         self.busy = false;
         self.hotkey_search_pending = false;
         self.workflow.stop_monitors();
@@ -822,10 +1475,12 @@ impl Model {
         match event {
             Event::Ready {
                 dictionary,
+                catalog_syncing,
                 local,
                 warnings,
             } => {
                 self.dictionary = Some(dictionary);
+                self.catalog_syncing.extend(catalog_syncing);
                 self.local = local;
                 self.warnings = warnings;
                 self.status = Message::new("準備完了", "Ready");
@@ -858,6 +1513,47 @@ impl Model {
                     self.apply_league_list(game, leagues, false);
                 }
             }
+            Event::CatalogSynced(game, dictionary, report, warning) => {
+                self.catalog_syncing.remove(&game);
+                self.dictionary = Some(dictionary);
+                self.refresh_item_from_dictionary(game);
+                self.warnings
+                    .retain(|warning| !warning.starts_with("catalog.json ·"));
+                if let Some(error) = &warning {
+                    self.warnings.push(format!("catalog.json · {error}"));
+                }
+                if self.market.game == game && !self.busy {
+                    self.status = if warning.is_some() {
+                        Message::new(
+                            "辞書を更新しました。キャッシュの保存に失敗しました",
+                            "Dictionary updated. Could not save the cache.",
+                        )
+                    } else {
+                        let unpaired = report.unpaired_items;
+                        Message::new(
+                            format!("辞書を同期しました · 対訳未対応のアイテム {unpaired} 件"),
+                            format!("Dictionary synced · {unpaired} unpaired items"),
+                        )
+                    };
+                }
+            }
+            Event::CatalogSyncFailed(game, error) => {
+                self.catalog_syncing.remove(&game);
+                if self.market.game == game && !self.busy {
+                    self.status = match error {
+                        JobError::RateLimit(seconds) => Message::new(
+                            format!(
+                                "辞書の同期はレート制限中です · {seconds} 秒後に再試行してください"
+                            ),
+                            format!("Dictionary sync rate limited · retry in {seconds} s"),
+                        ),
+                        JobError::Detail(detail) => Message::new(
+                            format!("辞書の同期に失敗しました · {detail}"),
+                            format!("Dictionary sync failed · {detail}"),
+                        ),
+                    };
+                }
+            }
             Event::Workflow(update) => {
                 self.apply_workflow(update);
             }
@@ -883,37 +1579,6 @@ impl Model {
                 Message::new("換算しました", "Amount converted")
             }
             Output::Convert(_) => conditions_changed(),
-            Output::Catalog(dictionary, report, warning) => {
-                if let Some(item) = &self.item {
-                    let text = item.item.raw_text.clone();
-                    let (catalog, _) = &dictionary;
-                    if let Ok(parsed) = parse_item_text(&text, catalog, Some(self.market.game)) {
-                        self.set_item(Some(parsed));
-                        self.clear_prices();
-                    }
-                }
-                self.dictionary = Some(dictionary);
-                self.warnings
-                    .retain(|warning| !warning.starts_with("catalog.json ·"));
-                if let Some(error) = warning {
-                    self.warnings.push(format!("catalog.json · {error}"));
-                    Message::new(
-                        "辞書を更新しました。キャッシュの保存に失敗しました",
-                        "Dictionary updated. Could not save the cache.",
-                    )
-                } else {
-                    Message::new(
-                        format!(
-                            "辞書を同期しました · 対訳未対応のアイテム {} 件",
-                            report.unpaired_items
-                        ),
-                        format!(
-                            "Dictionary synced · {} unpaired items",
-                            report.unpaired_items
-                        ),
-                    )
-                }
-            }
             Output::Exchange(market, snapshot) => {
                 if !snapshot.observed_leagues.is_empty() {
                     let known = self.leagues.remove(&market.game).unwrap_or_default();
@@ -940,7 +1605,7 @@ impl Model {
                 imported,
                 edited_id,
             } => self.apply_saved(store, imported, edited_id.as_deref()),
-            Output::Export(json) => match write_clipboard_text(&json) {
+            Output::Export(result) => match result {
                 Ok(()) => Message::new("JSON をコピーしました", "Copied JSON"),
                 Err(error) => Message::new(
                     format!("JSON をコピーできませんでした · {error}"),
@@ -1122,19 +1787,179 @@ mod tests {
         BulkAssessRequest, CoreService, SearchHistoryEntry, live_search::LiveSearchNotification,
         parse_bulk_text, trade_client::PriceSummary, whisper::parse_client_log_line,
     };
-    use std::collections::BTreeMap;
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, mpsc},
+    };
 
     const ITEM: &str = "Item Class: Rings\nRarity: Rare\nStorm Coil\nTwo-Stone Ring\n--------\nItem Level: 84\n--------\n+80 to maximum Life\n+20 to maximum Life";
 
+    #[test]
+    fn browser_launch_dispatches_off_the_gpui_thread() {
+        let app = gpui_kit::application();
+        let calling_thread = std::thread::current().id();
+        let task = Model::launch_browser(
+            &app.background_executor(),
+            "https://www.pathofexile.com/trade".into(),
+            move |url| {
+                assert_ne!(std::thread::current().id(), calling_thread);
+                assert_eq!(url, "https://www.pathofexile.com/trade");
+                Ok(())
+            },
+        );
+        futures::executor::block_on(task).unwrap();
+    }
+
+    #[test]
+    fn display_item_name_uses_unique_names_and_equipment_base_types() {
+        let catalog = Catalog::builtin_seed();
+        for (text, ja, en) in [
+            (
+                "Rarity: Unique\nHeadhunter\nLeather Belt",
+                "ヘッドハンター",
+                "Headhunter",
+            ),
+            (
+                "Rarity: Rare\nStorm Coil\nLeather Belt",
+                "革のベルト",
+                "Leather Belt",
+            ),
+            (
+                "Rarity: Magic\nShining Leather Belt of the Whale",
+                "革のベルト",
+                "Leather Belt",
+            ),
+            ("Rarity: Normal\nLeather Belt", "革のベルト", "Leather Belt"),
+            ("Rarity: Currency\nChaos Orb", "カオスオーブ", "Chaos Orb"),
+        ] {
+            let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+            assert_eq!(display_item_name(&item, Locale::Ja), format!("{ja} / {en}"));
+            assert_eq!(display_item_name(&item, Locale::En), format!("{en} / {ja}"));
+        }
+        let item = parse_item_text(
+            "Rarity: Rare\nStorm Coil\nUncatalogued Ring",
+            &catalog,
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        assert_eq!(display_item_name(&item, Locale::En), "Uncatalogued Ring");
+        let item = parse_item_text(
+            "Rarity: Magic\nShining Uncatalogued Ring of the Whale",
+            &catalog,
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        assert_eq!(display_item_name(&item, Locale::En), "Unknown base type");
+    }
+
     fn ready_model() -> (Model, mpsc::Receiver<Job>) {
         let (sender, jobs) = mpsc::channel();
-        let mut model = Model::new(Some(sender), None);
+        let mut model = Model::new(Some(Arc::new(sender)), None);
         model.receive(Event::Ready {
             dictionary: CoreService::default().dictionary(),
+            catalog_syncing: Vec::new(),
             local: LocalData::default(),
             warnings: Vec::new(),
         });
         (model, jobs)
+    }
+
+    #[test]
+    fn catalog_sync_reparses_open_item_and_preserves_checked_filters() {
+        use faustx_data::TradeData;
+
+        let game = GameVersion::Poe1;
+        let (mut model, _) = ready_model();
+        let text = "アイテムクラス: 鎧\nレアリティ: マジック\n逃亡する シンジケートの服\n--------\n{ プレフィックスモッド「逃亡する」 (ティア: 1) — 防御, 回避力 }\n回避力 +462(401-500)\n最大ライフ +80";
+        model.catalog_syncing.insert(game);
+        assert_eq!(
+            model.parse_clipboard(text.into(), Some(game), false),
+            ClipboardLoad::New
+        );
+        let selection = model.item.as_mut().unwrap();
+        assert!(unknown_base_type(&selection.item));
+        assert!(selection.item.modifiers[0].stat_id.is_none());
+        let life_row = ModRow::Modifier(1);
+        let bounds = ModBounds {
+            min: Some(75.0),
+            max: None,
+        };
+        assert!(selection.set_bounds(life_row, bounds));
+        selection.margin = 25;
+        selection.show_hidden_mods = true;
+
+        let mut catalog = Catalog::builtin_seed();
+        let report = catalog.merge_trade_data(
+            game,
+            TradeData {
+                items: r#"{"result":[{"id":"armour","entries":[{"type":"Syndicate's Garb"}]}]}"#,
+                stats: r#"{"result":[{"id":"explicit","entries":[{"id":"explicit.stat_53045048","text":"+# to Evasion Rating (Local)"}]}]}"#,
+                static_data: r#"{"result":[]}"#,
+            },
+            TradeData {
+                items: r#"{"result":[{"id":"armour","entries":[{"type":"シンジケートの服"}]}]}"#,
+                stats: r#"{"result":[{"id":"explicit","entries":[{"id":"explicit.stat_53045048","text":"回避力 +# (ローカル)"}]}]}"#,
+                static_data: r#"{"result":[]}"#,
+            },
+        ).unwrap();
+        model.receive(Event::CatalogSynced(
+            game,
+            CoreService::new(catalog).dictionary(),
+            report,
+            None,
+        ));
+
+        assert!(!model.catalog_syncing(game));
+        let selection = model.item.as_mut().unwrap();
+        assert_eq!(selection.item.base_type, "シンジケートの服");
+        assert_eq!(
+            selection.item.modifiers[0].stat_id.as_deref(),
+            Some("explicit.stat_53045048")
+        );
+        assert_eq!(selection.mods, [false, true]);
+        assert_eq!(selection.bounds(life_row), bounds);
+        assert_eq!(selection.margin, 25);
+        assert!(selection.show_hidden_mods);
+        selection.set_all_filters(true);
+        assert_eq!(selection.mods, [true, true]);
+    }
+
+    #[test]
+    fn reports_hotkey_copy_failure_and_recognized_item_parse_errors() {
+        let (mut model, _) = ready_model();
+        let game = Some(GameVersion::Poe1);
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(None), game),
+            ClipboardLoad::Ignored
+        );
+        assert!(model.status.text(Locale::En).contains("Manual Copy"));
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some("Rarity: Rare".into())), game),
+            ClipboardLoad::Ignored
+        );
+        assert!(model.status.text(Locale::En).contains("missing item name"));
+    }
+
+    #[test]
+    fn official_trade_button_uses_results_then_current_filters_then_league() {
+        let (mut model, _) = ready_model();
+        model.locale = Locale::Ja;
+        model.market = MarketScope {
+            game: GameVersion::Poe1,
+            league: "A/B League".into(),
+        };
+        let page = "https://jp.pathofexile.com/trade/search/A%2FB%20League";
+        assert_eq!(model.price_browser_url(), page);
+        assert_eq!(
+            model.parse_clipboard(ITEM.to_owned(), Some(GameVersion::Poe1), false),
+            ClipboardLoad::New,
+        );
+        model.item.as_mut().unwrap().options.min_item_level = Some(84);
+        let url = model.price_browser_url();
+        assert!(url.starts_with(&format!("{page}?q=")));
+        assert!(url.contains("%22ilvl%22%3A%7B%22min%22%3A84%7D"));
+        model.prices = Some(empty_result());
+        assert_eq!(model.price_browser_url(), empty_result().official_trade_url);
     }
 
     #[test]
@@ -1147,12 +1972,207 @@ mod tests {
             assert!(!item.pseudos.is_empty());
             assert!(item.pseudos.iter().all(|selected| !selected));
             item.item.modifiers[1].stat_id = None;
+            item.show_hidden_mods = true;
+            assert!(!item.all_filters_selected());
             item.set_all_filters(true);
+            assert!(item.all_filters_selected());
             assert_eq!(item.mods, [true, false]);
             assert!(item.pseudos.iter().all(|selected| *selected));
+            item.mods[0] = false;
+            assert!(!item.all_filters_selected());
+            item.set_all_filters(true);
+            assert!(item.all_filters_selected());
             item.set_all_filters(false);
+            assert!(!item.all_filters_selected());
             assert!(item.query().stats.is_empty());
         }
+    }
+
+    #[test]
+    fn item_level_edit_enables_minimum_and_retains_text_when_disabled() {
+        let filter = MinimumFilter::ItemLevel;
+        let mut item =
+            parse_item_text(ITEM, &Catalog::builtin_seed(), Some(GameVersion::Poe1)).unwrap();
+        item.item_level = Some(85);
+        for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
+            let mut selection = ItemSelection::new(item.clone(), None);
+            selection.preset = preset;
+            assert_eq!(selection.minimum_text(filter), Some("85"));
+            assert_eq!(selection.query().min_item_level, None);
+            assert!(selection.edit_minimum(filter, "84"));
+            assert_eq!(selection.query().min_item_level, Some(84));
+            selection.set_minimum_enabled(filter, false);
+            assert_eq!(selection.query().min_item_level, None);
+            assert_eq!(selection.minimum_text(filter), Some("84"));
+            selection.set_minimum_enabled(filter, true);
+            assert_eq!(selection.query().min_item_level, Some(84));
+            for invalid in ["8x", "84.5", "-84", "4294967296"] {
+                assert!(!selection.edit_minimum(filter, invalid));
+                assert!(selection.has_uncommitted_minimum());
+                assert_eq!(selection.query().min_item_level, Some(84));
+            }
+            assert!(selection.edit_minimum(filter, ""));
+            assert!(!selection.has_uncommitted_minimum());
+            assert_eq!(selection.query().min_item_level, None);
+            selection.set_minimum_enabled(filter, true);
+            assert_eq!(selection.query().min_item_level, Some(85));
+        }
+        item.item_level = None;
+        let mut selection = ItemSelection::new(item, None);
+        assert_eq!(selection.minimum_text(filter), Some(""));
+        assert!(selection.edit_minimum(filter, "84"));
+        assert_eq!(selection.query().min_item_level, Some(84));
+    }
+
+    #[test]
+    fn socket_minimum_edits_apply_in_both_presets() {
+        let catalog = Catalog::builtin_seed();
+        for (game, property, cases) in [
+            (
+                GameVersion::Poe1,
+                "Sockets: W-W-W-W-W W",
+                &[
+                    (MinimumFilter::Sockets, "6", 5),
+                    (MinimumFilter::Links, "5", 4),
+                ][..],
+            ),
+            (
+                GameVersion::Poe2,
+                "Rune Sockets: S S",
+                &[(MinimumFilter::RuneSockets, "2", 1)][..],
+            ),
+        ] {
+            let text = format!("Item Class: Bows\nRarity: Normal\nBow\n--------\n{property}");
+            let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+            for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
+                let mut selection = ItemSelection::new(item.clone(), Some(&catalog));
+                selection.preset = preset;
+                for &(filter, initial, edited) in cases {
+                    let query_minimum = |selection: &ItemSelection| {
+                        let filters = selection.query().equipment;
+                        match filter {
+                            MinimumFilter::Sockets => filters.min_sockets,
+                            MinimumFilter::Links => filters.min_links,
+                            MinimumFilter::RuneSockets => filters.min_rune_sockets,
+                            MinimumFilter::ItemLevel => unreachable!(),
+                        }
+                    };
+                    assert_eq!(selection.minimum_text(filter), Some(initial));
+                    assert_eq!(query_minimum(&selection), None);
+                    selection.set_minimum_enabled(filter, true);
+                    assert_eq!(query_minimum(&selection), initial.parse().ok());
+                    assert!(selection.edit_minimum(filter, &edited.to_string()));
+                    assert_eq!(query_minimum(&selection), Some(edited));
+                    assert!(!selection.edit_minimum(filter, "2.5"));
+                    assert!(selection.has_uncommitted_minimum());
+                    assert_eq!(query_minimum(&selection), Some(edited));
+                    assert!(selection.edit_minimum(filter, ""));
+                    assert!(!selection.has_uncommitted_minimum());
+                    assert_eq!(query_minimum(&selection), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equipment_bounds_auto_select_and_pause_in_base_preset() {
+        let catalog = Catalog::builtin_seed();
+        let item = parse_item_text(
+            "Item Class: Bows\nRarity: Rare\nStorm Volley\nBow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 2",
+            &catalog,
+            Some(GameVersion::Poe1),
+        ).unwrap();
+        let mut selection = ItemSelection::new(item, Some(&catalog));
+        let total = ModRow::Equipment(0);
+        let physical = ModRow::Equipment(1);
+        assert_eq!(
+            selection.hidden_reason(physical),
+            Some(HiddenModReason::RedundantMetric)
+        );
+        assert!(!selection.is_row_visible(physical));
+        selection.set_all_filters(true);
+        assert!(selection.all_filters_selected());
+        let query = selection.query();
+        assert_eq!(query.equipment.dps.min, Some(270.0));
+        assert_eq!(query.equipment.aps.min, Some(1.8));
+        assert!(query.equipment.pdps.is_empty());
+        selection.set_all_filters(false);
+        assert!(!selection.row_selected(total));
+        assert!(!selection.edit_bounds(total, "310", "300"));
+        assert!(selection.edit_bounds(total, "260.5", "340"));
+        assert!(selection.row_selected(total));
+        let bounds = RangeFilter {
+            min: Some(260.5),
+            max: Some(340.0),
+        };
+        assert_eq!(selection.query().equipment.dps, bounds);
+        selection.show_hidden_mods = true;
+        selection.set_row_selected(physical, true);
+        selection.show_hidden_mods = false;
+        assert!(selection.is_row_visible(physical));
+        selection.preset = AppraisalPreset::BaseItem;
+        assert!(selection.query().equipment.dps.is_empty());
+        selection.preset = AppraisalPreset::Finished;
+        assert_eq!(selection.query().equipment.dps, bounds);
+    }
+
+    #[test]
+    fn direct_bound_edits_apply_to_each_row_and_empty_text_clears_overrides() {
+        let (mut model, _) = ready_model();
+        assert_eq!(
+            model.parse_clipboard(ITEM.to_owned(), None, false),
+            ClipboardLoad::New
+        );
+        let selection = model.item.as_mut().unwrap();
+        let first = ModRow::Modifier(0);
+        let second = ModRow::Modifier(1);
+        let pseudo = ModRow::Pseudo(0);
+        assert!(selection.edit_bounds(first, " 70 ", ""));
+        assert!(selection.edit_bounds(first, " 70 ", "90"));
+        assert!(selection.edit_bounds(second, "14", ""));
+        assert!(selection.edit_bounds(pseudo, "", "120"));
+        assert!(!selection.edit_bounds(first, "100", "90"));
+        assert!(!selection.edit_bounds(first, "70", "NaN"));
+        assert!(!selection.edit_bounds(first, "-", "90"));
+        assert_eq!(
+            selection.bounds(first),
+            ModBounds {
+                min: Some(70.),
+                max: Some(90.)
+            }
+        );
+        assert_eq!(
+            selection.bounds(second),
+            ModBounds {
+                min: Some(14.),
+                max: None
+            }
+        );
+        assert_eq!(
+            selection.bounds(pseudo),
+            ModBounds {
+                min: None,
+                max: Some(120.)
+            }
+        );
+        assert!(selection.edit_bounds(first, "100", "125"));
+        assert!(selection.edit_bounds(first, "", "125"));
+        assert_eq!(
+            selection.bounds(first),
+            ModBounds {
+                min: None,
+                max: Some(125.)
+            }
+        );
+        assert!(selection.edit_bounds(first, "", " "));
+        assert_eq!(selection.bounds(first), ModBounds::default());
+        assert!(
+            selection
+                .query()
+                .stats
+                .iter()
+                .any(|stat| stat.min == Some(86.) && stat.max.is_none())
+        );
     }
 
     #[test]
@@ -1206,6 +2226,234 @@ mod tests {
             min: Some(90.0),
             max: None,
         }));
+    }
+
+    #[test]
+    fn divine_life_flask_rows_are_selectable_and_invert_edited_bounds() {
+        const JA: &str = include_str!("../../faustx-core/tests/fixtures/divine_life_flask_ja.txt");
+        const EN: &str = include_str!("../../faustx-core/tests/fixtures/divine_life_flask_en.txt");
+        const RATE: &str = "explicit.stat_173226756";
+        let catalog = Catalog::read_json(
+            &include_bytes!("../../faustx-core/tests/fixtures/divine_life_flask_catalog.json")[..],
+        )
+        .unwrap();
+        let (mut model, _) = ready_model();
+        model.dictionary = Some(CoreService::new(catalog).dictionary());
+        for (text, base) in [(JA, "神々しいライフフラスコ"), (EN, "Divine Life Flask")] {
+            assert_eq!(
+                model.parse_clipboard(text.into(), Some(GameVersion::Poe1), false),
+                ClipboardLoad::New,
+            );
+            let selection = model.item.as_mut().unwrap();
+            assert_eq!(selection.item.base_type, base);
+            assert_eq!(selection.selectable_filter_count(), 3);
+            selection.set_all_filters(true);
+            assert_eq!(selection.mods, [true, true, true]);
+            let rate = ModRow::Modifier(1);
+            assert!(selection.item.modifiers[1].negated);
+            let expected = |min, max| faustx_core::StatFilter {
+                stat_id: RATE.into(),
+                min,
+                max,
+            };
+            assert_eq!(selection.bounds(rate), ModBounds::default());
+            assert!(
+                selection
+                    .query()
+                    .stats
+                    .contains(&expected(None, Some(-29.7)))
+            );
+            assert!(selection.edit_bounds(rate, "30", "35"));
+            assert!(
+                selection
+                    .query()
+                    .stats
+                    .contains(&expected(Some(-35.0), Some(-30.0)))
+            );
+            assert!(selection.edit_bounds(rate, "", "35"));
+            assert!(
+                selection
+                    .query()
+                    .stats
+                    .contains(&expected(Some(-35.0), None))
+            );
+            assert!(selection.edit_bounds(rate, "30", ""));
+            assert!(
+                selection
+                    .query()
+                    .stats
+                    .contains(&expected(None, Some(-30.0)))
+            );
+            assert!(selection.edit_bounds(rate, "", ""));
+            assert!(
+                selection
+                    .query()
+                    .stats
+                    .contains(&expected(None, Some(-29.7)))
+            );
+        }
+
+        let text = format!("{EN}\n--------\n50% increased Recovery rate");
+        assert_eq!(
+            model.parse_clipboard(text, Some(GameVersion::Poe1), false),
+            ClipboardLoad::New,
+        );
+        let selection = model.item.as_mut().unwrap();
+        selection.set_all_filters(true);
+        assert!(selection.edit_bounds(ModRow::Modifier(1), "30", "35"));
+        assert!(selection.query().stats.contains(&faustx_core::StatFilter {
+            stat_id: RATE.into(),
+            min: Some(10.0),
+            max: Some(20.0),
+        }));
+    }
+
+    #[test]
+    fn appraisal_presets_preserve_mod_bounds_and_apply_scope_and_influence() {
+        let (mut model, jobs) = ready_model();
+        let text = format!("{ITEM}\n--------\nShaper Item\nElder Item");
+        assert_eq!(model.parse_clipboard(text, None, false), ClipboardLoad::New);
+        let catalog = Catalog::builtin_seed();
+        let selection = model.item.as_mut().unwrap();
+        let bounds = ModBounds {
+            min: Some(70.0),
+            max: Some(90.0),
+        };
+        assert!(selection.set_bounds(ModRow::Modifier(0), bounds));
+        selection.pseudos[0] = true;
+        selection.options.min_item_level = Some(84);
+        selection.influences[1] = true;
+        let finished = selection.query();
+        assert_eq!(
+            finished.to_official_payload(&catalog)["query"]["type"],
+            "Two-Stone Ring"
+        );
+        assert_eq!(finished.influences, [faustx_core::Influence::Elder]);
+        assert_eq!(finished.stats.len(), 2);
+
+        selection.preset = AppraisalPreset::BaseItem;
+        selection.scope_base = false;
+        selection.price_currency = Some("divine".into());
+        model.search_prices();
+        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a price search");
+        };
+        assert!(search.query.stats.is_empty());
+        assert!(search.query.rarity.is_none());
+        assert_eq!(search.query.min_item_level, Some(84));
+        assert_eq!(search.query.influences, [faustx_core::Influence::Elder]);
+        let payload = search.query.to_official_payload(&catalog);
+        assert!(payload["query"].get("type").is_none());
+        assert_eq!(
+            payload["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+            "accessory.ring"
+        );
+        assert_eq!(
+            payload["query"]["filters"]["trade_filters"]["filters"]["price"]["option"],
+            "divine"
+        );
+
+        let selection = model.item.as_mut().unwrap();
+        selection.preset = AppraisalPreset::Finished;
+        assert_eq!(selection.bounds(ModRow::Modifier(0)), bounds);
+        assert_eq!(selection.query().stats, finished.stats);
+    }
+
+    #[test]
+    fn base_item_preset_uses_english_base_instead_of_the_unique_name() {
+        let catalog = Catalog::builtin_seed();
+        let item = parse_item_text(
+            "アイテムクラス: ベルト\nレアリティ：ユニーク\nヘッドハンター\n革のベルト",
+            &catalog,
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        let mut selection = ItemSelection::new(item, Some(&catalog));
+        assert_eq!(
+            selection.query().to_official_payload(&catalog)["query"]["name"],
+            "Headhunter"
+        );
+        selection.preset = AppraisalPreset::BaseItem;
+        let query = selection.query().to_official_payload(&catalog);
+        assert_eq!(query["query"]["type"], "Leather Belt");
+        assert!(query["query"].get("name").is_none());
+        assert!(
+            query["query"]["filters"]["type_filters"]["filters"]
+                .get("rarity")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn restores_the_primary_dual_currency_for_the_copied_items_game() {
+        let (mut model, _) = ready_model();
+        let catalog = Catalog::builtin_seed();
+        for (game, saved, restored) in [
+            (GameVersion::Poe1, "exalted_divine", "chaos_divine"),
+            (GameVersion::Poe2, "chaos_divine", "exalted_divine"),
+            (GameVersion::Poe1, "chaos_divine", "chaos_divine"),
+            (GameVersion::Poe2, "exalted_divine", "exalted_divine"),
+        ] {
+            model.settings.saved_price_currency = Some(saved.into());
+            model.set_item(Some(parse_item_text(ITEM, &catalog, Some(game)).unwrap()));
+            let selection = model.item.as_ref().unwrap();
+            assert_eq!(selection.price_currency.as_deref(), Some(restored));
+            assert_eq!(
+                selection.query().to_official_payload(&catalog)["query"]["filters"]["trade_filters"]
+                    ["filters"]["price"]["option"],
+                restored
+            );
+        }
+    }
+
+    #[test]
+    fn listing_filters_persist_across_items_and_restarts_only_when_enabled() -> std::io::Result<()>
+    {
+        use faustx_core::{CorruptedFilter, ListedWithin, TradeStatus};
+
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let (mut model, _) = ready_model();
+        model.data_dir = Some(directory.0.clone());
+        assert_eq!(
+            model.parse_clipboard(ITEM.into(), None, false),
+            ClipboardLoad::New
+        );
+        model.update_trade_filters(|item| {
+            item.options.status = TradeStatus::Instant;
+            item.options.listed_within = ListedWithin::TwoWeeks;
+            item.options.corrupted = CorruptedFilter::No;
+            item.options.min_item_level = Some(84);
+            item.price_currency = Some("exalted".into());
+            item.margin = 15;
+        });
+        model.persist_settings();
+        assert_eq!(
+            model.parse_clipboard(ITEM.replace("Storm Coil", "Storm Eye"), None, false),
+            ClipboardLoad::New
+        );
+        let selection = model.item.unwrap();
+        assert_eq!(selection.options.min_item_level, None);
+        let mut restored = Model::new(None, Some(directory.0.clone()));
+        restored.set_item(Some(selection.item.clone()));
+        let item = restored.item.as_ref().unwrap();
+        assert_eq!(item.options.status, TradeStatus::Instant);
+        assert_eq!(item.options.listed_within, ListedWithin::TwoWeeks);
+        assert_eq!(item.options.corrupted, CorruptedFilter::No);
+        assert_eq!(item.price_currency.as_deref(), Some("exalted"));
+        assert_eq!(item.margin, 15);
+
+        restored.remember_trade_filters(false);
+        restored.update_trade_filters(|item| item.margin = 20);
+        restored.persist_settings();
+        let mut disabled = Model::new(None, Some(directory.0.clone()));
+        disabled.set_item(Some(selection.item));
+        let item = disabled.item.unwrap();
+        assert!(!disabled.settings.remember_trade_filters);
+        assert_eq!(disabled.settings.saved_mod_margin, 15);
+        assert_eq!(item.options, QueryOptions::default());
+        assert_eq!(item.price_currency, None);
+        assert_eq!(item.margin, 10);
+        Ok(())
     }
 
     #[test]
@@ -1271,20 +2519,39 @@ mod tests {
     #[test]
     fn continuous_appraisal_keeps_only_the_latest_search_and_stops_on_rate_limit() {
         let (mut model, jobs) = ready_model();
-        for name in ["Chaos Orb", "Divine Orb", "Exalted Orb"] {
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nChaos Orb".into())), None),
+            ClipboardLoad::New
+        );
+        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+            unreachable!("hotkey dispatched a different job");
+        };
+        assert_eq!(search.title, "カオスオーブ / Chaos Orb");
+        model.prices = Some(empty_result());
+        model.external_search = Some(search.clone());
+        model.reference_price = Some(Err(ReferenceError::Unavailable));
+        for name in ["Divine Orb", "Exalted Orb"] {
             assert_eq!(
                 model.apply_hotkey_copy(Ok(Some(format!("Rarity: Currency\n{name}"))), None),
                 ClipboardLoad::New
             );
         }
         assert_eq!(model.item.as_ref().unwrap().item.name, "Exalted Orb");
-        assert!(
-            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.title == "Chaos Orb")
-        );
+        assert!(model.prices.is_none());
+        assert!(model.external_search.is_none());
+        assert!(model.reference_price.is_none());
         assert!(jobs.try_recv().is_err());
-        model.receive(Event::Complete(Err(JobError::Detail("test".into()))));
+        model.receive(Event::Complete(Ok(Output::Prices(Box::new(
+            PricesOutput {
+                search,
+                prices: empty_result(),
+                history: vec![],
+                history_warning: None,
+            },
+        )))));
+        assert!(model.prices.is_none());
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.title == "Exalted Orb")
+            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.title == "高貴なオーブ / Exalted Orb")
         );
         model.apply_hotkey_copy(Ok(Some("Rarity: Currency\nDivine Orb".into())), None);
         model.receive(Event::Complete(Err(JobError::RateLimit(60))));
@@ -1458,6 +2725,26 @@ mod tests {
         model.receive(Event::LeaguesSynced(game, vec!["Current".into()]));
         assert_eq!(model.available_leagues(), ["New"]);
         assert_eq!(model.status.text(Locale::En), "Leagues updated");
+    }
+
+    #[test]
+    fn league_sync_prefers_a_public_challenge_and_preserves_explicit_private_selection() {
+        let (mut model, _) = ready_model();
+        let game = model.market.game;
+        let leagues = [
+            "Private Gauntlet (PL12345)",
+            "Standard (PL999)",
+            "Standard",
+            "Current",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        model.receive(Event::LeaguesSynced(game, leagues.clone()));
+        assert_eq!(model.market.league, "Current");
+        assert_eq!(model.available_leagues(), leagues);
+        model.select_league(leagues[0].clone());
+        model.receive(Event::LeaguesSynced(game, leagues));
+        assert_eq!(model.market.league, "Private Gauntlet (PL12345)");
     }
 
     #[test]
@@ -1694,6 +2981,7 @@ mod tests {
                 account_name: None,
                 indexed_at: None,
                 item_name: "Ring".into(),
+                item_level: None,
             }],
             checked_at_unix_secs: 0,
         };
