@@ -3,7 +3,7 @@ use faustx_core::{
 };
 use gpui_kit::{
     Context, Div, Focusable, ParentElement, Styled, Window,
-    base::Disableable,
+    base::{Disableable, StyledExt},
     component::{
         Sizable,
         button::{Button, ButtonVariants},
@@ -11,14 +11,17 @@ use gpui_kit::{
         switch::Switch,
     },
     div,
+    prelude::FluentBuilder,
+    px, rgb,
 };
 
 use super::{
-    Field, Overlay, SavedView, SelectionButton, active_palette, command_card, game_label, heading,
-    hint, pill_badge, preview, section_body, section_card, section_header, segment, tr,
+    Field, Overlay, SavedView, SelectionButton, active_palette, command_card, game_label, hint,
+    kind_tag, pill_badge, preview, section_body, section_card, segment, striped_row, sub_card, tr,
 };
 use crate::{
     model::Model,
+    theme::{readable_text, tint},
     worker::{SavedAction, Search},
 };
 
@@ -42,6 +45,11 @@ pub(super) struct BookmarkEdit {
 impl Overlay {
     pub(super) fn saved_and_history(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let saved = format!(
+            "{} ({})",
+            tr(locale, "保存", "Saved"),
+            Self::bookmark_count(model),
+        );
         let history = format!(
             "{} ({})",
             tr(locale, "履歴", "History"),
@@ -52,30 +60,34 @@ impl Overlay {
             .flex_col()
             .gap_2()
             .child(
-                segment(cx).children(
-                    [
-                        (
-                            SavedView::Bookmarks,
-                            "saved-bookmarks",
-                            tr(locale, "保存", "Saved").to_owned(),
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        segment(cx).children(
+                            [
+                                (SavedView::Bookmarks, "saved-bookmarks", saved),
+                                (SavedView::History, "saved-history", history),
+                            ]
+                            .map(|(view, id, label)| {
+                                Button::new(id)
+                                    .small()
+                                    .ghost()
+                                    .tooltip(label.clone())
+                                    .label(label)
+                                    .highlight_selected(self.saved_view == view)
+                                    .on_click(cx.listener(move |overlay, _, window, cx| {
+                                        overlay.focus_overlay(window, cx);
+                                        overlay.saved_view = view;
+                                        overlay.scroll_to_top();
+                                        cx.notify();
+                                    }))
+                            }),
                         ),
-                        (SavedView::History, "saved-history", history),
-                    ]
-                    .map(|(view, id, label)| {
-                        Button::new(id)
-                            .small()
-                            .ghost()
-                            .tooltip(label.clone())
-                            .label(label)
-                            .highlight_selected(self.saved_view == view)
-                            .on_click(cx.listener(move |overlay, _, window, cx| {
-                                overlay.focus_overlay(window, cx);
-                                overlay.saved_view = view;
-                                overlay.scroll_to_top();
-                                cx.notify();
-                            }))
-                    }),
-                ),
+                    )
+                    .child(Self::live_controls(model, cx).ml_auto()),
             )
             .child(if self.saved_view == SavedView::History {
                 Self::history_panel(model, cx)
@@ -90,57 +102,76 @@ impl Overlay {
             .saved_bookmarks(self.value(Field::BookmarkFilter))
             .collect();
         let palette = active_palette(model);
+        let filter_label = Self::bookmark_filter_label(locale);
         let controls = section_body()
+            .gap_1()
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap_1()
                     .child(Self::folder_filter(model, cx))
-                    .child(Self::live_controls(model, cx)),
-            )
-            .child(self.folder_controls(model, cx))
-            .child(self.labeled_input(
-                cx,
-                Field::BookmarkFilter,
-                tr(locale, "ブックマークを絞り込み", "Filter bookmarks"),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
                     .child(
-                        Self::model_button(
-                            cx,
-                            "export-bookmarks",
-                            tr(locale, "JSON コピー", "Copy JSON"),
-                            |model| {
-                                model.save_action(SavedAction::Export(model.saved_folder.clone()));
-                            },
-                        )
-                        .disabled(!model.can_submit()),
+                        Button::new("manage-folders")
+                            .small()
+                            .ghost()
+                            .label(tr(locale, "+ フォルダ", "+ Folder"))
+                            .highlight_selected(self.collapsible.folder_manager_open)
+                            .on_click(cx.listener(|overlay, _, window, cx| {
+                                overlay.focus_overlay(window, cx);
+                                overlay.collapsible.folder_manager_open =
+                                    !overlay.collapsible.folder_manager_open;
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        Self::clipboard_button(
-                            cx,
-                            "import-bookmarks",
-                            tr(locale, "インポート", "Import"),
-                            Model::import_clipboard,
-                        )
-                        .disabled(!model.can_submit()),
-                    )
-                    .child(
-                        Self::clipboard_button(
-                            cx,
-                            "import-official-trade",
-                            tr(locale, "URL / JSON 取込", "Import URL / JSON"),
-                            Model::import_official_clipboard,
-                        )
-                        .disabled(!model.can_submit()),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .ml_auto()
+                            .child(
+                                Self::clipboard_button(
+                                    cx,
+                                    "import-official-trade",
+                                    tr(locale, "URL / JSON 取込", "Import URL / JSON"),
+                                    Model::import_official_clipboard,
+                                )
+                                .disabled(!model.can_submit()),
+                            )
+                            .child(
+                                Self::clipboard_button(
+                                    cx,
+                                    "import-bookmarks",
+                                    tr(locale, "インポート", "Import"),
+                                    Model::import_clipboard,
+                                )
+                                .disabled(!model.can_submit()),
+                            )
+                            .child(
+                                Self::model_button(
+                                    cx,
+                                    "export-bookmarks",
+                                    tr(locale, "JSON コピー", "Copy JSON"),
+                                    |model| {
+                                        model.save_action(SavedAction::Export(
+                                            model.saved_folder.clone(),
+                                        ));
+                                    },
+                                )
+                                .disabled(!model.can_submit()),
+                            ),
                     ),
+            )
+            .children(
+                (self.collapsible.folder_manager_open || self.confirming_folder.is_some())
+                    .then(|| self.folder_controls(model, cx)),
+            )
+            .child(
+                Input::new(self.input(Field::BookmarkFilter))
+                    .small()
+                    .aria_label(filter_label),
             );
         let mut panel = div()
             .flex()
@@ -150,34 +181,49 @@ impl Overlay {
         if model.workflow.live_status.is_some() || !model.workflow.notifications.is_empty() {
             panel = panel.child(Self::live_notifications(model, cx));
         }
+        let mut bookmarks = section_card(palette);
         if matches.is_empty() {
-            panel = panel.child(hint(
+            bookmarks = bookmarks.child(section_body().child(hint(
                 cx,
                 tr(
                     locale,
                     "対象のブックマークがありません。",
                     "No matching bookmarks.",
                 ),
-            ));
+            )));
         }
-        panel.children(
-            matches
-                .into_iter()
-                .enumerate()
-                .map(|(index, (folder, bookmark))| {
-                    self.bookmark_row(model, folder, bookmark, index, cx)
-                }),
-        )
+        panel.child(bookmarks.children(matches.into_iter().enumerate().map(
+            |(index, (folder, bookmark))| self.bookmark_row(model, folder, bookmark, index, cx),
+        )))
+    }
+
+    pub(super) fn bookmark_filter_label(locale: faustx_core::Locale) -> &'static str {
+        tr(locale, "ブックマークを絞り込み", "Filter bookmarks")
+    }
+
+    fn bookmark_count(model: &Model) -> usize {
+        model
+            .local
+            .saved
+            .folders
+            .iter()
+            .map(|folder| folder.bookmarks.len())
+            .sum()
     }
 
     fn folder_filter(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let all = format!(
+            "{} ({})",
+            tr(locale, "すべて", "All"),
+            Self::bookmark_count(model)
+        );
         div()
             .flex()
             .flex_wrap()
-            .gap_2()
+            .gap_1()
             .child(
-                Self::model_button(cx, "all-folders", tr(locale, "すべて", "All"), |model| {
+                Self::model_button(cx, "all-folders", all, |model| {
                     model.saved_folder = None;
                 })
                 .highlight_selected(model.saved_folder.is_none()),
@@ -195,7 +241,11 @@ impl Overlay {
                         Self::model_button(
                             cx,
                             ("filter-folder", index),
-                            preview(&folder.title, 30),
+                            format!(
+                                "{} ({})",
+                                preview(&folder.title, 30),
+                                folder.bookmarks.len()
+                            ),
                             move |model| model.saved_folder = Some(id.clone()),
                         )
                         .highlight_selected(selected)
@@ -217,18 +267,28 @@ impl Overlay {
                     model.save_action(SavedAction::CreateFolder(title.clone()));
                 });
             }));
-        let mut controls = div().flex().flex_col().gap_2().child(
-            div()
-                .flex()
-                .items_end()
-                .gap_2()
-                .child(self.labeled_input(
-                    cx,
-                    Field::FolderTitle,
-                    tr(locale, "新規フォルダ名", "New folder name"),
-                ))
-                .child(create),
-        );
+        let mut controls = sub_card(active_palette(model))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .gap_2()
+                    .child(hint(cx, tr(locale, "新規フォルダ名", "New folder name")).text_xs())
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(self.input(Field::FolderTitle))
+                                .small()
+                                .aria_label(tr(locale, "新規フォルダ名", "New folder name")),
+                        ),
+                    )
+                    .child(create),
+            );
         if let Some(folder) = model
             .local
             .saved
@@ -281,142 +341,194 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
+        let league = bookmark.effective_league(model.active_league(bookmark.game));
+        let palette = active_palette(model);
+        let colors = palette.categories();
+        let watched = model.workflow.watched.contains(&bookmark.id);
+        let target_hit = model.workflow.notifications.iter().any(|entry| {
+            entry.notice.bookmark_id == bookmark.id && entry.notice.matched_target_count > 0
+        });
+        let background = if target_hit {
+            tint(palette.panel, colors.live_search, 6)
+        } else {
+            palette.panel
+        };
+        let editing = model.editing_bookmark.as_ref() == Some(&bookmark.id);
+        let title = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .min_w_0()
+                    .font_semibold()
+                    .truncate()
+                    .child(bookmark.title.clone()),
+            )
+            .children(
+                [
+                    (
+                        watched,
+                        tr(locale, "監視中", "Watching"),
+                        colors.live_search,
+                    ),
+                    (
+                        target_hit,
+                        tr(locale, "目標価格以下", "Target hit"),
+                        colors.live_search,
+                    ),
+                    (
+                        bookmark.follow_active_league,
+                        tr(locale, "リーグ追従", "Follows active league"),
+                        palette.highlight,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(show, _, _)| *show)
+                .map(|(_, label, color)| pill_badge(label, color, palette)),
+            )
+            .children(bookmark.target_price.as_ref().map(|price| {
+                pill_badge(
+                    format!(
+                        "{} ≤ {} {}",
+                        tr(locale, "目標", "Target"),
+                        price.max_amount,
+                        price.currency
+                    ),
+                    colors.currency,
+                    palette,
+                )
+            }))
+            .children(
+                (!editing)
+                    .then(|| Self::bookmark_actions(model, folder, bookmark, index, watched, cx)),
+            );
+        striped_row(
+            palette,
+            (watched || target_hit).then_some(colors.live_search),
+        )
+        .bg(rgb(background))
+        .text_color(rgb(readable_text(palette.text, background)))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .py_1()
+        .child(title)
+        .child(Self::bookmark_metadata(
+            model, folder, bookmark, league, background,
+        ))
+        .children(
+            editing.then(|| sub_card(palette).child(self.bookmark_editor(model, bookmark, cx))),
+        )
+    }
+
+    fn bookmark_actions(
+        model: &Model,
+        folder: &SavedTradeFolder,
+        bookmark: &SavedTradeBookmark,
+        index: usize,
+        watched: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
         let delete_id = bookmark.id.clone();
         let league = bookmark.effective_league(model.active_league(bookmark.game));
         let search = Search {
             query: bookmark.query.clone(),
             league: league.to_owned(),
             title: bookmark.title.clone(),
+            appraisal: bookmark.appraisal.clone(),
         };
-        let palette = active_palette(model);
-        let row = section_body().gap_1().child(hint(
-            cx,
-            format!(
-                "{} · {} · {}",
-                game_label(bookmark.game),
-                league,
-                folder.title
-            ),
-        ));
-        let card = section_card(palette)
-            .child(section_header(palette).child(Self::bookmark_heading(model, bookmark)));
-        if model.editing_bookmark.as_ref() == Some(&bookmark.id) {
-            return card.child(row.child(self.bookmark_editor(model, bookmark, cx)));
-        }
-        let watched = model.workflow.watched.contains(&bookmark.id);
         let watch_id = bookmark.id.clone();
         let edit = bookmark.clone();
         let folder_id = folder.id.clone();
-        card.child(
-            row.children(
+        div()
+            .ml_auto()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                Self::model_button(
+                    cx,
+                    ("watch-bookmark", index),
+                    if watched {
+                        tr(locale, "監視 ON", "Watch ON")
+                    } else {
+                        tr(locale, "監視 OFF", "Watch OFF")
+                    },
+                    move |model| model.watch_bookmark(watch_id.clone()),
+                )
+                .when(watched, |button| button.success().outline())
+                .disabled(!model.can_submit()),
+            )
+            .child(
+                Self::replay_button(cx, ("search-bookmark", index), search, model)
+                    .primary()
+                    .outline(),
+            )
+            .child(
+                Button::new(("edit-bookmark", index))
+                    .small()
+                    .label(tr(locale, "編集", "Edit"))
+                    .disabled(!model.can_submit())
+                    .on_click(cx.listener(move |overlay, _, window, cx| {
+                        overlay.start_bookmark_edit(&edit, &folder_id, window, cx);
+                    })),
+            )
+            .child(
+                Self::model_button(
+                    cx,
+                    ("delete-bookmark", index),
+                    tr(locale, "削除", "Delete"),
+                    move |model| model.save_action(SavedAction::Delete(delete_id.clone())),
+                )
+                .ghost()
+                .disabled(!model.can_submit()),
+            )
+    }
+
+    fn bookmark_metadata(
+        model: &Model,
+        folder: &SavedTradeFolder,
+        bookmark: &SavedTradeBookmark,
+        league: &str,
+        background: u32,
+    ) -> Div {
+        let locale = model.locale;
+        let palette = active_palette(model);
+        let colors = palette.categories();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgb(readable_text(palette.secondary, background)))
+            .child(format!(
+                "{} · {league} · {}",
+                game_label(bookmark.game),
+                folder.title
+            ))
+            .children(
+                bookmark
+                    .tags
+                    .iter()
+                    .map(|tag| kind_tag(tag.clone(), colors.equipment, palette)),
+            )
+            .children(
                 [
-                    (tr(locale, "タグ", "Tags"), bookmark.tags.join(", ")),
-                    (tr(locale, "メモ", "Note"), bookmark.note.clone()),
+                    (tr(locale, "メモ", "Note"), &bookmark.note),
                     (
                         tr(locale, "目標価格メモ", "Target price note"),
-                        bookmark.target_price_note.clone(),
-                    ),
-                    (
-                        tr(locale, "目標価格", "Target price"),
-                        bookmark
-                            .target_price
-                            .as_ref()
-                            .map_or_else(String::new, |price| {
-                                format!("{} {}", price.max_amount, price.currency)
-                            }),
+                        &bookmark.target_price_note,
                     ),
                 ]
                 .into_iter()
                 .filter(|(_, value)| !value.is_empty())
-                .map(|(label, value)| hint(cx, format!("{label} · {value}"))),
+                .map(|(label, value)| div().min_w_0().child(format!("{label} · {value}"))),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Self::model_button(
-                            cx,
-                            ("watch-bookmark", index),
-                            if watched {
-                                tr(locale, "監視 ON", "Watch ON")
-                            } else {
-                                tr(locale, "監視 OFF", "Watch OFF")
-                            },
-                            move |model| model.watch_bookmark(watch_id.clone()),
-                        )
-                        .highlight_selected(watched)
-                        .disabled(!model.can_submit()),
-                    )
-                    .child(Self::replay_button(
-                        cx,
-                        ("search-bookmark", index),
-                        search,
-                        model,
-                    ))
-                    .child(
-                        Button::new(("edit-bookmark", index))
-                            .small()
-                            .label(tr(locale, "編集", "Edit"))
-                            .disabled(!model.can_submit())
-                            .on_click(cx.listener(move |overlay, _, window, cx| {
-                                overlay.start_bookmark_edit(&edit, &folder_id, window, cx);
-                            })),
-                    )
-                    .child(
-                        Self::model_button(
-                            cx,
-                            ("delete-bookmark", index),
-                            tr(locale, "削除", "Delete"),
-                            move |model| model.save_action(SavedAction::Delete(delete_id.clone())),
-                        )
-                        .disabled(!model.can_submit()),
-                    ),
-            ),
-        )
-    }
-
-    fn bookmark_heading(model: &Model, bookmark: &SavedTradeBookmark) -> Div {
-        let locale = model.locale;
-        let palette = active_palette(model);
-        div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .child(heading(bookmark.title.clone()))
-            .children(bookmark.follow_active_league.then(|| {
-                pill_badge(
-                    tr(locale, "リーグ追従", "Follows active league"),
-                    palette.highlight,
-                    palette,
-                )
-            }))
-            .children(
-                model
-                    .workflow
-                    .notifications
-                    .iter()
-                    .any(|entry| {
-                        entry.notice.bookmark_id == bookmark.id
-                            && entry.notice.matched_target_count > 0
-                    })
-                    .then(|| {
-                        pill_badge(
-                            tr(locale, "目標価格以下", "Target hit"),
-                            palette.categories().live_search,
-                            palette,
-                        )
-                    }),
-            )
-            .children(model.workflow.watched.contains(&bookmark.id).then(|| {
-                pill_badge(
-                    tr(locale, "監視中", "Watching"),
-                    palette.categories().live_search,
-                    palette,
-                )
-            }))
     }
 
     fn start_bookmark_edit(

@@ -207,6 +207,7 @@ fn seed_items(catalog: &mut Catalog, game: GameVersion) {
         catalog.currencies.push(CurrencyEntry {
             game,
             id: id.to_owned(),
+            category: None,
             metadata_id: format!("Metadata/Items/Currency/{metadata}"),
             exchange_icon_stem: None,
             icon_path: builtin_currency_icon(game, id).map(str::to_owned),

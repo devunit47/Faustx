@@ -1,3 +1,5 @@
+mod appraisal;
+mod currency_rates;
 mod equipment;
 #[cfg(test)]
 mod hidden_mod_tests;
@@ -14,10 +16,8 @@ use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
     FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope,
     ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
-    SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, StatKind, TradeQuery, TradeStatus,
-    build_trade_query, compare_items,
-    exchange::{CurrencyConversion, ExchangeSnapshot},
-    official_trade_url, parse_item_text,
+    SavedAppraisalQueryShape, SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, StatKind,
+    TradeQuery, TradeStatus, build_trade_query, compare_items, official_trade_url, parse_item_text,
     query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
@@ -28,12 +28,15 @@ use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
 use crate::worker::{
     Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, Output, PricesOutput,
-    RATES_FILE, SAVED_FILE, SavedAction, Search, catalog_needs_sync,
+    SAVED_FILE, SavedAction, Search, catalog_needs_sync,
 };
 use crate::{
     settings::{Settings, game_key, trade_leagues},
     theme::{self, Themes},
 };
+use currency_rates::CurrencyRates;
+pub use currency_rates::WatchPairError;
+pub use faustx_core::SavedAppraisalPreset as AppraisalPreset;
 use workflow::WorkflowModel;
 pub use workflow::{LiveNotice, WhisperRow};
 
@@ -56,7 +59,9 @@ pub fn display_base_type(item: &ParsedItem, locale: Locale) -> String {
             .as_ref()
             .or(item.localized_name.as_ref())
     };
-    let fallback = if unknown_base_type(item) {
+    let fallback = if item.base_type.is_empty() {
+        &item.name
+    } else if unknown_base_type(item) {
         match locale {
             Locale::Ja => "ベースタイプ不明",
             Locale::En => "Unknown base type",
@@ -133,18 +138,13 @@ pub struct ItemSelection {
     mod_bounds: Vec<ModBounds>,
     pseudo_bounds: Vec<ModBounds>,
     mod_selection_source: ModSelectionSource,
+    query_shape: Option<SavedAppraisalQueryShape>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModSelectionSource {
     Initial,
     Edited,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AppraisalPreset {
-    Finished,
-    BaseItem,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -458,6 +458,7 @@ impl ItemSelection {
             mod_bounds: vec![ModBounds::default(); item.modifiers.len()],
             pseudo_bounds: vec![ModBounds::default(); item.pseudos.len()],
             mod_selection_source: ModSelectionSource::Initial,
+            query_shape: None,
             item,
         }
     }
@@ -529,7 +530,7 @@ impl ItemSelection {
         self.pseudos = pseudos;
         self.pseudo_bounds = pseudo_bounds;
         for row in &mut equipment {
-            if let Some(old) = self.equipment.iter().find(|old| old.label == row.label) {
+            if let Some(old) = self.equipment.iter().find(|old| old.metric == row.metric) {
                 row.enabled = old.enabled;
                 row.bounds = old.bounds;
             }
@@ -706,8 +707,13 @@ impl ItemSelection {
                 let modifier = &self.item.modifiers[index];
                 (modifier.trade_value(), modifier.negated)
             }
-            ModRow::Pseudo(index) => (Some(self.item.pseudos[index].value), false),
-            ModRow::Equipment(index) => (Some(self.equipment[index].value), false),
+            ModRow::Pseudo(index) => (
+                self.query_shape
+                    .is_none()
+                    .then_some(self.item.pseudos[index].value),
+                false,
+            ),
+            ModRow::Equipment(index) => (self.equipment[index].value, false),
         }
     }
 
@@ -843,7 +849,7 @@ impl ItemSelection {
             min_margin: f64::from(self.margin) / 100.0,
             ..self.options.clone()
         };
-        if self.preset == AppraisalPreset::BaseItem {
+        if self.preset == AppraisalPreset::BaseItem || self.query_shape.is_some() {
             let mut query = build_trade_query(
                 &self.item,
                 &QueryOptions {
@@ -851,12 +857,17 @@ impl ItemSelection {
                     ..options
                 },
             );
-            query.rarity = None;
-            if self.item.rarity == ItemRarity::Unique {
-                query.item_identity = None;
-                query.name = None;
-                query.base_type = self.scope_base.then(|| self.english_base_type()).flatten();
+            if self.preset == AppraisalPreset::BaseItem {
+                query.rarity = None;
+                if self.item.rarity == ItemRarity::Unique {
+                    query.item_identity = None;
+                    query.name = None;
+                    query.base_type = self.scope_base.then(|| self.english_base_type()).flatten();
+                }
+            } else {
+                self.apply_equipment_bounds(&mut query);
             }
+            self.apply_query_shape(&mut query);
             return query;
         }
         let mut item = self.item.clone();
@@ -892,15 +903,17 @@ impl ItemSelection {
             },
         );
         self.apply_bounds(&mut query);
+        self.apply_equipment_bounds(&mut query);
+        query
+    }
+
+    fn apply_equipment_bounds(&self, query: &mut TradeQuery) {
         for row in self.equipment.iter().filter(|row| row.enabled) {
-            *(row.filter)(&mut query.equipment) = RangeFilter {
-                min: row
-                    .bounds
-                    .effective_min(Some(row.value), self.margin, false),
+            *row.metric.bounds(&mut query.equipment) = RangeFilter {
+                min: row.bounds.effective_min(row.value, self.margin, false),
                 max: row.bounds.max,
             };
         }
-        query
     }
 
     fn english_base_type(&self) -> Option<String> {
@@ -994,8 +1007,7 @@ pub enum ClipboardLoad {
 enum PendingResult {
     Price,
     ReferencePrice { automatic: bool },
-    Conversion,
-    Bulk,
+    WatchedRates,
 }
 
 #[derive(Default)]
@@ -1016,7 +1028,6 @@ pub struct Model {
     pub reference_price: Option<Result<ReferencePriceResult, ReferenceError>>,
     pub comparison_baseline: Option<ParsedItem>,
     pub comparison: Option<ItemComparison>,
-    pub conversion: Option<CurrencyConversion>,
     pub workflow: WorkflowModel,
     pub local: LocalData,
     pub saved_folder: Option<String>,
@@ -1039,7 +1050,7 @@ pub struct Model {
     pub busy: bool,
     leagues: HashMap<GameVersion, Vec<String>>,
     manual_league_updates: HashSet<GameVersion>,
-    snapshots: HashMap<MarketScope, ExchangeSnapshot>,
+    currency_rates: CurrencyRates,
     jobs: Option<Jobs>,
     catalog_syncing: HashSet<GameVersion>,
     clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
@@ -1090,7 +1101,6 @@ impl Model {
             reference_price: None,
             comparison_baseline: None,
             comparison: None,
-            conversion: None,
             workflow,
             local: LocalData::default(),
             saved_folder: None,
@@ -1113,7 +1123,7 @@ impl Model {
             busy: false,
             leagues: HashMap::new(),
             manual_league_updates: HashSet::new(),
-            snapshots: HashMap::new(),
+            currency_rates: CurrencyRates::default(),
             jobs,
             catalog_syncing: HashSet::new(),
             clipboard_pending: None,
@@ -1194,6 +1204,7 @@ impl Model {
         self.settings.client_log_path =
             (!self.workflow.log_path.is_empty()).then(|| self.workflow.log_path.clone());
         self.save_settings();
+        self.run_pending_watched_rates();
     }
 
     pub fn set_grouped_listings(&mut self, grouped: bool) {
@@ -1326,23 +1337,11 @@ impl Model {
         self.price_results_revision = self.price_results_revision.wrapping_add(1);
     }
 
-    pub fn clear_conversion(&mut self) {
-        self.conversion = None;
-        if self.pending_result == Some(PendingResult::Conversion) {
-            self.pending_result = None;
-        }
-    }
-
     fn clear_market_results(&mut self) {
         self.external_search = None;
         self.clear_prices();
-        self.clear_market_valuations();
-    }
-
-    fn clear_market_valuations(&mut self) {
         self.clear_reference_price();
-        self.clear_conversion();
-        self.clear_bulk();
+        self.clear_watched_prices();
     }
 
     fn clear_reference_price(&mut self) {
@@ -1360,6 +1359,7 @@ impl Model {
         if let Some((catalog, _)) = &self.dictionary
             && let Some(selection) = &mut self.item
             && selection.item.game == game
+            && !selection.item.raw_text.is_empty()
             && let Ok(item) = parse_item_text(&selection.item.raw_text, catalog, Some(game))
         {
             let unidentified = item.is_unidentified_unique();
@@ -1485,7 +1485,9 @@ impl Model {
     pub fn toggle_comparison_baseline(&mut self) {
         if self.comparison_baseline.is_some() {
             self.clear_comparison();
-        } else if let Some(selection) = &self.item {
+        } else if let Some(selection) = &self.item
+            && !selection.item.raw_text.is_empty()
+        {
             self.comparison_baseline = Some(selection.item.clone());
         }
     }
@@ -1501,7 +1503,9 @@ impl Model {
             .as_ref()
             .zip(self.item.as_ref())
             .filter(|(baseline, selection)| {
-                baseline.game == selection.item.game && baseline.raw_text != selection.item.raw_text
+                baseline.game == selection.item.game
+                    && !selection.item.raw_text.is_empty()
+                    && baseline.raw_text != selection.item.raw_text
             })
             .map(|(baseline, selection)| compare_items(baseline, &selection.item));
     }
@@ -1543,10 +1547,6 @@ impl Model {
                 }
             }
         }
-    }
-
-    pub fn snapshot(&self) -> Option<&ExchangeSnapshot> {
-        self.snapshots.get(&self.market)
     }
 
     pub fn load_manual_clipboard(&mut self, result: Result<Option<String>, String>) {
@@ -1714,11 +1714,6 @@ impl Model {
             return;
         }
         let prices = matches!(job, Job::Prices(..) | Job::LookupSearch(..));
-        let converts = matches!(job, Job::Convert(_));
-        let assesses = matches!(
-            job,
-            Job::Workflow(crate::worker::workflow::WorkflowJob::AssessBulk(..))
-        );
         if self
             .jobs
             .as_ref()
@@ -1730,14 +1725,6 @@ impl Model {
                 self.price_filters_dirty = false;
                 self.replace_prices(None);
                 self.pending_result = Some(PendingResult::Price);
-            }
-            if converts {
-                self.conversion = None;
-                self.pending_result = Some(PendingResult::Conversion);
-            }
-            if assesses {
-                self.clear_bulk();
-                self.pending_result = Some(PendingResult::Bulk);
             }
         } else {
             self.worker_stopped();
@@ -1813,6 +1800,7 @@ impl Model {
                     query: item.query(),
                     league: self.market.league.clone(),
                     title: display_item_name(&item.item, self.locale),
+                    appraisal: Some(item.snapshot()),
                 })
             },
         )
@@ -1843,7 +1831,7 @@ impl Model {
         entry.title.clone()
     }
 
-    pub fn replay_search(&mut self, search: Search) {
+    pub fn replay_search(&mut self, mut search: Search) {
         if !self.can_submit() {
             return;
         }
@@ -1854,11 +1842,30 @@ impl Model {
             game: search.query.game,
             league: search.league.clone(),
         };
-        self.set_item(None);
         self.clipboard_pending = None;
         self.clear_market_results();
-        self.external_search = Some(search);
-        self.search_prices();
+        let catalog = self
+            .dictionary
+            .as_ref()
+            .map(|(catalog, _)| catalog.as_ref());
+        self.item = if search.query.raw_official_payload.is_some() {
+            None
+        } else if let Some(snapshot) = search.appraisal.take() {
+            Some(ItemSelection::from_snapshot(snapshot, catalog))
+        } else {
+            catalog.map(|catalog| ItemSelection::from_query(&search.query, &search.title, catalog))
+        };
+        self.item_revision = self.item_revision.wrapping_add(1);
+        self.price_filters_dirty = false;
+        self.update_comparison();
+        if let Some(item) = &self.item {
+            search.appraisal = Some(item.snapshot());
+        } else {
+            self.external_search = Some(search.clone());
+        }
+        // The first request uses the saved query, even if the snapshot includes
+        // an uncommitted input. Subsequent searches use the current controls.
+        self.submit(Job::Prices(search, self.locale), searching());
     }
 
     pub fn search_lookup(&mut self, hit: LookupHit) {
@@ -1972,6 +1979,7 @@ impl Model {
                         query: imported.query,
                         league,
                         title: imported.title,
+                        appraisal: None,
                     },
                     self.saved_folder.clone(),
                 ));
@@ -2049,6 +2057,9 @@ impl Model {
             }
             Event::Complete(result) => {
                 self.busy = false;
+                if result.is_err() && self.pending_result == Some(PendingResult::WatchedRates) {
+                    self.pending_result = None;
+                }
                 self.status = match result {
                     Ok(output) => self.apply(output),
                     Err(JobError::RateLimit(seconds)) => {
@@ -2117,6 +2128,7 @@ impl Model {
                 self.apply_workflow(update);
             }
         }
+        self.run_pending_watched_rates();
     }
 
     fn apply(&mut self, output: Output) -> Message {
@@ -2150,34 +2162,7 @@ impl Model {
                 }
             }
             Output::ReferencePrice(result) => self.apply_reference_price(result),
-            Output::Convert(conversion)
-                if self.pending_result == Some(PendingResult::Conversion) =>
-            {
-                self.conversion = Some(conversion);
-                Message::new("換算しました", "Amount converted")
-            }
-            Output::Convert(_) => conditions_changed(),
-            Output::Exchange(market, snapshot) => {
-                if !snapshot.observed_leagues.is_empty() {
-                    let known = self.leagues.remove(&market.game).unwrap_or_default();
-                    self.update_leagues(
-                        market.game,
-                        known
-                            .into_iter()
-                            .chain(snapshot.observed_leagues.iter().cloned()),
-                    );
-                }
-                let league = market.league.clone();
-                if self.market == market {
-                    self.clear_market_valuations();
-                }
-                let hours = snapshot.hours_available;
-                self.snapshots.insert(market, snapshot);
-                Message::new(
-                    format!("{league} の相場を更新しました · {hours} 時間分"),
-                    format!("{league} rates updated · {hours} hours available"),
-                )
-            }
+            Output::WatchedRates(output) => self.apply_watched_rates(output),
             Output::Saved {
                 store,
                 imported,
@@ -2194,14 +2179,6 @@ impl Model {
                 self.local.history = history;
                 self.clear_warning(HISTORY_FILE);
                 Message::new("検索履歴を更新しました", "Search history updated")
-            }
-            Output::Rates(market, rates) => {
-                self.local.rates = rates;
-                self.clear_warning(RATES_FILE);
-                if market == self.market {
-                    self.clear_market_valuations();
-                }
-                Message::new("カスタムレートを更新しました", "Custom rates updated")
             }
             Output::Workflow(update) => self.apply_workflow(update),
         }
@@ -2334,9 +2311,7 @@ impl Model {
                 || !(self.busy
                     || self.prices.is_some()
                     || self.reference_price.is_some()
-                    || self.snapshot().is_some()
-                    || self.conversion.is_some()
-                    || self.workflow.bulk.is_some()))
+                    || !self.currency_rates.prices.is_empty()))
         {
             let league = self.settings.resolved_league(game);
             if self.market.league != league {
@@ -2422,15 +2397,15 @@ mod tests {
 
     use super::*;
     use crate::worker::{
-        HistoryAction,
+        HistoryAction, RATES_FILE,
         workflow::{WorkflowJob, WorkflowUpdate},
     };
     use faustx_core::{
-        BulkAssessRequest, CoreService, SearchHistoryEntry, live_search::LiveSearchNotification,
-        parse_bulk_text, trade_client::PriceSummary, whisper::parse_client_log_line,
+        CoreService, SearchHistoryEntry, live_search::LiveSearchNotification,
+        trade_client::PriceSummary, whisper::parse_client_log_line,
     };
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         sync::{Arc, mpsc},
     };
 
@@ -3933,23 +3908,280 @@ mod tests {
             market.game,
             ["Current", "Standard"].map(str::to_owned).to_vec(),
         ));
-        let snapshot = ExchangeSnapshot {
-            game: market.game,
-            league: market.league.clone(),
-            latest_hour: 0,
-            hours_requested: 1,
-            hours_available: 1,
+        model.apply(Output::WatchedRates(crate::worker::WatchedRatesOutput {
+            market,
+            prices: HashMap::new(),
+            trends: HashMap::new(),
+            latest_hour: None,
             observed_leagues: ["Current", "Hardcore", "HC Solo Self-Found"]
                 .map(str::to_owned)
                 .into(),
-            quotes: BTreeMap::new(),
-            hourly_prices: BTreeMap::new(),
-        };
-        model.apply(Output::Exchange(market, snapshot));
+        }));
         assert_eq!(
             model.available_leagues(),
             ["Current", "Standard", "Hardcore"]
         );
+    }
+
+    #[test]
+    fn watched_currency_pairs_save_immediately_and_stay_separate_per_game() -> std::io::Result<()> {
+        use crate::settings::{MajorCurrency, WatchedCurrencyRate};
+
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let (mut model, jobs) = ready_model();
+        model.data_dir = Some(directory.0.clone());
+        let pair = WatchedCurrencyRate {
+            from_id: "divine".into(),
+            to: MajorCurrency::Base,
+        };
+        assert_eq!(
+            model.add_watched_rate(WatchedCurrencyRate {
+                from_id: "chaos".into(),
+                to: MajorCurrency::Base
+            }),
+            Err(WatchPairError::SameCurrency)
+        );
+        assert_eq!(
+            model.add_watched_rate(WatchedCurrencyRate {
+                from_id: "divine".into(),
+                to: MajorCurrency::Divine
+            }),
+            Err(WatchPairError::SameCurrency)
+        );
+        assert_eq!(model.add_watched_rate(pair.clone()), Ok(()));
+        assert_eq!(
+            model.add_watched_rate(pair.clone()),
+            Err(WatchPairError::Duplicate)
+        );
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::WatchedRates { market, currency_ids, force_sync: false })
+            if market.game == GameVersion::Poe1 && currency_ids == ["divine".into()].into())
+        );
+        assert_eq!(
+            Settings::load(Some(&directory.0)).0.watched_currency_rates["poe1"].as_slice(),
+            std::slice::from_ref(&pair)
+        );
+
+        let poe1 = model.market.clone();
+        model.switch_game(GameVersion::Poe2);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Catalog(GameVersion::Poe2))
+        ));
+        assert!(model.watched_rates().is_empty());
+        assert_eq!(
+            model.add_watched_rate(WatchedCurrencyRate {
+                from_id: "exalted".into(),
+                to: MajorCurrency::Base
+            }),
+            Err(WatchPairError::SameCurrency)
+        );
+        assert_eq!(model.add_watched_rate(pair.clone()), Ok(()));
+        model.receive(Event::Complete(Ok(Output::WatchedRates(
+            crate::worker::WatchedRatesOutput {
+                market: poe1,
+                prices: HashMap::new(),
+                trends: HashMap::new(),
+                latest_hour: None,
+                observed_leagues: BTreeSet::new(),
+            },
+        ))));
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::WatchedRates { market, .. }) if market.game == GameVersion::Poe2)
+        );
+        model.remove_watched_rate(&pair);
+        assert!(model.watched_rates().is_empty());
+        let (saved, warning) = Settings::load(Some(&directory.0));
+        assert_eq!(warning, None);
+        assert_eq!(saved.watched_currency_rates.len(), 1);
+        assert_eq!(
+            saved.watched_currency_rates["poe1"].as_slice(),
+            std::slice::from_ref(&pair)
+        );
+        model.switch_game(GameVersion::Poe1);
+        assert_eq!(model.watched_rates(), &[pair]);
+        Ok(())
+    }
+
+    #[test]
+    fn japanese_app_and_incoming_whisper_use_english_reply_commands() {
+        use faustx_core::whisper::{WhisperAction, WhisperDirection};
+
+        let mut model = Model::new(None, None);
+        assert_eq!(model.settings.locale, Locale::Ja);
+        assert_eq!(model.locale, Locale::Ja);
+        let incoming = parse_client_log_line(
+            "@From Buyer: こんにちは、Standardで3カオスで出品しているあなたの指輪を購入したいです",
+        )
+        .unwrap();
+        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(vec![incoming])));
+        let row = model.workflow.whispers.front().unwrap();
+        assert_eq!(row.trade.locale, Locale::Ja);
+        assert_eq!(row.trade.direction, WhisperDirection::Incoming);
+        for (action, expected) in [
+            (WhisperAction::Thanks, "@Buyer Thanks!"),
+            (WhisperAction::Wait, "@Buyer One moment, please."),
+            (WhisperAction::Sold, "@Buyer Sorry, already sold."),
+            (WhisperAction::Invite, "/invite Buyer"),
+            (WhisperAction::Trade, "/tradewith Buyer"),
+            (WhisperAction::Kick, "/kick Buyer"),
+        ] {
+            assert_eq!(
+                model.whisper_command(row.id, action).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn market_changes_clear_watched_rates_and_ignore_an_old_result_on_return() {
+        use crate::settings::{MajorCurrency, WatchedCurrencyRate};
+        use crate::worker::WatchedRatesOutput;
+        use faustx_core::{CustomRateEntry, exchange::DIVINE_METADATA};
+
+        let (mut model, jobs) = ready_model();
+        let market = model.market.clone();
+        model.update_leagues(market.game, ["Current".into()]);
+        let mut service = CoreService::default();
+        service
+            .set_custom_rate(CustomRateEntry {
+                game: market.game,
+                league: market.league.clone(),
+                currency_id: DIVINE_METADATA.into(),
+                base_amount: 120.0,
+                note: String::new(),
+            })
+            .unwrap();
+        let price = service
+            .resolve_currency_reference(&market, "divine")
+            .unwrap();
+        let trend = faustx_core::exchange::PriceTrend {
+            currency_id: DIVINE_METADATA.into(),
+            quote_currency: MajorCurrency::Base.metadata_id(market.game).into(),
+            points: Vec::new(),
+            min_price: 120.0,
+            max_price: 120.0,
+            latest_price: 120.0,
+            change_percent: None,
+        };
+        let output = || {
+            Event::Complete(Ok(Output::WatchedRates(WatchedRatesOutput {
+                market: market.clone(),
+                prices: HashMap::from([("divine".into(), price.clone())]),
+                trends: HashMap::from([("divine".into(), trend.clone())]),
+                latest_hour: Some(3600),
+                observed_leagues: BTreeSet::new(),
+            })))
+        };
+        model.set_currency_rates_visible(true);
+        model
+            .add_watched_rate(WatchedCurrencyRate {
+                from_id: "divine".into(),
+                to: MajorCurrency::Base,
+            })
+            .unwrap();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::WatchedRates {
+                force_sync: false,
+                ..
+            })
+        ));
+        model.receive(output());
+        assert_eq!(model.watched_rate_price("divine"), Some(&price));
+        assert_eq!(model.watched_rate_trend("divine"), Some(&trend));
+        assert_eq!(model.watched_rates_latest_hour(), Some(3600));
+
+        model.refresh_watched_rates();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::WatchedRates {
+                force_sync: true,
+                ..
+            })
+        ));
+        model.select_league("Current".into());
+        assert!(model.watched_rate_price("divine").is_none());
+        assert!(model.watched_rate_trend("divine").is_none());
+        assert_eq!(model.watched_rates_latest_hour(), None);
+        model.select_league(market.league.clone());
+        model.receive(output());
+        assert!(model.watched_rate_price("divine").is_none());
+        assert!(model.watched_rate_trend("divine").is_none());
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::WatchedRates { market: requested, force_sync: false, .. })
+            if requested == market)
+        );
+        model.receive(output());
+        assert_eq!(model.watched_rate_price("divine"), Some(&price));
+        assert_eq!(model.watched_rate_trend("divine"), Some(&trend));
+        model.switch_game(GameVersion::Poe2);
+        assert!(model.watched_rate_trend("divine").is_none());
+        assert_eq!(model.watched_rates_latest_hour(), None);
+    }
+
+    #[test]
+    fn watched_trends_survive_one_pair_removal_and_clear_after_the_last_pair() {
+        use crate::settings::{MajorCurrency, WatchedCurrencyRate};
+        use crate::worker::WatchedRatesOutput;
+        use faustx_core::exchange::PriceTrend;
+
+        let (mut model, _) = ready_model();
+        let pair = WatchedCurrencyRate {
+            from_id: "mirror".into(),
+            to: MajorCurrency::Base,
+        };
+        let mirror_divine = WatchedCurrencyRate {
+            to: MajorCurrency::Divine,
+            ..pair.clone()
+        };
+        let chaos_divine = WatchedCurrencyRate {
+            from_id: "chaos".into(),
+            to: MajorCurrency::Divine,
+        };
+        let market = model.market.clone();
+        model.settings.watched_currency_rates.insert(
+            game_key(market.game).into(),
+            vec![pair.clone(), mirror_divine.clone(), chaos_divine.clone()],
+        );
+        let output = || WatchedRatesOutput {
+            market: market.clone(),
+            prices: HashMap::new(),
+            trends: ["mirror", "divine"]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.into(),
+                        PriceTrend {
+                            currency_id: id.into(),
+                            quote_currency: "Chaos Orb".into(),
+                            points: Vec::new(),
+                            min_price: 1.0,
+                            max_price: 1.0,
+                            latest_price: 1.0,
+                            change_percent: None,
+                        },
+                    )
+                })
+                .collect(),
+            latest_hour: Some(3600),
+            observed_leagues: BTreeSet::new(),
+        };
+        model.pending_result = Some(PendingResult::WatchedRates);
+        model.apply_watched_rates(output());
+        model.remove_watched_rate(&pair);
+        assert!(model.watched_rate_trend("mirror").is_some());
+        model.remove_watched_rate(&mirror_divine);
+        assert!(model.watched_rate_trend("mirror").is_none());
+        assert!(model.watched_rate_trend("divine").is_some());
+        model.pending_result = Some(PendingResult::WatchedRates);
+        model.apply_watched_rates(output());
+        assert!(model.watched_rate_trend("mirror").is_none());
+        model.pending_result = Some(PendingResult::WatchedRates);
+        model.remove_watched_rate(&chaos_divine);
+        model.apply_watched_rates(output());
+        assert!(model.watched_rate_trend("divine").is_none());
+        assert_eq!(model.watched_rates_latest_hour(), None);
     }
 
     #[test]
@@ -3961,8 +4193,8 @@ mod tests {
         model.select_league("Standard".into());
         let game = model.market.game;
         let message = Message::new("取得中", "Fetching");
-        model.submit(Job::Exchange(model.market.clone()), message);
-        assert!(matches!(jobs.try_recv(), Ok(Job::Exchange(_))));
+        model.submit(Job::Leagues(game), message);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Leagues(_))));
         model.receive(Event::LeaguesSynced(
             game,
             ["Current", "Standard"].map(str::to_owned).to_vec(),
@@ -4067,6 +4299,7 @@ mod tests {
             league: search.league.clone(),
             query: search.query.clone(),
             pinned: false,
+            appraisal: search.appraisal.clone(),
             searched_at_unix_secs: 0,
             total_matches: Some(0),
             summary_label: None,
@@ -4102,7 +4335,9 @@ mod tests {
         assert_eq!(model.market.game, search.query.game);
         assert_eq!(request.league, "Saved League");
         assert_eq!(request.query, search.query);
-        assert!(model.item.is_none());
+        let item = model.item.as_ref().unwrap();
+        assert!(item.mod_selection_source == ModSelectionSource::Edited);
+        assert_eq!(item.query(), search.query);
         model.receive(Event::Complete(Ok(Output::Prices(Box::new(
             PricesOutput {
                 search,
@@ -4118,6 +4353,169 @@ mod tests {
             jobs.try_recv(),
             Ok(Job::Saved(SavedAction::Add(..)))
         ));
+    }
+
+    #[test]
+    fn legacy_replay_preserves_selectors_and_stat_groups_while_allowing_edits() {
+        use faustx_core::{CorruptedFilter, Influence, ListedWithin, StatFilter};
+
+        let (mut model, jobs) = ready_model();
+        model.load_manual_clipboard(Ok(Some(ITEM.into())));
+        let mut search = model.current_search().unwrap();
+        search.appraisal = None;
+        let query = &mut search.query;
+        query.status = TradeStatus::Online;
+        query.listed_within = ListedWithin::TwoWeeks;
+        query.corrupted = CorruptedFilter::No;
+        query.fractured = FracturedFilter::Yes;
+        query.min_item_level = Some(83);
+        query.min_quality = Some(20);
+        query.min_empty_prefixes = Some(2);
+        query.min_empty_suffixes = Some(1);
+        query.min_memory_strands = Some(4);
+        query.equipment.min_sockets = Some(6);
+        query.equipment.min_links = Some(5);
+        query.equipment.dps = RangeFilter {
+            min: None,
+            max: Some(450.),
+        };
+        query.equipment.armour = RangeFilter {
+            min: Some(0.),
+            max: None,
+        };
+        query.price_currency = Some("divine".into());
+        query.price_range = RangeFilter {
+            min: Some(2.5),
+            max: Some(15.),
+        };
+        query.influences = vec![Influence::Hunter, Influence::Shaper];
+        query.stats = vec![
+            StatFilter {
+                stat_id: "pseudo.pseudo_total_life".into(),
+                alternate_stat_ids: vec!["pseudo.other".into()],
+                min: None,
+                max: None,
+            },
+            StatFilter {
+                stat_id: "explicit.stat_3299347043".into(),
+                alternate_stat_ids: vec![
+                    "explicit.a".into(),
+                    "explicit.0".into(),
+                    "explicit.a".into(),
+                ],
+                min: Some(23.),
+                max: Some(70.),
+            },
+            StatFilter {
+                stat_id: "explicit.stat_3299347043".into(),
+                alternate_stat_ids: Vec::new(),
+                min: None,
+                max: Some(40.),
+            },
+        ];
+        let mut category_search = search.clone();
+        category_search.query.item_identity = None;
+        category_search.query.base_type = None;
+        for (source, exact) in [(search, true), (category_search, false)] {
+            let original = source.query.clone();
+            model.replay_search(source);
+            let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+                unreachable!("expected a legacy replay job");
+            };
+            assert_eq!(replayed.query, original);
+            let item = model.item.as_ref().unwrap();
+            assert_eq!(item.item.base_type, "Two-Stone Ring");
+            assert!(item.item.raw_text.is_empty());
+            assert_eq!(item.scope_base, exact);
+            assert_eq!(item.minimum_text(MinimumFilter::ItemLevel), Some("83"));
+            assert_eq!(item.minimum_text(MinimumFilter::Quality), Some("20"));
+            assert_eq!(item.minimum_text(MinimumFilter::EmptyPrefixes), Some("2"));
+            assert_eq!(item.price_range_texts, ["2.5", "15"]);
+            assert!(item.item.modifiers[0].values.is_empty());
+            assert_eq!(item.query(), original);
+            let catalog = model
+                .dictionary
+                .as_ref()
+                .map(|(catalog, _)| catalog.as_ref());
+            assert_eq!(
+                ItemSelection::from_snapshot(replayed.appraisal.unwrap(), catalog).query(),
+                original
+            );
+
+            model.receive(Event::Complete(Err(JobError::Detail("fixture".into()))));
+            model.update_trade_filters(|item| {
+                assert!(item.edit_bounds(ModRow::Modifier(0), "30", "70"));
+                item.set_row_selected(ModRow::Pseudo(0), false);
+                item.set_row_selected(ModRow::Equipment(0), false);
+            });
+            model.search_prices();
+            let Job::Prices(edited, _) = jobs.try_recv().unwrap() else {
+                unreachable!("expected an edited search job");
+            };
+            let mut expected = original;
+            expected.stats.remove(0);
+            expected.stats[0].min = Some(30.);
+            expected.equipment.dps = RangeFilter::default();
+            assert_eq!(edited.query, expected);
+            model.receive(Event::Complete(Err(JobError::Detail("fixture".into()))));
+        }
+    }
+
+    #[test]
+    fn dictionary_base_replay_uses_catalog_category_without_adding_a_selector() {
+        use faustx_data::{LookupKind, LookupRequest};
+
+        let (mut model, jobs) = ready_model();
+        let service = CoreService::default();
+        let hit = service
+            .lookup_cross_locale(&LookupRequest {
+                query: "Two-Stone Ring".into(),
+                game: Some(GameVersion::Poe1),
+                kind: Some(LookupKind::Item),
+                limit: Some(1),
+            })
+            .remove(0);
+        let expected = service.query_from_lookup_hit(&hit).unwrap();
+        model.replay_search(Search {
+            query: expected.clone(),
+            league: model.market.league.clone(),
+            title: hit.text.en,
+            appraisal: None,
+        });
+        let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a replay job");
+        };
+        assert_eq!(replayed.query, expected);
+        let item = model.item.as_mut().unwrap();
+        assert!(item.item.category.is_some());
+        assert_eq!(item.preset, AppraisalPreset::BaseItem);
+        assert_eq!(item.query(), expected);
+        item.scope_base = false;
+        let broad = item.query();
+        assert!(broad.item_identity.is_none());
+        assert_eq!(broad.category, item.item.category);
+        assert_eq!(broad.rarity, None);
+    }
+
+    #[test]
+    fn official_payload_replay_keeps_using_the_external_search() {
+        let (mut model, jobs) = ready_model();
+        model.load_manual_clipboard(Ok(Some(ITEM.into())));
+        let mut search = model.current_search().unwrap();
+        search.appraisal = None;
+        search.query.raw_official_payload = Some(serde_json::json!({
+            "query": { "stats": [{ "type": "weighted", "value": { "min": 12 } }] },
+            "sort": { "price": "asc" }
+        }));
+        let query = search.query.clone();
+        model.replay_search(search);
+        let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a replay job");
+        };
+        assert!(model.item.is_none());
+        assert_eq!(model.external_search.as_ref().unwrap().query, query);
+        assert_eq!(replayed.query, query);
+        assert!(replayed.appraisal.is_none());
     }
 
     #[test]
@@ -4344,45 +4742,6 @@ mod tests {
     }
 
     #[test]
-    fn bulk_dispatch_uses_selected_market_and_discards_stale_results() {
-        let (mut model, jobs) = ready_model();
-        model.assess_bulk("Chaos Orb 20");
-        let Job::Workflow(WorkflowJob::AssessBulk(market, text)) = jobs.try_recv().unwrap() else {
-            unreachable!("expected a bulk appraisal");
-        };
-        assert_eq!(market, model.market);
-        let report = CoreService::default()
-            .assess_bulk(&BulkAssessRequest {
-                market,
-                items: parse_bulk_text(&text),
-            })
-            .unwrap();
-        model.switch_game(GameVersion::Poe2);
-        model.receive(Event::Complete(Ok(Output::Workflow(
-            WorkflowUpdate::BulkAssessed(report, None),
-        ))));
-        assert!(model.workflow.bulk.is_none());
-        assert!(!model.busy);
-        model.assess_bulk("Exalted Orb 4");
-        let Job::Workflow(WorkflowJob::AssessBulk(market, text)) = jobs.try_recv().unwrap() else {
-            unreachable!("expected a bulk appraisal");
-        };
-        let report = CoreService::default()
-            .assess_bulk(&BulkAssessRequest {
-                market,
-                items: parse_bulk_text(&text),
-            })
-            .unwrap();
-        model.receive(Event::Complete(Ok(Output::Workflow(
-            WorkflowUpdate::BulkAssessed(report, None),
-        ))));
-        assert_eq!(
-            model.workflow.bulk.as_ref().unwrap().game,
-            GameVersion::Poe2
-        );
-    }
-
-    #[test]
     fn restored_settings_keep_both_leagues_and_start_monitors_off() -> std::io::Result<()> {
         let directory = crate::settings::tests::TestDirectory::new()?;
         let mut model = Model::new(None, Some(directory.0.clone()));
@@ -4435,6 +4794,7 @@ mod tests {
                 league: search.league,
                 query: search.query,
                 tags: vec!["fixture".into()],
+                appraisal: search.appraisal,
                 note: String::new(),
                 target_price_note: "3 chaos".into(),
                 follow_active_league: false,

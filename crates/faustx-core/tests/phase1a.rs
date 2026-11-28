@@ -326,6 +326,7 @@ fn saved_trade_round_trips_through_json_and_checks_record_integrity() {
         league: "Standard".to_owned(),
         query,
         tags: vec!["ベルト".to_owned()],
+        appraisal: None,
         note: "比較用".to_owned(),
         target_price_note: "30 div".to_owned(),
         follow_active_league: false,

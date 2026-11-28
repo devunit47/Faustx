@@ -113,6 +113,9 @@ pub struct StatEntry {
 pub struct CurrencyEntry {
     pub game: GameVersion,
     pub id: String,
+    /// Group ID from the official static trade data, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     /// Empty when the source provides no metadata path.
     #[serde(default)]
     pub metadata_id: String,

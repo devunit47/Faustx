@@ -692,6 +692,7 @@ fn lists_search_history_and_filters_favorites() {
             game: GameVersion::Poe1,
             league: "Standard".to_owned(),
             query: serde_json::from_value(query).unwrap(),
+            appraisal: None,
             pinned,
             searched_at_unix_secs: 123,
             total_matches: None,

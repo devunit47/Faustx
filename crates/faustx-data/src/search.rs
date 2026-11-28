@@ -134,9 +134,15 @@ impl CrossLocaleIndex {
 
     #[must_use]
     pub fn lookup(&self, request: &LookupRequest) -> Vec<LookupHit> {
+        self.lookup_with_count(request).0
+    }
+
+    /// Returns the ranked results and the total number of matches before the display limit.
+    #[must_use]
+    pub fn lookup_with_count(&self, request: &LookupRequest) -> (Vec<LookupHit>, usize) {
         let query = normalize(&request.query);
         if query.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut hits: Vec<_> = self
@@ -151,13 +157,16 @@ impl CrossLocaleIndex {
             .collect();
         // Stable ordering preserves catalog order for equal scores.
         hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        hits.into_iter()
+        let total = hits.len();
+        let results = hits
+            .into_iter()
             .take(request.limit.unwrap_or(20))
             .map(|(score, result)| LookupHit {
                 score,
                 ..result.clone()
             })
-            .collect()
+            .collect();
+        (results, total)
     }
 }
 
@@ -248,6 +257,23 @@ mod tests {
         }
         request.kind = Some(LookupKind::Stat);
         assert!(index.lookup(&request).is_empty());
+    }
+
+    #[test]
+    fn reports_total_matches_before_limiting_displayed_results() {
+        let index = CrossLocaleIndex::new(&Catalog::builtin_seed());
+        let mut request = LookupRequest {
+            query: "orb".to_owned(),
+            kind: Some(LookupKind::Currency),
+            limit: Some(usize::MAX),
+            ..LookupRequest::default()
+        };
+        let all = index.lookup(&request);
+        assert!(all.len() > 1);
+        request.limit = Some(1);
+        let (results, count) = index.lookup_with_count(&request);
+        assert_eq!(results, all[..1]);
+        assert_eq!(count, all.len());
     }
 
     #[test]

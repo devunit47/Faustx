@@ -82,6 +82,7 @@ fn bookmark(id: &str) -> SavedTradeBookmark {
         game: POE1,
         league: STANDARD.to_owned(),
         query: query(POE1, "head"),
+        appraisal: None,
         tags: vec!["Build".to_owned()],
         note: "価格比較".to_owned(),
         target_price_note: String::new(),
@@ -228,6 +229,7 @@ fn history(game: GameVersion, item: &str, time: u64) -> SearchHistoryEntry {
         game,
         league: STANDARD.to_owned(),
         query: query(game, item),
+        appraisal: None,
         pinned: false,
         searched_at_unix_secs: time,
         total_matches: Some(42),
@@ -236,6 +238,94 @@ fn history(game: GameVersion, item: &str, time: u64) -> SearchHistoryEntry {
             "https://jp.pathofexile.com/trade/search/Standard/test".to_owned(),
         ),
     }
+}
+
+#[test]
+fn appraisal_round_trips_in_both_version_one_stores() {
+    use faustx_core::{QueryOptions, SavedAppraisal, SavedAppraisalPreset, parse_item_text};
+
+    let appraisal = SavedAppraisal {
+        item: parse_item_text(
+            "Rarity: Rare\nStorm Coil\nTwo-Stone Ring\n--------\nItem Level: 84",
+            &Catalog::builtin_seed(),
+            Some(POE1),
+        )
+        .unwrap(),
+        mods: Vec::new(),
+        mod_bounds: Vec::new(),
+        pseudos: Vec::new(),
+        pseudo_bounds: Vec::new(),
+        equipment: BTreeMap::new(),
+        margin: 5,
+        options: QueryOptions::default(),
+        scope_base: true,
+        preset: SavedAppraisalPreset::Finished,
+        influences: Vec::new(),
+        price_currency: None,
+        price_range_texts: [String::new(), String::new()],
+        minimum_texts: BTreeMap::from([("item_level".into(), "84".into())]),
+        show_hidden_mods: true,
+        conditions_collapsed: false,
+        query_shape: None,
+    };
+    let mut saved = SavedTradeStore::default();
+    let folder = saved.create_folder("Fixtures").unwrap();
+    let legacy_id = saved.add_bookmark(&folder, bookmark("")).unwrap();
+    let mut entry = bookmark("");
+    entry.appraisal = Some(appraisal.clone());
+    let id = saved.add_bookmark(&folder, entry).unwrap();
+    let json = saved.export_json().unwrap();
+    let value: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert!(
+        value["folders"][0]["bookmarks"][0]
+            .get("appraisal")
+            .is_none()
+    );
+    let mut saved = SavedTradeStore::import_json(&json).unwrap();
+    assert_eq!(saved.folders[0].bookmarks[0].id, legacy_id);
+    assert!(saved.folders[0].bookmarks[0].appraisal.is_none());
+    assert_eq!(
+        saved.folders[0].bookmarks[1].appraisal.as_ref(),
+        Some(&appraisal)
+    );
+    saved
+        .update_bookmark(
+            &id,
+            BookmarkPatch {
+                note: Some("updated".into()),
+                ..BookmarkPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        saved.folders[0].bookmarks[1].appraisal.as_ref(),
+        Some(&appraisal)
+    );
+    let query = saved.folders[0].bookmarks[1].query.clone();
+    saved
+        .update_bookmark(
+            &id,
+            BookmarkPatch {
+                query: Some(query),
+                ..BookmarkPatch::default()
+            },
+        )
+        .unwrap();
+    assert!(saved.folders[0].bookmarks[1].appraisal.is_none());
+
+    let mut store = SearchHistoryStore::default();
+    store.record(history(POE1, "Legacy", 1)).unwrap();
+    let mut entry = history(POE1, "New", 2);
+    entry.appraisal = Some(appraisal);
+    store.record(entry).unwrap();
+    let directory = TempDir::new().unwrap();
+    let path = directory.0.join("search-history.json");
+    store.save_to_path(&path).unwrap();
+    let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert!(value["entries"][1].get("appraisal").is_none());
+    assert_eq!(SearchHistoryStore::load_from_path(&path).unwrap(), store);
 }
 
 #[test]

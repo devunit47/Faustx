@@ -4,15 +4,16 @@ use gpui_kit::{
     Context, Div, ParentElement, Styled,
     base::{Disableable, StyledExt},
     component::button::ButtonVariants,
-    div,
+    div, px, rgb,
 };
 
 use super::{
-    Overlay, SelectionButton, active_palette, command_card, heading, hint, pill_badge,
-    section_body, section_card, section_header, segment, tr,
+    Overlay, SelectionButton, active_palette, game_label, heading, hint, section_body,
+    section_card, section_header, segment, striped_row, table_header_row, tr,
 };
 use crate::{
     model::{Message, Model},
+    theme::category_text,
     worker::{HistoryAction, Job, Search},
 };
 
@@ -25,75 +26,81 @@ impl Overlay {
             .iter()
             .filter(|entry| !model.pinned_only || entry.pinned);
         let palette = active_palette(model);
-        let controls = command_card(palette)
-            .child(section_header(palette).child(heading(tr(
+        let header = section_header(palette)
+            .child(heading(tr(
                 locale,
                 "検索履歴・お気に入り",
                 "Search history & favorites",
-            ))))
+            )))
             .child(
-                section_body().child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            segment(cx).children(
-                                [
-                                    (false, "history-all", tr(locale, "すべて", "All")),
-                                    (
-                                        true,
-                                        "history-favorites",
-                                        tr(locale, "お気に入り", "Favorites"),
-                                    ),
-                                ]
-                                .map(|(pinned, id, label)| {
-                                    Self::model_button(cx, id, label, move |model| {
-                                        model.pinned_only = pinned;
-                                    })
-                                    .ghost()
-                                    .tooltip(label)
-                                    .highlight_selected(model.pinned_only == pinned)
-                                }),
-                            ),
-                        )
-                        .child(
-                            Self::model_button(
-                                cx,
-                                "clear-unpinned",
-                                tr(locale, "非ピン留めをクリア", "Clear unpinned"),
-                                |model| submit(model, HistoryAction::ClearUnpinned),
-                            )
-                            .tooltip(tr(
-                                locale,
-                                "お気に入り以外の履歴を削除",
-                                "Remove history entries outside favorites",
-                            ))
-                            .disabled(
-                                !model.can_submit()
-                                    || !model.local.history.iter().any(|entry| !entry.pinned),
-                            ),
+                segment(cx).ml_auto().children(
+                    [
+                        (false, "history-all", tr(locale, "すべて", "All")),
+                        (
+                            true,
+                            "history-favorites",
+                            tr(locale, "お気に入り", "Favorites"),
                         ),
+                    ]
+                    .map(|(pinned, id, label)| {
+                        Self::model_button(cx, id, label, move |model| model.pinned_only = pinned)
+                            .ghost()
+                            .tooltip(label)
+                            .highlight_selected(model.pinned_only == pinned)
+                    }),
+                ),
+            )
+            .child(
+                Self::model_button(
+                    cx,
+                    "clear-unpinned",
+                    tr(locale, "非ピン留めをクリア", "Clear unpinned"),
+                    |model| submit(model, HistoryAction::ClearUnpinned),
+                )
+                .tooltip(tr(
+                    locale,
+                    "お気に入り以外の履歴を削除",
+                    "Remove history entries outside favorites",
+                ))
+                .disabled(
+                    !model.can_submit() || !model.local.history.iter().any(|entry| !entry.pinned),
                 ),
             );
-        let mut panel = div().flex().flex_col().gap_2().child(controls);
+        let panel = section_card(palette).child(header);
         if entries.clone().next().is_none() {
-            panel = panel.child(hint(
+            return panel.child(section_body().child(hint(
                 cx,
                 tr(
                     locale,
                     "表示する履歴がありません。",
                     "No history to display.",
                 ),
-            ));
+            )));
         }
-        panel.children(
-            entries
-                .enumerate()
-                .map(|(index, entry)| history_row(model, index, entry, cx)),
-        )
+        panel
+            .child(history_columns(
+                table_header_row(palette),
+                div().text_center().child("★"),
+                div().child(tr(locale, "アイテム / リーグ", "Item / League")),
+                div().child(tr(locale, "候補 / 価格", "Matches / Price")),
+                div().text_right().child(tr(locale, "操作", "Actions")),
+            ))
+            .children(
+                entries
+                    .enumerate()
+                    .map(|(index, entry)| history_row(model, index, entry, cx)),
+            )
     }
+}
+
+fn history_columns(row: Div, pin: Div, item: Div, price: Div, actions: Div) -> Div {
+    row.flex()
+        .items_center()
+        .gap_2()
+        .child(pin.w(px(28.)).flex_shrink_0())
+        .child(item.flex_1().min_w_0())
+        .child(price.flex_1().min_w_0())
+        .child(actions.w(px(170.)).flex_shrink_0())
 }
 
 fn history_row(
@@ -108,80 +115,100 @@ fn history_row(
         .total_matches
         .map_or_else(|| "—".into(), |count| count.to_string());
     let palette = active_palette(model);
-    section_card(palette)
-        .child(
-            section_header(palette)
-                .child(div().font_semibold().child(title.clone()))
-                .children(entry.pinned.then(|| {
-                    pill_badge(
-                        tr(locale, "お気に入り", "Favorite"),
-                        palette.highlight,
-                        palette,
-                    )
-                })),
+    let pin_id = entry.id.clone();
+    let pin = div().flex().justify_center().child(
+        Overlay::model_button(
+            cx,
+            ("history-pin", index),
+            if entry.pinned { "★" } else { "☆" },
+            move |model| submit(model, HistoryAction::Pin(pin_id.clone())),
         )
+        .tooltip(if entry.pinned {
+            tr(locale, "お気に入りから外す", "Remove from favorites")
+        } else {
+            tr(locale, "お気に入りに追加", "Add to favorites")
+        })
+        .highlight_selected(entry.pinned)
+        .disabled(!model.can_submit()),
+    );
+    let item = div()
+        .child(div().font_semibold().truncate().child(title.clone()))
         .child(
-            section_body()
-                .gap_1()
-                .child(hint(
-                    cx,
-                    format!(
-                        "{} · {} · {} {total}",
-                        super::game_label(entry.game),
-                        entry.league,
-                        tr(locale, "検索総数", "Total matches")
-                    ),
-                ))
-                .children(entry.summary_label.as_ref().map(|summary| {
-                    hint(
-                        cx,
-                        format!("{} {summary}", tr(locale, "価格付き", "Priced")),
-                    )
-                }))
-                .child(history_actions(model, index, entry, &title, cx)),
+            hint(cx, format!("{} · {}", game_label(entry.game), entry.league))
+                .text_xs()
+                .truncate(),
+        );
+    let price = div()
+        .child(
+            hint(
+                cx,
+                format!("{} {total}", tr(locale, "検索総数", "Total matches")),
+            )
+            .text_xs()
+            .truncate(),
         )
+        .children(entry.summary_label.as_ref().map(|summary| {
+            div()
+                .font_semibold()
+                .text_xs()
+                .truncate()
+                .text_color(rgb(category_text(
+                    palette.categories().currency,
+                    palette.panel,
+                )))
+                .child(format!("{} {summary}", tr(locale, "価格付き", "Priced")))
+        }));
+    history_columns(
+        striped_row(palette, entry.pinned.then_some(palette.highlight)),
+        pin,
+        item,
+        price,
+        history_actions(model, index, entry, title, cx),
+    )
 }
 
 fn history_actions(
     model: &Model,
     index: usize,
     entry: &SearchHistoryEntry,
-    title: &str,
+    title: String,
     cx: &Context<Overlay>,
 ) -> Div {
     let locale = model.locale;
-    let pin_id = entry.id.clone();
     let delete_id = entry.id.clone();
     let search = Search {
         query: entry.query.clone(),
         league: entry.league.clone(),
-        title: title.to_owned(),
+        title,
+        appraisal: entry.appraisal.clone(),
     };
-    let actions = div()
+    let catalog = model
+        .dictionary
+        .as_ref()
+        .map(|(catalog, _)| catalog.as_ref());
+    div()
         .flex()
-        .flex_wrap()
-        .gap_2()
+        .justify_end()
+        .items_center()
+        .gap_1()
         .child(
-            Overlay::model_button(
-                cx,
-                ("history-pin", index),
-                if entry.pinned { "★" } else { "☆" },
-                move |model| submit(model, HistoryAction::Pin(pin_id.clone())),
-            )
-            .tooltip(if entry.pinned {
-                tr(locale, "お気に入りから外す", "Remove from favorites")
-            } else {
-                tr(locale, "お気に入りに追加", "Add to favorites")
-            })
-            .highlight_selected(entry.pinned)
-            .disabled(!model.can_submit()),
+            Overlay::replay_button(cx, ("history-replay", index), search, model)
+                .primary()
+                .outline(),
         )
-        .child(Overlay::replay_button(
-            cx,
-            ("history-replay", index),
-            search,
-            model,
-        ))
+        .children(trade_url(entry, catalog, locale).map(|url| {
+            Overlay::trade_button(
+                cx,
+                ("history-browser", index),
+                tr(locale, "公式", "Official"),
+                move |_| url.clone(),
+            )
+            .tooltip(tr(
+                locale,
+                "公式トレードをブラウザで開く",
+                "Open Official Trade in the browser",
+            ))
+        }))
         .child(
             Overlay::model_button(
                 cx,
@@ -189,34 +216,14 @@ fn history_actions(
                 tr(locale, "削除", "Delete"),
                 move |model| submit(model, HistoryAction::Delete(delete_id.clone())),
             )
+            .ghost()
             .tooltip(tr(
                 locale,
                 "この検索履歴を削除",
                 "Delete this search history entry",
             ))
             .disabled(!model.can_submit()),
-        );
-    let catalog = model
-        .dictionary
-        .as_ref()
-        .map(|(catalog, _)| catalog.as_ref());
-    if let Some(url) = trade_url(entry, catalog, locale) {
-        actions.child(
-            Overlay::trade_button(
-                cx,
-                ("history-browser", index),
-                tr(locale, "ブラウザで開く", "Open in browser"),
-                move |_| url.clone(),
-            )
-            .tooltip(tr(
-                locale,
-                "公式トレードをブラウザで開く",
-                "Open Official Trade in the browser",
-            )),
         )
-    } else {
-        actions
-    }
 }
 
 fn trade_url(
@@ -295,6 +302,7 @@ mod tests {
             league: league.into(),
             query,
             pinned: false,
+            appraisal: None,
             searched_at_unix_secs: 0,
             total_matches: None,
             summary_label: None,

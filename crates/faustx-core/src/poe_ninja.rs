@@ -11,7 +11,7 @@ use crate::query::encode_segment;
 use crate::{GameVersion, LocalizedText, MarketScope, ParsedItem};
 
 const TTL: Duration = Duration::from_secs(600);
-const MAX_ENTRIES: usize = 32;
+const MAX_ENTRIES: usize = 64;
 const POE1_CURRENCY_TYPES: &[&str] = &[
     "Currency",
     "Fragment",
@@ -24,6 +24,13 @@ const POE1_CURRENCY_TYPES: &[&str] = &[
     "Omen",
     "Tattoo",
     "Invitation",
+    "DivinationCard",
+    "Thread",
+    "Astrolabe",
+    "AllflameEmber",
+    "Runegraft",
+    "EnshroudingCrystal",
+    "Artifact",
 ];
 const POE2_TYPES: &[&str] = &[
     "Currency",
@@ -61,6 +68,12 @@ const POE1_TYPES: &[&str] = &[
     "Omen",
     "Tattoo",
     "Invitation",
+    "Thread",
+    "Astrolabe",
+    "AllflameEmber",
+    "Runegraft",
+    "EnshroudingCrystal",
+    "Artifact",
     "UniqueWeapon",
     "UniqueArmour",
     "UniqueAccessory",
@@ -161,6 +174,19 @@ pub(crate) fn preferred_types(game: GameVersion, name: &str) -> &'static [&'stat
         GameVersion::Poe1 if name.ends_with(" delirium orb") => &["DeliriumOrb"],
         GameVersion::Poe1 if name.starts_with("omen of ") => &["Omen"],
         GameVersion::Poe1 if name.starts_with("tattoo of ") => &["Tattoo"],
+        GameVersion::Poe1 if name.ends_with(" thread") => &["Thread"],
+        GameVersion::Poe1 if name.ends_with(" astrolabe") => &["Astrolabe"],
+        GameVersion::Poe1 if name.starts_with("allflame ember ") => &["AllflameEmber"],
+        GameVersion::Poe1 if name.starts_with("runegraft of ") => &["Runegraft"],
+        GameVersion::Poe1 if name.ends_with(" enshrouding crystal") => &["EnshroudingCrystal"],
+        GameVersion::Poe1
+            if matches!(
+                name,
+                "astragali" | "exotic coinage" | "scrap metal" | "burial medallion"
+            ) =>
+        {
+            &["Artifact"]
+        }
         GameVersion::Poe2 if name.ends_with(" rune") || name.contains(" rune of ") => &["Runes"],
         GameVersion::Poe2 if name.starts_with("soul core of ") => &["SoulCores"],
         GameVersion::Poe2 if name.starts_with("uncut ") => &["UncutGems"],
@@ -168,6 +194,72 @@ pub(crate) fn preferred_types(game: GameVersion, name: &str) -> &'static [&'stat
         GameVersion::Poe2 if name.ends_with(" idol") || name.starts_with("idol of ") => &["Idols"],
         _ => &[],
     }
+}
+
+pub(crate) fn static_group_types(
+    game: GameVersion,
+    group: &str,
+    normalized_name: &str,
+) -> Option<&'static [&'static str]> {
+    Some(match (game, group) {
+        (_, "Currency") | (GameVersion::Poe1, "Catalysts" | "Keepers") => &["Currency"],
+        (GameVersion::Poe1, "Cards") => &["DivinationCard"],
+        (GameVersion::Poe1, "DeliriumOrbs") => &["DeliriumOrb"],
+        (GameVersion::Poe1, "Essences") => &["Essence"],
+        (GameVersion::Poe1, "Oils") => &["Oil"],
+        (GameVersion::Poe1, "Delve") if normalized_name.contains("resonator") => {
+            &["Resonator", "Fossil"]
+        }
+        (GameVersion::Poe1, "Delve") => &["Fossil", "Resonator"],
+        (GameVersion::Poe1, "Ancestor") if normalized_name.starts_with("omen of ") => {
+            &["Omen", "Tattoo"]
+        }
+        (GameVersion::Poe1, "Ancestor") => &["Tattoo", "Omen"],
+        (GameVersion::Poe1, "Runegrafts") => &["Runegraft"],
+        (GameVersion::Poe1, "EnshroudingCrystals") => &["EnshroudingCrystal"],
+        (GameVersion::Poe1, "Expedition") => &["Artifact"],
+        (GameVersion::Poe1, "Fragments") => match preferred_types(game, normalized_name) {
+            ["Thread"] => &["Thread", "ExchangeFragment", "Fragment"],
+            ["Astrolabe"] => &["Astrolabe", "ExchangeFragment", "Fragment"],
+            ["AllflameEmber"] => &["AllflameEmber", "ExchangeFragment", "Fragment"],
+            ["Invitation"] => &["Invitation", "ExchangeFragment", "Fragment"],
+            ["Fragment", "ExchangeFragment"] => &[
+                "Fragment",
+                "ExchangeFragment",
+                "Thread",
+                "Astrolabe",
+                "AllflameEmber",
+                "Invitation",
+            ],
+            _ if normalized_name.contains("invitation") => {
+                &["Invitation", "ExchangeFragment", "Fragment"]
+            }
+            _ => &[
+                "ExchangeFragment",
+                "Fragment",
+                "Thread",
+                "Astrolabe",
+                "AllflameEmber",
+                "Invitation",
+            ],
+        },
+        (GameVersion::Poe2, "Fragments") => &["Fragments"],
+        (GameVersion::Poe2, "Verisium") => &["Verisium"],
+        (GameVersion::Poe2, "Runes") => &["Runes", "SoulCores"],
+        (GameVersion::Poe2, "Expedition") => &["Expedition", "Idols", "Runes"],
+        (GameVersion::Poe2, "Vaal") => &["Currency", "SoulCores"],
+        (GameVersion::Poe2, "Delirium") if normalized_name == "simulacrum" => {
+            &["Fragments", "Delirium"]
+        }
+        (GameVersion::Poe2, "Delirium") => &["Delirium", "Fragments"],
+        (GameVersion::Poe2, "Breach") => &["Breach"],
+        (GameVersion::Poe2, "Ritual") => &["Ritual", "Fragments", "Idols", "SoulCores"],
+        (GameVersion::Poe2, "Abyss") => &["Abyss"],
+        (GameVersion::Poe2, "Essences") => &["Essences"],
+        (GameVersion::Poe2, "UncutGems") => &["UncutGems"],
+        (GameVersion::Poe2, "LineageSupportGems") => &["LineageSupportGems"],
+        _ => return None,
+    })
 }
 
 pub(crate) fn unique_types(category: &str) -> &'static [&'static str] {

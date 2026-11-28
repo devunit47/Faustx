@@ -5,7 +5,7 @@ use faustx_data::normalize;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{GameVersion, TradeQuery};
-use crate::record_id;
+use crate::{SavedAppraisal, record_id};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SavedTradeStore {
@@ -40,6 +40,8 @@ pub struct SavedTradeBookmark {
     pub game: GameVersion,
     pub league: String,
     pub query: TradeQuery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appraisal: Option<SavedAppraisal>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -295,6 +297,11 @@ impl SavedTradeStore {
                 .alert_only_under_target
                 .unwrap_or(original.alert_only_under_target),
             league: patch.league.unwrap_or_else(|| original.league.clone()),
+            appraisal: if patch.query.is_none() {
+                original.appraisal.clone()
+            } else {
+                None
+            },
             query: patch.query.unwrap_or_else(|| original.query.clone()),
         };
         updated.validate()?;

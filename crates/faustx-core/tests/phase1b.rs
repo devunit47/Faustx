@@ -787,6 +787,7 @@ fn saved_trade_replaces_existing_file_and_rejects_invalid_data_before_writing() 
                 game: GameVersion::Poe1,
                 league: STANDARD.to_owned(),
                 query: query(GameVersion::Poe1),
+                appraisal: None,
                 tags: vec!["テスト".to_owned()],
                 note: String::new(),
                 target_price_note: String::new(),

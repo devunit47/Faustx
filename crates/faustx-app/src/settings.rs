@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fs, io, path::Path};
 
+use faustx_core::exchange::{DIVINE_METADATA, base_metadata};
 use faustx_core::{CorruptedFilter, ListedWithin, TradeStatus, trade_client::is_trade_league_name};
 use faustx_data::{GameVersion, Locale};
 use faustx_win32::CopyMode;
@@ -26,6 +27,8 @@ pub struct Settings {
     pub leagues: BTreeMap<String, String>,
     #[serde(default)]
     pub league_lists: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watched_currency_rates: BTreeMap<String, Vec<WatchedCurrencyRate>>,
     pub client_log_path: Option<String>,
     #[serde(default)]
     pub hotkey: Option<String>,
@@ -60,6 +63,37 @@ pub struct Settings {
     // Retained for schema v1 compatibility. Corruption is now set per item.
     pub saved_corrupted: CorruptedFilter,
     pub saved_mod_margin: u8,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WatchedCurrencyRate {
+    pub from_id: String,
+    pub to: MajorCurrency,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MajorCurrency {
+    #[default]
+    Base,
+    Divine,
+}
+
+impl MajorCurrency {
+    pub fn id(self, game: GameVersion) -> &'static str {
+        match (self, game) {
+            (Self::Base, GameVersion::Poe1) => "chaos",
+            (Self::Base, GameVersion::Poe2) => "exalted",
+            (Self::Divine, _) => "divine",
+        }
+    }
+
+    pub fn metadata_id(self, game: GameVersion) -> &'static str {
+        match self {
+            Self::Base => base_metadata(game),
+            Self::Divine => DIVINE_METADATA,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -147,6 +181,7 @@ impl Default for Settings {
             locale: Locale::Ja,
             leagues: BTreeMap::new(),
             league_lists: BTreeMap::new(),
+            watched_currency_rates: BTreeMap::new(),
             client_log_path: None,
             hotkey: None,
             unpinned_hotkey: None,
@@ -376,6 +411,49 @@ pub(crate) mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn watched_currency_rates_round_trip_with_schema_one() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let path = directory.0.join(FILE);
+        fs::write(&path, r#"{"schema_version":1,"game":"poe2"}"#)?;
+        let (mut settings, warning) = Settings::load(Some(&directory.0));
+        assert_eq!(warning, None);
+        assert_eq!(settings.game, GameVersion::Poe2);
+        assert!(settings.watched_currency_rates.is_empty());
+        settings.save(&directory.0)?;
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!(json.get("watched_currency_rates").is_none());
+
+        settings.watched_currency_rates = BTreeMap::from([
+            (
+                "poe1".into(),
+                vec![WatchedCurrencyRate {
+                    from_id: "divine".into(),
+                    to: MajorCurrency::Base,
+                }],
+            ),
+            (
+                "poe2".into(),
+                vec![WatchedCurrencyRate {
+                    from_id: "exalted".into(),
+                    to: MajorCurrency::Divine,
+                }],
+            ),
+        ]);
+        settings.save(&directory.0)?;
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(
+            json["watched_currency_rates"],
+            serde_json::json!({
+                "poe1": [{"from_id":"divine", "to":"base"}],
+                "poe2": [{"from_id":"exalted", "to":"divine"}],
+            })
+        );
+        assert_eq!(Settings::load(Some(&directory.0)), (settings, None));
+        Ok(())
+    }
 
     #[test]
     fn typography_is_optional_and_normalized_on_load_and_save() -> io::Result<()> {

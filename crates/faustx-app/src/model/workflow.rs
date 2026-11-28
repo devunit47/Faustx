@@ -1,14 +1,14 @@
 use std::collections::{HashSet, VecDeque};
 
 use faustx_core::{
-    BulkValuationReport, SavedTradeStore,
+    Locale, SavedTradeStore,
     live_search::LiveSearchNotification,
     whisper::{ClientLogEvent, TradeWhisper, WhisperAction, WhisperDirection, format_chat_command},
 };
 
 use faustx_win32::{AlertSound, play_alert_sound};
 
-use super::{Message, Model, PendingResult, conditions_changed};
+use super::{Message, Model};
 use crate::settings::ActiveLeagues;
 use crate::worker::{
     Job, JobError,
@@ -41,8 +41,6 @@ pub struct WorkflowModel {
     pub notifications: VecDeque<LiveNotice>,
     pub live_status: Option<Message>,
     pub log_error: Option<Message>,
-    pub bulk: Option<BulkValuationReport>,
-    pub bulk_cache_warning: Option<String>,
     present_players: HashSet<String>,
     next_whisper_id: usize,
     next_notice_id: usize,
@@ -150,8 +148,8 @@ impl Model {
             return;
         }
         let item_name = match self.locale {
-            faustx_core::Locale::Ja => "ヘッドハンター (テスト通知)",
-            faustx_core::Locale::En => "Headhunter (Test Notification)",
+            Locale::Ja => "ヘッドハンター (テスト通知)",
+            Locale::En => "Headhunter (Test Notification)",
         };
         let trade = TradeWhisper {
             direction: WhisperDirection::Incoming,
@@ -217,7 +215,7 @@ impl Model {
             .iter()
             .find(|row| row.id == id)?
             .trade;
-        let command = format_chat_command(&trade.player, action, trade.locale);
+        let command = format_chat_command(&trade.player, action, Locale::En);
         (!command.is_empty()).then_some(command)
     }
 
@@ -243,46 +241,6 @@ impl Model {
             Job::Workflow(WorkflowJob::CheckLive(self.locale)),
             Message::new("監視対象をチェック中…", "Checking watched searches…"),
         );
-    }
-
-    pub fn assess_bulk(&mut self, text: &str) {
-        if !text.trim().is_empty() {
-            self.submit(
-                Job::Workflow(WorkflowJob::AssessBulk(
-                    self.market.clone(),
-                    text.to_owned(),
-                )),
-                Message::new("一括査定中…", "Assessing prices…"),
-            );
-        }
-    }
-
-    pub fn assess_bulk_clipboard(&mut self, result: Result<Option<String>, String>) {
-        if self.can_submit() {
-            match result {
-                Ok(Some(text)) if !text.trim().is_empty() => self.assess_bulk(&text),
-                Ok(_) => {
-                    self.status = Message::new(
-                        "クリップボードにテキストがありません",
-                        "The clipboard contains no text",
-                    );
-                }
-                Err(error) => {
-                    self.status = Message::new(
-                        format!("クリップボード読込に失敗しました · {error}"),
-                        format!("Could not read the clipboard · {error}"),
-                    );
-                }
-            }
-        }
-    }
-
-    pub(super) fn clear_bulk(&mut self) {
-        self.workflow.bulk = None;
-        self.workflow.bulk_cache_warning = None;
-        if self.pending_result == Some(PendingResult::Bulk) {
-            self.pending_result = None;
-        }
     }
 
     pub(super) fn apply_workflow(&mut self, update: WorkflowUpdate) -> Message {
@@ -347,15 +305,6 @@ impl Model {
                 periodic,
                 error,
             } => self.apply_live_check(notifications, periodic, error),
-            WorkflowUpdate::BulkAssessed(report, warning)
-                if self.pending_result == Some(PendingResult::Bulk) =>
-            {
-                self.pending_result = None;
-                self.workflow.bulk = Some(report);
-                self.workflow.bulk_cache_warning = warning;
-                Message::new("一括査定が完了しました", "Bulk appraisal complete")
-            }
-            WorkflowUpdate::BulkAssessed(..) => conditions_changed(),
         }
     }
 

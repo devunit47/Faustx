@@ -283,6 +283,10 @@ impl Overlay {
         let locale = model.locale;
         let has_search = model.item.is_some() || model.external_search.is_some();
         let baseline_set = model.comparison_baseline.is_some();
+        let can_set_baseline = model
+            .item
+            .as_ref()
+            .is_some_and(|item| !item.item.raw_text.is_empty());
         let save = tr(
             locale,
             "現在の検索条件を保存トレードに追加",
@@ -344,7 +348,7 @@ impl Overlay {
                         overlay.update_model(cx, Model::save_prices);
                     })),
             )
-            .when(model.item.is_some() || baseline_set, |row| {
+            .when(can_set_baseline || baseline_set, |row| {
                 row.child(
                     utility_button(Button::new("comparison-baseline"), IconName::Scale)
                         .tooltip(baseline)
@@ -672,12 +676,12 @@ impl Overlay {
                         palette,
                     ),
                     None,
-                    div()
-                        .child(format!("{}  ·  {}", pseudo.label.get(locale), pseudo.value))
-                        .children(
-                            reason
-                                .map(|text| hint(cx, text).text_xs().line_height(rems(13. / 16.))),
-                        ),
+                    condition_value(
+                        pseudo.label.get(locale),
+                        selection.row_roll(row).0.map(|value| value.to_string()),
+                        reason,
+                        cx,
+                    ),
                 )
             }
             ModRow::Equipment(index) => {
@@ -691,16 +695,12 @@ impl Overlay {
                     true,
                     kind_tag(kind, palette.categories().equipment, palette),
                     None,
-                    div()
-                        .child(format!(
-                            "{}  ·  {}",
-                            metric.label(locale),
-                            compact_number(metric.value)
-                        ))
-                        .children(
-                            reason
-                                .map(|text| hint(cx, text).text_xs().line_height(rems(13. / 16.))),
-                        ),
+                    condition_value(
+                        metric.label(locale),
+                        metric.value.map(compact_number),
+                        reason,
+                        cx,
+                    ),
                 )
             }
         };
@@ -766,6 +766,17 @@ impl Overlay {
                     }))
             }))
     }
+}
+
+fn condition_value(
+    label: &str,
+    value: Option<String>,
+    reason: Option<&str>,
+    cx: &Context<Overlay>,
+) -> Div {
+    div()
+        .child(value.map_or_else(|| label.to_owned(), |value| format!("{label}  ·  {value}")))
+        .children(reason.map(|text| hint(cx, text).text_xs().line_height(rems(13. / 16.))))
 }
 
 fn item_heading(
@@ -955,7 +966,7 @@ fn reference_chip(
         })
 }
 
-fn reference_source_label(source: ReferenceSource, locale: Locale) -> &'static str {
+pub(super) fn reference_source_label(source: ReferenceSource, locale: Locale) -> &'static str {
     match source {
         ReferenceSource::CustomRate => tr(locale, "カスタムレート", "Custom rate"),
         ReferenceSource::OfficialExchange => tr(locale, "公式 Exchange", "Official Exchange"),
@@ -984,6 +995,19 @@ const DIVINE: CurrencyUnit = CurrencyUnit {
     en: "Divine Orb",
     ja: "神のオーブ",
 };
+
+pub(super) fn major_currency_names(
+    game: GameVersion,
+    to: crate::settings::MajorCurrency,
+) -> (&'static str, &'static str) {
+    use crate::settings::MajorCurrency;
+    let unit = match (game, to) {
+        (_, MajorCurrency::Divine) => DIVINE,
+        (GameVersion::Poe1, MajorCurrency::Base) => CHAOS,
+        (GameVersion::Poe2, MajorCurrency::Base) => EXALTED,
+    };
+    (unit.ja, unit.en)
+}
 
 struct CurrencyRate {
     unit: CurrencyUnit,
@@ -1095,7 +1119,7 @@ fn currency_rate_rows(
     })
 }
 
-fn currency_number(value: f64) -> String {
+pub(super) fn currency_number(value: f64) -> String {
     if 0.0 < value && value < 0.01 {
         return "<0.01".into();
     }
@@ -1127,7 +1151,7 @@ fn currency_source_label(source: ReferenceSource, locale: Locale) -> String {
     format!("{}: {source}", tr(locale, "出典", "Source"))
 }
 
-fn currency_trend_label(unit: Option<&str>, locale: Locale) -> String {
+pub(super) fn currency_trend_label(unit: Option<&str>, locale: Locale) -> String {
     let name = match unit {
         Some("Chaos Orb") => tr(locale, "カオス", "Chaos"),
         Some("Exalted Orb") => tr(locale, "高貴", "Exalted"),
@@ -1220,7 +1244,7 @@ impl Asset for CurrencyIcon {
     }
 }
 
-fn currency_icon_sized(
+pub(super) fn currency_icon_sized(
     model: &Model,
     game: GameVersion,
     name: &str,
@@ -3080,6 +3104,7 @@ mod tests {
             .map(|(game, id, ja, en)| CurrencyEntry {
                 game,
                 id: id.into(),
+                category: None,
                 metadata_id: String::new(),
                 exchange_icon_stem: None,
                 icon_path: None,

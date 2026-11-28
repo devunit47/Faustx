@@ -5,16 +5,14 @@ use std::{
 };
 
 use faustx_core::{
-    BulkAssessRequest, BulkValuationReport, CoreService, Locale, MarketScope, PriceCheckRequest,
-    SavedTradeStore, SyncExchangeRequest,
+    CoreService, Locale, MarketScope, PriceCheckRequest, SavedTradeStore, SyncExchangeRequest,
     live_search::{LiveSearchEntry, LiveSearchNotification, LiveSearchTracker},
-    parse_bulk_text,
     whisper::{ClientLogEvent, ClientLogTailer},
 };
 
 use crate::settings::ActiveLeagues;
 
-use super::{JobError, TREND_HOURS, detail, now};
+use super::{JobError, TREND_HOURS, now};
 
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -24,7 +22,6 @@ pub enum WorkflowJob {
     WatchBookmark(String, bool),
     Periodic(Option<Locale>),
     CheckLive(Locale),
-    AssessBulk(MarketScope, String),
 }
 
 pub enum WorkflowUpdate {
@@ -38,7 +35,6 @@ pub enum WorkflowUpdate {
         periodic: bool,
         error: Option<JobError>,
     },
-    BulkAssessed(BulkValuationReport, Option<String>),
 }
 
 #[derive(Default)]
@@ -140,7 +136,6 @@ impl WorkflowWorker {
                 }
                 Ok(update)
             }
-            WorkflowJob::AssessBulk(market, text) => assess_bulk(service, market, &text),
         }
     }
 
@@ -265,30 +260,6 @@ fn bookmark<'a>(
         .ok_or_else(|| JobError::Detail(format!("Bookmark unavailable · {id}")))
 }
 
-fn assess_bulk(
-    service: &mut CoreService,
-    market: MarketScope,
-    text: &str,
-) -> Result<WorkflowUpdate, JobError> {
-    let items = parse_bulk_text(text);
-    let cache_warning = if service.exchange_snapshot(&market).is_none() {
-        service
-            .load_cached_exchange(&SyncExchangeRequest {
-                market: market.clone(),
-                now_unix_secs: now()?,
-                hours: TREND_HOURS,
-            })
-            .err()
-            .map(|error| error.to_string())
-    } else {
-        None
-    };
-    let report = service
-        .assess_bulk_with_reference(&BulkAssessRequest { market, items }, false)
-        .map_err(|error| detail(&error))?;
-    Ok(WorkflowUpdate::BulkAssessed(report, cache_warning))
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -396,6 +367,7 @@ mod tests {
                         game,
                         league: "Fixed".into(),
                         query: query.clone(),
+                        appraisal: None,
                         tags: vec![],
                         note: String::new(),
                         target_price_note: String::new(),

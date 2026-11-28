@@ -1,0 +1,210 @@
+use std::collections::HashMap;
+
+use faustx_core::{ReferencePrice, exchange::PriceTrend};
+use faustx_data::CurrencyEntry;
+
+use super::{Message, Model, PendingResult, conditions_changed};
+use crate::{
+    settings::{MajorCurrency, WatchedCurrencyRate, game_key},
+    worker::{Job, WatchedRatesOutput},
+};
+
+#[derive(Default)]
+pub(super) struct CurrencyRates {
+    pub(super) prices: HashMap<String, ReferencePrice>,
+    trends: HashMap<String, PriceTrend>,
+    latest_hour: Option<u64>,
+    visible: bool,
+    refresh: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WatchPairError {
+    UnknownCurrency,
+    SameCurrency,
+    Duplicate,
+}
+
+impl Model {
+    pub fn watch_currency_entry(&self, id: &str) -> Option<&CurrencyEntry> {
+        self.dictionary
+            .as_ref()?
+            .0
+            .currencies
+            .iter()
+            .find(|entry| entry.game == self.market.game && entry.id == id)
+    }
+
+    pub fn watched_rates(&self) -> &[WatchedCurrencyRate] {
+        self.settings
+            .watched_currency_rates
+            .get(game_key(self.market.game))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn watched_rate_price(&self, id: &str) -> Option<&ReferencePrice> {
+        self.currency_rates.prices.get(id)
+    }
+
+    pub fn watched_rate_trend(&self, id: &str) -> Option<&PriceTrend> {
+        self.currency_rates.trends.get(id)
+    }
+
+    pub fn watched_rates_latest_hour(&self) -> Option<u64> {
+        self.currency_rates.latest_hour
+    }
+
+    pub fn validate_watch_pair(&self, pair: &WatchedCurrencyRate) -> Result<(), WatchPairError> {
+        let entry = self
+            .watch_currency_entry(&pair.from_id)
+            .ok_or(WatchPairError::UnknownCurrency)?;
+        let game = self.market.game;
+        if entry.id == pair.to.id(game) || entry.metadata_id == pair.to.metadata_id(game) {
+            return Err(WatchPairError::SameCurrency);
+        }
+        if self.watched_rates().contains(pair) {
+            return Err(WatchPairError::Duplicate);
+        }
+        Ok(())
+    }
+
+    pub fn add_watched_rate(&mut self, pair: WatchedCurrencyRate) -> Result<(), WatchPairError> {
+        self.validate_watch_pair(&pair)?;
+        self.settings
+            .watched_currency_rates
+            .entry(game_key(self.market.game).into())
+            .or_default()
+            .push(pair);
+        self.save_settings();
+        self.request_watched_rates(false);
+        Ok(())
+    }
+
+    pub fn remove_watched_rate(&mut self, pair: &WatchedCurrencyRate) {
+        let key = game_key(self.market.game);
+        let Some(pairs) = self.settings.watched_currency_rates.get_mut(key) else {
+            return;
+        };
+        pairs.retain(|row| row != pair);
+        if pairs.is_empty() {
+            self.settings.watched_currency_rates.remove(key);
+            self.clear_watched_prices();
+        } else if !self
+            .watched_rates()
+            .iter()
+            .any(|row| row.from_id == pair.from_id)
+        {
+            self.currency_rates.prices.remove(&pair.from_id);
+            if pair.from_id != MajorCurrency::Divine.id(self.market.game) {
+                self.currency_rates.trends.remove(&pair.from_id);
+            }
+        }
+        self.save_settings();
+    }
+
+    pub fn set_currency_rates_visible(&mut self, visible: bool) {
+        self.currency_rates.visible = visible;
+        if visible
+            && self.currency_rates.prices.is_empty()
+            && self.pending_result != Some(PendingResult::WatchedRates)
+        {
+            self.request_watched_rates(false);
+        }
+    }
+
+    pub fn refresh_watched_rates(&mut self) {
+        self.request_watched_rates(true);
+    }
+
+    fn request_watched_rates(&mut self, force_sync: bool) {
+        if !self.watched_rates().is_empty() {
+            self.currency_rates.refresh =
+                Some(force_sync || self.currency_rates.refresh.unwrap_or_default());
+            self.run_pending_watched_rates();
+        }
+    }
+
+    pub(super) fn clear_watched_prices(&mut self) {
+        self.currency_rates.prices.clear();
+        self.currency_rates.trends.clear();
+        self.currency_rates.latest_hour = None;
+        self.currency_rates.refresh =
+            (self.currency_rates.visible && !self.watched_rates().is_empty()).then_some(false);
+        if self.pending_result == Some(PendingResult::WatchedRates) {
+            self.pending_result = None;
+        }
+    }
+
+    pub(super) fn run_pending_watched_rates(&mut self) {
+        if self.can_submit()
+            && let Some(force_sync) = self.currency_rates.refresh.take()
+        {
+            self.submit(
+                Job::WatchedRates {
+                    market: self.market.clone(),
+                    currency_ids: self
+                        .watched_rates()
+                        .iter()
+                        .map(|pair| pair.from_id.clone())
+                        .collect(),
+                    force_sync,
+                },
+                Message::new(
+                    "登録済み通貨の相場を取得中…",
+                    "Fetching watched currency rates…",
+                ),
+            );
+            if self.busy {
+                self.pending_result = Some(PendingResult::WatchedRates);
+            }
+        }
+    }
+
+    pub(super) fn apply_watched_rates(&mut self, output: WatchedRatesOutput) -> Message {
+        let WatchedRatesOutput {
+            market,
+            mut prices,
+            mut trends,
+            latest_hour,
+            observed_leagues,
+        } = output;
+        if !observed_leagues.is_empty() {
+            let known = self.leagues.remove(&market.game).unwrap_or_default();
+            self.update_leagues(market.game, known.into_iter().chain(observed_leagues));
+        }
+        if self.market != market || self.pending_result != Some(PendingResult::WatchedRates) {
+            return conditions_changed();
+        }
+        self.pending_result = None;
+        prices.retain(|id, _| self.watched_rates().iter().any(|pair| &pair.from_id == id));
+        let divine = MajorCurrency::Divine.id(market.game);
+        trends.retain(|id, _| {
+            id == divine || self.watched_rates().iter().any(|pair| &pair.from_id == id)
+        });
+        self.currency_rates.prices = prices;
+        self.currency_rates.trends = trends;
+        self.currency_rates.latest_hour = latest_hour;
+        let missing = self
+            .watched_rates()
+            .iter()
+            .filter(|pair| {
+                self.watched_rate_price(&pair.from_id)
+                    .is_none_or(|price| match pair.to {
+                        MajorCurrency::Base => false,
+                        MajorCurrency::Divine => price.divine_amount.is_none(),
+                    })
+            })
+            .count();
+        if missing == 0 {
+            Message::new(
+                "登録済み通貨の相場を更新しました",
+                "Watched currency rates updated",
+            )
+        } else {
+            Message::new(
+                format!("相場を更新しました · 取得できないレート {missing} 件"),
+                format!("Rates updated · {missing} unavailable"),
+            )
+        }
+    }
+}

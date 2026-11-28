@@ -485,6 +485,7 @@ impl McpServer {
             league: args.league,
             query: args.query,
             tags: args.tags,
+            appraisal: None,
             note: args.note,
             target_price_note: args.target_price_note,
             follow_active_league: args.follow_active_league,

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use faustx_data::{
-    Catalog, CrossLocaleIndex, ImportReport, ItemEntry, ItemKind, LookupKind,
+    Catalog, CrossLocaleIndex, CurrencyEntry, ImportReport, ItemEntry, ItemKind, LookupKind,
     builtin_currency_icon, normalize,
 };
 pub use faustx_data::{LookupHit, LookupRequest};
@@ -24,7 +24,8 @@ use crate::parser::{ParseError, parse_item_text};
 use crate::poe_ninja::{
     PoeNinjaClient, ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceSource,
     ReferenceTarget, RelatedReferencePrice, UnidentifiedCandidate, all_types, base_currency,
-    currency_types, poe2_unique_types, positive, preferred_types, related_items, unique_types,
+    currency_types, poe2_unique_types, positive, preferred_types, related_items,
+    static_group_types, unique_types,
 };
 use crate::query::{
     QueryOptions, build_trade_query, official_trade_query_url, query_from_lookup_hit,
@@ -75,6 +76,14 @@ fn reference_item_categories(item: &ParsedItem) -> &'static [&'static str] {
         }
         _ => &[],
     }
+}
+
+fn reference_currency_types(entry: &CurrencyEntry) -> &'static [&'static str] {
+    entry
+        .category
+        .as_deref()
+        .and_then(|group| static_group_types(entry.game, group, &normalize(&entry.name.en)))
+        .unwrap_or_else(|| currency_types(entry.game))
 }
 
 #[cfg(test)]
@@ -394,10 +403,17 @@ impl CoreService {
         let mut offline = offline;
         price.related = related_items(market.game, &price.name)
             .filter_map(|(name, categories)| {
-                let quote = self.local_reference_price(market, name).or_else(|| {
-                    self.poe_ninja
-                        .lookup_best_effort(market, name, categories, None, &mut offline)
-                })?;
+                let quote = self
+                    .local_reference_price(market, name, false)
+                    .or_else(|| {
+                        self.poe_ninja.lookup_best_effort(
+                            market,
+                            name,
+                            categories,
+                            None,
+                            &mut offline,
+                        )
+                    })?;
                 Some(RelatedReferencePrice {
                     localized_name: Self::reference_labels(&self.lookup, market.game, &quote.name),
                     name: quote.name,
@@ -425,6 +441,46 @@ impl CoreService {
             self.complete_divine_rate(market, &mut price, false);
         }
         Ok(ReferencePriceResult::Quote(Box::new(price)))
+    }
+
+    /// Resolves a catalog currency by its trade ID without fetching related items.
+    ///
+    /// # Errors
+    /// Returns an error if the ID is unknown in this game or no quote is available.
+    pub fn resolve_currency_reference(
+        &mut self,
+        market: &MarketScope,
+        currency_id: &str,
+    ) -> Result<ReferencePrice, ReferenceError> {
+        let entry = self
+            .catalog
+            .currencies
+            .iter()
+            .find(|entry| entry.game == market.game && entry.id == currency_id)
+            .ok_or(ReferenceError::Unavailable)?;
+        let mut price = if let Some(price) = self.local_reference_price(market, currency_id, true) {
+            price
+        } else {
+            self.poe_ninja.lookup(
+                market,
+                &entry.name.en,
+                reference_currency_types(entry),
+                None,
+                None,
+                false,
+            )?
+        };
+        if price.name != "Divine Orb" {
+            let local_divine_amount = self
+                .local_reference_price(market, DIVINE_METADATA, false)
+                .map(|divine| price.base_amount / divine.base_amount)
+                .filter(|amount| positive(*amount));
+            price.divine_amount = local_divine_amount.or(price.divine_amount);
+            if price.divine_amount.is_none() {
+                self.complete_divine_rate(market, &mut price, false);
+            }
+        }
+        Ok(price)
     }
 
     fn complete_divine_rate(
@@ -496,7 +552,7 @@ impl CoreService {
             return Err(ReferenceError::Unavailable);
         }
         let currency_candidate = item.is_none_or(|item| item.rarity == ItemRarity::Currency);
-        if currency_candidate && let Some(price) = self.local_reference_price(market, name) {
+        if currency_candidate && let Some(price) = self.local_reference_price(market, name, false) {
             return Ok(price);
         }
         let (name, categories, base_type) = if let Some(item) = item {
@@ -550,7 +606,12 @@ impl CoreService {
             .lookup(market, name, categories, base_type, item, offline)
     }
 
-    fn local_reference_price(&self, market: &MarketScope, name: &str) -> Option<ReferencePrice> {
+    fn local_reference_price(
+        &self,
+        market: &MarketScope,
+        name: &str,
+        allow_base_with_custom_divine: bool,
+    ) -> Option<ReferencePrice> {
         let rates = ConversionRates {
             game: market.game,
             league: &market.league,
@@ -562,9 +623,6 @@ impl CoreService {
         let (id, entry, base_amount, custom) = rates
             .valuation_quote(&self.catalog, &self.lookup, name)
             .ok()?;
-        if !custom && rates.snapshot.is_none() {
-            return None;
-        }
         let note = custom
             .then(|| {
                 self.custom_rates
@@ -582,11 +640,18 @@ impl CoreService {
             .ok()
             .map(|(_, _, divine, _)| base_amount / divine)
             .filter(|value| positive(*value));
+        let base_with_custom_divine = allow_base_with_custom_divine
+            && rates.snapshot.is_none()
+            && id == crate::exchange::base_metadata(market.game)
+            && divine_amount.is_some();
+        if !custom && rates.snapshot.is_none() && !base_with_custom_divine {
+            return None;
+        }
         Some(ReferencePrice {
             name: entry
                 .map_or(name, |entry| entry.name.en.as_str())
                 .to_owned(),
-            source: if custom {
+            source: if custom || base_with_custom_divine {
                 ReferenceSource::CustomRate
             } else {
                 ReferenceSource::OfficialExchange
@@ -633,7 +698,7 @@ impl CoreService {
                 .iter()
                 .find(|entry| entry.game == game && entry.id == hit.id)
         {
-            return (&entry.name.en, currency_types(game));
+            return (&entry.name.en, reference_currency_types(entry));
         }
         let normalized = normalize(name);
         if let Some(entry) = catalog.items.iter().find(|entry| {
@@ -845,7 +910,7 @@ impl CoreService {
         {
             return Some(amount);
         }
-        let quote = |text, entry: Option<&faustx_data::CurrencyEntry>| {
+        let quote = |text, entry: Option<&CurrencyEntry>| {
             let id = entry.map_or(text, |entry| entry.id.as_str());
             if let Ok((_, _, rate, _)) = rates.valuation_quote(&self.catalog, &self.lookup, id) {
                 return Some(rate);

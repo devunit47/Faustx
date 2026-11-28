@@ -9,7 +9,7 @@ use faustx_core::{
     ReferenceSource, ReferenceTarget, SyncExchangeRequest, parse_bulk_text,
     unidentified_unique_candidates,
 };
-use faustx_data::{Catalog, ItemEntry, ItemKind, LocalizedText};
+use faustx_data::{Catalog, CurrencyEntry, ItemEntry, ItemKind, LocalizedText};
 use serde_json::{Value, json};
 
 fn quote(result: ReferencePriceResult) -> ReferencePrice {
@@ -57,6 +57,8 @@ impl HttpTransport for MarketTransport {
                 &[("greater-desert-rune", "Greater Desert Rune", 0.025)]
             } else if url.ends_with("&type=UncutGems") {
                 &[("uncut-skill-gem-20", "Uncut Skill Gem (Level 20)", 0.2)]
+            } else if url.ends_with("&type=LineageSupportGems") {
+                &[("lineage", "Lineage Support", 0.1)]
             } else {
                 &[]
             };
@@ -74,7 +76,11 @@ impl HttpTransport for MarketTransport {
         } else if url.contains("/stash/current/currency/") && url.ends_with("&type=Fragment") {
             json!({"lines":[{"currencyTypeName":"Sacrifice at Midnight","chaosEquivalent":3.0}]})
         } else if url.contains("/exchange/current/") && url.ends_with("&type=Fragment") {
-            exchange_overview("chaos", &json!({"divine":0.005}), &[])
+            exchange_overview(
+                "chaos",
+                &json!({"divine":0.005}),
+                &[("reliquary", "Shiny Reliquary Key", 10.0)],
+            )
         } else if url.ends_with("&type=UniqueAccessory") {
             json!({"lines":[{"name":"Mageblood","baseType":"Heavy Belt","chaosValue":120.0,
                 "divineValue":0.8,"listingCount":55,"sparkLine":{"data":[0.0,-4.2],"totalChange":-4.2}},
@@ -134,6 +140,12 @@ const EXTRA_CATEGORIES: &[(&str, &str)] = &[
     ("DeliriumOrb", "Cartographer's Delirium Orb"),
     ("Omen", "Omen of Amelioration"),
     ("Tattoo", "Tattoo of the Arohongui Warmonger"),
+    ("Thread", "Crimson Thread"),
+    ("Astrolabe", "Cosmic Astrolabe"),
+    ("AllflameEmber", "Allflame Ember of the Wildwood"),
+    ("Runegraft", "Runegraft of the Warp"),
+    ("EnshroudingCrystal", "Flawless Enshrouding Crystal"),
+    ("Artifact", "Exotic Coinage"),
 ];
 
 fn exchange_overview(primary: &str, rates: &Value, rows: &[(&str, &str, f64)]) -> Value {
@@ -698,6 +710,101 @@ fn resolves_card_from_exchange_overview_in_chaos_and_divines() {
     assert!(price.change_7d_percent.is_none());
     assert_eq!(price.trend_currency.as_deref(), Some("Divine Orb"));
     assert_eq!(price.sparkline_7d, [Some(0.0), Some(4.2)]);
+}
+
+#[test]
+fn watched_and_localized_exchange_quotes_request_only_the_matching_overview() {
+    use GameVersion::{Poe1, Poe2};
+    for (game, group, name, overview) in [
+        (Poe1, Some("Cards"), "The Doctor", "DivinationCard"),
+        (Poe1, Some("Fragments"), "Crimson Thread", "Thread"),
+        (Poe1, Some("Fragments"), "Shiny Reliquary Key", "Fragment"),
+        (Poe1, Some("Fragments"), "Cosmic Astrolabe", "Astrolabe"),
+        (
+            Poe1,
+            Some("Fragments"),
+            "Allflame Ember of the Wildwood",
+            "AllflameEmber",
+        ),
+        (
+            Poe1,
+            Some("DeliriumOrbs"),
+            "Cartographer's Delirium Orb",
+            "DeliriumOrb",
+        ),
+        (
+            Poe1,
+            Some("Runegrafts"),
+            "Runegraft of the Warp",
+            "Runegraft",
+        ),
+        (
+            Poe1,
+            Some("EnshroudingCrystals"),
+            "Flawless Enshrouding Crystal",
+            "EnshroudingCrystal",
+        ),
+        (Poe1, Some("Expedition"), "Exotic Coinage", "Artifact"),
+        (Poe1, None, "Runegraft of the Warp", "Runegraft"),
+        (Poe1, Some("FutureGroup"), "Exotic Coinage", "Artifact"),
+        (
+            Poe2,
+            Some("UncutGems"),
+            "Uncut Skill Gem (Level 20)",
+            "UncutGems",
+        ),
+        (
+            Poe2,
+            Some("LineageSupportGems"),
+            "Lineage Support",
+            "LineageSupportGems",
+        ),
+        (
+            Poe2,
+            Some("Fragments"),
+            "Ancient Crisis Fragment",
+            "Fragments",
+        ),
+    ] {
+        let market = MarketScope { game, ..market() };
+        let (base, divine) = match overview {
+            "DivinationCard" => (1200.0, 12.0),
+            "UncutGems" => (40.0, 0.2),
+            "LineageSupportGems" => (20.0, 0.1),
+            "Fragments" => (100.0, 0.5),
+            _ => (10.0, 0.05),
+        };
+        let mut catalog = Catalog::builtin_seed();
+        catalog.currencies.push(CurrencyEntry {
+            game,
+            id: "test-exchange-item".into(),
+            category: group.map(str::to_owned),
+            metadata_id: String::new(),
+            exchange_icon_stem: None,
+            icon_path: None,
+            name: LocalizedText::new("相場テスト", name),
+            aliases: Vec::new(),
+        });
+        for by_id in [true, false] {
+            let transport = Arc::new(MarketTransport::default());
+            let mut core = CoreService::with_transport(catalog.clone(), transport.clone(), None);
+            let price = if by_id {
+                core.resolve_currency_reference(&market, "test-exchange-item")
+            } else {
+                core.resolve_reference_price(&market, ReferenceTarget::Name("相場テスト"), false)
+                    .map(quote)
+            }
+            .expect(name);
+            assert_eq!(price.name, name);
+            assert_eq!(price.source, ReferenceSource::PoeNinja);
+            near(Some(price.base_amount), base);
+            near(price.divine_amount, divine);
+            let requests = transport.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{name}: {requests:?}");
+            assert!(requests[0].contains("/exchange/current/overview?"));
+            assert!(requests[0].ends_with(&format!("&type={overview}")));
+        }
+    }
 }
 
 #[test]

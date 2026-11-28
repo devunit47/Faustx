@@ -738,7 +738,7 @@ impl Desktop {
         let model = self.model.clone();
         model.update(cx, |model, cx| {
             if surface == Surface::Main {
-                model.clear_conversion();
+                model.set_currency_rates_visible(false);
             }
             if let Some(game) = game {
                 model.switch_game(game);
@@ -890,6 +890,11 @@ impl Desktop {
         // A window already removed by GPUI needs no further cleanup.
         drop(open.window.update(cx, |_, window, cx| {
             open.view.update(cx, |view, _| view.clear_listing_hover());
+            if surface == Surface::Main {
+                self.model.update(cx, |model, _| {
+                    model.set_currency_rates_visible(false);
+                });
+            }
             let bounds = window.window_bounds();
             if remember_position && let WindowBounds::Windowed(bounds) = bounds {
                 self.last_display[surface as usize] =

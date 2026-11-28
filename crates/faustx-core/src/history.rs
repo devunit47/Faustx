@@ -4,7 +4,7 @@ use faustx_data::normalize;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{GameVersion, TradeQuery};
-use crate::record_id;
+use crate::{SavedAppraisal, record_id};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SearchHistoryEntry {
@@ -13,6 +13,8 @@ pub struct SearchHistoryEntry {
     pub game: GameVersion,
     pub league: String,
     pub query: TradeQuery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appraisal: Option<SavedAppraisal>,
     #[serde(default)]
     pub pinned: bool,
     pub searched_at_unix_secs: u64,

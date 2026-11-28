@@ -114,7 +114,7 @@ impl Catalog {
         let ja = Snapshot::read(ja)?;
         let (items, unpaired_items) = import_items(game, &en, &ja);
         let stats = import_stats(game, &en.stats, &ja.stats);
-        let currencies = import_currencies(game, &en.static_data, &ja.static_data, &items);
+        let currencies = import_currencies(game, &en.static_data, &ja.static_data);
         let report = ImportReport {
             items: items.len(),
             stats: stats.len(),
@@ -500,13 +500,7 @@ fn import_currencies(
     game: GameVersion,
     en: &Response<StaticEntry>,
     ja: &Response<StaticEntry>,
-    items: &[ItemEntry],
 ) -> Vec<CurrencyEntry> {
-    let item_names: HashSet<_> = items
-        .iter()
-        .filter(|item| item.kind == ItemKind::Currency)
-        .map(|item| item.name.en.as_str())
-        .collect();
     let translations: HashMap<_, _> = ja
         .result
         .iter()
@@ -521,6 +515,21 @@ fn import_currencies(
         .collect();
     en.result
         .iter()
+        .filter(|group| {
+            !matches!(
+                (game, group.id.as_str()),
+                (
+                    GameVersion::Poe1,
+                    "Sanctum"
+                        | "Heist"
+                        | "Beasts"
+                        | "MapKey"
+                        | "MapsSpecial"
+                        | "MapsUnique"
+                        | "Misc"
+                ) | (GameVersion::Poe2, "Waystones" | "Misc")
+            )
+        })
         .flat_map(|group| {
             group.entries.iter().filter_map(|entry| {
                 let id = entry
@@ -528,12 +537,10 @@ fn import_currencies(
                     .as_deref()
                     .filter(|id| !id.is_empty() && *id != "sep")?;
                 let name = entry.text.as_deref().filter(|name| !name.is_empty())?;
-                if group.id != "Currency" && !item_names.contains(name) {
-                    return None;
-                }
                 Some(CurrencyEntry {
                     game,
                     id: id.to_owned(),
+                    category: Some(group.id.clone()),
                     metadata_id: entry.metadata_id.clone().unwrap_or_default(),
                     exchange_icon_stem: entry
                         .image
@@ -614,6 +621,9 @@ fn merge_stat(current: &mut StatEntry, incoming: StatEntry) {
 
 fn merge_currency(current: &mut CurrencyEntry, incoming: CurrencyEntry) {
     merge_localized(&mut current.name, incoming.name);
+    if incoming.category.is_some() {
+        current.category = incoming.category;
+    }
     if !incoming.metadata_id.is_empty() {
         current.metadata_id = incoming.metadata_id;
     }
@@ -634,7 +644,8 @@ mod tests {
         let static_data: Response<StaticEntry> = serde_json::from_str(
             r#"{"result":[{"id":"Currency","entries":[{"id":"alchemy","text":"Orb of Alchemy","image":"/gen/image/token/Alchemy.png"}]}]}"#,
         )?;
-        let imported = import_currencies(GameVersion::Poe1, &static_data, &static_data, &[]);
+        let imported = import_currencies(GameVersion::Poe1, &static_data, &static_data);
+        assert_eq!(imported[0].category.as_deref(), Some("Currency"));
         assert_eq!(
             imported[0].icon_path.as_deref(),
             Some("/gen/image/token/Alchemy.png")
@@ -643,13 +654,92 @@ mod tests {
         let mut json = serde_json::to_value(&imported[0])?;
         let object = json.as_object_mut().expect("serialized currency record");
         assert!(object.remove("icon_path").is_some());
+        assert!(object.remove("category").is_some());
         let older: CurrencyEntry = serde_json::from_value(json)?;
         assert_eq!(older.icon_path, None);
+        assert_eq!(older.category, None);
         assert!(serde_json::to_value(&older)?.get("icon_path").is_none());
+        assert!(serde_json::to_value(&older)?.get("category").is_none());
         let mut merged = older.clone();
         merge_currency(&mut merged, imported[0].clone());
         merge_currency(&mut merged, older);
         assert_eq!(merged.icon_path, imported[0].icon_path);
+        assert_eq!(merged.category, imported[0].category);
+        let mut recategorized = imported[0].clone();
+        recategorized.category = Some("Legacy".into());
+        merge_currency(&mut merged, recategorized);
+        assert_eq!(merged.category.as_deref(), Some("Legacy"));
+        Ok(())
+    }
+
+    #[test]
+    fn imports_static_exchange_groups_without_matching_item_names() -> serde_json::Result<()> {
+        for (game, included, excluded) in [
+            (
+                GameVersion::Poe1,
+                &[
+                    ("Cards", "The Doctor"),
+                    ("Fragments", "Crimson Thread"),
+                    ("Fragments", "Sacrifice at Midnight"),
+                    ("Fragments", "Cosmic Astrolabe"),
+                    ("Fragments", "Allflame Ember of the Wildwood"),
+                    ("DeliriumOrbs", "Fine Delirium Orb"),
+                    ("Runegrafts", "Runegraft of the Warp"),
+                    ("Keepers", "Wombgift"),
+                    ("FuturePoE1Group", "Future Item"),
+                ][..],
+                &[
+                    "Sanctum",
+                    "Heist",
+                    "Beasts",
+                    "MapKey",
+                    "MapsSpecial",
+                    "MapsUnique",
+                    "Misc",
+                ][..],
+            ),
+            (
+                GameVersion::Poe2,
+                &[
+                    ("UncutGems", "Uncut Skill Gem (Level 20)"),
+                    ("LineageSupportGems", "Lineage Support"),
+                    ("Fragments", "Ancient Crisis Fragment"),
+                    ("Expedition", "Exotic Coinage"),
+                    ("Delirium", "Simulacrum"),
+                    ("FuturePoE2Group", "Future Item"),
+                ][..],
+                &["Waystones", "Misc"][..],
+            ),
+        ] {
+            let groups = included
+                .iter()
+                .map(|&(group, name)| (group, name))
+                .chain(excluded.iter().map(|&group| (group, group)))
+                .map(|(group, name)| {
+                    serde_json::json!({
+                        "id": group,
+                        "entries": [
+                            {"id": name, "text": name},
+                            {"id": "sep", "text": "Separator"},
+                            {"id": "", "text": "Missing ID"},
+                            {"id": "missing-name", "text": ""}
+                        ]
+                    })
+                })
+                .collect::<Vec<_>>();
+            let data = serde_json::from_value(serde_json::json!({"result": groups}))?;
+            let imported = import_currencies(game, &data, &data);
+            assert_eq!(
+                imported
+                    .iter()
+                    .map(|entry| (
+                        entry.category.as_deref().unwrap_or_default(),
+                        entry.name.en.as_str()
+                    ))
+                    .collect::<Vec<_>>(),
+                included
+            );
+        }
         Ok(())
     }
 
