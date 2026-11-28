@@ -357,6 +357,44 @@ impl ModBounds {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RollRange {
+    pub min: f64,
+    pub max: f64,
+    pub current: f64,
+}
+
+impl RollRange {
+    pub fn ratio(self, value: f64) -> f64 {
+        (value.clamp(self.min, self.max) - self.min) / (self.max - self.min)
+    }
+
+    fn value_at(self, ratio: f64) -> f64 {
+        if ratio <= 0. {
+            return self.min;
+        }
+        if ratio >= 1. {
+            return self.max;
+        }
+        let value = (self.max - self.min).mul_add(ratio, self.min);
+        let scale = self.tick_scale();
+        let rounded = if value.fract() == 0. {
+            value
+        } else {
+            (value * scale).round() / scale
+        };
+        rounded.clamp(self.min, self.max) + 0.
+    }
+
+    fn tick_scale(self) -> f64 {
+        if self.min.fract() == 0. && self.max.fract() == 0. {
+            1.
+        } else {
+            10.
+        }
+    }
+}
+
 impl ItemSelection {
     fn new(item: ParsedItem, catalog: Option<&Catalog>) -> Self {
         let equipment = equipment_rows(&item);
@@ -494,6 +532,71 @@ impl ItemSelection {
             ModRow::Pseudo(index) => self.pseudo_bounds[index],
             ModRow::Equipment(index) => self.equipment[index].bounds,
         }
+    }
+
+    pub fn roll_range(&self, row: ModRow) -> Option<RollRange> {
+        let ModRow::Modifier(index) = row else {
+            return None;
+        };
+        let modifier = self.item.modifiers.get(index)?;
+        let [current] = modifier.values.as_slice() else {
+            return None;
+        };
+        let (min, max) = (modifier.roll_min?, modifier.roll_max?);
+        (modifier.is_matched() && current.is_finite() && max > min && (max - min).is_finite())
+            .then_some(RollRange {
+                min,
+                max,
+                current: *current,
+            })
+    }
+
+    pub fn roll_search_min(&self, row: ModRow, range: RollRange) -> f64 {
+        let (_, negated) = self.row_roll(row);
+        self.bounds(row)
+            .effective_min(Some(range.current), self.margin, negated)
+            .unwrap_or(range.min)
+    }
+
+    /// Moves only the displayed minimum. A committed maximum limits the slider.
+    pub fn set_roll_min(&mut self, row: ModRow, ratio: Option<f64>) -> bool {
+        let Some(range) = self.roll_range(row) else {
+            return false;
+        };
+        if self.preset != AppraisalPreset::Finished
+            || self.conditions_collapsed
+            || !self.is_row_visible(row)
+        {
+            return false;
+        }
+        let mut bounds = self.bounds(row);
+        let min = if let Some(ratio) = ratio {
+            if !ratio.is_finite() || bounds.max.is_some_and(|max| max < range.min) {
+                return false;
+            }
+            let value = range.value_at(ratio);
+            let limit = bounds.max.filter(|&max| max < value);
+            Some(limit.map_or(value, |max| {
+                let scale = range.tick_scale();
+                if max.fract() == 0. {
+                    max
+                } else {
+                    ((max * scale).floor() / scale).max(range.min) + 0.
+                }
+            }))
+        } else {
+            None
+        };
+        if min == bounds.min && (min.is_none() || self.row_selected(row)) {
+            return false;
+        }
+        bounds.min = min;
+        let keep_unchecked = min.is_none() && !self.row_selected(row);
+        let updated = self.set_bounds(row, bounds);
+        if updated && keep_unchecked {
+            self.set_row_selected(row, false);
+        }
+        updated
     }
 
     pub fn set_bounds(&mut self, row: ModRow, bounds: ModBounds) -> bool {
@@ -2412,6 +2515,105 @@ mod tests {
                 .iter()
                 .any(|stat| stat.min == Some(86.) && stat.max.is_none())
         );
+    }
+
+    #[test]
+    fn roll_range_maps_displayed_values_to_clamped_ratios_and_rounded_values() {
+        let integer = RollRange {
+            min: 5.,
+            max: 10.,
+            current: 6.,
+        };
+        assert!((integer.ratio(integer.current) - 0.2).abs() < f64::EPSILON);
+        assert!(integer.ratio(1.).abs() < f64::EPSILON);
+        assert!((integer.ratio(12.) - 1.).abs() < f64::EPSILON);
+        for (ratio, expected) in [(-1., 5.), (0.49, 7.), (0.51, 8.), (1.2, 10.)] {
+            assert!((integer.value_at(ratio) - expected).abs() < f64::EPSILON);
+        }
+        let fractional = RollRange {
+            min: -3.5,
+            max: -1.,
+            current: -2.,
+        };
+        assert!((fractional.ratio(fractional.current) - 0.6).abs() < f64::EPSILON);
+        assert!((fractional.value_at(0.26) - (-2.9)).abs() < f64::EPSILON);
+        assert!((fractional.value_at(-0.2) - (-3.5)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn roll_slider_uses_matched_scalar_mods_with_a_valid_roll_range() {
+        let (mut model, _) = ready_model();
+        model.load_manual_clipboard(Ok(Some(ITEM.replace("+80", "+80(60-100)"))));
+        let selection = model.item.as_mut().unwrap();
+        let row = ModRow::Modifier(0);
+        assert!(selection.roll_range(row).is_some());
+        assert!(selection.roll_range(ModRow::Pseudo(0)).is_none());
+        assert!(selection.roll_range(ModRow::Modifier(1)).is_none());
+        selection.item.modifiers[0].values.push(1.);
+        assert!(selection.roll_range(row).is_none());
+        assert!(!selection.set_roll_min(row, Some(0.5)));
+        assert_eq!(selection.item.modifiers[0].values.pop(), Some(1.));
+        selection.item.modifiers[0].roll_max = Some(60.);
+        assert!(selection.roll_range(row).is_none());
+        selection.item.modifiers[0].roll_max = Some(100.);
+        selection.item.modifiers[0].stat_id = None;
+        selection.item.modifiers[0].ambiguous_stat_ids.clear();
+        assert!(selection.roll_range(row).is_none());
+    }
+
+    #[test]
+    fn roll_slider_updates_selection_and_query_in_the_displayed_direction() {
+        let (mut model, jobs) = ready_model();
+        model.load_manual_clipboard(Ok(Some(ITEM.replace("+80", "+80(60-100)"))));
+        let selection = model.item.as_mut().unwrap();
+        let row = ModRow::Modifier(0);
+        selection.set_row_selected(row, false);
+        selection.set_row_selected(ModRow::Modifier(1), false);
+        assert!(selection.set_roll_min(row, Some(0.75)));
+        assert!(selection.row_selected(row));
+        assert_eq!(selection.bounds(row).min, Some(90.));
+        assert!(!selection.set_roll_min(row, Some(0.75)));
+        let id = selection.item.modifiers[0].stat_id.clone().unwrap();
+        let stat = |selection: &ItemSelection| {
+            selection
+                .query()
+                .stats
+                .into_iter()
+                .find(|stat| stat.stat_id == id)
+                .unwrap()
+        };
+        assert_eq!(stat(selection).min, Some(90.));
+        assert!(selection.set_roll_min(row, None));
+        assert_eq!(selection.bounds(row), ModBounds::default());
+        assert!(selection.row_selected(row));
+        assert_eq!(stat(selection).min, Some(72.));
+
+        selection.item.modifiers[0].negated = true;
+        assert!(selection.edit_bounds(row, "", "85.5"));
+        assert!(selection.set_roll_min(row, Some(1.2)));
+        assert_eq!(
+            selection.bounds(row),
+            ModBounds {
+                min: Some(85.),
+                max: Some(85.5)
+            }
+        );
+        assert!(selection.set_roll_min(row, Some(0.5)));
+        assert_eq!(
+            (stat(selection).min, stat(selection).max),
+            (Some(-85.5), Some(-80.))
+        );
+        assert!(selection.set_roll_min(row, None));
+        assert_eq!(selection.bounds(row).max, Some(85.5));
+        assert_eq!(
+            (stat(selection).min, stat(selection).max),
+            (Some(-85.5), None)
+        );
+        assert!(selection.set_roll_min(row, Some(0.5)));
+        selection.set_row_selected(row, false);
+        assert!(selection.set_roll_min(row, None));
+        assert!(!selection.row_selected(row));
+        assert!(jobs.try_recv().is_err());
     }
 
     #[test]

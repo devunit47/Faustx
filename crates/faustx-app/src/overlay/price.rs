@@ -1,7 +1,11 @@
 pub(super) mod bounds;
 mod listings;
+pub(super) mod roll;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use faustx_core::{
     AffixKind, CorruptedFilter, EquipmentMetrics, GameVersion, ItemRarity, ListedWithin, Locale,
@@ -52,6 +56,7 @@ impl Overlay {
         div()
             .flex()
             .flex_col()
+            .min_w_0()
             .gap_2()
             .child(
                 div()
@@ -75,7 +80,7 @@ impl Overlay {
 
     fn appraisal_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let mut panel = div().flex().flex_col().gap_2();
+        let mut panel = div().flex().flex_col().min_w_0().gap_2();
         let Some(selection) = &model.item else {
             if let Some(search) = &model.external_search {
                 panel = panel.child(heading(search.title.clone()));
@@ -399,10 +404,12 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let total = selection.rows().count();
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .child(condition_toolbar(selection, locale, cx));
+        let mut section = div().flex().flex_col().min_w_0().child(condition_toolbar(
+            selection,
+            self.roll_layout_check.as_ref(),
+            locale,
+            cx,
+        ));
         if selection.preset == AppraisalPreset::BaseItem {
             return section.child(
                 hint(
@@ -431,7 +438,12 @@ impl Overlay {
             };
             return section.child(hint(cx, message).text_xs().py_2());
         }
-        section = section.child(condition_header(selection, locale, cx));
+        section = section.child(condition_header(
+            selection,
+            self.roll_layout_check.as_ref(),
+            locale,
+            cx,
+        ));
         let modifiers = selection.item.modifiers.iter().enumerate();
         for row in (0..selection.equipment.len())
             .map(ModRow::Equipment)
@@ -536,7 +548,11 @@ impl Overlay {
             .child(div().w(px(20.)).flex_shrink_0().child(check))
             .child(kind.w(px(KIND_WIDTH)).flex_shrink_0().text_xs())
             .child(tier_cell(tier, palette, cx))
-            .child(text.flex_1().min_w_0())
+            .child(
+                text.flex_1()
+                    .min_w_0()
+                    .children(self.roll_slider(selection, row, locale, cx)),
+            )
             .child(self.mod_bounds_controls(row, matched, locale))
     }
 
@@ -1619,7 +1635,12 @@ fn margin_label(margin: u8, locale: Locale) -> String {
     }
 }
 
-fn condition_toolbar(selection: &ItemSelection, locale: Locale, cx: &Context<Overlay>) -> Div {
+fn condition_toolbar(
+    selection: &ItemSelection,
+    layout_check: Option<&Rc<roll::LayoutCheck>>,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Div {
     let active = selection
         .rows()
         .filter(|&row| selection.row_selected(row))
@@ -1634,10 +1655,17 @@ fn condition_toolbar(selection: &ItemSelection, locale: Locale, cx: &Context<Ove
     div()
         .flex()
         .flex_wrap()
+        .min_w_0()
         .items_center()
         .gap_2()
+        .pl_2()
         .pb_1()
-        .child(heading(tr(locale, "検索条件一覧", "Search conditions")))
+        .child(
+            heading(tr(locale, "検索条件一覧", "Search conditions"))
+                .flex_shrink_0()
+                .relative()
+                .children(layout_check.map(|check| check.probe(|check| &check.heading))),
+        )
         .child(hint(cx, format!("({active} / {})", selection.rows().count())).text_xs())
         .child(div().ml_auto().child(trade_choice(
             cx,
@@ -1710,7 +1738,12 @@ fn condition_toolbar(selection: &ItemSelection, locale: Locale, cx: &Context<Ove
         )
 }
 
-fn condition_header(selection: &ItemSelection, locale: Locale, cx: &Context<Overlay>) -> Div {
+fn condition_header(
+    selection: &ItemSelection,
+    layout_check: Option<&Rc<roll::LayoutCheck>>,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Div {
     let tooltip = tr(
         locale,
         "表示中の条件を一括で選択／すべて解除",
@@ -1729,7 +1762,14 @@ fn condition_header(selection: &ItemSelection, locale: Locale, cx: &Context<Over
     table_row(cx)
         .bg(cx.theme().secondary)
         .text_xs()
-        .child(div().w(px(20.)).flex_shrink_0().child(toggle))
+        .child(
+            div()
+                .w(px(20.))
+                .flex_shrink_0()
+                .relative()
+                .child(toggle)
+                .children(layout_check.map(|check| check.probe(|check| &check.checkbox))),
+        )
         .child(
             hint(cx, tr(locale, "種別", "Type"))
                 .w(px(KIND_WIDTH))

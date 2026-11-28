@@ -90,11 +90,7 @@ impl BoundInput {
                 && (self.showing_automatic || self.value.is_empty())
                 && !self.composing);
         if refresh_value {
-            self.showing_automatic = spec.explicit.is_none() && !spec.automatic.is_empty();
-            self.value = spec.display();
-            self.state.update(cx, |state, cx| {
-                state.set_value(self.value.clone(), window, cx);
-            });
+            self.show_spec(&spec, window, cx);
         }
         if self.spec.caption != spec.caption {
             self.state.update(cx, |state, cx| {
@@ -104,11 +100,28 @@ impl BoundInput {
         self.spec = spec;
     }
 
+    fn show_spec(&mut self, spec: &BoundSpec, window: &mut Window, cx: &mut Context<Overlay>) {
+        self.showing_automatic = spec.explicit.is_none() && !spec.automatic.is_empty();
+        self.value = spec.display();
+        self.state.update(cx, |state, cx| {
+            state.set_value(self.value.clone(), window, cx);
+        });
+    }
+
     fn explicit_text(&self) -> &str {
         if self.showing_automatic {
             ""
         } else {
             &self.value
+        }
+    }
+
+    fn matches_bound(&self, bound: Option<f64>) -> bool {
+        let text = self.explicit_text().trim();
+        if text.is_empty() {
+            bound.is_none()
+        } else {
+            text.parse::<f64>().map(Some).ok() == Some(bound)
         }
     }
 }
@@ -226,6 +239,82 @@ impl BoundInputs {
 }
 
 impl Overlay {
+    pub(crate) fn self_test_roll_min(
+        &self,
+        row: ModRow,
+        cx: &Context<Self>,
+    ) -> Option<SharedString> {
+        self.bound_inputs
+            .state(row, Bound::Min)
+            .map(|input| input.read(cx).value())
+    }
+
+    pub(crate) fn self_test_edit_roll_min(
+        &self,
+        row: ModRow,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.bound_inputs
+            .state(row, Bound::Min)
+            .is_some_and(|input| {
+                input.update(cx, |state, cx| {
+                    state.set_value(value.to_owned(), window, cx);
+                });
+                true
+            })
+    }
+
+    pub(super) fn update_roll_slider(
+        &mut self,
+        revision: u64,
+        row: ModRow,
+        ratio: Option<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.model.read(cx).item_revision != revision {
+            return;
+        }
+        let index = self.bound_inputs.index(row);
+        let draft = self.bound_inputs.rows.get(index).filter(|row| row.invalid);
+        let reset = self.model.update(cx, |model, cx| {
+            let selection = model.item.as_mut()?;
+            let changed = selection.set_roll_min(row, ratio);
+            let bounds = selection.bounds(row);
+            let reset = draft.map(|draft| {
+                let max_valid = draft.inputs[Bound::Max as usize].matches_bound(bounds.max);
+                (bounds.min, max_valid)
+            });
+            if changed {
+                model.clear_prices();
+            }
+            if reset.map_or(changed, |(_, max_valid)| max_valid) {
+                model.status = Message::new("検索条件を更新しました", "Search filter updated");
+            }
+            if changed || reset.is_some() {
+                cx.notify();
+            }
+            reset
+        });
+        // An explicit slider gesture replaces a draft in Min, including when
+        // the committed value already equals the clicked value.
+        if let Some((min_value, max_valid)) = reset {
+            let row = &mut self.bound_inputs.rows[index];
+            let min = &mut row.inputs[Bound::Min as usize];
+            let spec = BoundSpec {
+                explicit: min_value,
+                automatic: min.spec.automatic.clone(),
+                caption: min.spec.caption,
+            };
+            min.show_spec(&spec, window, cx);
+            min.spec = spec;
+            row.invalid = !max_valid;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn self_test_edit_price_inputs(
         &self,
         window: &mut Window,

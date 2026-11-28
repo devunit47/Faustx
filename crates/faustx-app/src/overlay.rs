@@ -6,7 +6,10 @@ mod saved;
 pub(crate) mod toast;
 mod workflow;
 
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use faustx_data::{Catalog, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
 use faustx_win32::{Command, MemoryUsage, OverlayWindow};
@@ -155,6 +158,8 @@ pub struct Overlay {
     price_view: PriceView,
     listing_display: ListingDisplay,
     bound_inputs: price::bounds::BoundInputs,
+    roll_drag: Option<(u64, usize)>,
+    roll_layout_check: Option<Rc<price::roll::LayoutCheck>>,
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     lookup_kind: Option<LookupKind>,
@@ -260,6 +265,8 @@ impl Overlay {
             price_view: PriceView::Appraisal,
             listing_display: ListingDisplay::default(),
             bound_inputs: price::bounds::BoundInputs::default(),
+            roll_drag: None,
+            roll_layout_check: None,
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
             lookup_kind: None,
@@ -1200,6 +1207,7 @@ impl Render for Overlay {
             Tab::Settings => ("settings-content", self.settings_panel(model, cx)),
         };
         let scroll = &self.scroll;
+        let price = self.tab == Tab::Price;
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|overlay, event: &KeyDownEvent, window, cx| {
@@ -1249,6 +1257,7 @@ impl Render for Overlay {
             .child(
                 div()
                     .min_h_0()
+                    .when(price, Styled::min_w_0)
                     .flex_1()
                     .bg(cx.theme().background)
                     .relative()
@@ -1258,8 +1267,17 @@ impl Render for Overlay {
                             .size_full()
                             .track_scroll(scroll)
                             .overflow_y_scroll()
+                            .when(price, |view| view.min_w_0().overflow_x_hidden())
                             .lock_scroll_axis()
-                            .child(div().w_full().px_3().pr_4().py_2().child(content)),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .pr_4()
+                                    .when(price, |content| content.min_w_0().pl_4())
+                                    .py_2()
+                                    .child(content),
+                            ),
                     )
                     .vertical_scrollbar(scroll),
             )
