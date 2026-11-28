@@ -17,23 +17,60 @@ struct Number {
     roll: Option<(f64, f64)>,
 }
 
+pub(super) struct ModifierMatcher<'a> {
+    stats: Vec<PreparedStat<'a>>,
+    max_lines: usize,
+}
+
+struct PreparedStat<'a> {
+    entry: &'a StatEntry,
+    template: String,
+    lines: usize,
+    placeholders: usize,
+}
+
+impl<'a> ModifierMatcher<'a> {
+    pub(super) fn new(item: &ParsedItem, catalog: &'a Catalog) -> Self {
+        let mut max_lines = 1;
+        let stats = catalog
+            .stats
+            .iter()
+            .filter(|entry| entry.game == item.game && entry.kind != StatKind::Pseudo)
+            .filter_map(|entry| {
+                let raw = entry.template.get(item.source_locale);
+                let lines = raw.lines().count();
+                let normalized = normalize(raw);
+                let template = without_locality_marker(&normalized);
+                if template.is_empty() {
+                    return None;
+                }
+                let placeholders = template.bytes().filter(|&byte| byte == b'#').count();
+                let template = if template.contains("+#") {
+                    template.replace("+#", "#")
+                } else if template.len() == normalized.len() {
+                    normalized
+                } else {
+                    template.to_owned()
+                };
+                max_lines = max_lines.max(lines);
+                Some(PreparedStat {
+                    entry,
+                    template,
+                    lines,
+                    placeholders,
+                })
+            })
+            .collect();
+        Self { stats, max_lines }
+    }
+}
+
 pub(super) fn parse_modifiers(
     lines: &[&str],
     item: &ParsedItem,
-    catalog: &Catalog,
+    matcher: &ModifierMatcher<'_>,
     default_kind: StatKind,
 ) -> Vec<ParsedModifier> {
-    if lines.is_empty() {
-        return Vec::new();
-    }
-    let max_lines = catalog
-        .stats
-        .iter()
-        .filter(|entry| entry.game == item.game)
-        .map(|entry| entry.template.get(item.source_locale).lines().count())
-        .max()
-        .unwrap_or(1)
-        .max(1);
     let mut modifiers = Vec::new();
     let mut annotation = Annotation {
         kind: default_kind,
@@ -47,7 +84,7 @@ pub(super) fn parse_modifiers(
             continue;
         }
         let mut group = Vec::new();
-        for &line in lines[index..].iter().take(max_lines) {
+        for &line in lines[index..].iter().take(matcher.max_lines) {
             if line.starts_with('{') {
                 break;
             }
@@ -57,20 +94,26 @@ pub(super) fn parse_modifiers(
             }
             group.push((text, kind));
         }
-        let Some(&(text, kind)) = group.first() else {
+        let Some(&(_, kind)) = group.first() else {
             index += 1;
             continue;
         };
-        let (mut match_result, mut consumed, ambiguous_stat_ids) =
-            resolve(&group, item, catalog, kind, false);
-        let mut negated = false;
-        if match_result.is_none() {
-            (match_result, consumed, _) = resolve(&group, item, catalog, kind, true);
-            negated = match_result.is_some();
-        }
-        let (stat, numbers) = match_result.map_or_else(
-            || (None, extract_numbers(&normalize(text))),
-            |(entry, numbers)| (Some(entry), numbers),
+        let mut joined = String::new();
+        let candidates: Vec<_> = group
+            .iter()
+            .map(|(line, _)| {
+                if !joined.is_empty() {
+                    joined.push(' ');
+                }
+                joined.push_str(line);
+                normalize(&joined)
+            })
+            .collect();
+        let mut resolved = resolve_group(&candidates, item, matcher, kind);
+        let consumed = resolved.as_ref().map_or(1, |result| result.lines);
+        let numbers = resolved.as_mut().map_or_else(
+            || extract_numbers(&candidates[0]),
+            |result| std::mem::take(&mut result.numbers),
         );
         let (roll_min, roll_max) = numbers
             .iter()
@@ -84,7 +127,7 @@ pub(super) fn parse_modifiers(
                 .join("\n"),
             kind,
             values: numbers.iter().map(|number| number.value).collect(),
-            negated,
+            negated: resolved.as_ref().is_some_and(|result| result.negated),
             tier: annotation.tier,
             affix: annotation.affix.clone(),
             affix_kind: annotation.affix_kind,
@@ -96,18 +139,63 @@ pub(super) fn parse_modifiers(
             },
             roll_min,
             roll_max,
-            stat_id: stat.map(|entry| entry.stat_id.clone()),
-            ambiguous_stat_ids: if stat.is_none() {
-                ambiguous_stat_ids.into_iter().map(str::to_owned).collect()
-            } else {
-                Vec::new()
-            },
-            matched_template: stat.map(|entry| entry.template.clone()),
-            is_local: stat.is_some_and(|entry| stat_locality(entry, item) == Some(true)),
+            stat_id: resolved
+                .as_ref()
+                .filter(|result| result.ids.len() == 1)
+                .map(|result| result.entry.stat_id.clone()),
+            matched_template: resolved
+                .as_ref()
+                .map(|result| result.entry.template.clone()),
+            is_local: resolved.as_ref().is_some_and(|result| result.local),
+            ambiguous_stat_ids: resolved
+                .filter(|result| result.ids.len() > 1)
+                .map_or_else(Vec::new, |result| {
+                    result.ids.into_iter().map(str::to_owned).collect()
+                }),
         });
         index += consumed;
     }
     modifiers
+}
+
+fn resolve_group<'a>(
+    candidates: &[String],
+    item: &ParsedItem,
+    matcher: &ModifierMatcher<'a>,
+    kind: StatKind,
+) -> Option<Resolution<'a>> {
+    let marked = locality_marker(&candidates[0]).map(|(_, local)| local);
+    let direct = candidates
+        .iter()
+        .map(|text| vec![without_locality_marker(text)])
+        .collect::<Vec<_>>();
+    resolve(&direct, item, matcher, kind, marked, MatchMode::Direct)
+        .or_else(|| {
+            let flipped: Vec<_> = candidates
+                .iter()
+                .map(|text| flip_directions(text, item.source_locale))
+                .collect();
+            let inverse = flipped
+                .iter()
+                .map(|texts| {
+                    texts
+                        .iter()
+                        .map(|text| without_locality_marker(text))
+                        .collect()
+                })
+                .collect::<Vec<_>>();
+            resolve(&inverse, item, matcher, kind, marked, MatchMode::Inverse)
+        })
+        .or_else(|| {
+            resolve(
+                &direct,
+                item,
+                matcher,
+                kind,
+                marked,
+                MatchMode::GuaranteedChance,
+            )
+        })
 }
 
 fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {
@@ -225,7 +313,7 @@ fn without_unscalable_suffix(line: &str) -> &str {
         .map_or(line, |(text, _)| text.trim_end())
 }
 
-fn annotation_text(line: &str) -> Option<&str> {
+pub(super) fn annotation_text(line: &str) -> Option<&str> {
     line.strip_prefix('{')?.strip_suffix('}')
 }
 
@@ -258,49 +346,53 @@ pub(super) fn is_augment_marker(line: &str) -> bool {
         })
 }
 
-type Resolved<'a> = Option<(&'a StatEntry, Vec<Number>)>;
-type Resolution<'a> = (Resolved<'a>, usize, Vec<&'a str>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchMode {
+    Direct,
+    Inverse,
+    GuaranteedChance,
+}
+
+struct Resolution<'a> {
+    entry: &'a StatEntry,
+    ids: Vec<&'a str>,
+    numbers: Vec<Number>,
+    lines: usize,
+    local: bool,
+    negated: bool,
+}
 
 fn resolve<'a>(
-    lines: &[(&str, StatKind)],
+    candidates: &[Vec<&str>],
     item: &ParsedItem,
-    catalog: &'a Catalog,
+    matcher: &ModifierMatcher<'a>,
     kind: StatKind,
-    inverse: bool,
-) -> Resolution<'a> {
-    let candidates: Vec<_> = (1..=lines.len())
-        .map(|count| {
-            let text = normalize(
-                &lines[..count]
-                    .iter()
-                    .map(|(line, _)| *line)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            );
-            if inverse {
-                flip_directions(&text, item.source_locale)
-            } else {
-                vec![text]
-            }
-        })
-        .collect();
+    marked: Option<bool>,
+    mode: MatchMode,
+) -> Option<Resolution<'a>> {
     if candidates.iter().all(Vec::is_empty) {
-        return (None, 1, Vec::new());
+        return None;
     }
-    let first = normalize(lines[0].0);
-    let marked = locality_marker(&first).map(|(_, local)| local);
-    let mut best = None;
+    let mut best: Option<Resolution<'_>> = None;
     let mut best_score = (0, 0);
-    let mut ambiguous = false;
-    let mut tied = Vec::new();
-    for entry in catalog
-        .stats
-        .iter()
-        .filter(|entry| entry.game == item.game && entry.kind == kind)
-    {
-        let template = entry.template.get(item.source_locale);
-        let count = template.lines().count();
-        let Some(local) = stat_locality(entry, item) else {
+    for stat in &matcher.stats {
+        if stat.entry.kind != kind
+            || stat.lines < best_score.0
+            || stat.lines > candidates.len()
+            || (mode != MatchMode::Direct && stat.placeholders != 1)
+        {
+            continue;
+        }
+        let Some(values) = candidates[stat.lines - 1].iter().find_map(|text| {
+            if mode == MatchMode::GuaranteedChance {
+                match_guaranteed_chance(text, &stat.template, item.source_locale)
+            } else {
+                match_template(text, &stat.template)
+            }
+        }) else {
+            continue;
+        };
+        let Some(local) = stat_locality(stat.entry, item) else {
             continue;
         };
         if marked.is_some_and(|marked| marked != local) {
@@ -311,42 +403,51 @@ fn resolve<'a>(
             (false, _, _) => 1,
             (true, false, _) => 0,
         };
-        let score = (count, priority);
-        if count == 0 || count > lines.len() || score < best_score {
+        let score = (stat.lines, priority);
+        if score < best_score {
             continue;
         }
-        let template = normalize(template);
-        let template = without_locality_marker(&template).replace("+#", "#");
-        if inverse && template.split('#').count() != 2 {
-            continue;
-        }
-        if let Some(values) = candidates[count - 1]
-            .iter()
-            .find_map(|text| match_template(without_locality_marker(text), &template))
-        {
-            if score > best_score {
-                best = Some((entry, values));
-                best_score = score;
-                ambiguous = false;
-                tied.clear();
-            } else if let Some((best, _)) = &best
-                && best.stat_id != entry.stat_id
-            {
-                ambiguous = true;
-                if !inverse && !local && count == 1 {
-                    if tied.is_empty() {
-                        tied.push(best.stat_id.as_str());
-                    }
-                    tied.push(entry.stat_id.as_str());
-                }
+        let id = stat.entry.stat_id.as_str();
+        if score > best_score {
+            best = Some(Resolution {
+                entry: stat.entry,
+                ids: vec![id],
+                numbers: values,
+                lines: stat.lines,
+                local,
+                negated: mode == MatchMode::Inverse,
+            });
+            best_score = score;
+        } else if let Some(best) = &mut best {
+            best.ids.push(id);
+            if stat.entry.stat_id < best.entry.stat_id {
+                best.entry = stat.entry;
+                best.numbers = values;
             }
         }
     }
-    if ambiguous || best.is_none() {
-        (None, 1, tied)
-    } else {
-        (best, best_score.0, tied)
+    if let Some(best) = &mut best {
+        best.ids.sort_unstable();
+        best.ids.dedup();
     }
+    best
+}
+
+// Some guaranteed effects omit the 100% chance from the clipboard text.
+fn match_guaranteed_chance(text: &str, template: &str, locale: Locale) -> Option<Vec<Number>> {
+    let matches = match locale {
+        Locale::Ja => {
+            let (before, after) = template.split_once("#%の確率で")?;
+            text.strip_prefix(before) == Some(after)
+        }
+        Locale::En => text == template.strip_prefix("#% chance to ")?,
+    };
+    matches.then(|| {
+        vec![Number {
+            value: 100.0,
+            roll: None,
+        }]
+    })
 }
 
 fn flip_directions(text: &str, locale: Locale) -> Vec<String> {

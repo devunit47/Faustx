@@ -82,7 +82,7 @@ pub struct ParsedModifier {
     pub roll_min: Option<f64>,
     pub roll_max: Option<f64>,
     pub stat_id: Option<String>,
-    /// Equally ranked global stat IDs for a single line with no unique match.
+    /// Equally ranked trade stat IDs when the clipboard text has no unique match.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambiguous_stat_ids: Vec<String>,
     pub matched_template: Option<LocalizedText>,
@@ -90,6 +90,24 @@ pub struct ParsedModifier {
 }
 
 impl ParsedModifier {
+    #[must_use]
+    pub fn is_matched(&self) -> bool {
+        self.stat_id.is_some() || !self.ambiguous_stat_ids.is_empty()
+    }
+
+    #[must_use]
+    pub fn matched_stat_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<_> = self
+            .stat_id
+            .as_deref()
+            .into_iter()
+            .chain(self.ambiguous_stat_ids.iter().map(String::as_str))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Scalar displayed roll, including for multi-value modifiers.
     #[must_use]
     pub fn trade_value(&self) -> Option<f64> {
@@ -240,6 +258,8 @@ pub enum CorruptedFilter {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StatFilter {
     pub stat_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_stat_ids: Vec<String>,
     pub min: Option<f64>,
     pub max: Option<f64>,
 }

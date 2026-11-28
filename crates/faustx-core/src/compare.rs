@@ -34,9 +34,10 @@ pub fn compare_items(baseline: &ParsedItem, candidate: &ParsedItem) -> ItemCompa
     let mut stats = BTreeMap::new();
     for (side, item) in [baseline, candidate].into_iter().enumerate() {
         for modifier in &item.modifiers {
-            if let Some(id) = &modifier.stat_id {
+            let ids = modifier.matched_stat_ids();
+            if !ids.is_empty() {
                 let value = modifier.values.iter().sum();
-                add_stat(&mut stats, side, id, value, || {
+                add_stat(&mut stats, side, &ids, value, || {
                     modifier.matched_template.clone().unwrap_or_else(|| {
                         LocalizedText::new(&modifier.raw_text, &modifier.raw_text)
                     })
@@ -44,17 +45,17 @@ pub fn compare_items(baseline: &ParsedItem, candidate: &ParsedItem) -> ItemCompa
             }
         }
         for pseudo in &item.pseudos {
-            add_stat(&mut stats, side, &pseudo.stat_id, pseudo.value, || {
+            add_stat(&mut stats, side, &[&pseudo.stat_id], pseudo.value, || {
                 pseudo.label.clone()
             });
         }
     }
     let stats = stats
         .into_iter()
-        .filter_map(|(stat_id, (label, [baseline_value, candidate_value]))| {
+        .filter_map(|(ids, (label, [baseline_value, candidate_value]))| {
             let delta = candidate_value.unwrap_or_default() - baseline_value.unwrap_or_default();
             delta.is_finite().then_some(StatDelta {
-                stat_id,
+                stat_id: ids.into_iter().next()?,
                 label,
                 baseline_value,
                 candidate_value,
@@ -66,14 +67,14 @@ pub fn compare_items(baseline: &ParsedItem, candidate: &ParsedItem) -> ItemCompa
 }
 
 fn add_stat(
-    stats: &mut BTreeMap<String, (LocalizedText, [Option<f64>; 2])>,
+    stats: &mut BTreeMap<Vec<String>, (LocalizedText, [Option<f64>; 2])>,
     side: usize,
-    id: &str,
+    ids: &[&str],
     value: f64,
     label: impl FnOnce() -> LocalizedText,
 ) {
     let values = &mut stats
-        .entry(normalize(id))
+        .entry(ids.iter().map(|id| normalize(id)).collect())
         .or_insert_with(|| (label(), [None; 2]))
         .1;
     values[side] = Some(values[side].unwrap_or_default() + value);

@@ -391,13 +391,14 @@ impl ItemSelection {
         let mut mods = vec![false; item.modifiers.len()];
         let mut mod_bounds = vec![ModBounds::default(); item.modifiers.len()];
         for (index, modifier) in item.modifiers.iter().enumerate() {
-            if modifier.stat_id.is_none() {
+            if !modifier.is_matched() {
                 continue;
             }
+            let ids = modifier.matched_stat_ids();
             let Some(offset) = self.item.modifiers[previous..].iter().position(|old| {
                 old.kind == modifier.kind
                     && old.raw_text == modifier.raw_text
-                    && old.stat_id == modifier.stat_id
+                    && old.matched_stat_ids().iter().any(|id| ids.contains(id))
             }) else {
                 continue;
             };
@@ -475,7 +476,7 @@ impl ItemSelection {
         }
         let (stored, selected) = match row {
             ModRow::Modifier(index) => {
-                if self.item.modifiers[index].stat_id.is_none() {
+                if !self.item.modifiers[index].is_matched() {
                     return false;
                 }
                 (&mut self.mod_bounds[index], &mut self.mods[index])
@@ -593,7 +594,7 @@ impl ItemSelection {
     fn is_visible_selectable(&self, row: ModRow) -> bool {
         self.is_row_visible(row)
             && match row {
-                ModRow::Modifier(index) => self.item.modifiers[index].stat_id.is_some(),
+                ModRow::Modifier(index) => self.item.modifiers[index].is_matched(),
                 ModRow::Pseudo(_) | ModRow::Equipment(_) => true,
             }
     }
@@ -667,7 +668,13 @@ impl ItemSelection {
         let selected_stat_ids = item
             .modifiers
             .iter()
-            .filter_map(|modifier| modifier.stat_id.clone())
+            .filter_map(|modifier| {
+                modifier
+                    .stat_id
+                    .as_ref()
+                    .or(modifier.ambiguous_stat_ids.first())
+                    .cloned()
+            })
             .chain(
                 item.pseudos
                     .iter()
@@ -723,9 +730,14 @@ impl ItemSelection {
             .iter()
             .zip(&self.mods)
             .zip(&self.mod_bounds)
-            .filter_map(|((modifier, selected), bounds)| {
-                let id = modifier.stat_id.as_deref().filter(|_| *selected)?;
-                Some((id, modifier.trade_value(), *bounds, modifier.negated))
+            .filter(|((modifier, selected), _)| **selected && modifier.is_matched())
+            .map(|((modifier, _), bounds)| {
+                (
+                    modifier.matched_stat_ids(),
+                    modifier.trade_value(),
+                    *bounds,
+                    modifier.negated,
+                )
             })
             .chain(
                 self.item
@@ -735,27 +747,37 @@ impl ItemSelection {
                     .zip(&self.pseudo_bounds)
                     .filter(|((_, selected), _)| **selected)
                     .map(|((pseudo, _), bounds)| {
-                        (pseudo.stat_id.as_str(), Some(pseudo.value), *bounds, false)
+                        (
+                            vec![pseudo.stat_id.as_str()],
+                            Some(pseudo.value),
+                            *bounds,
+                            false,
+                        )
                     }),
-            );
+            )
+            .collect::<Vec<_>>();
         for filter in &mut query.stats {
-            let matching = rows.clone().filter(|(id, _, _, _)| *id == filter.stat_id);
-            if !matching
-                .clone()
-                .any(|(_, _, bounds, _)| bounds != ModBounds::default())
-            {
-                continue;
-            }
+            let ids = std::iter::once(filter.stat_id.as_str())
+                .chain(filter.alternate_stat_ids.iter().map(String::as_str));
             let mut total = StatBounds::default();
-            for (_, roll, bounds, negated) in matching {
+            let mut edited = false;
+            for (_, roll, bounds, negated) in rows
+                .iter()
+                .filter(|(row_ids, _, _, _)| row_ids.iter().copied().eq(ids.clone()))
+            {
+                edited |= *bounds != ModBounds::default();
                 total.add(
-                    bounds.effective_min(roll, self.margin, negated),
+                    bounds.effective_min(*roll, self.margin, *negated),
                     bounds.max,
-                    roll,
-                    negated,
+                    *roll,
+                    *negated,
                 );
             }
-            *filter = total.into_filter(filter.stat_id.clone());
+            if edited {
+                let bounds = total.range();
+                filter.min = bounds.min;
+                filter.max = bounds.max;
+            }
         }
     }
 }
@@ -2348,11 +2370,13 @@ mod tests {
         assert_eq!(query.listed_within, faustx_core::ListedWithin::OneWeek);
         assert!(query.stats.contains(&faustx_core::StatFilter {
             stat_id: id.clone(),
+            alternate_stat_ids: Vec::new(),
             min: Some(88.0),
             max: Some(110.0),
         }));
         assert!(query.stats.contains(&faustx_core::StatFilter {
             stat_id: pseudo_id,
+            alternate_stat_ids: Vec::new(),
             min: Some(95.0),
             max: Some(120.0),
         }));
@@ -2366,8 +2390,47 @@ mod tests {
         assert!(selection.set_bounds(ModRow::Modifier(0), ModBounds::default()));
         assert!(selection.query().stats.contains(&faustx_core::StatFilter {
             stat_id: id,
+            alternate_stat_ids: Vec::new(),
             min: Some(90.0),
             max: None,
+        }));
+    }
+
+    #[test]
+    fn duplicate_mods_are_selectable_and_keep_bounds_after_dictionary_refresh() {
+        const TEXT: &str = include_str!("../../faustx-core/tests/fixtures/abyss_jewel_ja.txt");
+        let catalog = Catalog::read_json(
+            &include_bytes!("../../faustx-core/tests/fixtures/duplicate_mod_catalog.json")[..],
+        )
+        .unwrap();
+        let mut initial = catalog.clone();
+        initial
+            .stats
+            .retain(|stat| stat.stat_id != "explicit.stat_1330109706");
+        let text = TEXT.replace(
+            "毎秒17(17-20)のエナジーシールドを自動回復する",
+            "毎秒17(17-20)のエナジーシールドを自動回復する\n毎秒20(17-20)のエナジーシールドを自動回復する",
+        );
+        let (mut model, _) = ready_model();
+        model.dictionary = Some(CoreService::new(initial).dictionary());
+        assert_eq!(
+            model.parse_clipboard(text.clone(), Some(GameVersion::Poe1), false),
+            ClipboardLoad::New
+        );
+        let selection = model.item.as_mut().unwrap();
+        selection.set_all_filters(true);
+        assert!(selection.edit_bounds(ModRow::Modifier(1), "17", "19"));
+        assert!(selection.edit_bounds(ModRow::Modifier(2), "18", "20"));
+        let refreshed = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert!(selection.refresh_item(refreshed, Some(&catalog)));
+        assert!(selection.all_filters_selected());
+        assert_eq!(selection.bounds(ModRow::Modifier(1)).max, Some(19.0));
+        assert!(selection.edit_bounds(ModRow::Modifier(1), "18", "19"));
+        assert!(selection.query().stats.contains(&faustx_core::StatFilter {
+            stat_id: "explicit.stat_1330109706".into(),
+            alternate_stat_ids: vec!["explicit.stat_2561836520".into()],
+            min: Some(36.0),
+            max: Some(39.0),
         }));
     }
 
@@ -2396,6 +2459,7 @@ mod tests {
             assert!(selection.item.modifiers[1].negated);
             let expected = |min, max| faustx_core::StatFilter {
                 stat_id: RATE.into(),
+                alternate_stat_ids: Vec::new(),
                 min,
                 max,
             };
@@ -2446,6 +2510,7 @@ mod tests {
         assert!(selection.edit_bounds(ModRow::Modifier(1), "30", "35"));
         assert!(selection.query().stats.contains(&faustx_core::StatFilter {
             stat_id: RATE.into(),
+            alternate_stat_ids: Vec::new(),
             min: Some(10.0),
             max: Some(20.0),
         }));

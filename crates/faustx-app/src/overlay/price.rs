@@ -120,12 +120,7 @@ impl Overlay {
     }
 
     fn catalog_hint(item: &ParsedItem, model: &Model, cx: &Context<Self>) -> Option<Div> {
-        if !unknown_base_type(item)
-            && item
-                .modifiers
-                .iter()
-                .all(|modifier| modifier.stat_id.is_some())
-        {
+        if !unknown_base_type(item) && item.modifiers.iter().all(ParsedModifier::is_matched) {
             return None;
         }
         let locale = model.locale;
@@ -475,7 +470,7 @@ impl Overlay {
             ModRow::Modifier(index) => {
                 let modifier = &selection.item.modifiers[index];
                 (
-                    modifier.stat_id.is_some(),
+                    modifier.is_matched(),
                     mod_kind(modifier, locale, cx),
                     modifier.tier,
                     mod_text(modifier, selection.item.source_locale, locale, reason, cx),
@@ -1551,10 +1546,12 @@ fn mod_details(
     [
         translation,
         modifier.is_local.then_some("Local"),
-        modifier
-            .stat_id
-            .is_none()
-            .then_some(tr(locale, "辞書未照合", "Unmatched")),
+        (!modifier.is_matched()).then_some(tr(locale, "辞書未照合", "Unmatched")),
+        (!modifier.ambiguous_stat_ids.is_empty()).then_some(tr(
+            locale,
+            "複数候補（OR 検索）",
+            "Multiple matches (OR search)",
+        )),
         reason,
     ]
     .into_iter()

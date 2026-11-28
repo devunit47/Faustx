@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -6,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::equipment::EquipmentMetrics;
 use crate::model::{GameVersion, Influence, ItemFlags, ItemRarity, Locale, ParsedItem, PseudoStat};
-use crate::modifier::{has_modifier_marker, is_augment_marker, parse_modifiers, take_decimal};
+use crate::modifier::{
+    ModifierMatcher, annotation_text, has_modifier_marker, is_augment_marker, parse_modifiers,
+    take_decimal,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,8 +135,13 @@ pub fn parse_item_text(
     {
         entry.name.get(locale).clone_into(&mut item.base_type);
     }
+    let detailed = sections
+        .clone()
+        .flatten()
+        .any(|line| annotation_text(line).is_some());
+    let matcher = OnceCell::new();
     for section in sections {
-        parse_section(section, &mut item, catalog);
+        parse_section(section, &mut item, catalog, &matcher, detailed);
     }
     item.metrics = EquipmentMetrics::from_item(&item);
     item.pseudos = calculate_pseudos(&item, catalog);
@@ -298,6 +307,7 @@ fn category_for_class(game: GameVersion, class: &str) -> Option<&'static str> {
         "spears" | "槍" | "スピア" => "weapon.spear",
         "flails" | "フレイル" => "weapon",
         "jewels" | "ジュエル" | "cluster jewels" | "クラスタージュエル" => "jewel",
+        "abyss jewels" | "abyss jewel" | "アビスジュエル" => "jewel.abyss",
         "maps" | "waystones" | "マップ" | "ウェイストーン" => "map",
         "life flasks" | "ライフフラスコ" if game == GameVersion::Poe2 => "flask.life",
         "mana flasks" | "マナフラスコ" if game == GameVersion::Poe2 => "flask.mana",
@@ -381,7 +391,13 @@ fn poe2_class(class: &str) -> bool {
     )
 }
 
-fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
+fn parse_section<'a>(
+    section: &[&str],
+    item: &mut ParsedItem,
+    catalog: &'a Catalog,
+    matcher: &OnceCell<ModifierMatcher<'a>>,
+    detailed: bool,
+) {
     let mut mods = Vec::new();
     let mut requirements = false;
     let mut augment = false;
@@ -393,6 +409,10 @@ fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
     });
     for &line in section {
         if line.is_empty() || record_flag(line, &mut item.flags) {
+            continue;
+        }
+        if line == "アビス" || line.eq_ignore_ascii_case("Abyss") {
+            record_property("abyss", line, item);
             continue;
         }
         if let Some((label, value)) = field(line) {
@@ -434,11 +454,19 @@ fn parse_section(section: &[&str], item: &mut ParsedItem, catalog: &Catalog) {
     } else {
         faustx_data::StatKind::Explicit
     };
-    let parsed = parse_modifiers(&mods, item, catalog, default_kind);
-    if item.rarity == ItemRarity::Unique
-        && !item.modifiers.is_empty()
-        && !augment
-        && parsed.iter().all(|modifier| modifier.stat_id.is_none())
+    let parsed = if mods.is_empty() {
+        Vec::new()
+    } else {
+        parse_modifiers(
+            &mods,
+            item,
+            matcher.get_or_init(|| ModifierMatcher::new(item, catalog)),
+            default_kind,
+        )
+    };
+    let unique_tail = item.rarity == ItemRarity::Unique && !item.modifiers.is_empty() && !augment;
+    if (detailed || unique_tail)
+        && !parsed.iter().any(crate::ParsedModifier::is_matched)
         && !mods.iter().any(|line| has_modifier_marker(line))
     {
         return;
@@ -546,6 +574,18 @@ fn is_instruction(line: &str) -> bool {
         || line.starts_with('~')
         || line.starts_with("right click")
         || line.starts_with("右クリック")
+        || line.contains("右クリックして")
+        || line.contains("ソケットにはめる")
+        || line.contains("パッシブツリーで割り当てられた")
+        || line.starts_with("place into an ")
+        || line.starts_with("place into a ")
+        || line.contains("right click to")
+        || line.starts_with("travel to this map")
+        || line.starts_with("use this item in a personal map device")
+        || line.starts_with("このマップに移動するには")
+        || line.starts_with("このアイテムをマップデバイス")
+        || line.starts_with("can only hold charges while in belt")
+        || line.starts_with("can be refilled at wells")
         || line.starts_with("you cannot use this item")
         || line.starts_with("このアイテムを使用できません")
         || (line.starts_with('(') && line.ends_with(')'))
@@ -595,6 +635,8 @@ fn property_key(label: &str) -> Option<&'static str> {
             "attacks_per_second"
         }
         "Weapon Range" | "武器範囲" => "weapon_range",
+        "Radius" | "範囲" => "jewel_radius",
+        "Limited to" | "制限" | "リミテッド" => "jewel_limit",
         "Chance to Block" | "ブロック率" => "block_chance",
         "Level" | "レベル" => "level",
         "Tier" | "ティア" => "tier",
@@ -824,6 +866,7 @@ mod tests {
                     .stats
                     .contains(&StatFilter {
                         stat_id: RATE.into(),
+                        alternate_stat_ids: Vec::new(),
                         min: None,
                         max: Some(-29.7),
                     })
@@ -841,6 +884,7 @@ mod tests {
                 .stats
                 .contains(&StatFilter {
                     stat_id: RATE.into(),
+                    alternate_stat_ids: Vec::new(),
                     min: Some(12.0),
                     max: Some(20.3),
                 })
@@ -848,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_matches_win_and_tied_directional_matches_remain_unmatched() {
+    fn direct_matches_win_and_tied_directional_matches_keep_all_ids() {
         let mut catalog = flask_catalog();
         let extra = |stat_id: &str, ja: &str| StatEntry {
             game: GameVersion::Poe1,
@@ -865,7 +909,11 @@ mod tests {
             |catalog: &Catalog| parse_item_text(&text, catalog, Some(GameVersion::Poe1)).unwrap();
         let ambiguous = parse(&catalog);
         assert_eq!(ambiguous.modifiers[1].stat_id, None);
-        assert!(!ambiguous.modifiers[1].negated);
+        assert!(ambiguous.modifiers[1].negated);
+        assert_eq!(
+            ambiguous.modifiers[1].matched_stat_ids(),
+            [RATE, "explicit.test_rise"]
+        );
 
         catalog.stats[3].local_categories.push("flask".into());
         let local = parse(&catalog);

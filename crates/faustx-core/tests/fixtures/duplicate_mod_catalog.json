@@ -1,0 +1,17 @@
+{"schema_version":1,"items":[
+{"game":"poe1","id":"accessory:14:The Highwayman:9:Gold Ring:","kind":"unique","category":"accessory","name":{"ja":"追い剥ぎ","en":"The Highwayman"},"base_type":{"ja":"金の指輪","en":"Gold Ring"},"aliases":[]},
+{"game":"poe1","id":"jewel:19:Murderous Eye Jewel:0::","kind":"base_type","category":"jewel","name":{"ja":"凶暴な眼のジュエル","en":"Murderous Eye Jewel"},"base_type":null,"aliases":[]}
+],"stats":[
+{"game":"poe1","stat_id":"explicit.stat_3917489142","template":{"ja":"アイテムレアリティ +#%","en":"+#% to Item Rarity"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_2250533757","template":{"ja":"移動スピードが#%増加する","en":"#% increased Movement Speed"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_587431675","template":{"ja":"グローバルクリティカル率が#%増加する","en":"#% increased Global Critical Strike Chance"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_2561836520","template":{"ja":"毎秒#のエナジーシールドを自動回復する","en":"Regenerate # Energy Shield per second"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_875143443","template":{"ja":"ヒット時に#%の確率でパワーチャージ、フレンジーチャージおよびエンデュランスチャージのスタックを盗む","en":"#% chance to Steal Power, Frenzy, and Endurance Charges on Hit"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_4069440714","template":{"ja":"ダメージの#%をライフとしてリーチする","en":"#% of Damage Leeched as Life"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_1582068183","template":{"ja":"斧によるアタックに#から#の追加雷ダメージ","en":"# to # Added Lightning Damage with Axe Attacks"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_1277035917","template":{"ja":"ライフリーチによる秒間合計回復量が二倍になる","en":"Total Recovery per second from Life Leech is Doubled"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_1032614900","template":{"ja":"プレイヤーにより衰弱を受けた敵は全ての耐性が+#%される","en":"Enemies Withered by you have +#% to all Resistances"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"explicit.stat_1330109706","template":{"ja":"毎秒#のエナジーシールドを自動回復する","en":"Regenerate # Energy Shield per second"},"kind":"explicit","local_categories":[]},
+{"game":"poe1","stat_id":"implicit.stat_3917489142","template":{"ja":"アイテムレアリティ +#%","en":"+#% to Item Rarity"},"kind":"implicit","local_categories":[]},
+{"game":"poe1","stat_id":"implicit.stat_190932737","template":{"ja":"アイテムレアリティ +#%","en":"+#% Item Rarity"},"kind":"implicit","local_categories":[]}
+]}

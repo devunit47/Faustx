@@ -67,7 +67,7 @@ const TRADE_CATEGORIES: &[(&str, &str, &str)] = &[
     ("heistmission.contract", "ハイスト依頼書", "heist contracts"),
     ("idol", "アイドル", "idols"),
     ("jewel", "ジュエル", "jewels"),
-    ("jewel.abyss", "アビスジュエル", "abyss jewels"),
+    ("jewel.abyss", "アビスジュエル", "Abyss Jewel"),
     ("jewel.base", "ベースジュエル", "base jewels"),
     ("jewel.cluster", "クラスタージュエル", "cluster jewels"),
     ("leaguestone", "リーグストーン", "leaguestones"),

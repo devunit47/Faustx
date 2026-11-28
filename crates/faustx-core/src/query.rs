@@ -29,7 +29,7 @@ pub struct QueryOptions {
     /// Fraction subtracted from the magnitude of the displayed roll (0.10 is 10%).
     pub min_margin: f64,
     /// Absent selects matched mods for magic and rare items. An empty list selects none.
-    /// Explicit selections can include pseudo stats.
+    /// Explicit selections can include pseudo stats or any candidate ID of a matched mod.
     pub selected_stat_ids: Option<Vec<String>>,
 }
 
@@ -53,7 +53,7 @@ impl Default for QueryOptions {
     }
 }
 
-/// Combines selected rows that share a trade stat ID.
+/// Combines selected rows that share the same set of trade stat IDs.
 #[derive(Debug, Default)]
 pub struct StatBounds {
     min: f64,
@@ -88,8 +88,18 @@ impl StatBounds {
 
     #[must_use]
     pub fn into_filter(self, stat_id: String) -> StatFilter {
+        let range = self.range();
         StatFilter {
             stat_id,
+            alternate_stat_ids: Vec::new(),
+            min: range.min,
+            max: range.max,
+        }
+    }
+
+    #[must_use]
+    pub fn range(self) -> RangeFilter {
+        RangeFilter {
             min: (self.has_min && self.min.is_finite()).then_some(self.min),
             max: (self.has_max && self.max.is_finite()).then_some(self.max),
         }
@@ -104,16 +114,20 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
         QueryOptions::default().min_margin
     };
     let displayed_min = |value: f64| value - value.abs() * margin;
-    let mut selected: BTreeMap<&str, StatBounds> = BTreeMap::new();
+    let mut selected: BTreeMap<Vec<&str>, StatBounds> = BTreeMap::new();
     for modifier in &item.modifiers {
-        if let Some(id) = modifier.stat_id.as_deref()
+        let matched_ids = modifier.matched_stat_ids();
+        if !matched_ids.is_empty()
             && options.selected_stat_ids.as_ref().map_or_else(
                 || matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare),
-                |ids| ids.iter().any(|selected| selected == id),
+                |ids| {
+                    ids.iter()
+                        .any(|selected| matched_ids.contains(&selected.as_str()))
+                },
             )
         {
             let roll = modifier.trade_value();
-            selected.entry(id).or_default().add(
+            selected.entry(matched_ids).or_default().add(
                 roll.map(displayed_min),
                 None,
                 roll,
@@ -131,13 +145,18 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
                     Some(pseudo.value),
                     false,
                 );
-                selected.insert(&pseudo.stat_id, bounds);
+                selected.insert(vec![pseudo.stat_id.as_str()], bounds);
             }
         }
     }
     let stats = selected
         .into_iter()
-        .map(|(id, bounds)| bounds.into_filter(id.to_owned()))
+        .filter_map(|(ids, bounds)| {
+            let (first, rest) = ids.split_first()?;
+            let mut filter = bounds.into_filter((*first).to_owned());
+            filter.alternate_stat_ids = rest.iter().copied().map(str::to_owned).collect();
+            Some(filter)
+        })
         .collect();
     let exact = options.match_base_type || item.category.is_none();
     let english = exact && item.source_locale == Locale::En && item.item_identity.is_none();
@@ -217,6 +236,7 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<Trade
             })?;
             query.stats.push(StatFilter {
                 stat_id: stat.stat_id.clone(),
+                alternate_stat_ids: Vec::new(),
                 min: None,
                 max: None,
             });
@@ -232,6 +252,10 @@ impl TradeQuery {
         }
         self.stats.iter().all(|filter| {
             !filter.stat_id.trim().is_empty()
+                && filter
+                    .alternate_stat_ids
+                    .iter()
+                    .all(|id| !id.trim().is_empty())
                 && RangeFilter {
                     min: filter.min,
                     max: filter.max,
@@ -259,7 +283,7 @@ impl TradeQuery {
                 TradeStatus::Online => "online",
                 TradeStatus::Any => "any",
             }},
-            "stats": [{ "type": "and", "filters": self.stats.iter().map(stat_payload).collect::<Vec<_>>() }]
+            "stats": self.stat_groups()
         });
         if let Some(item) = item {
             let selector = item.discriminator.as_ref().map_or_else(
@@ -299,6 +323,25 @@ impl TradeQuery {
         }
         self.apply_trade_filters(&mut query);
         json!({ "query": query, "sort": { "price": "asc" } })
+    }
+
+    fn stat_groups(&self) -> Vec<Value> {
+        let mut and_filters = Vec::new();
+        let mut groups = vec![Value::Null];
+        for stat in &self.stats {
+            if stat.alternate_stat_ids.is_empty() {
+                and_filters.push(stat_payload(&stat.stat_id, stat));
+            } else {
+                let mut ids = vec![stat.stat_id.as_str()];
+                ids.extend(stat.alternate_stat_ids.iter().map(String::as_str));
+                ids.sort_unstable();
+                ids.dedup();
+                let filters: Vec<_> = ids.into_iter().map(|id| stat_payload(id, stat)).collect();
+                groups.push(json!({ "type": "count", "value": { "min": 1 }, "filters": filters }));
+            }
+        }
+        groups[0] = json!({ "type": "and", "filters": and_filters });
+        groups
     }
 
     /// Builds a browser link using an English-host search ID or a localized query payload.
@@ -513,8 +556,8 @@ impl EquipmentFilters {
     }
 }
 
-fn stat_payload(stat: &StatFilter) -> Value {
-    let mut filter = json!({ "id": stat.stat_id });
+fn stat_payload(id: &str, stat: &StatFilter) -> Value {
+    let mut filter = json!({ "id": id });
     if let Some(min) = stat.min.filter(|value| value.is_finite()) {
         filter["value"]["min"] = json!(min);
     }
@@ -799,6 +842,26 @@ mod tests {
             payload["query"]["filters"],
             json!({"type_filters":{"filters":{"rarity":{"option":"rare"}}}})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_ids_are_optional_validated_and_use_the_same_bounds() -> serde_json::Result<()> {
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
+        let legacy = json!({"stat_id":"explicit.a","min":10.0,"max":20.0});
+        query.stats.push(serde_json::from_value(legacy.clone())?);
+        assert_eq!(serde_json::to_value(&query.stats[0])?, legacy);
+        query.stats[0].alternate_stat_ids = vec!["explicit.b".into(), "explicit.b".into()];
+        assert!(query.has_valid_stat_filters());
+        assert_eq!(
+            query.to_official_payload(&Catalog::default())["query"]["stats"][1],
+            json!({"type":"count","value":{"min":1},"filters":[
+                {"id":"explicit.a","value":{"min":10.0,"max":20.0}},
+                {"id":"explicit.b","value":{"min":10.0,"max":20.0}}
+            ]})
+        );
+        query.stats[0].alternate_stat_ids.push(" ".into());
+        assert!(!query.has_valid_stat_filters());
         Ok(())
     }
 

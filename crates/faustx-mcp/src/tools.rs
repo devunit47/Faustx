@@ -523,7 +523,8 @@ pub(super) fn definitions() -> Vec<Value> {
         "type":"object", "required":["game", "status", "stats"], "properties": {
             "game":game, "status":{"enum":["instant", "available", "online", "any"]},
             "stats":{"type":"array", "items":{"type":"object","required":["stat_id"],
-                "properties":{"stat_id":string, "min":{"type":["number","null"]}, "max":{"type":["number","null"]}}}},
+                "properties":{"stat_id":string, "alternate_stat_ids":{"type":"array","items":{"type":"string","minLength":1}},
+                    "min":{"type":["number","null"]}, "max":{"type":["number","null"]}}}},
             "item_identity":{"type":["string","null"]}, "category":{"type":["string","null"]},
             "rarity":{"type":["string","null"]}, "base_type":{"type":["string","null"]}, "name":{"type":["string","null"]},
             "raw_official_payload":{"type":["object","null"],"required":["query"],"properties":{"query":{"type":"object"}}}
