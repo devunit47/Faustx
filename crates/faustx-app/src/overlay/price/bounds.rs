@@ -16,6 +16,8 @@ pub(super) enum Bound {
 }
 
 impl Bound {
+    pub(super) const ALL: [Self; 2] = [Self::Min, Self::Max];
+
     fn get(self, bounds: ModBounds) -> Option<f64> {
         match self {
             Self::Min => bounds.min,
@@ -129,34 +131,35 @@ impl BoundInput {
 #[derive(Default)]
 pub(in crate::overlay) struct BoundInputs {
     revision: Option<u64>,
-    minimums: [Option<MinimumInput>; MinimumFilter::ALL.len()],
+    minimums: [Option<FilterInput>; MinimumFilter::ALL.len()],
+    price: Option<[FilterInput; 2]>,
+    price_locale: Option<Locale>,
     mod_count: usize,
     pseudo_count: usize,
     rows: Vec<BoundRow>,
 }
 
-pub(super) struct MinimumInput {
+pub(super) struct FilterInput {
     pub(super) state: Entity<InputState>,
     pub(super) composing: bool,
     _subscription: Subscription,
 }
 
-impl MinimumInput {
+impl FilterInput {
     fn new(
-        revision: u64,
-        filter: MinimumFilter,
         value: SharedString,
+        placeholder: &'static str,
         window: &mut Window,
         cx: &mut Context<Overlay>,
+        on_change: impl Fn(&mut Overlay, Entity<InputState>, &mut Window, &mut Context<Overlay>)
+        + 'static,
     ) -> Self {
         let state = cx.new(|cx| {
-            let mut state = InputState::new(window, cx);
+            let mut state = InputState::new(window, cx).placeholder(placeholder);
             state.set_value(value, window, cx);
             state
         });
-        let subscription = cx.observe_in(&state, window, move |overlay, state, window, cx| {
-            overlay.minimum_changed(revision, filter, &state, window, cx);
-        });
+        let subscription = cx.observe_in(&state, window, on_change);
         Self {
             state,
             composing: false,
@@ -172,6 +175,62 @@ struct BoundRow {
 }
 
 impl BoundInputs {
+    fn reset_filters(
+        &mut self,
+        revision: u64,
+        locale: Locale,
+        minimum_texts: &[Option<SharedString>; MinimumFilter::ALL.len()],
+        price_texts: &[SharedString; 2],
+        window: &mut Window,
+        cx: &mut Context<Overlay>,
+    ) {
+        self.revision = Some(revision);
+        self.minimums = std::array::from_fn(|index| {
+            let filter = MinimumFilter::ALL[index];
+            let value = minimum_texts[index].clone()?;
+            Some(FilterInput::new(
+                value,
+                "",
+                window,
+                cx,
+                move |overlay, state, window, cx| {
+                    overlay.minimum_changed(revision, filter, &state, window, cx);
+                },
+            ))
+        });
+        self.price = Some(Bound::ALL.map(|bound| {
+            FilterInput::new(
+                price_texts[bound as usize].clone(),
+                bound.caption(locale),
+                window,
+                cx,
+                move |overlay, state, window, cx| {
+                    overlay.price_bound_changed(revision, bound, &state, window, cx);
+                },
+            )
+        }));
+        self.price_locale = Some(locale);
+        self.rows.clear();
+    }
+
+    fn sync_price_locale(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<Overlay>,
+    ) {
+        if self.price_locale != Some(locale)
+            && let Some(price) = &self.price
+        {
+            for (bound, input) in Bound::ALL.into_iter().zip(price) {
+                input.state.update(cx, |state, cx| {
+                    state.set_placeholder(bound.caption(locale), window, cx);
+                });
+            }
+            self.price_locale = Some(locale);
+        }
+    }
+
     fn index(&self, row: ModRow) -> usize {
         match row {
             ModRow::Modifier(index) => index,
@@ -180,8 +239,16 @@ impl BoundInputs {
         }
     }
 
-    pub(super) fn minimum(&self, filter: MinimumFilter) -> Option<&MinimumInput> {
+    pub(super) fn minimum(&self, filter: MinimumFilter) -> Option<&FilterInput> {
         self.minimums[filter as usize].as_ref()
+    }
+
+    pub(super) fn price(&self, bound: Bound) -> Option<&FilterInput> {
+        self.price.as_ref().map(|inputs| &inputs[bound as usize])
+    }
+
+    pub(super) fn has_pending_price(&self) -> bool {
+        self.price.iter().flatten().any(|input| input.composing)
     }
 
     pub(super) fn has_pending_minimum(&self) -> bool {
@@ -203,9 +270,14 @@ impl BoundInputs {
 
     pub(in crate::overlay) fn is_editing(&self, window: &Window, cx: &Context<Overlay>) -> bool {
         self.is_editing_mods(window, cx)
-            || self.minimums.iter().flatten().any(|input| {
-                input.composing || input.state.read(cx).focus_handle(cx).is_focused(window)
-            })
+            || self
+                .minimums
+                .iter()
+                .flatten()
+                .chain(self.price.iter().flatten())
+                .any(|input| {
+                    input.composing || input.state.read(cx).focus_handle(cx).is_focused(window)
+                })
     }
 
     fn is_editing_mods(&self, window: &Window, cx: &Context<Overlay>) -> bool {
@@ -219,6 +291,7 @@ impl BoundInputs {
             .minimums
             .iter()
             .flatten()
+            .chain(self.price.iter().flatten())
             .filter(|input| input.composing)
         {
             input
@@ -280,16 +353,12 @@ impl Overlay {
         let index = self.bound_inputs.index(row);
         let draft = self.bound_inputs.rows.get(index).filter(|row| row.invalid);
         let reset = self.model.update(cx, |model, cx| {
-            let selection = model.item.as_mut()?;
-            let changed = selection.set_roll_min(row, ratio);
-            let bounds = selection.bounds(row);
+            let changed = model.edit_trade_filters(|item| item.set_roll_min(row, ratio));
+            let bounds = model.item.as_ref()?.bounds(row);
             let reset = draft.map(|draft| {
                 let max_valid = draft.inputs[Bound::Max as usize].matches_bound(bounds.max);
                 (bounds.min, max_valid)
             });
-            if changed {
-                model.clear_prices();
-            }
             if reset.map_or(changed, |(_, max_valid)| max_valid) {
                 model.status = Message::new("検索条件を更新しました", "Search filter updated");
             }
@@ -359,6 +428,14 @@ impl Overlay {
                 .update(cx, |state, cx| state.set_value(edited, window, cx));
             input.state.read(cx).focus_handle(cx).focus(window, cx);
         }
+        for (bound, value) in [(Bound::Min, "1.5"), (Bound::Max, "12.5")] {
+            let Some(input) = self.bound_inputs.price(bound) else {
+                return false;
+            };
+            input
+                .state
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+        }
         self.bound_inputs.is_editing(window, cx)
     }
 
@@ -381,6 +458,12 @@ impl Overlay {
         let reset = self.bound_inputs.revision != Some(revision);
         let minimum_texts = reset.then(|| {
             MinimumFilter::ALL.map(|filter| selection.minimum_text(filter).map(SharedString::from))
+        });
+        let price_texts = reset.then(|| {
+            selection
+                .price_range_texts
+                .each_ref()
+                .map(|text| SharedString::from(text.as_str()))
         });
         let visible =
             !selection.conditions_collapsed && selection.preset == AppraisalPreset::Finished;
@@ -416,19 +499,19 @@ impl Overlay {
         {
             self.focus_overlay(window, cx);
         }
-        if let Some(mut values) = minimum_texts {
-            self.bound_inputs = BoundInputs {
-                revision: Some(revision),
-                minimums: MinimumFilter::ALL.map(|filter| {
-                    values[filter as usize]
-                        .take()
-                        .map(|value| MinimumInput::new(revision, filter, value, window, cx))
-                }),
-                mod_count,
-                pseudo_count,
-                rows: Vec::new(),
-            };
+        if let Some((minimum_texts, price_texts)) = minimum_texts.zip(price_texts) {
+            self.bound_inputs.reset_filters(
+                revision,
+                locale,
+                &minimum_texts,
+                &price_texts,
+                window,
+                cx,
+            );
+            self.bound_inputs.mod_count = mod_count;
+            self.bound_inputs.pseudo_count = pseudo_count;
         }
+        self.bound_inputs.sync_price_locale(locale, window, cx);
         for (row, bounds, automatic_min) in desired {
             let values = [Bound::Min, Bound::Max].map(|bound| {
                 let explicit = bound.get(bounds);
@@ -462,6 +545,41 @@ impl Overlay {
                 }
             }
         }
+    }
+
+    fn price_bound_changed(
+        &mut self,
+        revision: u64,
+        bound: Bound,
+        state: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bound_inputs.revision != Some(revision)
+            || self.model.read(cx).item_revision != revision
+        {
+            return;
+        }
+        let Some(inputs) = self.bound_inputs.price.as_mut() else {
+            return;
+        };
+        let composing = state.update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        });
+        let input = &mut inputs[bound as usize];
+        if input.composing != composing {
+            input.composing = composing;
+            cx.notify();
+        }
+        if inputs.iter().any(|input| input.composing) {
+            return;
+        }
+        let [min, max] = inputs.each_ref().map(|input| input.state.read(cx).value());
+        self.model.update(cx, |model, cx| {
+            if model.edit_price_range(&min, &max) {
+                cx.notify();
+            }
+        });
     }
 
     fn minimum_changed(
@@ -498,13 +616,7 @@ impl Overlay {
             .as_ref()
             .is_some_and(|item| item.minimum_text(filter) != Some(value.as_ref()))
         {
-            self.update_model(cx, |model| {
-                if let Some(item) = model.item.as_mut()
-                    && item.edit_minimum(filter, &value)
-                {
-                    model.clear_prices();
-                }
-            });
+            self.update_model(cx, |model| model.edit_price_minimum(filter, &value));
         }
     }
 
@@ -546,18 +658,19 @@ impl Overlay {
         inputs.pending = false;
         let [min, max] = &inputs.inputs;
         let explicit = self.model.update(cx, |model, cx| {
-            let selection = model.item.as_mut()?;
-            let updated = selection.edit_bounds(row, min.explicit_text(), max.explicit_text());
-            let explicit = updated.then(|| selection.bounds(row));
-            if updated {
-                model.clear_prices();
+            model.item.as_ref()?;
+            let explicit = if model.edit_trade_filters(|item| {
+                item.edit_bounds(row, min.explicit_text(), max.explicit_text())
+            }) {
                 model.status = Message::new("検索条件を更新しました", "Search filter updated");
+                model.item.as_ref().map(|item| item.bounds(row))
             } else {
                 model.status = Message::new(
                     "有限の数値を入力し、最小を最大以下にしてください",
                     "Use finite numbers and keep Min at or below Max",
                 );
-            }
+                None
+            };
             cx.notify();
             explicit
         });

@@ -12,10 +12,10 @@ use std::{
 
 use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
-    GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope, ParsedItem,
-    QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult, SavedTradeBookmark,
-    SavedTradeFolder, SavedTradeStore, StatKind, TradeQuery, TradeStatus, build_trade_query,
-    compare_items,
+    FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope,
+    ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
+    SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, StatKind, TradeQuery, TradeStatus,
+    build_trade_query, compare_items,
     exchange::{CurrencyConversion, ExchangeSnapshot},
     official_trade_url, parse_item_text,
     query::StatBounds,
@@ -125,6 +125,7 @@ pub struct ItemSelection {
     pub preset: AppraisalPreset,
     pub influences: Vec<bool>,
     pub price_currency: Option<String>,
+    pub price_range_texts: [String; 2],
     pub conditions_collapsed: bool,
     pub show_hidden_mods: bool,
     minimum_texts: [Option<String>; MinimumFilter::ALL.len()],
@@ -162,10 +163,12 @@ pub enum MinimumFilter {
     Links,
     RuneSockets,
     MemoryStrands,
+    EmptyPrefixes,
+    EmptySuffixes,
 }
 
 impl MinimumFilter {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::ItemLevel,
         Self::GemLevel,
         Self::Quality,
@@ -173,6 +176,8 @@ impl MinimumFilter {
         Self::Links,
         Self::RuneSockets,
         Self::MemoryStrands,
+        Self::EmptyPrefixes,
+        Self::EmptySuffixes,
     ];
 
     fn initial_text(self, item: &ParsedItem) -> Option<String> {
@@ -192,6 +197,11 @@ impl MinimumFilter {
             (Self::Links, GameVersion::Poe1) => item.max_links().filter(|&n| n >= 2),
             (Self::RuneSockets, GameVersion::Poe2) => item.rune_socket_count().filter(|&n| n > 0),
             (Self::MemoryStrands, GameVersion::Poe1) => item.memory_strands,
+            (Self::EmptyPrefixes | Self::EmptySuffixes, _)
+                if matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare) =>
+            {
+                Some(1)
+            }
             _ => None,
         };
         count.map(|n| n.to_string())
@@ -206,6 +216,8 @@ impl MinimumFilter {
             Self::Links => options.equipment.min_links,
             Self::RuneSockets => options.equipment.min_rune_sockets,
             Self::MemoryStrands => options.min_memory_strands,
+            Self::EmptyPrefixes => options.min_empty_prefixes,
+            Self::EmptySuffixes => options.min_empty_suffixes,
         }
     }
 
@@ -218,6 +230,8 @@ impl MinimumFilter {
             Self::Links => options.equipment.min_links = value,
             Self::RuneSockets => options.equipment.min_rune_sockets = value,
             Self::MemoryStrands => options.min_memory_strands = value,
+            Self::EmptyPrefixes => options.min_empty_prefixes = value,
+            Self::EmptySuffixes => options.min_empty_suffixes = value,
         }
     }
 }
@@ -349,6 +363,15 @@ fn parse_minimum(text: &str) -> Result<Option<u32>, ()> {
     }
 }
 
+fn parse_bound(text: &str) -> Result<Option<f64>, std::num::ParseFloatError> {
+    let text = text.trim();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        text.parse().map(Some)
+    }
+}
+
 impl ModBounds {
     pub fn effective_min(self, roll: Option<f64>, margin: u8, negated: bool) -> Option<f64> {
         if negated && self.max.is_some() {
@@ -412,6 +435,11 @@ impl ItemSelection {
             equipment,
             margin: 10,
             options: QueryOptions {
+                fractured: if item.flags.fractured {
+                    FracturedFilter::Yes
+                } else {
+                    FracturedFilter::Any
+                },
                 min_gem_level: item.gem_level(),
                 min_quality: item
                     .quality
@@ -422,6 +450,7 @@ impl ItemSelection {
             preset: AppraisalPreset::Finished,
             influences: vec![false; item.flags.influences.len()],
             price_currency: None,
+            price_range_texts: [String::new(), String::new()],
             conditions_collapsed: false,
             show_hidden_mods: false,
             minimum_texts: MinimumFilter::ALL.map(|filter| filter.initial_text(&item)),
@@ -518,7 +547,6 @@ impl ItemSelection {
             (_, currency) => currency.map(str::to_owned),
         };
         self.options.listed_within = settings.saved_listed_within;
-        self.options.corrupted = settings.saved_corrupted;
         self.margin = settings.saved_mod_margin.min(100);
     }
 
@@ -528,7 +556,6 @@ impl ItemSelection {
             .saved_price_currency
             .clone_from(&self.price_currency);
         settings.saved_listed_within = self.options.listed_within;
-        settings.saved_corrupted = self.options.corrupted;
         settings.saved_mod_margin = self.margin;
     }
 
@@ -636,18 +663,34 @@ impl ItemSelection {
     }
 
     pub fn edit_bounds(&mut self, row: ModRow, min: &str, max: &str) -> bool {
-        let parse = |text: &str| {
-            let text = text.trim();
-            if text.is_empty() {
-                Ok(None)
-            } else {
-                text.parse::<f64>().map(Some)
-            }
-        };
-        let (Ok(min), Ok(max)) = (parse(min), parse(max)) else {
+        let (Ok(min), Ok(max)) = (parse_bound(min), parse_bound(max)) else {
             return false;
         };
         self.set_bounds(row, ModBounds { min, max })
+    }
+
+    pub fn edit_price_range(&mut self, min: &str, max: &str) -> bool {
+        let [min_text, max_text] = &mut self.price_range_texts;
+        min.clone_into(min_text);
+        max.clone_into(max_text);
+        let Some(range) = self.parse_price_range() else {
+            return false;
+        };
+        self.options.price_range = range;
+        true
+    }
+
+    fn parse_price_range(&self) -> Option<RangeFilter> {
+        let [min, max] = &self.price_range_texts;
+        let min = parse_bound(min).ok()?;
+        let max = parse_bound(max).ok()?;
+        let range = RangeFilter { min, max };
+        (range.is_valid() && min.is_none_or(|v| v >= 0.0) && max.is_none_or(|v| v >= 0.0))
+            .then_some(range)
+    }
+
+    pub fn invalid_price_range(&self) -> bool {
+        self.parse_price_range().is_none()
     }
 
     pub fn rows(&self) -> impl Iterator<Item = ModRow> + use<> {
@@ -968,6 +1011,8 @@ pub struct Model {
     pub item: Option<ItemSelection>,
     pub item_revision: u64,
     pub prices: Option<PriceCheckResult>,
+    price_filters_dirty: bool,
+    pub price_results_revision: u64,
     pub reference_price: Option<Result<ReferencePriceResult, ReferenceError>>,
     pub comparison_baseline: Option<ParsedItem>,
     pub comparison: Option<ItemComparison>,
@@ -987,6 +1032,7 @@ pub struct Model {
     pub data_dir: Option<PathBuf>,
     pub settings: Settings,
     pub themes: Themes,
+    pub available_fonts: Vec<String>,
     pub settings_warning: Option<String>,
     pub settings_save_warning: Option<String>,
     saved_settings: Settings,
@@ -1039,6 +1085,8 @@ impl Model {
             item: None,
             item_revision: 0,
             prices: None,
+            price_filters_dirty: false,
+            price_results_revision: 0,
             reference_price: None,
             comparison_baseline: None,
             comparison: None,
@@ -1061,6 +1109,7 @@ impl Model {
             settings_warning,
             settings_save_warning: None,
             themes,
+            available_fonts: Vec::new(),
             busy: false,
             leagues: HashMap::new(),
             manual_league_updates: HashSet::new(),
@@ -1144,6 +1193,20 @@ impl Model {
         }
         self.settings.client_log_path =
             (!self.workflow.log_path.is_empty()).then(|| self.workflow.log_path.clone());
+        self.save_settings();
+    }
+
+    pub fn set_grouped_listings(&mut self, grouped: bool) {
+        self.settings.grouped_listings = grouped;
+        self.save_settings();
+    }
+
+    pub fn set_unique_seller_listings(&mut self, unique: bool) {
+        self.settings.unique_seller_listings = unique;
+        self.save_settings();
+    }
+
+    fn save_settings(&mut self) {
         if let Some(directory) = &self.data_dir
             && self.settings != self.saved_settings
         {
@@ -1179,6 +1242,71 @@ impl Model {
         }
     }
 
+    pub fn configured_font_family(&self) -> Option<&str> {
+        self.settings.font_family.as_deref().or_else(|| {
+            self.themes
+                .find(self.selected_theme_id())?
+                .font_family
+                .as_deref()
+        })
+    }
+
+    pub fn installed_font_family(&self, family: &str) -> Option<&str> {
+        self.available_fonts
+            .iter()
+            .find(|name| name.as_str() == family)
+            .or_else(|| {
+                self.available_fonts
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(family))
+            })
+            .map(String::as_str)
+    }
+
+    pub fn resolved_font_family(&self) -> &str {
+        let family = self
+            .configured_font_family()
+            .unwrap_or(theme::DEFAULT_FONT_FAMILY);
+        if self.available_fonts.is_empty() {
+            return family;
+        }
+        self.installed_font_family(family)
+            .or_else(|| self.installed_font_family(theme::DEFAULT_FONT_FAMILY))
+            .unwrap_or(".SystemUIFont")
+    }
+
+    pub fn unavailable_font_family(&self) -> Option<&str> {
+        self.configured_font_family().filter(|family| {
+            !self.available_fonts.is_empty() && self.installed_font_family(family).is_none()
+        })
+    }
+
+    pub fn resolved_font_size(&self) -> u8 {
+        self.settings
+            .font_size
+            .or_else(|| self.themes.find(self.selected_theme_id())?.font_size)
+            .unwrap_or(theme::DEFAULT_FONT_SIZE)
+            .clamp(theme::MIN_FONT_SIZE, theme::MAX_FONT_SIZE)
+    }
+
+    pub fn appearance(&self) -> theme::Appearance {
+        theme::Appearance {
+            palette: self.themes.palette(self.selected_theme_id()),
+            font_family: self.resolved_font_family().into(),
+            font_size: self.resolved_font_size(),
+        }
+    }
+
+    pub fn select_font_family(&mut self, family: Option<String>) {
+        self.settings.font_family = family;
+        self.settings.normalize_typography();
+    }
+
+    pub fn select_font_size(&mut self, size: Option<u8>) {
+        self.settings.font_size = size;
+        self.settings.normalize_typography();
+    }
+
     pub fn select_theme(&mut self, id: &str) {
         if self.themes.find(id).is_some() {
             id.clone_into(&mut self.settings.theme_id);
@@ -1186,11 +1314,16 @@ impl Model {
     }
 
     pub fn clear_prices(&mut self) {
-        self.prices = None;
+        self.replace_prices(None);
         self.appraisal_requests.trade = false;
         if self.pending_result == Some(PendingResult::Price) {
             self.pending_result = None;
         }
+    }
+
+    pub fn replace_prices(&mut self, prices: Option<PriceCheckResult>) {
+        self.prices = prices;
+        self.price_results_revision = self.price_results_revision.wrapping_add(1);
     }
 
     pub fn clear_conversion(&mut self) {
@@ -1252,6 +1385,7 @@ impl Model {
     }
 
     fn set_item(&mut self, item: Option<ParsedItem>) {
+        self.price_filters_dirty = false;
         self.item = item.map(|item| {
             let catalog = self
                 .dictionary
@@ -1280,7 +1414,64 @@ impl Model {
         if let Some(selection) = &mut self.item {
             update(selection);
             self.capture_trade_filters();
+            self.price_filters_changed();
+        }
+    }
+
+    pub fn edit_trade_filters(&mut self, edit: impl FnOnce(&mut ItemSelection) -> bool) -> bool {
+        let changed = self.item.as_mut().is_some_and(edit);
+        if changed {
+            self.price_filters_changed();
+        }
+        changed
+    }
+
+    pub fn edit_price_minimum(&mut self, filter: MinimumFilter, value: &str) {
+        if let Some(item) = &mut self.item
+            && item.minimum_text(filter).is_some_and(|text| text != value)
+        {
+            self.price_filters_dirty = true;
+            if item.edit_minimum(filter, value) {
+                self.clear_prices();
+            }
+        }
+    }
+
+    pub fn edit_price_range(&mut self, min: &str, max: &str) -> bool {
+        let was_invalid = self.has_invalid_price_range();
+        let changed = self.edit_trade_filters(|item| {
+            let previous = item.options.price_range;
+            item.edit_price_range(min, max) && item.options.price_range != previous
+        });
+        changed || was_invalid != self.has_invalid_price_range()
+    }
+
+    fn has_invalid_price_range(&self) -> bool {
+        self.item
+            .as_ref()
+            .is_some_and(ItemSelection::invalid_price_range)
+    }
+
+    fn price_filters_changed(&mut self) {
+        self.price_filters_dirty = true;
+        self.clear_prices();
+    }
+
+    pub fn select_locale(&mut self, locale: Locale) {
+        if self.locale != locale {
+            self.locale = locale;
             self.clear_prices();
+            self.mark_market_filter_changed();
+        }
+    }
+
+    fn mark_market_filter_changed(&mut self) {
+        if self
+            .item
+            .as_ref()
+            .is_some_and(|selection| selection.item.rarity != ItemRarity::Currency)
+        {
+            self.price_filters_dirty = true;
         }
     }
 
@@ -1341,6 +1532,7 @@ impl Model {
             if league != self.market.league {
                 self.market.league = league;
                 self.clear_market_results();
+                self.mark_market_filter_changed();
                 if self
                     .item
                     .as_ref()
@@ -1476,6 +1668,16 @@ impl Model {
         self.trade_retry_wait().is_some()
     }
 
+    pub fn can_hover_search(&self, input_pending: bool, roll_dragging: bool) -> bool {
+        self.price_filters_dirty
+            && (self.item.is_some() || self.external_search.is_some())
+            && self.can_submit()
+            && !self.trade_rate_limited()
+            && !input_pending
+            && !roll_dragging
+            && !self.has_uncommitted_price_filters()
+    }
+
     fn can_auto_search_item(&self) -> bool {
         self.settings.auto_search_on_hotkey
             && !self.trade_rate_limited()
@@ -1525,7 +1727,8 @@ impl Model {
             self.busy = true;
             self.status = message;
             if prices {
-                self.prices = None;
+                self.price_filters_dirty = false;
+                self.replace_prices(None);
                 self.pending_result = Some(PendingResult::Price);
             }
             if converts {
@@ -1542,14 +1745,17 @@ impl Model {
     }
 
     pub fn search_prices(&mut self) {
-        if !self
-            .item
-            .as_ref()
-            .is_some_and(ItemSelection::has_uncommitted_minimum)
+        if !self.has_uncommitted_price_filters()
             && let Some(search) = self.current_search()
         {
             self.submit(Job::Prices(search, self.locale), searching());
         }
+    }
+
+    fn has_uncommitted_price_filters(&self) -> bool {
+        self.item
+            .as_ref()
+            .is_some_and(|item| item.invalid_price_range() || item.has_uncommitted_minimum())
     }
 
     pub fn fetch_more_prices(&mut self) {
@@ -1568,6 +1774,7 @@ impl Model {
                     search_id: prices.search_id.clone(),
                     ids: prices.remaining_ids[..prices.remaining_ids.len().min(LISTINGS_PER_FETCH)]
                         .to_vec(),
+                    locale: self.locale,
                 },
                 Message::new("追加の出品を取得中…", "Loading more listings…"),
             );
@@ -1932,6 +2139,7 @@ impl Model {
                     && prices.search_id == search_id
                 {
                     prices.append_listings(listings, consumed);
+                    self.price_results_revision = self.price_results_revision.wrapping_add(1);
                     let count = prices.summary.count;
                     Message::new(
                         format!("価格付き出品を合計 {count} 件取得しました"),
@@ -2045,7 +2253,7 @@ impl Model {
         if self.item.is_none() {
             self.external_search = Some(output.search);
         }
-        self.prices = Some(output.prices);
+        self.replace_prices(Some(output.prices));
         Message::new(
             format!("価格付き出品を {count} 件取得しました"),
             format!("Fetched {count} priced listings"),
@@ -2168,6 +2376,50 @@ fn conditions_changed() -> Message {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typography_resolves_settings_theme_and_installed_fallbacks() {
+        let mut model = Model::new(None, None);
+        assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
+        assert_eq!(model.resolved_font_size(), theme::DEFAULT_FONT_SIZE);
+
+        let choice = &mut model.themes.choices[0];
+        choice.font_family = Some("meiryo ui".into());
+        choice.font_size = Some(18);
+        model.available_fonts = [
+            "Meiryo UI",
+            "MEIRYO UI",
+            "Segoe UI",
+            theme::DEFAULT_FONT_FAMILY,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(model.configured_font_family(), Some("meiryo ui"));
+        assert_eq!(model.resolved_font_family(), "Meiryo UI");
+        assert_eq!(model.resolved_font_size(), 18);
+
+        model.select_font_family(Some(" MEIRYO UI ".into()));
+        model.select_font_size(Some(u8::MAX));
+        assert_eq!(model.resolved_font_family(), "MEIRYO UI");
+        assert_eq!(model.resolved_font_size(), theme::MAX_FONT_SIZE);
+        model.select_font_family(Some("Missing".into()));
+        assert_eq!(model.unavailable_font_family(), Some("Missing"));
+        assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
+        model
+            .available_fonts
+            .retain(|name| name != theme::DEFAULT_FONT_FAMILY);
+        assert_eq!(model.resolved_font_family(), ".SystemUIFont");
+
+        model.select_font_family(None);
+        model.select_font_size(None);
+        assert_eq!(model.unavailable_font_family(), None);
+        assert_eq!(model.resolved_font_size(), 18);
+        model.available_fonts.retain(|name| name == "Segoe UI");
+        assert_eq!(model.unavailable_font_family(), Some("meiryo ui"));
+        model.available_fonts.clear();
+        assert_eq!(model.unavailable_font_family(), None);
+        assert_eq!(model.resolved_font_family(), "meiryo ui");
+    }
+
     use super::*;
     use crate::worker::{
         HistoryAction,
@@ -2252,6 +2504,89 @@ mod tests {
             warnings: Vec::new(),
         });
         (model, jobs)
+    }
+
+    #[test]
+    fn hover_search_is_armed_by_filter_edits_and_reset_when_search_starts() {
+        let (mut model, jobs) = ready_model();
+        assert!(!model.price_filters_dirty);
+        let item_text = ITEM.replace("+80", "+80(60-100)");
+        model.load_manual_clipboard(Ok(Some(item_text.clone())));
+        assert!(!model.price_filters_dirty);
+        assert!(!model.can_hover_search(false, false));
+
+        model.search_prices();
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+        model.receive(Event::Complete(Err(JobError::Detail("test result".into()))));
+
+        let mut check_edit = |edit: &dyn Fn(&mut Model)| {
+            edit(&mut model);
+            assert!(model.price_filters_dirty);
+            assert!(model.can_hover_search(false, false));
+            model.search_prices();
+            assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+            assert!(!model.price_filters_dirty);
+            model.receive(Event::Complete(Err(JobError::Detail("test result".into()))));
+            assert!(!model.can_hover_search(false, false));
+        };
+        let row = ModRow::Modifier(0);
+        check_edit(&|model| model.update_trade_filters(|item| item.margin = 20));
+        check_edit(&|model| {
+            assert!(model.edit_trade_filters(|item| item.edit_bounds(row, "70", "100")));
+        });
+        check_edit(&|model| {
+            assert!(model.edit_trade_filters(|item| item.set_roll_min(row, Some(0.5))));
+        });
+        check_edit(&|model| model.edit_price_minimum(MinimumFilter::ItemLevel, "80"));
+        check_edit(&|model| assert!(model.edit_price_range("1", "5")));
+        check_edit(&|model| {
+            model.update_leagues(model.market.game, ["Current".into()]);
+            model.select_league("Current".into());
+        });
+        check_edit(&|model| {
+            model.select_locale(match model.locale {
+                Locale::Ja => Locale::En,
+                Locale::En => Locale::Ja,
+            });
+        });
+
+        assert!(!model.edit_trade_filters(|item| item.set_roll_min(row, Some(0.5))));
+        assert!(!model.edit_price_range("1.0", "5"));
+        model.select_league(model.market.league.clone());
+        model.select_locale(model.locale);
+        assert!(!model.price_filters_dirty);
+
+        model.update_trade_filters(|item| item.margin = 30);
+        model.load_manual_clipboard(Ok(Some(item_text.replace("Storm Coil", "Storm Eye"))));
+        assert!(!model.price_filters_dirty);
+        assert!(!model.can_hover_search(false, false));
+    }
+
+    #[test]
+    fn hover_search_waits_for_valid_inputs_and_trade_availability() {
+        let (mut model, jobs) = ready_model();
+        model.load_manual_clipboard(Ok(Some(ITEM.into())));
+        model.update_trade_filters(|item| item.margin = 20);
+        assert!(!model.can_hover_search(true, false));
+        assert!(!model.can_hover_search(false, true));
+
+        model.edit_price_minimum(MinimumFilter::ItemLevel, "未確定");
+        assert!(!model.can_hover_search(false, false));
+        model.edit_price_minimum(MinimumFilter::ItemLevel, "80");
+        assert!(model.edit_price_range("5", "1"));
+        assert!(!model.can_hover_search(false, false));
+        assert!(model.edit_price_range("1", "5"));
+        assert!(model.can_hover_search(false, false));
+
+        model.busy = true;
+        assert!(!model.can_hover_search(false, false));
+        model.search_prices();
+        assert!(model.price_filters_dirty);
+        assert!(jobs.try_recv().is_err());
+        model.receive(Event::Complete(Err(JobError::RateLimit(60))));
+        assert!(!model.busy);
+        assert!(!model.can_hover_search(false, false));
+        assert!(model.price_filters_dirty);
     }
 
     #[test]
@@ -2529,7 +2864,9 @@ mod tests {
                             MinimumFilter::ItemLevel
                             | MinimumFilter::GemLevel
                             | MinimumFilter::Quality
-                            | MinimumFilter::MemoryStrands => unreachable!(),
+                            | MinimumFilter::MemoryStrands
+                            | MinimumFilter::EmptyPrefixes
+                            | MinimumFilter::EmptySuffixes => unreachable!(),
                         }
                     };
                     assert_eq!(selection.minimum_text(filter), Some(initial));
@@ -3036,6 +3373,146 @@ mod tests {
     }
 
     #[test]
+    fn price_range_blocks_invalid_searches_and_resets_for_new_items() {
+        let (mut model, jobs) = ready_model();
+        assert_eq!(
+            model.parse_clipboard(ITEM.into(), None, false),
+            ClipboardLoad::New
+        );
+        assert!(model.settings.remember_trade_filters);
+        model.update_trade_filters(|item| {
+            item.price_currency = Some("divine".into());
+            assert!(item.edit_price_range("0", "5.5"));
+        });
+        for (min, max) in [
+            ("-1", "5"),
+            ("1", "-2"),
+            ("7", "5"),
+            ("NaN", ""),
+            ("", "inf"),
+            ("未確定", ""),
+        ] {
+            assert!(!model.item.as_mut().unwrap().edit_price_range(min, max));
+            model.search_prices();
+            assert!(matches!(jobs.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+        let item = model.item.as_mut().unwrap();
+        assert!(item.edit_price_range("", "5.5"));
+        assert_eq!(
+            item.query().price_range,
+            RangeFilter {
+                min: None,
+                max: Some(5.5)
+            }
+        );
+        assert!(item.edit_price_range("0", "5.5"));
+        model.search_prices();
+        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a price search");
+        };
+        assert_eq!(
+            search.query.price_range,
+            RangeFilter {
+                min: Some(0.0),
+                max: Some(5.5)
+            }
+        );
+        assert_eq!(
+            model.parse_clipboard(ITEM.replace("Storm Coil", "Storm Eye"), None, false),
+            ClipboardLoad::New
+        );
+        let item = model.item.as_ref().unwrap();
+        assert_eq!(item.price_range_texts, ["", ""]);
+        assert!(!item.invalid_price_range());
+        assert!(item.query().price_range.is_empty());
+        assert_eq!(item.price_currency.as_deref(), Some("divine"));
+    }
+
+    #[test]
+    fn fractured_state_defaults_to_the_item_and_can_be_changed_in_either_preset() {
+        let catalog = Catalog::builtin_seed();
+        let item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(
+            ItemSelection::new(item.clone(), None).query().fractured,
+            FracturedFilter::Any
+        );
+        let mut item = item;
+        item.flags.fractured = true;
+        let mut selection = ItemSelection::new(item, None);
+        assert_eq!(selection.query().fractured, FracturedFilter::Yes);
+        for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
+            selection.preset = preset;
+            for value in [
+                FracturedFilter::No,
+                FracturedFilter::Any,
+                FracturedFilter::Yes,
+            ] {
+                selection.options.fractured = value;
+                assert_eq!(selection.query().fractured, value);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_affix_minimums_are_optional_for_magic_and_rare_items_in_either_preset() {
+        let catalog = Catalog::builtin_seed();
+        let mut item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
+        for rarity in [ItemRarity::Normal, ItemRarity::Magic, ItemRarity::Rare] {
+            item.rarity = rarity;
+            let mut selection = ItemSelection::new(item.clone(), None);
+            let available = matches!(rarity, ItemRarity::Magic | ItemRarity::Rare);
+            for filter in [MinimumFilter::EmptyPrefixes, MinimumFilter::EmptySuffixes] {
+                assert_eq!(selection.minimum_text(filter), available.then_some("1"));
+                assert_eq!(filter.minimum(&selection.options), None);
+            }
+            if !available {
+                continue;
+            }
+            for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
+                selection.preset = preset;
+                selection.set_minimum_enabled(MinimumFilter::EmptyPrefixes, true);
+                selection.set_minimum_enabled(MinimumFilter::EmptySuffixes, true);
+                let query = selection.query();
+                assert_eq!(query.min_empty_prefixes, Some(1));
+                assert_eq!(query.min_empty_suffixes, Some(1));
+                selection.set_minimum_enabled(MinimumFilter::EmptyPrefixes, false);
+                selection.set_minimum_enabled(MinimumFilter::EmptySuffixes, false);
+                let query = selection.query();
+                assert_eq!(query.min_empty_prefixes, None);
+                assert_eq!(query.min_empty_suffixes, None);
+            }
+        }
+    }
+
+    #[test]
+    fn listing_display_preferences_survive_new_items_and_restarts() -> std::io::Result<()> {
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let (mut model, _) = ready_model();
+        model.data_dir = Some(directory.0.clone());
+
+        model.set_grouped_listings(false);
+        let (saved, warning) = Settings::load(Some(&directory.0));
+        assert!(warning.is_none());
+        assert!(!saved.grouped_listings);
+        assert!(saved.unique_seller_listings);
+
+        model.set_unique_seller_listings(false);
+        assert_eq!(
+            model.parse_clipboard(ITEM.into(), None, false),
+            ClipboardLoad::New
+        );
+        assert!(!model.settings.grouped_listings);
+        assert!(!model.settings.unique_seller_listings);
+        let restarted = Model::new(None, Some(directory.0.clone()));
+        assert!(!restarted.settings.grouped_listings);
+        assert!(!restarted.settings.unique_seller_listings);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.0.join("settings.json"))?)?;
+        assert_eq!(json["schema_version"], 1);
+        Ok(())
+    }
+
+    #[test]
     fn listing_filters_persist_across_items_and_restarts_only_when_enabled() -> std::io::Result<()>
     {
         use faustx_core::{CorruptedFilter, ListedWithin, TradeStatus};
@@ -3062,12 +3539,13 @@ mod tests {
         );
         let selection = model.item.unwrap();
         assert_eq!(selection.options.min_item_level, None);
+        assert_eq!(selection.options.corrupted, CorruptedFilter::Any);
         let mut restored = Model::new(None, Some(directory.0.clone()));
         restored.set_item(Some(selection.item.clone()));
         let item = restored.item.as_ref().unwrap();
         assert_eq!(item.options.status, TradeStatus::Instant);
         assert_eq!(item.options.listed_within, ListedWithin::TwoWeeks);
-        assert_eq!(item.options.corrupted, CorruptedFilter::No);
+        assert_eq!(item.options.corrupted, CorruptedFilter::Any);
         assert_eq!(item.price_currency.as_deref(), Some("exalted"));
         assert_eq!(item.margin, 15);
 
@@ -3784,6 +4262,7 @@ mod tests {
                 seller_status: faustx_core::trade_client::SellerStatus::Unknown,
                 tab_wide_price: false,
                 instant_buyout: false,
+                item_details: None,
                 indexed_at: None,
                 item_name: "Ring".into(),
                 item_level: None,
@@ -3997,6 +4476,7 @@ mod tests {
     #[test]
     fn more_prices_keeps_candidates_on_retry_and_ignores_a_replaced_search() {
         let (mut model, jobs) = ready_model();
+        model.locale = Locale::Ja;
         let mut first = empty_result();
         first.remaining_ids = (0..15).map(|id| format!("r{id}")).collect();
         model.prices = Some(first.clone());
@@ -4006,6 +4486,7 @@ mod tests {
             game,
             search_id,
             ids,
+            locale,
         } = jobs.try_recv().unwrap()
         else {
             unreachable!("additional fetch job");
@@ -4013,6 +4494,7 @@ mod tests {
         assert_eq!(game, model.market.game);
         assert_eq!(search_id, first.search_id);
         assert_eq!(ids, first.remaining_ids[..10]);
+        assert_eq!(locale, Locale::Ja);
         model.fetch_more_prices();
         assert!(jobs.try_recv().is_err());
 
@@ -4022,8 +4504,15 @@ mod tests {
         assert!(jobs.try_recv().is_err());
 
         model.trade_retry_at = Some(Instant::now());
+        model.locale = Locale::En;
         model.fetch_more_prices();
-        assert!(matches!(jobs.try_recv(), Ok(Job::FetchMorePrices { .. })));
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::FetchMorePrices {
+                locale: Locale::En,
+                ..
+            })
+        ));
         assert_ne!(
             model.parse_clipboard(ITEM.into(), None, false),
             ClipboardLoad::Ignored

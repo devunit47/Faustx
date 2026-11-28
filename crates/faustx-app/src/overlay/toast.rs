@@ -11,13 +11,13 @@ use gpui_kit::{
     component::{Sizable, button::Button},
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px, rems, rgb,
 };
 
-use super::{badge, tr, workflow::whisper_details};
+use super::{badge, pill_badge, tr, workflow::whisper_details};
 use crate::{
     model::{LiveNotice, Message, Model, WhisperRow},
-    theme::Palette,
+    theme::{DEFAULT_FONT_SIZE, Palette, tint},
 };
 
 const MAX_WHISPERS: usize = 3;
@@ -27,12 +27,14 @@ const LIVE_HEIGHT: u16 = 30;
 const CARD_GAP: u16 = 4;
 pub const WIDTH: u16 = 360;
 
-pub fn height(whispers: usize, live: usize) -> u16 {
+pub fn height(whispers: usize, live: usize, font_size: u8) -> u16 {
     let whispers = u16::try_from(whispers.min(MAX_WHISPERS)).unwrap_or_default();
     let live = u16::try_from(live.min(MAX_LIVE)).unwrap_or_default();
-    62 + whispers * WHISPER_HEIGHT
+    let base = 62
+        + whispers * WHISPER_HEIGHT
         + live * LIVE_HEIGHT
-        + (whispers + live).saturating_sub(1) * CARD_GAP
+        + (whispers + live).saturating_sub(1) * CARD_GAP;
+    (base * u16::from(font_size)).div_ceil(u16::from(DEFAULT_FONT_SIZE))
 }
 
 pub struct Toast {
@@ -80,7 +82,7 @@ impl Toast {
         let locale = model.locale;
         div()
             .flex()
-            .h(px(24.))
+            .h(rems(24. / 16.))
             .flex_shrink_0()
             .items_center()
             .gap_1()
@@ -115,21 +117,25 @@ impl Toast {
         let id = row.id;
         let trade = &row.trade;
         let details = whisper_details(trade, locale);
+        let color = palette.categories().whisper;
         div()
             .flex()
             .flex_col()
             .justify_center()
-            .h(px(f32::from(WHISPER_HEIGHT)))
+            .h(rems(f32::from(WHISPER_HEIGHT) / 16.))
             .flex_shrink_0()
             .px_1()
-            .bg(rgb(palette.surface))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(tint(palette.border_strong, color, 52)))
+            .bg(rgb(tint(palette.panel, color, 10)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
                     .min_w_0()
-                    .h(px(16.))
+                    .h(rems(1.))
                     .child(
                         div()
                             .min_w_0()
@@ -148,7 +154,7 @@ impl Toast {
                 div()
                     .flex()
                     .gap_2()
-                    .h(px(16.))
+                    .h(rems(1.))
                     .text_color(rgb(palette.text_soft))
                     .child(
                         div()
@@ -230,21 +236,25 @@ impl Toast {
     fn live(row: &LiveNotice, locale: Locale, palette: Palette, cx: &Context<Self>) -> Div {
         let id = row.id;
         let url = row.notice.official_trade_url.clone();
+        let color = palette.categories().live_search;
         div()
             .flex()
             .items_center()
             .gap_1()
-            .h(px(f32::from(LIVE_HEIGHT)))
+            .h(rems(f32::from(LIVE_HEIGHT) / 16.))
             .flex_shrink_0()
             .px_1()
-            .bg(rgb(palette.surface))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(tint(palette.border_strong, color, 52)))
+            .bg(rgb(tint(palette.panel, color, 10)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .line_height(px(13.))
+                    .line_height(rems(13. / 16.))
                     .child(
                         div()
                             .truncate()
@@ -258,12 +268,10 @@ impl Toast {
                             .child(live_details(&row.notice, locale)),
                     ),
             )
-            .children((row.notice.matched_target_count > 0).then(|| {
-                badge(
-                    tr(locale, "目標価格以下", "Target hit"),
-                    rgb(palette.highlight).into(),
-                )
-            }))
+            .children(
+                (row.notice.matched_target_count > 0)
+                    .then(|| pill_badge(tr(locale, "目標価格以下", "Target hit"), color, palette)),
+            )
             .child(Self::button(
                 cx,
                 ("toast-open-live", id),
@@ -304,7 +312,7 @@ impl Render for Toast {
             .flex_col()
             .overflow_hidden()
             .gap_1()
-            .p(px(6.))
+            .p(rems(6. / 16.))
             .border_1()
             .border_color(rgb(palette.window_border))
             .bg(rgb(palette.canvas))
@@ -319,7 +327,7 @@ impl Render for Toast {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(f32::from(CARD_GAP)))
+                    .gap(rems(f32::from(CARD_GAP) / 16.))
                     .children(
                         workflow
                             .toast_whispers()
@@ -335,7 +343,7 @@ impl Render for Toast {
             )
             .child(
                 div()
-                    .h(px(16.))
+                    .h(rems(1.))
                     .flex_shrink_0()
                     .truncate()
                     .text_color(rgb(palette.text_soft))

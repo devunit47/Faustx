@@ -52,6 +52,7 @@ pub enum Job {
         game: GameVersion,
         search_id: String,
         ids: Vec<String>,
+        locale: Locale,
     },
     ReferencePrice(MarketScope, Box<ParsedItem>),
     Catalog(GameVersion),
@@ -483,8 +484,9 @@ fn execute(
             game,
             search_id,
             ids,
+            locale,
         } => {
-            let listings = service.fetch_more_prices(game, &search_id, &ids)?;
+            let listings = service.fetch_more_prices(game, &search_id, &ids, locale)?;
             Ok(Output::MorePrices {
                 search_id,
                 listings,

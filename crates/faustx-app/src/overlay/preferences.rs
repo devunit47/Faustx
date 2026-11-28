@@ -15,7 +15,10 @@ use gpui_kit::{
     px, rgb,
 };
 
-use super::{Field, Overlay, SelectionButton, game_label, heading, hint, localized_memory, tr};
+use super::{
+    Field, Overlay, SelectionButton, active_palette, game_label, hint, localized_memory,
+    titled_card, tr,
+};
 use crate::{
     desktop::resize_overlay,
     model::{Message, Model},
@@ -27,18 +30,52 @@ use crate::{
 
 impl Overlay {
     pub(super) fn settings_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let palette = active_palette(model);
+        let card = |ja, en, body| titled_card(palette, tr(locale, ja, en), body);
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(Self::language_controls(model, cx))
-            .child(self.hotkey_controls(model, cx))
-            .child(self.appraisal_controls(model, cx))
-            .child(Self::toast_controls(model, cx))
-            .child(Self::sound_controls(model, cx))
-            .child(Self::theme_controls(model, cx))
-            .child(Self::data_settings(model, cx))
-            .child(self.system_info(model, cx))
+            .gap_2()
+            .child(card("言語", "Language", Self::language_controls(model, cx)))
+            .child(card(
+                "ホットキー",
+                "Hotkeys",
+                self.hotkey_controls(model, cx),
+            ))
+            .child(card(
+                "査定と表示",
+                "Appraisal and display",
+                self.appraisal_controls(model, cx),
+            ))
+            .child(card(
+                "通知と音声",
+                "Notifications and sound",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Self::toast_controls(model, cx))
+                    .child(Self::sound_controls(model, cx)),
+            ))
+            .child(card(
+                "外観・テーマ",
+                "Appearance & themes",
+                Self::theme_controls(model, cx)
+                    .child(Self::font_size_controls(model, cx))
+                    .child(self.font_family_controls(model, cx))
+                    .child(div().text_base().child("日本語 English 123,456")),
+            ))
+            .child(card(
+                "データ・辞書",
+                "Data & dictionary",
+                Self::data_settings(model, cx),
+            ))
+            .child(card(
+                "システム情報",
+                "System information",
+                self.system_info(model, cx),
+            ))
     }
 
     fn toast_controls(model: &Model, cx: &Context<Self>) -> Div {
@@ -123,7 +160,7 @@ impl Overlay {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_3()
+            .gap_2()
             .child(
                 Switch::new("live-alert-sound")
                     .small()
@@ -161,10 +198,6 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(heading(tr(locale, "ホットキー", "Hotkey")))
             .child(self.hotkey_field(Field::Hotkey, pinned, locale, cx))
             .child(self.hotkey_field(Field::UnpinnedHotkey, unpinned, locale, cx))
             .children(
@@ -258,10 +291,6 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(heading(tr(locale, "査定と表示", "Appraisal and display")))
             .child(Self::appraisal_switches(model, cx))
             .child(
                 div()
@@ -450,7 +479,7 @@ impl Overlay {
         div()
             .flex()
             .flex_wrap()
-            .gap_3()
+            .gap_2()
             .child(
                 Switch::new("poe-only")
                     .small()
@@ -525,23 +554,16 @@ impl Overlay {
 
     fn language_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_2()
-            .child(heading(tr(locale, "言語", "Language")))
-            .child(div().flex().flex_wrap().gap_2().children(
+        div().flex().flex_col().items_start().gap_2().child(
+            div().flex().flex_wrap().gap_2().children(
                 [(Locale::Ja, "JA"), (Locale::En, "EN")].map(|(choice, label)| {
                     Self::model_button(cx, label, label, move |model| {
-                        if model.locale != choice {
-                            model.locale = choice;
-                            model.clear_prices();
-                        }
+                        model.select_locale(choice);
                     })
                     .highlight_selected(locale == choice)
                 }),
-            ))
+            ),
+        )
     }
 
     fn theme_controls(model: &Model, cx: &Context<Self>) -> Div {
@@ -550,10 +572,6 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(heading(tr(locale, "外観・テーマ", "Appearance & themes")))
             .child(Self::theme_cards(model, cx))
             .child(
                 div()
@@ -608,6 +626,156 @@ impl Overlay {
                         .disabled(model.data_dir.is_none()),
                     ),
             )
+    }
+
+    fn font_size_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let size = model.resolved_font_size();
+        let size_button = |id, label, value| {
+            Self::model_button(cx, id, label, move |model| model.select_font_size(value))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(format!(
+                "{} · {size}px",
+                tr(locale, "文字サイズ", "Font size")
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(
+                        [
+                            ("font-small", "小", "Small", 14),
+                            ("font-normal", "標準", "Normal", 16),
+                            ("font-large", "大", "Large", 18),
+                            ("font-extra-large", "特大", "Extra large", 20),
+                        ]
+                        .into_iter()
+                        .map(|(id, ja, en, value)| {
+                            size_button(id, tr(locale, ja, en), Some(value))
+                                .highlight_selected(size == value)
+                        }),
+                    )
+                    .child(
+                        size_button("font-decrease", "−", Some(size - 1))
+                            .disabled(size == theme::MIN_FONT_SIZE),
+                    )
+                    .child(
+                        size_button("font-increase", "+", Some(size + 1))
+                            .disabled(size == theme::MAX_FONT_SIZE),
+                    )
+                    .child(
+                        size_button(
+                            "font-size-reset",
+                            tr(locale, "既定に戻す", "Restore default"),
+                            None,
+                        )
+                        .disabled(model.settings.font_size.is_none()),
+                    ),
+            )
+    }
+
+    fn font_family_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+        const QUICK_FONTS: [&str; 7] = [
+            theme::DEFAULT_FONT_FAMILY,
+            "Meiryo UI",
+            "Meiryo",
+            "BIZ UDPGothic",
+            "MS UI Gothic",
+            "Noto Sans JP",
+            "Segoe UI",
+        ];
+        let locale = model.locale;
+        let resolved = model.resolved_font_family();
+        let query = self.value(Field::FontFamily).trim().to_lowercase();
+        let composing = self.is_composing(Field::FontFamily);
+        let choose = |prefix, family: &str| {
+            let id = SharedString::from(format!("{prefix}-{family}"));
+            let label = SharedString::from(family.to_owned());
+            let value = family.to_owned();
+            Self::model_button(cx, id, label, move |model| {
+                model.select_font_family(Some(value.clone()));
+            })
+            .highlight_selected(resolved == family)
+        };
+        let reset =
+            |id, label| Self::model_button(cx, id, label, |model| model.select_font_family(None));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(format!("{} · {resolved}", tr(locale, "フォント", "Font")))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        reset("font-default", tr(locale, "既定", "Default"))
+                            .highlight_selected(model.settings.font_family.is_none()),
+                    )
+                    .children(QUICK_FONTS.into_iter().filter_map(|family| {
+                        let family = if model.available_fonts.is_empty() {
+                            family
+                        } else {
+                            model.installed_font_family(family)?
+                        };
+                        Some(choose("font-quick", family))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div().flex_1().min_w_32().child(
+                            Input::new(self.input(Field::FontFamily))
+                                .small()
+                                .aria_label(tr(locale, "フォント名", "Font family")),
+                        ),
+                    )
+                    .child(
+                        Button::new("font-apply")
+                            .label(tr(locale, "適用", "Apply"))
+                            .small()
+                            .disabled(query.is_empty() || composing)
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                if !overlay.is_composing(Field::FontFamily) {
+                                    let family = overlay.value(Field::FontFamily).trim();
+                                    if !family.is_empty() {
+                                        overlay.update_model(cx, |model| {
+                                            model.select_font_family(Some(family.to_owned()));
+                                        });
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        reset(
+                            "font-family-reset",
+                            tr(locale, "既定に戻す", "Restore default"),
+                        )
+                        .disabled(model.settings.font_family.is_none()),
+                    ),
+            )
+            .when(!query.is_empty() && !composing, |panel| {
+                panel.child(
+                    div().flex().flex_wrap().gap_1().children(
+                        model
+                            .available_fonts
+                            .iter()
+                            .filter(|family| family.to_lowercase().contains(&query))
+                            .take(12)
+                            .map(|family| choose("font-match", family)),
+                    ),
+                )
+            })
     }
 
     fn theme_cards(model: &Model, cx: &Context<Self>) -> Div {
@@ -683,10 +851,6 @@ impl Overlay {
             .flex_col()
             .items_start()
             .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(palette.border)
-            .child(heading(tr(locale, "データ・辞書", "Data & dictionary")))
             .child(
                 Self::model_button(
                     cx,
@@ -719,6 +883,12 @@ impl Overlay {
                     model.settings.theme_id
                 )))
             })
+            .children(model.unavailable_font_family().map(|family| {
+                div().text_color(palette.warning).child(format!(
+                    "{} · {family}",
+                    tr(locale, "フォントが見つかりません", "Font unavailable"),
+                ))
+            }))
             .children(
                 warnings.map(|warning| div().text_color(palette.warning).child(warning.clone())),
             )
@@ -738,10 +908,6 @@ impl Overlay {
             .flex_col()
             .items_start()
             .gap_1()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(heading(tr(locale, "システム情報", "System information")))
             .children(
                 [
                     (

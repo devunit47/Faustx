@@ -44,6 +44,6 @@ pub use saved_trade::{
 pub use service::{
     BookmarkFilter, BookmarkMatch, ConvertCurrencyRequest, CoreService, HistoryFilter,
     MarketCurrency, MarketScope, ParseItemRequest, PriceCheckRequest, SyncExchangeRequest,
-    unidentified_unique_candidates,
+    supports_reference_price, unidentified_unique_candidates,
 };
 pub use trade_categories::trade_category_names;

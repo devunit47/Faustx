@@ -266,6 +266,15 @@ pub enum CorruptedFilter {
     Yes,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FracturedFilter {
+    #[default]
+    Any,
+    No,
+    Yes,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StatFilter {
     pub stat_id: String,
@@ -343,6 +352,8 @@ pub struct TradeQuery {
     #[serde(default)]
     pub corrupted: CorruptedFilter,
     #[serde(default)]
+    pub fractured: FracturedFilter,
+    #[serde(default)]
     pub min_item_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_gem_level: Option<u32>,
@@ -350,10 +361,16 @@ pub struct TradeQuery {
     pub min_quality: Option<u32>,
     #[serde(default)]
     pub min_memory_strands: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_empty_prefixes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_empty_suffixes: Option<u32>,
     #[serde(default)]
     pub equipment: EquipmentFilters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub price_range: RangeFilter,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub influences: Vec<Influence>,
     pub stats: Vec<StatFilter>,

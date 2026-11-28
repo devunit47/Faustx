@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    CorruptedFilter, EquipmentFilters, GameVersion, Influence, ItemRarity, ListedWithin, Locale,
-    ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeStatus,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, ItemRarity,
+    ListedWithin, Locale, ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeStatus,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -16,15 +16,23 @@ pub struct QueryOptions {
     pub status: TradeStatus,
     pub listed_within: ListedWithin,
     pub corrupted: CorruptedFilter,
+    #[serde(default)]
+    pub fractured: FracturedFilter,
     pub min_item_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_gem_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_quality: Option<u32>,
     pub min_memory_strands: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_empty_prefixes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_empty_suffixes: Option<u32>,
     pub equipment: EquipmentFilters,
     pub match_base_type: bool,
     pub price_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub price_range: RangeFilter,
     pub influences: Vec<Influence>,
     /// Fraction subtracted from the magnitude of the displayed roll (0.10 is 10%).
     pub min_margin: f64,
@@ -39,13 +47,17 @@ impl Default for QueryOptions {
             status: TradeStatus::Available,
             listed_within: ListedWithin::Any,
             corrupted: CorruptedFilter::Any,
+            fractured: FracturedFilter::Any,
             min_item_level: None,
             min_gem_level: None,
             min_quality: None,
             min_memory_strands: None,
+            min_empty_prefixes: None,
+            min_empty_suffixes: None,
             equipment: EquipmentFilters::default(),
             match_base_type: true,
             price_currency: None,
+            price_range: RangeFilter::default(),
             influences: Vec::new(),
             min_margin: 0.1,
             selected_stat_ids: None,
@@ -174,12 +186,16 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
         status: options.status,
         listed_within: options.listed_within,
         corrupted: options.corrupted,
+        fractured: options.fractured,
         min_item_level: options.min_item_level,
         min_gem_level: options.min_gem_level,
         min_quality: options.min_quality,
         min_memory_strands: options.min_memory_strands,
+        min_empty_prefixes: options.min_empty_prefixes,
+        min_empty_suffixes: options.min_empty_suffixes,
         equipment: options.equipment.clone(),
         price_currency: options.price_currency.clone(),
+        price_range: options.price_range,
         influences: options.influences.clone(),
         stats,
         base_type: (english
@@ -203,12 +219,16 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<Trade
         status: TradeStatus::default(),
         listed_within: ListedWithin::default(),
         corrupted: CorruptedFilter::default(),
+        fractured: FracturedFilter::default(),
         min_item_level: None,
         min_gem_level: None,
         min_quality: None,
         min_memory_strands: None,
+        min_empty_prefixes: None,
+        min_empty_suffixes: None,
         equipment: EquipmentFilters::default(),
         price_currency: None,
+        price_range: RangeFilter::default(),
         influences: Vec::new(),
         stats: Vec::new(),
         base_type: None,
@@ -261,12 +281,15 @@ impl TradeQuery {
                     max: filter.max,
                 }
                 .is_valid()
-        }) && self
-            .equipment
-            .ranges()
-            .into_iter()
-            .flatten()
-            .all(|(_, range)| range.is_valid())
+        }) && self.price_range.is_valid()
+            && self.price_range.min.is_none_or(|v| v >= 0.0)
+            && self.price_range.max.is_none_or(|v| v >= 0.0)
+            && self
+                .equipment
+                .ranges()
+                .into_iter()
+                .flatten()
+                .all(|(_, range)| range.is_valid())
     }
 
     /// Builds the request body for the corresponding game's official Trade search endpoint.
@@ -338,6 +361,22 @@ impl TradeQuery {
                 ids.dedup();
                 let filters: Vec<_> = ids.into_iter().map(|id| stat_payload(id, stat)).collect();
                 groups.push(json!({ "type": "count", "value": { "min": 1 }, "filters": filters }));
+            }
+        }
+        for (id, min) in [
+            (
+                "pseudo.pseudo_number_of_empty_prefix_mods",
+                self.min_empty_prefixes,
+            ),
+            (
+                "pseudo.pseudo_number_of_empty_suffix_mods",
+                self.min_empty_suffixes,
+            ),
+        ] {
+            if let Some(min) = min
+                && !self.stats.iter().any(|stat| stat.stat_id == id)
+            {
+                and_filters.push(json!({ "id": id, "value": { "min": min } }));
             }
         }
         groups[0] = json!({ "type": "and", "filters": and_filters });
@@ -490,8 +529,14 @@ impl TradeQuery {
         if let Some(indexed) = indexed {
             query["filters"]["trade_filters"]["filters"]["indexed"] = json!({ "option": indexed });
         }
-        if let Some(currency) = &self.price_currency {
-            query["filters"]["trade_filters"]["filters"]["price"] = json!({ "option": currency });
+        if self.price_currency.is_some()
+            || (!self.price_range.is_empty() && self.price_range.is_valid())
+        {
+            let mut price = json!(self.price_range);
+            if let Some(currency) = &self.price_currency {
+                price["option"] = json!(currency);
+            }
+            query["filters"]["trade_filters"]["filters"]["price"] = price;
         }
         if self.game == GameVersion::Poe1 {
             if let Some(level) = self.min_memory_strands {
@@ -518,6 +563,15 @@ impl TradeQuery {
         if let Some(corrupted) = corrupted {
             query["filters"]["misc_filters"]["filters"]["corrupted"] =
                 json!({ "option": corrupted });
+        }
+        let fractured = match self.fractured {
+            FracturedFilter::Any => None,
+            FracturedFilter::No => Some("false"),
+            FracturedFilter::Yes => Some("true"),
+        };
+        if let Some(fractured) = fractured {
+            query["filters"]["misc_filters"]["filters"]["fractured_item"] =
+                json!({ "option": fractured });
         }
         let level_and_quality_group = match self.game {
             GameVersion::Poe1 => "misc_filters",
@@ -825,10 +879,15 @@ mod tests {
         let query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
         assert_eq!(query.listed_within, ListedWithin::Any);
         assert_eq!(query.corrupted, CorruptedFilter::Any);
+        assert_eq!(query.fractured, FracturedFilter::Any);
+        assert!(query.price_range.is_empty());
+        assert_eq!(query.min_empty_prefixes, None);
+        assert_eq!(query.min_empty_suffixes, None);
         assert_eq!(query.min_item_level, None);
         assert_eq!(query.min_gem_level, None);
         assert_eq!(query.min_quality, None);
         let options: QueryOptions = serde_json::from_str("{}")?;
+        assert_eq!(options, QueryOptions::default());
         let serialized = [
             serde_json::to_value(&query)?,
             serde_json::to_value(options)?,
@@ -836,12 +895,109 @@ mod tests {
         for value in serialized {
             assert!(value.get("min_gem_level").is_none());
             assert!(value.get("min_quality").is_none());
+            assert!(value.get("price_range").is_none());
+            assert!(value.get("min_empty_prefixes").is_none());
+            assert!(value.get("min_empty_suffixes").is_none());
         }
         let payload = query.to_official_payload(&Catalog::default());
         assert_eq!(
             payload["query"]["filters"],
             json!({"type_filters":{"filters":{"rarity":{"option":"rare"}}}})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn price_range_and_currency_share_the_price_filter() -> serde_json::Result<()> {
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
+        let catalog = Catalog::default();
+        for (currency, min, max, expected) in [
+            (None, None, None, Value::Null),
+            (Some("divine"), None, None, json!({ "option": "divine" })),
+            (None, Some(0.0), None, json!({ "min": 0.0 })),
+            (None, None, Some(7.5), json!({ "max": 7.5 })),
+            (
+                Some("divine"),
+                Some(1.5),
+                Some(7.5),
+                json!({ "option": "divine", "min": 1.5, "max": 7.5 }),
+            ),
+        ] {
+            query.price_currency = currency.map(str::to_owned);
+            query.price_range = RangeFilter { min, max };
+            assert!(query.has_valid_stat_filters());
+            let payload = query.to_official_payload(&catalog);
+            let price = payload["query"]["filters"]["trade_filters"]["filters"].get("price");
+            assert_eq!(price, (!expected.is_null()).then_some(&expected));
+        }
+        for (min, max) in [
+            (Some(-1.0), None),
+            (None, Some(-1.0)),
+            (Some(3.0), Some(2.0)),
+            (None, Some(f64::INFINITY)),
+            (Some(f64::NAN), None),
+        ] {
+            query.price_range = RangeFilter { min, max };
+            assert!(!query.has_valid_stat_filters());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fractured_state_is_sent_for_both_games() -> serde_json::Result<()> {
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
+        let catalog = Catalog::default();
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            query.game = game;
+            for (fractured, option) in [
+                (FracturedFilter::Any, None),
+                (FracturedFilter::No, Some("false")),
+                (FracturedFilter::Yes, Some("true")),
+            ] {
+                query.fractured = fractured;
+                let payload = query.to_official_payload(&catalog);
+                assert_eq!(
+                    payload["query"]["filters"]["misc_filters"]["filters"].get("fractured_item"),
+                    option.map(|option| json!({ "option": option })).as_ref(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_affix_minimums_respect_selected_stats_for_both_games() -> serde_json::Result<()> {
+        const PREFIX: &str = "pseudo.pseudo_number_of_empty_prefix_mods";
+        const SUFFIX: &str = "pseudo.pseudo_number_of_empty_suffix_mods";
+        let mut query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
+        let catalog = Catalog::default();
+        query.min_empty_prefixes = Some(1);
+        query.min_empty_suffixes = Some(2);
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            query.game = game;
+            query.stats.clear();
+            let payload = query.to_official_payload(&catalog);
+            assert_eq!(
+                payload["query"]["stats"][0],
+                json!({ "type": "and", "filters": [
+                    { "id": PREFIX, "value": { "min": 1 } },
+                    { "id": SUFFIX, "value": { "min": 2 } },
+                ]}),
+            );
+            query.stats.push(StatFilter {
+                stat_id: PREFIX.to_owned(),
+                alternate_stat_ids: Vec::new(),
+                min: Some(3.0),
+                max: None,
+            });
+            assert_eq!(
+                query.to_official_payload(&catalog)["query"]["stats"][0]["filters"],
+                json!([
+                    { "id": PREFIX, "value": { "min": 3.0 } },
+                    { "id": SUFFIX, "value": { "min": 2 } },
+                ]),
+            );
+        }
         Ok(())
     }
 

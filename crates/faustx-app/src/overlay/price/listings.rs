@@ -2,13 +2,14 @@ use std::collections::HashMap;
 
 use faustx_core::{
     Locale, TradeStatus,
-    trade_client::{PriceListing, SellerStatus},
+    trade_client::{ListingItemDetails, PriceListing, SellerStatus},
 };
 
 use crate::overlay::tr;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct ListingRow<'a> {
+    detailed_item: Option<&'a PriceListing>,
     pub amount: f64,
     pub currency: &'a str,
     pub count: usize,
@@ -22,6 +23,11 @@ pub(super) struct ListingRow<'a> {
 }
 
 impl ListingRow<'_> {
+    pub fn first_detailed_item(&self) -> Option<(&PriceListing, &ListingItemDetails)> {
+        let listing = self.detailed_item?;
+        Some((listing, listing.item_details.as_ref()?))
+    }
+
     pub fn level_label(&self) -> String {
         match self.levels {
             None => "—".into(),
@@ -81,6 +87,7 @@ pub(super) fn listing_rows<'a>(
                 index.insert(key, rows.len());
             }
             rows.push(ListingRow {
+                detailed_item: (!grouped).then_some(listing),
                 amount: listing.amount,
                 currency: &listing.currency,
                 count: 1,
@@ -213,6 +220,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_individual_rows_with_details_are_tooltip_targets() {
+        let listings = ["a", "b", "c"].map(|id| PriceListing {
+            id: id.to_owned(),
+            amount: if id == "c" { 1.5 } else { 1.0 },
+            currency: "chaos".into(),
+            account_name: None,
+            indexed_at: None,
+            item_name: String::new(),
+            item_level: None,
+            seller_status: SellerStatus::Unknown,
+            tab_wide_price: false,
+            instant_buyout: false,
+            item_details: (id == "b").then(|| ListingItemDetails {
+                frame_type: Some(2),
+                ..ListingItemDetails::default()
+            }),
+        });
+        let individual = listing_rows(&listings, false, TradeStatus::Any);
+        assert!(individual[0].first_detailed_item().is_none());
+        assert_eq!(
+            individual[1]
+                .first_detailed_item()
+                .map(|(listing, _)| listing),
+            Some(&listings[1])
+        );
+
+        let grouped = listing_rows(&listings, true, TradeStatus::Any);
+        assert!(
+            grouped
+                .iter()
+                .all(|row| row.first_detailed_item().is_none())
+        );
+        let singleton = listing_rows(&listings[1..2], true, TradeStatus::Any);
+        assert!(singleton[0].first_detailed_item().is_none());
+    }
+
+    #[test]
     fn parses_utc_offsets_fractions_and_leap_days() {
         assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_timestamp("1970-01-01T09:00:00.123+09:00"), Some(0));
@@ -257,6 +301,7 @@ mod tests {
                 seller_status: SellerStatus::Unknown,
                 tab_wide_price: false,
                 instant_buyout: false,
+                item_details: None,
                 indexed_at: Some(time.into()),
                 item_name: String::new(),
                 item_level,
@@ -287,6 +332,7 @@ mod tests {
         assert_eq!(
             rows[0],
             ListingRow {
+                detailed_item: None,
                 amount: 50.0,
                 currency: "chaos",
                 count: 3,
@@ -332,6 +378,7 @@ mod tests {
             seller_status,
             tab_wide_price: false,
             instant_buyout,
+            item_details: None,
         });
         let warnings = |rows: Vec<ListingRow<'_>>| {
             rows.into_iter()

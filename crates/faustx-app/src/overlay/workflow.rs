@@ -16,10 +16,17 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder,
+    rgb,
 };
 
-use super::{Field, Overlay, SelectionButton, badge, game_label, heading, hint, tr};
-use crate::model::{Model, WhisperRow};
+use super::{
+    Field, Overlay, SelectionButton, active_palette, badge, command_card, game_label, heading,
+    hint, pill_badge, section_body, section_card, section_header, titled_card, tr,
+};
+use crate::{
+    model::{Model, WhisperRow},
+    theme::{Palette, category_text},
+};
 
 pub(super) fn whisper_details(trade: &TradeWhisper, locale: Locale) -> String {
     trade
@@ -79,67 +86,78 @@ impl Overlay {
         let active = model.workflow.monitoring_log;
         let path = Field::ClientLogPath;
         let label = tr(locale, "Client.txt ファイルパス", "Client.txt file path");
-        column()
-            .child(hint(cx, label).text_xs())
+        let palette = active_palette(model);
+        let controls = command_card(palette)
+            .child(section_header(palette).child(heading(tr(
+                locale,
+                "Client.txt 監視",
+                "Client.txt monitoring",
+            ))))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
+                section_body()
+                    .child(hint(cx, label).text_xs())
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(self.input(path))
-                                .small()
-                                .aria_label(label)
-                                .disabled(active),
-                        ),
-                    )
-                    .child(
-                        Button::new("monitor-client-log")
-                            .small()
-                            .label(if active {
-                                tr(locale, "監視停止", "Stop monitoring")
-                            } else {
-                                tr(locale, "監視開始", "Start monitoring")
-                            })
-                            .highlight_selected(active)
-                            .disabled(
-                                !model.can_submit()
-                                    || (!active
-                                        && (self.value(path).trim().is_empty()
-                                            || self.is_composing(path))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(self.input(path))
+                                        .small()
+                                        .aria_label(label)
+                                        .disabled(active),
+                                ),
                             )
-                            .on_click(cx.listener(|overlay, _, _, cx| {
-                                let path = overlay.value(Field::ClientLogPath);
-                                overlay.update_model(cx, |model| model.monitor_log(path));
-                            })),
+                            .child(
+                                Button::new("monitor-client-log")
+                                    .small()
+                                    .label(if active {
+                                        tr(locale, "監視停止", "Stop monitoring")
+                                    } else {
+                                        tr(locale, "監視開始", "Start monitoring")
+                                    })
+                                    .highlight_selected(active)
+                                    .disabled(
+                                        !model.can_submit()
+                                            || (!active
+                                                && (self.value(path).trim().is_empty()
+                                                    || self.is_composing(path))),
+                                    )
+                                    .on_click(cx.listener(|overlay, _, _, cx| {
+                                        let path = overlay.value(Field::ClientLogPath);
+                                        overlay.update_model(cx, |model| model.monitor_log(path));
+                                    })),
+                            )
+                            .child(
+                                Self::model_button(
+                                    cx,
+                                    "clear-whispers",
+                                    tr(locale, "一覧クリア", "Clear whispers"),
+                                    |model| model.workflow.whispers.clear(),
+                                )
+                                .disabled(model.workflow.whispers.is_empty()),
+                            ),
                     )
-                    .child(
-                        Self::model_button(
-                            cx,
-                            "clear-whispers",
-                            tr(locale, "一覧クリア", "Clear whispers"),
-                            |model| model.workflow.whispers.clear(),
-                        )
-                        .disabled(model.workflow.whispers.is_empty()),
+                    .children(self.client_log_chips(active, locale, cx))
+                    .child(hint(
+                        cx,
+                        tr(
+                            locale,
+                            "コピーしたコマンドはゲーム内チャットへ手動で貼り付けて送信します。",
+                            "Paste and send copied commands manually in game chat.",
+                        ),
+                    ))
+                    .children(
+                        model
+                            .workflow
+                            .log_error
+                            .as_ref()
+                            .map(|message| hint(cx, message.text(locale).to_owned())),
                     ),
-            )
-            .children(self.client_log_chips(active, locale, cx))
-            .child(hint(
-                cx,
-                tr(
-                    locale,
-                    "コピーしたコマンドはゲーム内チャットへ手動で貼り付けて送信します。",
-                    "Paste and send copied commands manually in game chat.",
-                ),
-            ))
-            .children(
-                model
-                    .workflow
-                    .log_error
-                    .as_ref()
-                    .map(|message| hint(cx, message.text(locale).to_owned())),
-            )
+            );
+        column()
+            .child(controls)
             .when(model.workflow.whispers.is_empty(), |panel| {
                 panel.child(hint(
                     cx,
@@ -195,9 +213,11 @@ impl Overlay {
         let locale = model.locale;
         let id = row.id;
         let trade = &row.trade;
-        let direction = match trade.direction {
-            WhisperDirection::Incoming => tr(locale, "着信", "Incoming"),
-            WhisperDirection::Outgoing => tr(locale, "発信", "Outgoing"),
+        let palette = active_palette(model);
+        let colors = palette.categories();
+        let (direction, direction_color) = match trade.direction {
+            WhisperDirection::Incoming => (tr(locale, "着信", "Incoming"), colors.whisper),
+            WhisperDirection::Outgoing => (tr(locale, "発信", "Outgoing"), colors.equipment),
         };
         let joined = model.workflow.player_in_area(&trade.player);
         let details = whisper_details(trade, locale);
@@ -247,21 +267,27 @@ impl Overlay {
                 tr(locale, "消去", "Dismiss"),
                 move |model| model.workflow.dismiss_whisper(id),
             ));
-        list_row(cx)
+        section_card(palette)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(badge(direction, cx.theme().accent_foreground))
+                section_header(palette)
+                    .gap_1()
+                    .child(pill_badge(direction, direction_color, palette))
                     .child(div().font_semibold().child(trade.player.clone()))
                     .when(joined, |title| {
-                        title.child(badge(tr(locale, "入室済み", "In area"), cx.theme().success))
+                        title.child(pill_badge(
+                            tr(locale, "入室済み", "In area"),
+                            colors.live_search,
+                            palette,
+                        ))
                     }),
             )
-            .child(div().child(trade.item_name.clone()))
-            .when(!details.is_empty(), |row| row.child(hint(cx, details)))
-            .child(actions)
+            .child(
+                section_body()
+                    .gap_1()
+                    .child(div().child(trade.item_name.clone()))
+                    .when(!details.is_empty(), |row| row.child(hint(cx, details)))
+                    .child(actions),
+            )
     }
 
     pub(super) fn live_controls(model: &Model, cx: &Context<Self>) -> Div {
@@ -410,78 +436,92 @@ impl Overlay {
 
     pub(super) fn bulk_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let palette = active_palette(model);
         let label = tr(
             locale,
             "通貨名と数量を1行ずつ入力",
             "Enter one currency and quantity per line",
         );
-        column()
-            .child(hint(
-                cx,
-                format!(
-                    "{} · {}",
-                    game_label(model.market.game),
-                    model.market.league
-                ),
-            ))
+        let controls = command_card(palette)
+            .child(section_header(palette).child(heading(tr(
+                locale,
+                "バルク査定",
+                "Bulk appraisal",
+            ))))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(label)
-                    .child(Textarea::new(&self.bulk_input).aria_label(label)),
-            )
-            .child(
-                action_row()
+                section_body()
+                    .child(hint(
+                        cx,
+                        format!(
+                            "{} · {}",
+                            game_label(model.market.game),
+                            model.market.league
+                        ),
+                    ))
                     .child(
-                        Button::new("assess-bulk")
-                            .small()
-                            .primary()
-                            .label(tr(locale, "一括査定", "Appraise"))
-                            .disabled(
-                                !model.can_submit()
-                                    || self.value(Field::BulkText).trim().is_empty()
-                                    || self.is_composing(Field::BulkText),
-                            )
-                            .on_click(cx.listener(|overlay, _, _, cx| {
-                                let text = overlay.value(Field::BulkText);
-                                overlay.update_model(cx, |model| model.assess_bulk(text));
-                            })),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(label)
+                            .child(Textarea::new(&self.bulk_input).aria_label(label)),
                     )
                     .child(
-                        Self::clipboard_button(
+                        action_row()
+                            .child(
+                                Button::new("assess-bulk")
+                                    .small()
+                                    .primary()
+                                    .label(tr(locale, "一括査定", "Appraise"))
+                                    .disabled(
+                                        !model.can_submit()
+                                            || self.value(Field::BulkText).trim().is_empty()
+                                            || self.is_composing(Field::BulkText),
+                                    )
+                                    .on_click(cx.listener(|overlay, _, _, cx| {
+                                        let text = overlay.value(Field::BulkText);
+                                        overlay.update_model(cx, |model| model.assess_bulk(text));
+                                    })),
+                            )
+                            .child(
+                                Self::clipboard_button(
+                                    cx,
+                                    "assess-clipboard",
+                                    tr(locale, "クリップボードから査定", "Appraise clipboard"),
+                                    Model::assess_bulk_clipboard,
+                                )
+                                .disabled(!model.can_submit()),
+                            ),
+                    )
+                    .children(model.workflow.bulk_cache_warning.as_ref().map(|error| {
+                        hint(
                             cx,
-                            "assess-clipboard",
-                            tr(locale, "クリップボードから査定", "Appraise clipboard"),
-                            Model::assess_bulk_clipboard,
+                            format!(
+                                "{} · {error}",
+                                tr(
+                                    locale,
+                                    "相場キャッシュの読み込みに失敗しました",
+                                    "Could not load cached rates"
+                                )
+                            ),
                         )
-                        .disabled(!model.can_submit()),
-                    ),
-            )
-            .children(model.workflow.bulk_cache_warning.as_ref().map(|error| {
-                hint(
-                    cx,
-                    format!(
-                        "{} · {error}",
-                        tr(
-                            locale,
-                            "相場キャッシュの読み込みに失敗しました",
-                            "Could not load cached rates"
-                        )
-                    ),
-                )
-            }))
-            .children(
-                model
-                    .workflow
-                    .bulk
-                    .as_ref()
-                    .map(|report| Self::bulk_result(report, locale, cx)),
-            )
+                    })),
+            );
+        column().child(controls).children(
+            model
+                .workflow
+                .bulk
+                .as_ref()
+                .map(|report| Self::bulk_result(report, locale, palette, cx)),
+        )
     }
 
-    fn bulk_result(report: &BulkValuationReport, locale: Locale, cx: &Context<Self>) -> Div {
+    fn bulk_result(
+        report: &BulkValuationReport,
+        locale: Locale,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         let base = match report.game {
             GameVersion::Poe1 => tr(locale, "カオス", "Chaos"),
             GameVersion::Poe2 => tr(locale, "高貴", "Exalted"),
@@ -490,22 +530,29 @@ impl Overlay {
             || tr(locale, "Divine 換算なし", "Divine equivalent unavailable").to_owned(),
             |total| format!("≈ {total:.4} Divine"),
         );
-        column()
-            .child(heading(format!("{} {:.*} {base} · {divine}", tr(locale, "合計", "Total"), 4, report.total_base)))
+        let total = format!(
+            "{} {:.4} {base} · {divine}",
+            tr(locale, "合計", "Total"),
+            report.total_base
+        );
+        let amount_color = rgb(category_text(palette.categories().currency, palette.panel));
+        let rows = div().flex().flex_col().gap_1()
             .children(report.valued.iter().map(|item| {
                 let name = item.localized_name.as_ref().map_or_else(
                     || item.input.query.clone(), |name| if name.ja.trim().is_empty() { name.en.clone() }
                     else if name.en.trim().is_empty() || name.en == name.ja { name.ja.clone() }
                     else { format!("{} / {}", name.get(locale), name.get(other_locale(locale))) },
                 );
-                list_row(cx).child(div().font_semibold().child(name)).child(hint(cx, format!(
+                list_row(cx).child(div().flex().flex_wrap().items_center().gap_2().w_full()
+                    .child(div().font_semibold().child(name))
+                    .child(div().flex_1().text_right().font_semibold().text_color(amount_color).child(format!(
                     "{} × {:.4} {base} = {:.4} {base}{}",
                     item.quantity, item.unit_base_price, item.subtotal_base_price,
                     if item.used_custom_rate { tr(locale, " · カスタムレート", " · Custom rate") }
                     else if item.source == Some(ReferenceSource::PoeNinja) { " · poe.ninja" }
                     else { "" }
-                ))).children(item.unit_divine_price.zip(item.subtotal_divine).map(|(unit, subtotal)|
-                    hint(cx, format!("{} × {unit:.4} div = {subtotal:.4} div", item.quantity))
+                )))).children(item.unit_divine_price.zip(item.subtotal_divine).map(|(unit, subtotal)|
+                    hint(cx, format!("{} × {unit:.4} div = {subtotal:.4} div", item.quantity)).w_full().text_right()
                 ))
             }))
             .when(!report.unvalued.is_empty(), |panel| panel
@@ -515,7 +562,8 @@ impl Overlay {
                 locale,
                 "レートがない通貨は「相場・査定」で相場更新、またはカスタムレート設定後に再査定してください。",
                 "For currencies with missing rates, update Currency Exchange or set a custom rate, then appraise again.",
-            ))))
+            ))));
+        titled_card(palette, total, rows)
     }
 }
 
@@ -537,7 +585,7 @@ fn list_row(cx: &Context<Overlay>) -> Div {
         .flex_col()
         .items_start()
         .gap_1()
-        .py_2()
+        .py_1()
         .border_b_1()
         .border_color(cx.theme().border)
 }

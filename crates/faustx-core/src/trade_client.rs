@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use faustx_data::{Catalog, ImportReport, TradeData};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::http::{HttpError, HttpTransport};
@@ -89,6 +89,392 @@ pub struct PriceListing {
     pub tab_wide_price: bool,
     #[serde(default)]
     pub instant_buyout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_details: Option<ListingItemDetails>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent item flags in Trade JSON"
+)]
+pub struct ListingItemDetails {
+    #[serde(
+        default,
+        alias = "frameType",
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frame_type: Option<u8>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nonempty_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        alias = "typeLine",
+        deserialize_with = "deserialize_nonempty_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub type_line: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nonempty_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub note: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_properties",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub properties: Vec<ListingProperty>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_properties",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub requirements: Vec<ListingProperty>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_extended",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extended: Option<ListingExtended>,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    pub corrupted: bool,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    pub mirrored: bool,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    pub fractured: bool,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    pub synthesised: bool,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    pub split: bool,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    pub unidentified: bool,
+    #[serde(
+        default,
+        alias = "enchantMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub enchant_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "implicitMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub implicit_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "fracturedMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub fractured_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "runeMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub rune_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "explicitMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub explicit_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "craftedMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub crafted_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "veiledMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub veiled_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "utilityMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub utility_mods: Vec<ListingMod>,
+    #[serde(
+        default,
+        alias = "desecratedMods",
+        deserialize_with = "deserialize_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub desecrated_mods: Vec<ListingMod>,
+}
+
+impl ListingItemDetails {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ListingProperty {
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_property_values")]
+    pub values: Vec<(String, u8)>,
+    #[serde(
+        default,
+        alias = "displayMode",
+        deserialize_with = "from_json_or_default"
+    )]
+    pub display_mode: u8,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct ListingExtended {
+    #[serde(
+        default,
+        alias = "baseDefencePercentile",
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_defence_percentile: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dps: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pdps: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub edps: Option<f64>,
+    #[serde(
+        default,
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ar: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ev: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub es: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ward: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingModStyle {
+    #[default]
+    Normal,
+    Fractured,
+    Crafted,
+    Desecrated,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListingMod {
+    pub text: String,
+    pub tier: Option<String>,
+    pub style: ListingModStyle,
+}
+
+impl Serialize for ListingMod {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct StructuredMod<'a> {
+            text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tier: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            style: Option<ListingModStyle>,
+        }
+
+        if self.tier.is_none() && self.style == ListingModStyle::Normal {
+            serializer.serialize_str(&self.text)
+        } else {
+            StructuredMod {
+                text: &self.text,
+                tier: self.tier.as_deref(),
+                style: (self.style != ListingModStyle::Normal).then_some(self.style),
+            }
+            .serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ListingMod {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entry = Value::deserialize(deserializer)?;
+        let text = entry.as_str().or_else(|| {
+            ["description", "text"]
+                .into_iter()
+                .find_map(|key| entry.get(key)?.as_str())
+        });
+        let text = text.map_or_else(String::new, strip_trade_mod_markup);
+        if text.is_empty() {
+            return Err(serde::de::Error::custom("missing listing mod text"));
+        }
+        let tier = entry
+            .get("tier")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                entry.get("mods")?.as_array()?.iter().find_map(|mod_info| {
+                    mod_info
+                        .get("tier")?
+                        .as_str()
+                        .filter(|tier| !tier.trim().is_empty())
+                })
+            })
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+            .map(str::to_owned);
+        let style = parse_mod_style(&entry);
+        Ok(Self { text, tier, style })
+    }
+}
+
+fn parse_mod_style(entry: &Value) -> ListingModStyle {
+    let flag = |key| {
+        entry
+            .get("flags")
+            .and_then(|flags| flags.get(key))
+            .and_then(Value::as_bool)
+            == Some(true)
+    };
+    let tag = entry
+        .get("style")
+        .or_else(|| entry.get("domain"))
+        .and_then(Value::as_str);
+    if flag("fractured") || tag.is_some_and(|tag| tag.eq_ignore_ascii_case("fractured")) {
+        ListingModStyle::Fractured
+    } else if flag("crafted") || tag.is_some_and(|tag| tag.eq_ignore_ascii_case("crafted")) {
+        ListingModStyle::Crafted
+    } else if flag("desecrated") || tag.is_some_and(|tag| tag.eq_ignore_ascii_case("desecrated")) {
+        ListingModStyle::Desecrated
+    } else {
+        ListingModStyle::Normal
+    }
+}
+
+fn from_json_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn deserialize_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let entries: Vec<Value> = from_json_or_default(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
+
+fn deserialize_nonempty_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text: Option<String> = from_json_or_default(deserializer)?;
+    Ok(text.filter(|text| !text.trim().is_empty()))
+}
+
+fn deserialize_property_values<'de, D>(deserializer: D) -> Result<Vec<(String, u8)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: Vec<Value> = from_json_or_default(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            // Preserve the index for displayMode 3 placeholders.
+            let value = entry.get(0).and_then(Value::as_str).unwrap_or_default();
+            let kind = entry
+                .get(1)
+                .and_then(Value::as_u64)
+                .and_then(|kind| u8::try_from(kind).ok())
+                .unwrap_or_default();
+            (strip_trade_mod_markup(value), kind)
+        })
+        .collect())
+}
+
+fn deserialize_properties<'de, D>(deserializer: D) -> Result<Vec<ListingProperty>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut properties: Vec<ListingProperty> = deserialize_list(deserializer)?;
+    properties.retain_mut(|property| {
+        property.name = strip_trade_mod_markup(&property.name);
+        property.values.iter().any(|(value, _)| !value.is_empty())
+    });
+    Ok(properties)
+}
+
+fn deserialize_extended<'de, D>(deserializer: D) -> Result<Option<ListingExtended>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let extended: Option<ListingExtended> = from_json_or_default(deserializer)?;
+    Ok(extended.filter(|extended| *extended != ListingExtended::default()))
+}
+
+fn strip_trade_mod_markup(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        output.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            output.push('[');
+            rest = after_open;
+            continue;
+        };
+        let inner = &after_open[..close];
+        let label = inner.rsplit_once('|').map_or(inner, |(_, label)| label);
+        output.push_str(label);
+        rest = &after_open[close + 1..];
+    }
+    output.push_str(rest);
+    output.trim().to_owned()
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -301,6 +687,7 @@ impl TradeClient {
             GameVersion::Poe2 => ("trade2/search/poe2", "poe2/search"),
         };
         let search_host = locale_host(query.official_payload_locale());
+        let fetch_host = locale_host(result_locale);
         let url = format!("{search_host}/api/{search}/{league_segment}");
         let payload = query.to_official_payload(&self.catalog);
         let result: SearchResponse = self.request(
@@ -311,15 +698,16 @@ impl TradeClient {
             decode_json,
         )?;
         let fetched_id_count = result.result.len().min(max_fetch).min(LISTINGS_PER_FETCH);
-        let listings = self.fetch_listings(
+        let listings = self.fetch_listings_with_fallback(
             query.game,
+            fetch_host,
             search_host,
             &result.id,
             &result.result[..fetched_id_count],
             bypass_cache,
         )?;
         if result.result.len() > fetched_id_count {
-            // Continue on the same host, including searches imported with Japanese selectors.
+            // Keep the search host as the fallback for later pages.
             let mut state = self
                 .state
                 .lock()
@@ -362,9 +750,10 @@ impl TradeClient {
         game: GameVersion,
         search_id: &str,
         ids: &[String],
+        result_locale: Locale,
     ) -> Result<Vec<PriceListing>, TradeClientError> {
         let ids = &ids[..ids.len().min(LISTINGS_PER_FETCH)];
-        let host = self
+        let search_host = self
             .state
             .lock()
             .map_err(|_| TradeClientError::StateUnavailable)?
@@ -372,9 +761,35 @@ impl TradeClient {
             .iter()
             .find(|(search_game, id, _)| *search_game == game && id == search_id)
             .map_or(EN_HOST, |(_, _, host)| *host);
-        let mut listings = self.fetch_listings(game, host, search_id, ids, false)?;
+        let mut listings = self.fetch_listings_with_fallback(
+            game,
+            locale_host(result_locale),
+            search_host,
+            search_id,
+            ids,
+            false,
+        )?;
         listings.retain(|listing| ids.contains(&listing.id));
         Ok(listings)
+    }
+
+    fn fetch_listings_with_fallback(
+        &self,
+        game: GameVersion,
+        fetch_host: &str,
+        search_host: &str,
+        search_id: &str,
+        ids: &[String],
+        bypass_cache: bool,
+    ) -> Result<Vec<PriceListing>, TradeClientError> {
+        match self.fetch_listings(game, fetch_host, search_id, ids, bypass_cache) {
+            Err(TradeClientError::Api {
+                status: 400 | 404, ..
+            }) if fetch_host != search_host => {
+                self.fetch_listings(game, search_host, search_id, ids, bypass_cache)
+            }
+            result => result,
+        }
     }
 
     fn fetch_listings(
@@ -475,7 +890,7 @@ impl TradeClient {
         })
     }
 
-    fn get_json<T: serde::de::DeserializeOwned>(
+    fn get_json<T: DeserializeOwned>(
         &self,
         endpoint: &'static str,
         url: String,
@@ -556,7 +971,7 @@ fn trade_path(game: GameVersion) -> &'static str {
     }
 }
 
-fn decode_json<T: serde::de::DeserializeOwned>(body: &Arc<str>) -> Result<T, TradeClientError> {
+fn decode_json<T: DeserializeOwned>(body: &Arc<str>) -> Result<T, TradeClientError> {
     serde_json::from_str(body).map_err(TradeClientError::Json)
 }
 
@@ -653,6 +1068,7 @@ struct SearchResponse {
 struct FetchedListing {
     id: String,
     listing: ListingData,
+    #[serde(default, deserialize_with = "from_json_or_default")]
     item: ItemData,
 }
 
@@ -680,19 +1096,28 @@ struct PriceData {
 #[derive(Deserialize)]
 struct AccountData {
     name: Option<String>,
-    online: Option<OnlineData>,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    online: Option<OnlineField>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OnlineField {
+    Bool(bool),
+    Object(OnlineData),
 }
 
 #[derive(Deserialize)]
 struct OnlineData {
+    #[serde(default, deserialize_with = "from_json_or_default")]
     status: Option<String>,
 }
 
 impl AccountData {
     fn status(&self) -> SellerStatus {
         match &self.online {
-            None => SellerStatus::Offline,
-            Some(online)
+            None | Some(OnlineField::Bool(false)) => SellerStatus::Offline,
+            Some(OnlineField::Object(online))
                 if online
                     .status
                     .as_deref()
@@ -700,19 +1125,24 @@ impl AccountData {
             {
                 SellerStatus::Afk
             }
-            Some(_) => SellerStatus::Online,
+            Some(OnlineField::Bool(true) | OnlineField::Object(_)) => SellerStatus::Online,
         }
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ItemData {
-    name: Option<String>,
-    type_line: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nonempty_text")]
     base_type: Option<String>,
+    #[serde(default, deserialize_with = "from_json_or_default")]
     ilvl: Option<u32>,
-    note: Option<String>,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    identified: Option<bool>,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    duplicated: bool,
+    #[serde(flatten)]
+    details: ListingItemDetails,
 }
 
 impl FetchedListing {
@@ -721,26 +1151,30 @@ impl FetchedListing {
         if !price.amount.is_finite() || price.amount <= 0.0 || price.currency.is_empty() {
             return None;
         }
-        let item_name = [self.item.name, self.item.type_line, self.item.base_type]
-            .into_iter()
-            .flatten()
-            .find(|name| !name.is_empty())
-            .unwrap_or_default();
+        let mut details = self.item.details;
+        let item_name = [
+            details.name.as_ref(),
+            details.type_line.as_ref(),
+            self.item.base_type.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .cloned()
+        .unwrap_or_default();
         let seller_status = self
             .listing
             .account
             .as_ref()
             .map_or(SellerStatus::Unknown, AccountData::status);
-        let tab_wide_price = self
-            .item
-            .note
-            .as_deref()
-            .is_none_or(|note| note.trim().is_empty())
+        let tab_wide_price = details.note.is_none()
             && self
                 .listing
                 .stash
                 .and_then(|stash| stash.name)
                 .is_some_and(|name| name.starts_with("~price ") || name.starts_with("~b/o "));
+        details.unidentified |= self.item.identified == Some(false);
+        details.mirrored |= self.item.duplicated;
         Some(PriceListing {
             id: self.id,
             amount: price.amount,
@@ -756,6 +1190,7 @@ impl FetchedListing {
                     .listing
                     .hideout_token
                     .is_some_and(|token| !token.is_empty()),
+            item_details: (!details.is_empty()).then_some(details),
         })
     }
 }
@@ -792,6 +1227,362 @@ pub fn summarize_listings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn modifier(text: &str, tier: Option<&str>) -> ListingMod {
+        ListingMod {
+            text: text.into(),
+            tier: tier.map(str::to_owned),
+            style: ListingModStyle::Normal,
+        }
+    }
+
+    #[test]
+    fn fetch_preserves_inline_fractured_and_crafted_mod_styles() {
+        let listing = fetched_item(&serde_json::json!({
+            "name": "Fractured Test",
+            "fractured": true,
+            "explicitMods": [
+                {
+                    "description": "命中力 +18",
+                    "flags": {"fractured": true},
+                    "domain": "fractured",
+                    "mods": [{"tier": "S0"}]
+                },
+                {
+                    "description": "+42 to maximum Life",
+                    "domain": "explicit",
+                    "mods": [{"tier": "P1"}]
+                },
+                {
+                    "description": "+18% to Cold Resistance",
+                    "flags": {"crafted": true},
+                    "domain": "crafted"
+                }
+            ]
+        }));
+        let details = listing.item_details.as_ref().unwrap();
+        assert_eq!(
+            details.explicit_mods,
+            vec![
+                ListingMod {
+                    text: "命中力 +18".into(),
+                    tier: Some("S0".into()),
+                    style: ListingModStyle::Fractured,
+                },
+                ListingMod {
+                    text: "+42 to maximum Life".into(),
+                    tier: Some("P1".into()),
+                    style: ListingModStyle::Normal,
+                },
+                ListingMod {
+                    text: "+18% to Cold Resistance".into(),
+                    tier: None,
+                    style: ListingModStyle::Crafted,
+                },
+            ]
+        );
+        let round_trip: PriceListing =
+            serde_json::from_value(serde_json::to_value(&listing).unwrap()).unwrap();
+        assert_eq!(round_trip, listing);
+    }
+
+    fn fetched_item(item: &Value) -> PriceListing {
+        let response = serde_json::json!({
+            "result": [{
+                "id": "listing",
+                "listing": {
+                    "price": {"amount": 1, "currency": "chaos"},
+                    "account": {"online": false}
+                },
+                "item": item
+            }]
+        });
+        let mut response: Envelope<Option<FetchedListing>> =
+            serde_json::from_value(response).unwrap();
+        response.result.pop().unwrap().unwrap().priced().unwrap()
+    }
+
+    #[test]
+    fn fetch_extracts_item_flags_and_all_mod_groups() {
+        let listing = fetched_item(&serde_json::json!({
+            "name": "Test Item", "ilvl": 84,
+            "corrupted": true, "mirrored": true, "fractured": true,
+            "synthesised": true, "split": true, "unidentified": true,
+            "enchantMods": ["enchant"],
+            "implicitMods": ["implicit"],
+            "fracturedMods": ["fractured"],
+            "runeMods": ["rune"],
+            "explicitMods": ["+42 to maximum Life", "+19% to Fire Resistance"],
+            "craftedMods": ["crafted"],
+            "veiledMods": ["veiled"],
+            "utilityMods": ["utility"],
+            "desecratedMods": ["desecrated"]
+        }));
+        assert_eq!(listing.item_name, "Test Item");
+        assert_eq!(listing.item_level, Some(84));
+        let expected = ListingItemDetails {
+            name: Some("Test Item".into()),
+            corrupted: true,
+            mirrored: true,
+            fractured: true,
+            synthesised: true,
+            split: true,
+            unidentified: true,
+            enchant_mods: vec![modifier("enchant", None)],
+            implicit_mods: vec![modifier("implicit", None)],
+            fractured_mods: vec![modifier("fractured", None)],
+            rune_mods: vec![modifier("rune", None)],
+            explicit_mods: vec![
+                modifier("+42 to maximum Life", None),
+                modifier("+19% to Fire Resistance", None),
+            ],
+            crafted_mods: vec![modifier("crafted", None)],
+            veiled_mods: vec![modifier("veiled", None)],
+            utility_mods: vec![modifier("utility", None)],
+            desecrated_mods: vec![modifier("desecrated", None)],
+            ..ListingItemDetails::default()
+        };
+        assert!(!expected.is_empty());
+        assert_eq!(listing.item_details.as_ref(), Some(&expected));
+        let restored: PriceListing =
+            serde_json::from_value(serde_json::to_value(&listing).unwrap()).unwrap();
+        assert_eq!(restored, listing);
+    }
+
+    #[test]
+    fn fetch_omits_empty_details_and_handles_null_fields() {
+        assert!(ListingItemDetails::default().is_empty());
+        for item in [
+            serde_json::json!({}),
+            serde_json::json!({
+                "identified": true,
+                "corrupted": null, "mirrored": null, "fractured": null,
+                "synthesised": null, "split": null, "unidentified": null,
+                "implicitMods": null, "explicitMods": []
+            }),
+        ] {
+            let listing = fetched_item(&item);
+            assert_eq!(listing.item_details, None);
+            assert!(
+                serde_json::to_value(listing)
+                    .unwrap()
+                    .get("item_details")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_supports_identified_and_duplicated_item_flags() {
+        let listing = fetched_item(&serde_json::json!({"identified": false, "duplicated": true}));
+        assert_eq!(
+            listing.item_details,
+            Some(ListingItemDetails {
+                unidentified: true,
+                mirrored: true,
+                ..ListingItemDetails::default()
+            })
+        );
+    }
+
+    #[test]
+    fn fetch_parses_item_card_fields_from_structured_trade_response() {
+        let listing = fetched_item(&serde_json::json!({
+            "frameType": 2,
+            "name": "Doom Grip",
+            "typeLine": "Wrapped Mitts",
+            "note": "~b/o 1 chaos",
+            "ilvl": 73,
+            "properties": [
+                {"name": "[EnergyShield|Energy Shield]", "values": [["7", 1]], "displayMode": 0},
+                {"name": "Quality: {0}", "values": [["+20%", 1]], "displayMode": 3},
+                {"name": "Armour", "values": [], "displayMode": 0}
+            ],
+            "requirements": [{"name": "Level", "values": [["16", 0]], "displayMode": 0}],
+            "enchantMods": [
+                {"description": "Trigger [EnchantmentOfFlamesOnHit::1|Word of Flames] on Hit", "domain": "enchant"}
+            ],
+            "implicitMods": [
+                {"description": "Gain 2 Life per Enemy Hit with [Attack|Attacks]", "domain": "implicit"},
+                {"description": "16% increased [Melee] [Strike] Range with this weapon", "domain": "implicit"}
+            ],
+            "explicitMods": [
+                {"description": "31% increased [Physical] Damage", "domain": "explicit", "mods": [{"tier": "P4"}]},
+                {"description": "+19% to [Resistances|Fire Resistance]", "mods": [null, {"tier": "S1"}]},
+                "+42 to maximum Life",
+                {"unexpected": 123}
+            ],
+            "extended": {"base_defence_percentile": 6, "ar": 15, "ev": 37, "es": 8, "dps": 24.5}
+        }));
+        assert_eq!(listing.seller_status, SellerStatus::Offline);
+        let details = listing
+            .item_details
+            .as_ref()
+            .expect("structured mods parsed");
+        assert_eq!(details.frame_type, Some(2));
+        assert_eq!(details.name.as_deref(), Some("Doom Grip"));
+        assert_eq!(details.type_line.as_deref(), Some("Wrapped Mitts"));
+        assert_eq!(details.note.as_deref(), Some("~b/o 1 chaos"));
+        assert_eq!(listing.item_level, Some(73));
+        assert_eq!(
+            details.properties,
+            [
+                ListingProperty {
+                    name: "Energy Shield".into(),
+                    values: vec![("7".into(), 1)],
+                    display_mode: 0,
+                },
+                ListingProperty {
+                    name: "Quality: {0}".into(),
+                    values: vec![("+20%".into(), 1)],
+                    display_mode: 3,
+                },
+            ]
+        );
+        assert_eq!(
+            details.requirements,
+            [ListingProperty {
+                name: "Level".into(),
+                values: vec![("16".into(), 0)],
+                display_mode: 0,
+            }]
+        );
+        assert_eq!(
+            details.extended,
+            Some(ListingExtended {
+                base_defence_percentile: Some(6),
+                ar: Some(15),
+                ev: Some(37),
+                es: Some(8),
+                dps: Some(24.5),
+                ..ListingExtended::default()
+            })
+        );
+        assert_eq!(
+            details.enchant_mods,
+            vec![modifier("Trigger Word of Flames on Hit", None)]
+        );
+        assert_eq!(
+            details.implicit_mods,
+            vec![
+                modifier("Gain 2 Life per Enemy Hit with Attacks", None),
+                modifier("16% increased Melee Strike Range with this weapon", None),
+            ]
+        );
+        assert_eq!(
+            details.explicit_mods,
+            vec![
+                modifier("31% increased Physical Damage", Some("P4")),
+                modifier("+19% to Fire Resistance", Some("S1")),
+                modifier("+42 to maximum Life", None),
+            ]
+        );
+        let restored: PriceListing =
+            serde_json::from_value(serde_json::to_value(&listing).unwrap()).unwrap();
+        assert_eq!(restored, listing);
+    }
+
+    #[test]
+    fn fetch_strips_japanese_poe2_markup_from_card_properties_and_mods() {
+        let listing = fetched_item(&serde_json::json!({
+            "typeLine": "クロスボウ",
+            "properties": [
+                {"name": "", "values": [["[Crossbow|クロスボウ]", 0]], "displayMode": 0},
+                {"name": "[Physical|物理]ダメージ", "values": [["20-30", 1]], "displayMode": 0}
+            ],
+            "explicitMods": [
+                {"description": "[Physical|物理]ダメージが193%増加する", "mods": [{"tier": "P1"}]}
+            ]
+        }));
+        let details = listing.item_details.unwrap();
+        assert_eq!(details.properties[0].values, [("クロスボウ".into(), 0)]);
+        assert_eq!(details.properties[1].name, "物理ダメージ");
+        assert_eq!(
+            details.explicit_mods,
+            [modifier("物理ダメージが193%増加する", Some("P1"))]
+        );
+    }
+
+    #[test]
+    fn saved_v1_listing_details_accept_and_preserve_plain_mod_strings() {
+        let old = serde_json::json!({
+            "id": "old", "amount": 1, "currency": "chaos", "item_name": "Test Item",
+            "item_details": {"explicit_mods": ["+42 to maximum Life"]}
+        });
+        let listing: PriceListing = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            listing.item_details,
+            Some(ListingItemDetails {
+                explicit_mods: vec![modifier("+42 to maximum Life", None)],
+                ..ListingItemDetails::default()
+            })
+        );
+        let saved = serde_json::to_value(listing).unwrap();
+        assert_eq!(
+            saved["item_details"]["explicit_mods"],
+            serde_json::json!(["+42 to maximum Life"])
+        );
+        assert!(saved["item_details"].get("properties").is_none());
+        assert!(saved["item_details"].get("frame_type").is_none());
+        assert!(saved["item_details"].get("extended").is_none());
+    }
+
+    #[test]
+    fn malformed_item_card_fields_do_not_discard_valid_fields_or_break_fetch() {
+        let listing = fetched_item(&serde_json::json!({
+            "frameType": "rare",
+            "name": false,
+            "typeLine": "Wrapped Mitts",
+            "note": [],
+            "ilvl": "",
+            "identified": "yes",
+            "corrupted": 1,
+            "properties": [
+                null,
+                {"name": "Armour", "values": 1},
+                {"name": "{0} and {1}", "values": [false, ["37", "bad"]], "displayMode": 3}
+            ],
+            "requirements": {},
+            "implicitMods": false,
+            "explicitMods": [null, 9, {"description": "Useful", "mods": "bad"}],
+            "extended": {"ar": "bad", "ev": 37, "es": null}
+        }));
+        assert_eq!(listing.item_name, "Wrapped Mitts");
+        assert!(listing.item_level.is_none());
+        let details = listing.item_details.unwrap();
+        assert!(details.frame_type.is_none());
+        assert!(details.note.is_none());
+        assert!(!details.corrupted);
+        assert!(details.requirements.is_empty());
+        assert!(details.implicit_mods.is_empty());
+        assert_eq!(details.explicit_mods, [modifier("Useful", None)]);
+        assert_eq!(
+            details.properties,
+            [ListingProperty {
+                name: "{0} and {1}".into(),
+                values: vec![(String::new(), 0), ("37".into(), 0)],
+                display_mode: 3,
+            }]
+        );
+        assert_eq!(
+            details.extended,
+            Some(ListingExtended {
+                ev: Some(37),
+                ..ListingExtended::default()
+            })
+        );
+        for extended in [
+            Value::Null,
+            serde_json::json!(false),
+            serde_json::json!({"dps": "bad"}),
+        ] {
+            assert!(
+                fetched_item(&serde_json::json!({"extended": extended}))
+                    .item_details
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn detects_instant_buyout_from_fee_or_hideout_token() {
@@ -891,6 +1682,7 @@ mod tests {
         assert_eq!(legacy.seller_status, SellerStatus::Unknown);
         assert!(!legacy.tab_wide_price);
         assert!(!legacy.instant_buyout);
+        assert_eq!(legacy.item_details, None);
     }
 
     #[test]
@@ -917,6 +1709,7 @@ mod tests {
             seller_status: SellerStatus::Unknown,
             tab_wide_price: false,
             instant_buyout: false,
+            item_details: None,
         })
         .collect();
         let unique: Vec<_> = unique_seller_listings(&listings).collect();

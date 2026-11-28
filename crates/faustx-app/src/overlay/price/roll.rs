@@ -213,6 +213,7 @@ fn track_events(
                     );
                 } else {
                     view.roll_drag = None;
+                    cx.notify();
                 }
             });
         }
@@ -223,7 +224,10 @@ fn track_events(
             && let Some(view) = overlay.upgrade()
             && view.read(cx).roll_drag == Some(key)
         {
-            view.update(cx, |view, _| view.roll_drag = None);
+            view.update(cx, |view, cx| {
+                view.roll_drag = None;
+                cx.notify();
+            });
         }
     });
 }

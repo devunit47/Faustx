@@ -282,12 +282,16 @@ fn query(game: GameVersion) -> TradeQuery {
         status: TradeStatus::Available,
         listed_within: faustx_core::ListedWithin::Any,
         corrupted: faustx_core::CorruptedFilter::Any,
+        fractured: faustx_core::FracturedFilter::Any,
         min_item_level: None,
         min_gem_level: None,
         min_quality: None,
         min_memory_strands: None,
+        min_empty_prefixes: None,
+        min_empty_suffixes: None,
         equipment: faustx_core::EquipmentFilters::default(),
         price_currency: None,
+        price_range: faustx_core::RangeFilter::default(),
         influences: Vec::new(),
         stats: Vec::new(),
         base_type: Some("Example Base".to_owned()),
@@ -311,7 +315,7 @@ fn trade_search_fetches_top_ten_and_caches_payload_and_url() {
     );
     let fetch = Expected::get(
         format!(
-            "{EN}/api/trade2/fetch/{}?query=test-id&realm=poe2",
+            "{JA}/api/trade2/fetch/{}?query=test-id&realm=poe2",
             ids[..10].join(",")
         ),
         &json!({"result":[
@@ -404,7 +408,7 @@ fn fetches_two_more_pages_for_the_same_search_and_recalculates_summary() {
         query.to_official_payload(&catalog),
         &json!({"id": "paged", "result": ids, "total": 25}),
     );
-    let fetch = |start: usize, end: usize| {
+    let fetch = |host: &str, start: usize, end: usize| {
         let listings: Vec<_> = (start..end)
             .rev()
             .map(|index| {
@@ -417,19 +421,24 @@ fn fetches_two_more_pages_for_the_same_search_and_recalculates_summary() {
             .collect();
         Expected::get(
             format!(
-                "{JA}/api/trade2/fetch/{}?query=paged&realm=poe2",
+                "{host}/api/trade2/fetch/{}?query=paged&realm=poe2",
                 ids[start..end].join(",")
             ),
             &json!({"result": listings}),
         )
     };
-    let mock = Mock::new([search, fetch(0, 10), fetch(10, 20), fetch(20, 25)]);
+    let mock = Mock::new([
+        search,
+        fetch(JA, 0, 10),
+        fetch(EN, 10, 20),
+        fetch(JA, 20, 25),
+    ]);
     let service = CoreService::with_transport(catalog, mock.clone(), None);
     let mut result = service
         .search_prices(&PriceCheckRequest {
             query,
             league: STANDARD.to_owned(),
-            result_locale: Locale::En,
+            result_locale: Locale::Ja,
             max_fetch: 10,
             bypass_cache: false,
         })
@@ -438,14 +447,15 @@ fn fetches_two_more_pages_for_the_same_search_and_recalculates_summary() {
     assert_eq!(result.remaining_ids, ids[10..]);
     close(result.summary.by_currency["exalted"].median, 5.5);
 
-    for (consumed, count, median) in [(10, 20, 10.5), (5, 25, 13.0)] {
+    for (locale, consumed, count, median) in [(Locale::En, 10, 20, 10.5), (Locale::Ja, 5, 25, 13.0)]
+    {
         let mut listings = service
-            .fetch_more_prices(game, &result.search_id, &result.remaining_ids)
+            .fetch_more_prices(game, &result.search_id, &result.remaining_ids, locale)
             .unwrap();
         assert_eq!(listings.len(), consumed);
         assert_eq!(
             service
-                .fetch_more_prices(game, &result.search_id, &result.remaining_ids)
+                .fetch_more_prices(game, &result.search_id, &result.remaining_ids, locale)
                 .unwrap(),
             listings
         );
@@ -467,6 +477,77 @@ fn fetches_two_more_pages_for_the_same_search_and_recalculates_summary() {
         close(summary.minimum, 1.0);
         close(summary.median, median);
     }
+    mock.done();
+}
+
+#[test]
+fn poe1_fetch_caches_each_display_language_separately() {
+    let catalog = Arc::new(Catalog::builtin_seed());
+    let query = query(GameVersion::Poe1);
+    let search = Expected::post(
+        format!("{EN}/api/trade/search/{STANDARD}"),
+        query.to_official_payload(&catalog),
+        &json!({"id":"localized","result":["r1"]}),
+    );
+    let fetch = |host: &str, name: &str| {
+        Expected::get(
+            format!("{host}/api/trade/fetch/r1?query=localized"),
+            &json!({"result":[{"id":"r1","listing":{"price":{"amount":1,"currency":"chaos"}},"item":{"typeLine":name}}]}),
+        )
+    };
+    let mock = Mock::new([search, fetch(JA, "指輪"), fetch(EN, "Ring")]);
+    let client = TradeClient::new(mock.clone(), catalog);
+    for (locale, name) in [
+        (Locale::Ja, "指輪"),
+        (Locale::En, "Ring"),
+        (Locale::Ja, "指輪"),
+    ] {
+        let result = client.search_prices(&query, STANDARD, locale, 1).unwrap();
+        assert_eq!(result.listings[0].item_name, name);
+    }
+    mock.done();
+}
+
+#[test]
+fn localized_fetch_falls_back_to_search_host_on_bad_request_or_not_found() {
+    let catalog = Arc::new(Catalog::builtin_seed());
+    let game = GameVersion::Poe2;
+    let mut query = query(game);
+    query.raw_official_payload = Some(json!({"query": {"type": "指輪"}}));
+    let search = Expected::post(
+        format!("{JA}/api/trade2/search/poe2/{STANDARD}"),
+        query.to_official_payload(&catalog),
+        &json!({"id":"fallback","result":["r1","r2"]}),
+    );
+    let fetch = |host: &str, id: &str, status| {
+        let mut step = Expected::get(
+            format!("{host}/api/trade2/fetch/{id}?query=fallback&realm=poe2"),
+            &json!({"result":[{"id":id,"listing":{"price":{"amount":1,"currency":"exalted"}},"item":{"typeLine":"指輪"}}]}),
+        );
+        step.response.status = status;
+        step
+    };
+    let mock = Mock::new([
+        search,
+        fetch(EN, "r1", 404),
+        fetch(JA, "r1", 200),
+        fetch(EN, "r2", 403),
+        fetch(EN, "r2", 400),
+        fetch(JA, "r2", 200),
+    ]);
+    let client = TradeClient::new(mock.clone(), catalog);
+    let result = client
+        .search_prices(&query, STANDARD, Locale::En, 1)
+        .unwrap();
+    assert_eq!(result.listings[0].id, "r1");
+    assert!(matches!(
+        client.fetch_more_listings(game, &result.search_id, &result.remaining_ids, Locale::En),
+        Err(TradeClientError::Api { status: 403, .. })
+    ));
+    let listings = client
+        .fetch_more_listings(game, &result.search_id, &result.remaining_ids, Locale::En)
+        .unwrap();
+    assert_eq!(listings[0].id, "r2");
     mock.done();
 }
 

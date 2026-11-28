@@ -5,27 +5,29 @@ use faustx_core::{
 use faustx_data::Catalog;
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
-    base::Disableable,
+    base::{Disableable, StyledExt},
     component::theme::ActiveTheme,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
     },
-    div, px,
+    div, px, rgb,
 };
 
 use super::{
-    CONVERSION_FIELDS, ExchangeView, Field, Overlay, SelectionButton, badge, heading, hint, tr,
+    CONVERSION_FIELDS, ExchangeView, Field, Overlay, SelectionButton, active_palette, badge,
+    command_card, heading, hint, section_body, section_header, segment, titled_card, tr,
 };
 use crate::{
     model::{Message, Model},
+    theme::{Palette, category_text},
     worker::{Job, RateAction, TREND_HOURS},
 };
 
 impl Overlay {
     pub(super) fn exchange_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let tabs = div().flex().flex_wrap().gap_1().children(
+        let tabs = segment(cx).children(
             [
                 (
                     ExchangeView::Trend,
@@ -67,6 +69,7 @@ impl Overlay {
 
     fn trend_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let palette = active_palette(model);
         let snapshot = model.snapshot();
         let catalog = model
             .dictionary
@@ -74,10 +77,8 @@ impl Overlay {
             .map(|(catalog, _)| catalog.as_ref());
         let base = base_metadata(model.market.game);
         let unit = currency_name(catalog, model.market.game, base, locale);
-        let panel = div().flex().flex_col().gap_3().child(
-            div()
-                .flex()
-                .items_center()
+        let controls = command_card(palette).child(
+            section_header(palette)
                 .justify_between()
                 .child(heading(format!(
                     "{}  ·  {unit}",
@@ -103,14 +104,14 @@ impl Overlay {
                 ),
         );
         let Some(snapshot) = snapshot else {
-            return panel.child(hint(
+            return controls.child(section_body().child(hint(
                 cx,
                 tr(
                     locale,
                     "相場を更新すると、このリーグのレートを表示します。",
                     "Refresh rates to view this league’s exchange market.",
                 ),
-            ));
+            )));
         };
         let selected = self
             .trend_currency
@@ -125,13 +126,22 @@ impl Overlay {
             })
             .unwrap_or(DIVINE_METADATA);
         let name = currency_name(catalog, snapshot.game, selected, locale);
-        panel
-            .child(trend_chart(snapshot, selected, name, unit, locale, cx))
-            .child(rates(snapshot, catalog, locale, unit, selected, cx))
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(controls)
+            .child(trend_chart(
+                snapshot, selected, name, unit, locale, palette, cx,
+            ))
+            .child(rates(
+                snapshot, catalog, locale, unit, selected, palette, cx,
+            ))
     }
 
     fn conversion_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let palette = active_palette(model);
         let snapshot = model.snapshot();
         let catalog = model
             .dictionary
@@ -143,11 +153,7 @@ impl Overlay {
             base_metadata(model.market.game),
             locale,
         );
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(self.conversion_form(model, cx));
+        let mut form = section_body().child(self.conversion_form(model, cx));
         if let Some(conversion) = &model.conversion {
             let game = model.market.game;
             let from = currency_name(catalog, game, &conversion.from_metadata_id, locale);
@@ -177,9 +183,22 @@ impl Overlay {
                     ),
                 ));
             }
-            panel = panel.child(result);
+            form = form.child(result.justify_end());
         }
-        panel.child(self.custom_rate_form(model, catalog, unit, cx))
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                command_card(palette)
+                    .child(section_header(palette).child(heading(tr(
+                        locale,
+                        "通貨換算",
+                        "Currency conversion",
+                    ))))
+                    .child(form),
+            )
+            .child(self.custom_rate_form(model, catalog, unit, cx))
     }
 
     fn conversion_form(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -241,6 +260,7 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
+        let palette = active_palette(model);
         let submit = Button::new("set-custom-rate")
             .small()
             .label(tr(locale, "設定", "Set"))
@@ -253,11 +273,10 @@ impl Overlay {
                     || self.value(Field::RateAmount).trim().is_empty(),
             )
             .on_click(cx.listener(|overlay, _, _, cx| overlay.set_rate(cx)));
-        div()
+        let body = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(heading(tr(locale, "カスタムレート設定", "Custom rates")))
             .child(
                 div()
                     .flex()
@@ -293,19 +312,13 @@ impl Overlay {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(format!(
-                                        "{name} · {} {unit}",
-                                        display_amount(entry.base_amount)
-                                    ))
-                                    .children(
-                                        (!entry.note.is_empty())
-                                            .then(|| hint(cx, entry.note.clone())),
-                                    ),
-                            )
+                            .child(div().min_w_0().flex_1().child(name.to_owned()).children(
+                                (!entry.note.is_empty()).then(|| hint(cx, entry.note.clone())),
+                            ))
+                            .child(rate_value(
+                                format!("{} {unit}", display_amount(entry.base_amount)),
+                                palette,
+                            ))
                             .child(
                                 Self::model_button(
                                     cx,
@@ -318,7 +331,12 @@ impl Overlay {
                                 .disabled(!model.can_submit()),
                             )
                     }),
-            )
+            );
+        titled_card(
+            palette,
+            tr(locale, "カスタムレート設定", "Custom rates"),
+            body,
+        )
     }
 
     fn set_rate(&self, cx: &mut Context<Self>) {
@@ -355,6 +373,7 @@ fn rates(
     locale: Locale,
     unit: &str,
     selected: &str,
+    palette: Palette,
     cx: &Context<Overlay>,
 ) -> Div {
     let base = base_metadata(snapshot.game);
@@ -378,17 +397,16 @@ fn rates(
             ids.push(id);
         }
     }
-    div()
+    let title = format!(
+        "{}  ·  {}/{} {}",
+        tr(locale, "通貨レート", "Currency rates"),
+        snapshot.hours_available,
+        snapshot.hours_requested,
+        tr(locale, "時間", "hours")
+    );
+    let rows = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .child(heading(format!(
-            "{}  ·  {}/{} {}",
-            tr(locale, "通貨レート", "Currency rates"),
-            snapshot.hours_available,
-            snapshot.hours_requested,
-            tr(locale, "時間", "hours")
-        )))
         .children(ids.into_iter().enumerate().map(|(index, id)| {
             let name = currency_name(catalog, snapshot.game, id, locale);
             let quote = snapshot.quotes.get(id);
@@ -401,8 +419,8 @@ fn rates(
             div()
                 .flex()
                 .items_center()
-                .gap_3()
-                .py_1()
+                .gap_2()
+                .py_0p5()
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(
@@ -419,9 +437,21 @@ fn rates(
                             })),
                     ),
                 )
-                .child(div().w(px(170.)).child(amount))
+                .child(rate_value(amount, palette).w(px(140.)))
                 .child(hint(cx, route).w(px(55.)).text_xs())
-        }))
+        }));
+    titled_card(palette, title, rows)
+}
+
+fn rate_value(value: String, palette: Palette) -> Div {
+    div()
+        .text_right()
+        .font_semibold()
+        .text_color(rgb(category_text(
+            palette.categories().currency,
+            palette.panel,
+        )))
+        .child(value)
 }
 
 fn trend_chart(
@@ -430,18 +460,19 @@ fn trend_chart(
     name: &str,
     unit: &str,
     locale: Locale,
+    palette: Palette,
     cx: &Context<Overlay>,
 ) -> Div {
     let trend = snapshot.price_trend(id);
+    let title = format!(
+        "{name} · {}",
+        tr(locale, "24 時間価格推移", "24-hour price trend")
+    );
     let mut panel =
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(heading(format!(
-                "{name} · {}",
-                tr(locale, "24 時間価格推移", "24-hour price trend")
-            )))
+            .gap_1()
             .child(div().flex().items_end().gap_1().h(px(54.)).children(
                 (0..TREND_HOURS).rev().map(|offset| {
                     let hour = snapshot.latest_hour.checked_sub(u64::from(offset) * 3600);
@@ -508,7 +539,7 @@ fn trend_chart(
             tr(locale, "観測データがありません。", "No observations."),
         ));
     }
-    panel
+    titled_card(palette, title, panel)
 }
 
 #[allow(clippy::cast_possible_truncation)]

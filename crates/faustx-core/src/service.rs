@@ -49,6 +49,87 @@ pub struct MarketScope {
     pub league: String,
 }
 
+/// Returns whether the item is eligible for a reference price lookup.
+#[must_use]
+pub fn supports_reference_price(item: &ParsedItem) -> bool {
+    item.is_unidentified_unique() || !reference_item_categories(item).is_empty()
+}
+
+fn reference_item_categories(item: &ParsedItem) -> &'static [&'static str] {
+    match (item.game, item.rarity) {
+        (_, ItemRarity::Currency) => currency_types(item.game),
+        (GameVersion::Poe1, ItemRarity::Unique) => {
+            unique_types(item.category.as_deref().unwrap_or_default())
+        }
+        (GameVersion::Poe1, ItemRarity::Gem) => &["SkillGem"],
+        (GameVersion::Poe1, ItemRarity::DivinationCard) => &["DivinationCard"],
+        (GameVersion::Poe2, ItemRarity::Gem) => &["LineageSupportGems"],
+        (_, ItemRarity::Normal | ItemRarity::Unknown) => {
+            let english = item
+                .localized_name
+                .as_ref()
+                .map(|name| name.en.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&item.name);
+            preferred_types(item.game, &normalize(english))
+        }
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod reference_price_support_tests {
+    use super::*;
+    use faustx_data::LocalizedText;
+
+    #[test]
+    fn supports_only_items_with_reference_price_categories_or_candidates() {
+        use GameVersion::{Poe1, Poe2};
+
+        let catalog = Catalog::default();
+        for (game, header, expected) in [
+            (Poe1, "Unique\nHeadhunter\nLeather Belt", true),
+            (Poe1, "Rare\nDoom Cord\nLeather Belt", false),
+            (Poe1, "Magic\nStout Leather Belt", false),
+            (Poe1, "Divination Card\nThe Doctor", true),
+            (Poe1, "Gem\nFireball", true),
+            (Poe1, "Normal\nFragment of the Phoenix", true),
+            (Poe1, "Normal\nLeather Belt", false),
+            (Poe1, "Currency\nChaos Orb", true),
+            (Poe2, "Unique\nIngenuity\nUtility Belt", false),
+            (Poe2, "Unique\nUtility Belt\n--------\nUnidentified", true),
+            (Poe2, "Rare\nDoom Cord\nUtility Belt", false),
+            (Poe2, "Gem\nFireball", true),
+            (Poe2, "Normal\nIron Rune", true),
+            (Poe2, "Currency\nExalted Orb", true),
+        ] {
+            let item = parse_item_text(&format!("Rarity: {header}"), &catalog, Some(game)).unwrap();
+            assert_eq!(
+                supports_reference_price(&item),
+                expected,
+                "{game:?} {header}"
+            );
+        }
+    }
+
+    #[test]
+    fn preferred_categories_use_the_english_name_with_a_fallback() {
+        let mut item = parse_item_text(
+            "Rarity: Normal\n不死鳥のフラグメント",
+            &Catalog::default(),
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        item.rarity = ItemRarity::Unknown;
+        assert!(!supports_reference_price(&item));
+        item.localized_name = Some(LocalizedText::new(&item.name, "Fragment of the Phoenix"));
+        assert!(supports_reference_price(&item));
+        item.localized_name.as_mut().unwrap().en.clear();
+        item.name = "Fragment of the Phoenix".into();
+        assert!(supports_reference_price(&item));
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MarketCurrency {
     pub market: MarketScope,
@@ -419,6 +500,10 @@ impl CoreService {
             return Ok(price);
         }
         let (name, categories, base_type) = if let Some(item) = item {
+            let categories = reference_item_categories(item);
+            if categories.is_empty() {
+                return Err(ReferenceError::Unavailable);
+            }
             let english = item
                 .localized_name
                 .as_ref()
@@ -439,23 +524,6 @@ impl CoreService {
                     .poe_ninja
                     .lookup(market, &name, &["UncutGems"], None, None, offline);
             }
-            let categories = match (market.game, item.rarity) {
-                (_, ItemRarity::Currency) => currency_types(market.game),
-                (GameVersion::Poe1, ItemRarity::Unique) => {
-                    unique_types(item.category.as_deref().unwrap_or_default())
-                }
-                (GameVersion::Poe1, ItemRarity::Gem) => &["SkillGem"],
-                (GameVersion::Poe1, ItemRarity::DivinationCard) => &["DivinationCard"],
-                (GameVersion::Poe2, ItemRarity::Gem) => &["LineageSupportGems"],
-                (_, ItemRarity::Normal | ItemRarity::Unknown) => {
-                    let preferred = preferred_types(market.game, &normalize(english));
-                    if preferred.is_empty() {
-                        return Err(ReferenceError::Unavailable);
-                    }
-                    preferred
-                }
-                _ => return Err(ReferenceError::Unavailable),
-            };
             let base_type = (item.rarity == ItemRarity::Unique)
                 .then(|| {
                     self.catalog
@@ -816,8 +884,10 @@ impl CoreService {
         game: GameVersion,
         search_id: &str,
         ids: &[String],
+        result_locale: Locale,
     ) -> Result<Vec<PriceListing>, TradeClientError> {
-        self.trade.fetch_more_listings(game, search_id, ids)
+        self.trade
+            .fetch_more_listings(game, search_id, ids, result_locale)
     }
 
     /// # Errors

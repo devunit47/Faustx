@@ -106,6 +106,7 @@ enum Field {
     ClientLogPath,
     Hotkey,
     UnpinnedHotkey,
+    FontFamily,
     BulkText,
 }
 
@@ -119,20 +120,6 @@ pub struct OverlayInfo {
     pub tray_ready: bool,
     pub game: Option<GameVersion>,
     pub idle_memory: Option<MemoryUsage>,
-}
-
-struct ListingDisplay {
-    grouped: bool,
-    unique_sellers: bool,
-}
-
-impl Default for ListingDisplay {
-    fn default() -> Self {
-        Self {
-            grouped: true,
-            unique_sellers: true,
-        }
-    }
 }
 
 pub struct Overlay {
@@ -156,7 +143,7 @@ pub struct Overlay {
     pinned: bool,
     ignore_blur_until: Option<Instant>,
     price_view: PriceView,
-    listing_display: ListingDisplay,
+    listing_hover: price::ListingHoverState,
     bound_inputs: price::bounds::BoundInputs,
     roll_drag: Option<(u64, usize)>,
     roll_layout_check: Option<Rc<price::roll::LayoutCheck>>,
@@ -263,7 +250,7 @@ impl Overlay {
             league_picker_open: false,
             ignore_blur_until: None,
             price_view: PriceView::Appraisal,
-            listing_display: ListingDisplay::default(),
+            listing_hover: price::ListingHoverState::default(),
             bound_inputs: price::bounds::BoundInputs::default(),
             roll_drag: None,
             roll_layout_check: None,
@@ -332,6 +319,7 @@ impl Overlay {
             r"C:\…\logs\Client.txt",
             faustx_win32::DEFAULT_PINNED_HOTKEY,
             faustx_win32::DEFAULT_UNPINNED_HOTKEY,
+            theme::DEFAULT_FONT_FAMILY,
         ]
         .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
         inputs[Field::ClientLogPath as usize].update(cx, |state, cx| {
@@ -351,6 +339,14 @@ impl Overlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .listing_hover
+            .current
+            .as_ref()
+            .is_some_and(|hover| !self.can_hover_listing(model.read(cx), hover.revision))
+        {
+            self.clear_listing_hover();
+        }
         if self.info.surface == Surface::Price {
             self.sync_bound_inputs(model, window, cx);
         } else {
@@ -458,6 +454,7 @@ impl Overlay {
     }
 
     fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_listing_hover();
         self.focus_overlay(window, cx);
         if tab == Tab::Whispers && self.model.read(cx).data_dir.is_some() {
             self.client_log_candidates = Some(workflow::client_log_candidates());
@@ -540,17 +537,17 @@ impl Overlay {
             }))
     }
 
-    fn update_model(&self, cx: &mut Context<Self>, action: impl FnOnce(&mut Model)) {
-        let palette = self.model.update(cx, |model, cx| {
-            let before = model.themes.palette(model.selected_theme_id());
+    pub(crate) fn update_model(&self, cx: &mut Context<Self>, action: impl FnOnce(&mut Model)) {
+        let appearance = self.model.update(cx, |model, cx| {
+            let before = model.appearance();
             action(model);
             model.persist_settings();
-            let after = model.themes.palette(model.selected_theme_id());
+            let after = model.appearance();
             cx.notify();
             (before != after).then_some(after)
         });
-        if let Some(palette) = palette {
-            theme::apply(palette, cx);
+        if let Some(appearance) = appearance {
+            theme::apply(&appearance, cx);
         }
     }
 
@@ -640,7 +637,8 @@ impl Overlay {
             .px_3()
             .py_1()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(rgb(palette.border_strong))
+            .bg(rgb(palette.surface))
             .child(
                 drag()
                     .font_semibold()
@@ -936,7 +934,8 @@ impl Overlay {
             )
     }
 
-    fn close(&self) {
+    fn close(&mut self) {
+        self.clear_listing_hover();
         if let Some(native) = self.native {
             drop(self.commands.unbounded_send(Command::HideWindow(native)));
         }
@@ -946,11 +945,12 @@ impl Overlay {
         let mut tabs = div()
             .flex()
             .flex_wrap()
-            .gap_2()
+            .gap_1()
             .px_3()
             .py_1()
             .border_b_1()
-            .border_color(cx.theme().border);
+            .border_color(rgb(palette.border_strong))
+            .bg(rgb(palette.panel));
         for (tab, id, label) in [
             (
                 Tab::Lookup,
@@ -1006,7 +1006,7 @@ impl Overlay {
                             .when(!selected, |button| {
                                 button.text_color(rgb(theme::readable_text(
                                     palette.secondary,
-                                    palette.canvas,
+                                    palette.panel,
                                 )))
                             }),
                     ),
@@ -1023,28 +1023,20 @@ impl Overlay {
 
     fn footer(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let shortcut =
-            model
-                .active_hotkey
-                .as_deref()
-                .unwrap_or(tr(locale, "未登録", "Unregistered"));
-        let memory = self.visible_memory.map_or_else(
-            || "WS —".to_owned(),
-            |usage| format!("WS {} MB", usage.working_set_bytes / 1_000_000),
-        );
         let status = model.status.text(locale).to_owned();
         let rate_limited = status.contains("429");
         let warnings = model.warnings.len()
             + model.themes.warnings.len()
             + usize::from(model.settings_warning.is_some())
             + usize::from(model.settings_save_warning.is_some())
-            + usize::from(model.selected_theme_id() != model.settings.theme_id);
+            + usize::from(model.selected_theme_id() != model.settings.theme_id)
+            + usize::from(model.unavailable_font_family().is_some());
         div()
             .flex()
             .items_center()
             .gap_2()
             .px_3()
-            .h(px(25.))
+            .min_h(gpui_kit::rems(25. / 16.))
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().border)
@@ -1069,15 +1061,13 @@ impl Overlay {
                     cx.theme().warning,
                 ))
             })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .child(if self.info.surface == Surface::Price {
-                        shortcut.to_owned()
-                    } else {
-                        format!("{shortcut}  ·  {memory}")
-                    }),
-            )
+            .when(self.info.surface == Surface::Main, |row| {
+                let memory = self.visible_memory.map_or_else(
+                    || "WS —".to_owned(),
+                    |usage| format!("WS {} MB", usage.working_set_bytes / 1_000_000),
+                );
+                row.child(div().flex_shrink_0().child(memory))
+            })
     }
 
     fn lookup_filters(&self, locale: Locale, cx: &Context<Self>) -> Div {
@@ -1130,21 +1120,22 @@ impl Overlay {
     fn lookup_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let query = self.value(Field::Lookup);
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                Input::new(self.input(Field::Lookup))
-                    .small()
-                    .bg(cx.theme().secondary)
-                    .aria_label(tr(
-                        locale,
-                        "日英辞書を検索",
-                        "Search English/Japanese dictionary",
-                    )),
-            )
-            .child(self.lookup_filters(locale, cx));
+        let palette = active_palette(model);
+        let controls = command_card(palette).child(
+            section_body()
+                .child(
+                    Input::new(self.input(Field::Lookup))
+                        .small()
+                        .bg(rgb(palette.surface))
+                        .aria_label(tr(
+                            locale,
+                            "日英辞書を検索",
+                            "Search English/Japanese dictionary",
+                        )),
+                )
+                .child(self.lookup_filters(locale, cx)),
+        );
+        let mut panel = div().flex().flex_col().gap_2().child(controls);
         if let Some((catalog, index)) = &model.dictionary {
             let hits = index.lookup(&LookupRequest {
                 query: query.to_string(),
@@ -1152,6 +1143,12 @@ impl Overlay {
                 kind: self.lookup_kind,
                 limit: Some(40),
             });
+            let mut results =
+                section_card(palette).child(section_header(palette).child(heading(tr(
+                    locale,
+                    "辞書検索結果",
+                    "Dictionary results",
+                ))));
             if hits.is_empty() {
                 let empty = if query.trim().is_empty() {
                     tr(
@@ -1162,10 +1159,10 @@ impl Overlay {
                 } else {
                     tr(locale, "一致する項目がありません。", "No matches.")
                 };
-                panel = panel.child(hint(cx, empty));
+                results = results.child(section_body().child(hint(cx, empty)));
             }
-            panel = panel.children(hits.into_iter().enumerate().map(|(index, hit)| {
-                let row = lookup_row(catalog, &hit, locale, cx);
+            results = results.children(hits.into_iter().enumerate().map(|(index, hit)| {
+                let row = lookup_row(catalog, &hit, locale, palette, cx);
                 let search_hit = hit.clone();
                 let disabled = !model.can_submit() || self.is_composing(Field::Lookup);
                 row.child(
@@ -1189,6 +1186,7 @@ impl Overlay {
                     .disabled(disabled),
                 )
             }));
+            panel = panel.child(results);
         }
         panel
     }
@@ -1197,7 +1195,7 @@ impl Overlay {
 impl Render for Overlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
-        let palette = model.themes.palette(model.selected_theme_id());
+        let palette = active_palette(model);
         let (scroll_id, content) = match self.tab {
             Tab::Price => ("price-content", self.price_panel(model, palette, cx)),
             Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
@@ -1248,7 +1246,6 @@ impl Render for Overlay {
             .border_color(rgb(palette.window_border))
             .bg(cx.theme().title_bar)
             .text_color(cx.theme().foreground)
-            .font_family("Yu Gothic UI")
             .text_sm()
             .child(self.toolbar(model, palette, cx))
             .when(self.info.surface == Surface::Main, |root| {
@@ -1259,7 +1256,7 @@ impl Render for Overlay {
                     .min_h_0()
                     .when(price, Styled::min_w_0)
                     .flex_1()
-                    .bg(cx.theme().background)
+                    .bg(rgb(palette.canvas))
                     .relative()
                     .child(
                         div()
@@ -1282,6 +1279,7 @@ impl Render for Overlay {
                     .vertical_scrollbar(scroll),
             )
             .child(self.footer(model, cx))
+            .children(self.listing_card(model))
             .when(self.league_picker_open, |root| {
                 root.child(
                     deferred(div().absolute().inset_0().occlude().on_mouse_down(
@@ -1298,10 +1296,18 @@ impl Render for Overlay {
     }
 }
 
-fn lookup_row(catalog: &Catalog, hit: &LookupHit, locale: Locale, cx: &App) -> Div {
-    let (kind, detail) = match hit.kind {
+fn lookup_row(
+    catalog: &Catalog,
+    hit: &LookupHit,
+    locale: Locale,
+    palette: theme::Palette,
+    cx: &App,
+) -> Div {
+    let categories = palette.categories();
+    let (kind, color, detail) = match hit.kind {
         LookupKind::Item => (
             tr(locale, "アイテム", "Item"),
+            categories.dict_item,
             catalog
                 .items
                 .iter()
@@ -1309,10 +1315,15 @@ fn lookup_row(catalog: &Catalog, hit: &LookupHit, locale: Locale, cx: &App) -> D
                 .map(|entry| entry.category.as_str()),
         ),
         LookupKind::Stat => (
-            tr(locale, "Mod", "Mod"),
+            "Mod",
+            categories.dict_mod,
             hit.id.split_once('.').map(|(kind, _)| kind),
         ),
-        LookupKind::Currency => (tr(locale, "通貨", "Currency"), Some(hit.id.as_str())),
+        LookupKind::Currency => (
+            tr(locale, "通貨", "Currency"),
+            categories.dict_currency,
+            Some(hit.id.as_str()),
+        ),
     };
     let ja = if hit.text.ja.is_empty() {
         "—"
@@ -1322,17 +1333,17 @@ fn lookup_row(catalog: &Catalog, hit: &LookupHit, locale: Locale, cx: &App) -> D
     div()
         .flex()
         .items_center()
-        .gap_3()
-        .py_2()
-        .border_b_1()
+        .gap_2()
+        .px_2()
+        .py_0p5()
+        .border_t_1()
         .border_color(cx.theme().border)
         .child(
             div()
+                .flex()
                 .w(px(64.))
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(kind),
+                .child(kind_tag(kind, color, palette)),
         )
         .child(
             div()
@@ -1371,6 +1382,80 @@ fn badge(text: impl Into<SharedString>, color: Hsla) -> Div {
         .text_color(color)
         .text_xs()
         .child(text.into())
+}
+
+fn active_palette(model: &Model) -> theme::Palette {
+    model.themes.palette(model.selected_theme_id())
+}
+
+fn section_card(palette: theme::Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .bg(rgb(palette.panel))
+        .border_1()
+        .border_color(rgb(palette.border_strong))
+        .rounded_md()
+        .overflow_hidden()
+}
+
+fn section_header(palette: theme::Palette) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .bg(rgb(palette.surface))
+        .border_b_1()
+        .border_color(rgb(palette.border))
+}
+
+fn section_body() -> Div {
+    div().flex().flex_col().min_w_0().gap_1p5().px_2().py_1p5()
+}
+
+fn titled_card(palette: theme::Palette, title: impl Into<SharedString>, body: Div) -> Div {
+    section_card(palette)
+        .child(section_header(palette).child(heading(title)))
+        .child(section_body().child(body))
+}
+
+fn command_card(palette: theme::Palette) -> Div {
+    section_card(palette)
+        .bg(rgb(theme::tint(palette.panel, palette.accent, 6)))
+        .border_color(rgb(theme::tint(palette.border_strong, palette.accent, 42)))
+}
+
+fn segment(cx: &App) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .flex_wrap()
+        .p_0p5()
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded_md()
+        .bg(cx.theme().secondary)
+}
+
+fn kind_tag(text: impl Into<SharedString>, color: u32, palette: theme::Palette) -> Div {
+    let background = theme::tint(palette.panel, color, 12);
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .rounded_sm()
+        .bg(rgb(background))
+        .text_color(rgb(theme::category_text(color, background)))
+        .text_xs()
+        .child(text.into())
+}
+
+fn pill_badge(text: impl Into<SharedString>, color: u32, palette: theme::Palette) -> Div {
+    kind_tag(text, color, palette).rounded_full()
 }
 
 fn tr(locale: Locale, ja: &'static str, en: &'static str) -> &'static str {

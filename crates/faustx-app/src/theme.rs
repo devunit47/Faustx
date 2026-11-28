@@ -37,7 +37,58 @@ pub struct Palette {
     pub danger: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CategoryColors {
+    pub rare: u32,
+    pub unique: u32,
+    pub magic: u32,
+    pub currency: u32,
+    pub gem: u32,
+    pub divination: u32,
+    pub prefix: u32,
+    pub suffix: u32,
+    pub implicit: u32,
+    pub fractured: u32,
+    pub crafted: u32,
+    pub enchant: u32,
+    pub rune: u32,
+    pub pseudo: u32,
+    pub equipment: u32,
+    pub whisper: u32,
+    pub live_search: u32,
+    pub dict_item: u32,
+    pub dict_mod: u32,
+    pub dict_currency: u32,
+}
+
 impl Palette {
+    pub fn categories(self) -> CategoryColors {
+        // Keep category hues stable while borrowing a small amount of the theme's foreground.
+        let color = |rgb| tint(rgb, self.text, 6);
+        CategoryColors {
+            rare: color(0xf3_d2_5b),
+            unique: color(0xfc_a3_62),
+            magic: color(0x8d_aa_ff),
+            currency: color(0xea_c9_94),
+            gem: color(0x6c_d5_bc),
+            divination: color(0x9b_d6_ff),
+            prefix: color(0x73_d6_99),
+            suffix: color(0x74_b8_f6),
+            implicit: color(0x61_d5_e5),
+            fractured: color(0xd6_b0_5c),
+            crafted: color(0xbf_d2_f5),
+            enchant: color(0xbb_9a_f7),
+            rune: color(0x5b_cf_be),
+            pseudo: color(0xd9_b4_f5),
+            equipment: color(0xb2_bd_cf),
+            whisper: color(0x83_b4_ff),
+            live_search: color(0x91_d5_90),
+            dict_item: color(0xfc_a3_62),
+            dict_mod: color(0x61_d5_e5),
+            dict_currency: color(0xea_c9_94),
+        }
+    }
+
     pub fn selection_accent(self) -> u32 {
         if contrast(self.accent, self.canvas) >= 3. && contrast(self.accent, self.panel) >= 3. {
             return self.accent;
@@ -51,6 +102,27 @@ impl Palette {
             0
         }
     }
+}
+
+pub(crate) fn tint(background: u32, color: u32, percent: u32) -> u32 {
+    let channel = |shift: u32| -> u32 {
+        let base = (background >> shift) & 0xff;
+        let overlay = (color >> shift) & 0xff;
+        ((base * (100 - percent) + overlay * percent + 50) / 100) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+pub(crate) fn category_text(color: u32, background: u32) -> u32 {
+    if contrast(color, background) >= 4.5 {
+        return color;
+    }
+    let endpoint = readable_text(color, background);
+    (5..100)
+        .step_by(5)
+        .map(|percent| tint(color, endpoint, percent))
+        .find(|&shade| contrast(shade, background) >= 4.5)
+        .unwrap_or(endpoint)
 }
 
 pub fn readable_text(color: u32, background: u32) -> u32 {
@@ -123,11 +195,25 @@ const TOKYO: Palette = Palette {
     danger: 0xf7_76_8e,
 };
 
+pub const DEFAULT_FONT_FAMILY: &str = "Yu Gothic UI";
+pub const DEFAULT_FONT_SIZE: u8 = 16;
+pub const MIN_FONT_SIZE: u8 = 12;
+pub const MAX_FONT_SIZE: u8 = 24;
+
+#[derive(Debug, PartialEq)]
+pub struct Appearance {
+    pub palette: Palette,
+    pub font_family: String,
+    pub font_size: u8,
+}
+
 #[derive(Debug)]
 pub struct ThemeChoice {
     pub id: String,
     pub name: String,
     pub palette: Palette,
+    pub font_family: Option<String>,
+    pub font_size: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +221,8 @@ struct ThemeFile {
     id: String,
     name: String,
     base: Option<String>,
+    font_family: Option<String>,
+    font_size: Option<u8>,
     colors: BTreeMap<String, String>,
 }
 
@@ -155,6 +243,8 @@ impl Themes {
                 id: id.into(),
                 name: name.into(),
                 palette,
+                font_family: None,
+                font_size: None,
             })
             .into(),
             warnings: Vec::new(),
@@ -231,6 +321,18 @@ fn parse(json: &str) -> Result<ThemeChoice, String> {
     if file.name.trim().is_empty() {
         return Err("empty theme name".into());
     }
+    let font_family = file.font_family.as_deref().map(str::trim);
+    if font_family == Some("") {
+        return Err("empty font_family".into());
+    }
+    if file
+        .font_size
+        .is_some_and(|size| !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size))
+    {
+        return Err(format!(
+            "font_size must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}"
+        ));
+    }
     let mut palette = match file.base.as_deref().unwrap_or(DEFAULT_ID) {
         DEFAULT_ID => VS_DARK,
         TOKYO_ID => TOKYO,
@@ -274,6 +376,8 @@ fn parse(json: &str) -> Result<ThemeChoice, String> {
         id: file.id,
         name: file.name,
         palette,
+        font_family: font_family.map(str::to_owned),
+        font_size: file.font_size,
     })
 }
 
@@ -314,11 +418,15 @@ const TEMPLATE: &str = r##"{
 }
 "##;
 
-pub fn apply(palette: Palette, cx: &mut App) {
+pub fn apply(appearance: &Appearance, cx: &mut App) {
+    let palette = appearance.palette;
     if !Theme::global(cx).is_dark() {
         Theme::change(ThemeMode::Dark, None, cx);
     }
     Theme::update(cx, |theme| {
+        theme.font_family = appearance.font_family.clone().into();
+        theme.font_size = px(f32::from(appearance.font_size));
+        theme.mono_font_size = px(f32::from(appearance.font_size) * (13. / 16.));
         theme.radius = px(4.);
         theme.radius_lg = px(6.);
         theme.shadow = false;
@@ -405,7 +513,79 @@ pub fn apply(palette: Palette, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_theme_typography_is_optional_and_validated() -> Result<(), String> {
+        let legacy = parse(TEMPLATE)?;
+        assert_eq!(legacy.font_family, None);
+        assert_eq!(legacy.font_size, None);
+
+        let theme = |typography: &str| {
+            parse(&format!(
+                r#"{{"id":"fonts","name":"Fonts","colors":{{}},{typography}}}"#
+            ))
+        };
+        let custom = theme(r#""font_family":" Meiryo UI ","font_size":20"#)?;
+        assert_eq!(custom.font_family.as_deref(), Some("Meiryo UI"));
+        assert_eq!(custom.font_size, Some(20));
+        assert!(theme(r#""font_family":"  ""#).is_err());
+        assert!(theme(r#""font_size":11"#).is_err());
+        assert!(theme(r#""font_size":25"#).is_err());
+        Ok(())
+    }
     use crate::settings::tests::TestDirectory;
+
+    #[test]
+    fn category_colors_remain_distinct_and_readable_in_both_builtin_themes() {
+        for palette in [VS_DARK, TOKYO] {
+            let c = palette.categories();
+            for group in [
+                &[c.rare, c.unique, c.magic, c.currency, c.gem, c.divination][..],
+                &[
+                    c.prefix,
+                    c.suffix,
+                    c.implicit,
+                    c.fractured,
+                    c.crafted,
+                    c.enchant,
+                    c.rune,
+                    c.pseudo,
+                    c.equipment,
+                ],
+                &[
+                    c.whisper,
+                    c.live_search,
+                    c.dict_item,
+                    c.dict_mod,
+                    c.dict_currency,
+                ],
+            ] {
+                let mut text_colors = std::collections::BTreeSet::new();
+                for &color in group {
+                    assert_ne!(color, palette.warning);
+                    assert_ne!(color, palette.danger);
+                    let background = tint(palette.panel, color, 12);
+                    let foreground = category_text(color, background);
+                    assert!(contrast(foreground, background) >= 4.5);
+                    assert!(text_colors.insert(foreground));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn category_colors_work_with_legacy_theme_files_and_light_overrides() -> Result<(), String> {
+        let legacy = parse(TEMPLATE)?.palette;
+        assert_eq!(legacy, VS_DARK);
+        assert_eq!(legacy.categories(), VS_DARK.categories());
+        let custom = parse(&TEMPLATE.replace("#1F1F1F", "#EEEEEE"))?.palette;
+        let color = custom.categories().unique;
+        let background = tint(custom.panel, color, 12);
+        let foreground = category_text(color, background);
+        assert!(contrast(foreground, background) >= 4.5);
+        assert_ne!(foreground, 0);
+        Ok(())
+    }
 
     #[test]
     fn selection_colors_keep_builtin_accents_and_correct_low_contrast_custom_colors() {

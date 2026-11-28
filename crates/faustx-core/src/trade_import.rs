@@ -2,8 +2,8 @@ use faustx_data::{Catalog, normalize};
 use serde_json::{Value, json};
 
 use crate::{
-    CorruptedFilter, EquipmentFilters, GameVersion, ListedWithin, Locale, TradeQuery, TradeStatus,
-    trade_category_names,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, ListedWithin, Locale,
+    RangeFilter, TradeQuery, TradeStatus, trade_category_names,
 };
 
 pub const IMPORTED_FOLDER_TITLE: &str = "取込 / Imported";
@@ -86,12 +86,16 @@ pub fn parse_trade_import(
             status: TradeStatus::default(),
             listed_within: ListedWithin::default(),
             corrupted: CorruptedFilter::default(),
+            fractured: FracturedFilter::default(),
             min_item_level: None,
             min_gem_level: None,
             min_quality: None,
             min_memory_strands: None,
+            min_empty_prefixes: None,
+            min_empty_suffixes: None,
             equipment: EquipmentFilters::default(),
             price_currency: None,
+            price_range: RangeFilter::default(),
             influences: Vec::new(),
             stats: Vec::new(),
             base_type: None,

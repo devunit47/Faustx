@@ -6,7 +6,7 @@ use faustx_win32::CopyMode;
 use gpui_kit::{Bounds, Pixels, Size, point, px, size};
 use serde::{Deserialize, Serialize};
 
-use crate::theme::DEFAULT_ID;
+use crate::theme::{DEFAULT_ID, MAX_FONT_SIZE, MIN_FONT_SIZE};
 
 const FILE: &str = "settings.json";
 const SCHEMA_VERSION: u32 = 1;
@@ -17,6 +17,10 @@ const SCHEMA_VERSION: u32 = 1;
 pub struct Settings {
     schema_version: u32,
     pub theme_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u8>,
     pub game: GameVersion,
     pub locale: Locale,
     pub leagues: BTreeMap<String, String>,
@@ -48,9 +52,12 @@ pub struct Settings {
     pub whisper_alert_sound: bool,
     pub toast_corner: ToastCorner,
     pub remember_trade_filters: bool,
+    pub grouped_listings: bool,
+    pub unique_seller_listings: bool,
     pub saved_trade_status: TradeStatus,
     pub saved_price_currency: Option<String>,
     pub saved_listed_within: ListedWithin,
+    // Retained for schema v1 compatibility. Corruption is now set per item.
     pub saved_corrupted: CorruptedFilter,
     pub saved_mod_margin: u8,
 }
@@ -134,6 +141,8 @@ impl Default for Settings {
         Self {
             schema_version: SCHEMA_VERSION,
             theme_id: DEFAULT_ID.into(),
+            font_family: None,
+            font_size: None,
             game: GameVersion::Poe1,
             locale: Locale::Ja,
             leagues: BTreeMap::new(),
@@ -158,6 +167,8 @@ impl Default for Settings {
             whisper_alert_sound: true,
             toast_corner: ToastCorner::default(),
             remember_trade_filters: true,
+            grouped_listings: true,
+            unique_seller_listings: true,
             saved_trade_status: TradeStatus::default(),
             saved_price_currency: None,
             saved_listed_within: ListedWithin::default(),
@@ -184,7 +195,7 @@ impl Settings {
                     "unsupported schema_version",
                 ));
             }
-            settings.normalize_league_lists();
+            settings.normalize();
             Ok(settings)
         });
         match result {
@@ -197,9 +208,26 @@ impl Settings {
     pub fn save(&self, directory: &Path) -> io::Result<()> {
         fs::create_dir_all(directory)?;
         let mut settings = self.clone();
-        settings.normalize_league_lists();
+        settings.normalize();
         let bytes = serde_json::to_vec_pretty(&settings)?;
         faustx_core::atomic_file::write(&directory.join(FILE), &bytes)
+    }
+
+    fn normalize(&mut self) {
+        self.normalize_typography();
+        self.normalize_league_lists();
+    }
+
+    pub fn normalize_typography(&mut self) {
+        self.font_family = self
+            .font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
+            .map(str::to_owned);
+        self.font_size = self
+            .font_size
+            .map(|size| size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE));
     }
 
     fn normalize_league_lists(&mut self) {
@@ -348,6 +376,42 @@ pub(crate) mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn typography_is_optional_and_normalized_on_load_and_save() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let path = directory.0.join(FILE);
+        fs::write(&path, r#"{"schema_version":1,"theme_id":"tokyo-night"}"#)?;
+        let (legacy, warning) = Settings::load(Some(&directory.0));
+        assert_eq!(warning, None);
+        assert_eq!(legacy.font_family, None);
+        assert_eq!(legacy.font_size, None);
+        legacy.save(&directory.0)?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved["schema_version"], 1);
+        assert!(saved.get("font_family").is_none());
+        assert!(saved.get("font_size").is_none());
+
+        fs::write(
+            &path,
+            r#"{"schema_version":1,"font_family":" Meiryo UI ","font_size":99}"#,
+        )?;
+        let (loaded, warning) = Settings::load(Some(&directory.0));
+        assert_eq!(warning, None);
+        assert_eq!(loaded.font_family.as_deref(), Some("Meiryo UI"));
+        assert_eq!(loaded.font_size, Some(MAX_FONT_SIZE));
+
+        let edited = Settings {
+            font_family: Some("  ".into()),
+            font_size: Some(1),
+            ..loaded
+        };
+        edited.save(&directory.0)?;
+        let saved: Settings = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved.font_family, None);
+        assert_eq!(saved.font_size, Some(MIN_FONT_SIZE));
+        Ok(())
+    }
 
     #[test]
     fn price_pin_defaults_to_settings_and_hotkeys_override_it() {
@@ -526,6 +590,8 @@ pub(crate) mod tests {
         assert!(settings.auto_select_key_mods);
         assert!(settings.auto_search_rare_on_hotkey);
         assert!(settings.auto_hide_on_blur);
+        assert!(settings.grouped_listings);
+        assert!(settings.unique_seller_listings);
         assert_eq!(settings.minimize_behavior, MinimizeBehavior::Taskbar);
         assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);
         assert_eq!(settings.position_mode, OverlayPositionMode::Remembered);

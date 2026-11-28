@@ -107,6 +107,9 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
             let settings = Settings::load(data_dir.as_deref());
             let (jobs, updates) = start_worker(data_dir.clone(), settings.0.game);
             let mut state = Model::with_settings(jobs, data_dir, settings);
+            state.available_fonts = cx.text_system().all_font_names();
+            state.available_fonts.sort_unstable();
+            state.available_fonts.dedup();
             let pinned = state.settings.hotkey.as_deref();
             let unpinned = state.settings.unpinned_hotkey.as_deref();
             let (resident, commands, events) = if self_test {
@@ -122,9 +125,8 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
             state.active_hotkey.clone_from(&resident.hotkey);
             state.unpinned_hotkey.clone_from(&resident.unpinned_hotkey);
             let model = cx.new(|_| state);
-            let state = model.read(cx);
-            let palette = state.themes.palette(state.selected_theme_id());
-            theme::apply(palette, cx);
+            let appearance = model.read(cx).appearance();
+            theme::apply(&appearance, cx);
             if let Some(updates) = updates {
                 observe_worker(&model, updates, cx);
             }
@@ -887,6 +889,7 @@ impl Desktop {
         let remember_position = open.remember_position && !open.native.is_minimized();
         // A window already removed by GPUI needs no further cleanup.
         drop(open.window.update(cx, |_, window, cx| {
+            open.view.update(cx, |view, _| view.clear_listing_hover());
             let bounds = window.window_bounds();
             if remember_position && let WindowBounds::Windowed(bounds) = bounds {
                 self.last_display[surface as usize] =
@@ -957,7 +960,7 @@ fn toast_height(model: &Model) -> Option<u16> {
     let whispers = model.workflow.toast_whispers().count();
     let live = model.workflow.toast_live_notices().count();
     (model.settings.toast_notifications && (whispers > 0 || live > 0))
-        .then(|| toast::height(whispers, live))
+        .then(|| toast::height(whispers, live, model.resolved_font_size()))
 }
 
 fn toast_bounds(
@@ -1129,6 +1132,8 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let style_ok = native
         .is_some_and(|native| native.is_visible_borderless_app_window() && !native.is_topmost());
     println!("main HWND is borderless, taskbar eligible and initially unpinned: {style_ok}");
+    let typography_ok = verify_typography(desktop, cx).await;
+    println!("font and rem size update and restore in the main window: {typography_ok}");
     let presets_ok = verify_window_presets(desktop, cx);
     println!("window presets resize the same borderless app HWND: {presets_ok}");
     desktop.handle(&Command::ResetOverlayPosition, cx);
@@ -1165,6 +1170,7 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && idle_ok
         && style_ok
         && presets_ok
+        && typography_ok
         && reset_ok
         && browser_error_ok
         && visible_ok
@@ -1174,6 +1180,74 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && main_ok
         && toast_ok
         && isolation_ok
+}
+
+async fn verify_typography(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    use gpui_kit::component::theme::Theme;
+
+    let Some(open) = desktop.open(Surface::Main) else {
+        return false;
+    };
+    let (original, alternate_font) = cx.update(|cx| {
+        let model = desktop.model.read(cx);
+        let appearance = model.appearance();
+        let alternate = model
+            .installed_font_family("Segoe UI")
+            .filter(|name| *name != appearance.font_family)
+            .or_else(|| {
+                model
+                    .available_fonts
+                    .iter()
+                    .map(String::as_str)
+                    .find(|name| *name != appearance.font_family && !name.starts_with('@'))
+            })
+            .unwrap_or(".SystemUIFont")
+            .to_owned();
+        (appearance, alternate)
+    });
+    let applied = |window: &gpui_kit::Window, cx: &App, family: &str, size: u8| {
+        let theme = Theme::global(cx);
+        let size = f32::from(size);
+        theme.font_family.as_ref() == family
+            && theme.font_size == px(size)
+            && theme.mono_font_size == px(size * (13. / 16.))
+            && window.rem_size() == px(size)
+    };
+    let size = theme::MAX_FONT_SIZE;
+    open.view.update(cx, |view, cx| {
+        view.update_model(cx, |model| {
+            model.select_font_family(Some(alternate_font.clone()));
+            model.select_font_size(Some(size));
+        });
+    });
+    // Root applies the new rem size on the refreshed frame.
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    let changed = alternate_font != original.font_family
+        && open
+            .window
+            .update(cx, |_, window, cx| {
+                applied(window, cx, &alternate_font, size)
+            })
+            .unwrap_or(false);
+
+    open.view.update(cx, |view, cx| {
+        view.update_model(cx, |model| {
+            model.select_font_family(None);
+            model.select_font_size(None);
+        });
+    });
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    let restored = open
+        .window
+        .update(cx, |_, window, cx| {
+            applied(window, cx, &original.font_family, original.font_size)
+        })
+        .unwrap_or(false);
+    changed && restored
 }
 
 fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
@@ -1280,6 +1354,8 @@ async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
                 let query = item.query();
                 query.min_item_level == Some(83)
                     && query.min_memory_strands == Some(56)
+                    && query.price_range.min == Some(1.5)
+                    && query.price_range.max == Some(12.5)
                     && query.equipment.min_sockets == Some(5)
                     && query.equipment.min_links == Some(4)
                     && query.equipment.dps.min == Some(190.)
@@ -1292,6 +1368,10 @@ async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
             })
         });
     let roll_ok = verify_roll_slider(desktop, cx).await;
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let listing_hover_ok = Overlay::verify_listing_hover(&open.view, open.window, cx).await;
     let pin_ok = verify_price_watch(desktop, native, cx).await;
     cx.background_executor()
         .timer(Duration::from_millis(100))
@@ -1303,7 +1383,14 @@ async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     println!(
         "price HWND size: {size_ok}, borderless/topmost: {style_ok}, pin state: {pin_ok}, inline bounds and minimums: {inputs_ok}, destroyed: {destroyed}, main preserved: {main_preserved}"
     );
-    size_ok && style_ok && pin_ok && inputs_ok && roll_ok && destroyed && main_preserved
+    size_ok
+        && style_ok
+        && pin_ok
+        && inputs_ok
+        && roll_ok
+        && listing_hover_ok
+        && destroyed
+        && main_preserved
 }
 
 async fn verify_roll_slider(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
@@ -1501,7 +1588,7 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
             .update(cx, |_, window, _| {
                 let actual = window.viewport_size();
                 let width = px(f32::from(toast::WIDTH));
-                let height = px(f32::from(toast::height(1, 0)));
+                let height = px(f32::from(toast::height(1, 0, theme::DEFAULT_FONT_SIZE)));
                 (width - px(1.)..=width + px(1.)).contains(&actual.width)
                     && (height - px(1.)..=height + px(1.)).contains(&actual.height)
             })
@@ -1597,7 +1684,7 @@ mod tests {
     #[test]
     fn anchors_to_each_work_area_corner_and_scales_on_high_dpi() {
         let area = [-1280, -100, 0, 860];
-        let height = toast::height(1, 1);
+        let height = toast::height(1, 1, theme::DEFAULT_FONT_SIZE);
         assert_eq!(height, 156);
         for (corner, x, y) in [
             (ToastCorner::TopLeft, -1264, -84),
@@ -1615,7 +1702,7 @@ mod tests {
             toast_bounds([10, 20, 210, 120], 96, ToastCorner::BottomRight, height),
             [26, 36, 168, 68]
         );
-        assert!(toast::height(30, 30) <= 320);
+        assert!(toast::height(30, 30, theme::DEFAULT_FONT_SIZE) <= 320);
     }
 
     #[test]
@@ -1631,7 +1718,9 @@ mod tests {
         )
         .unwrap();
         model.receive(Event::Workflow(WorkflowUpdate::LogEvents(vec![event])));
-        assert_eq!(toast_height(&model), Some(toast::height(1, 0)));
+        assert_eq!(toast_height(&model), Some(122));
+        model.select_font_size(Some(theme::MAX_FONT_SIZE));
+        assert_eq!(toast_height(&model), Some(183));
         let id = model.workflow.whispers.front().unwrap().id;
         model.workflow.dismiss_whisper(id);
         assert_eq!(toast_height(&model), None);
