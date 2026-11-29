@@ -1,14 +1,25 @@
-use std::{io, ptr::NonNull};
+use std::{
+    io,
+    ptr::NonNull,
+    thread,
+    time::{Duration, Instant},
+};
 
 use windows::Win32::{
-    Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
+    Foundation::{ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, SetLastError},
+    Graphics::Gdi::{CopyEnhMetaFileW, DeleteEnhMetaFile, DeleteObject, HENHMETAFILE, HGDIOBJ},
     System::{
         DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+            CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+            GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
             IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::CF_UNICODETEXT,
+        Ole::{
+            CF_BITMAP, CF_DSPBITMAP, CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT, CF_ENHMETAFILE,
+            CF_GDIOBJFIRST, CF_GDIOBJLAST, CF_METAFILEPICT, CF_OWNERDISPLAY, CF_PALETTE,
+            CF_PRIVATEFIRST, CF_PRIVATELAST, CF_UNICODETEXT, CLIPBOARD_FORMAT, OleDuplicateData,
+        },
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -174,13 +185,19 @@ impl ClipboardMemory {
     }
 
     #[allow(unsafe_code)]
-    fn publish(mut self, _clipboard: &Clipboard) -> windows::core::Result<()> {
+    fn publish(self, clipboard: &Clipboard) -> windows::core::Result<()> {
         // SAFETY: The caller holds the clipboard open with a live owner and the
         // moveable allocation is unlocked. SetClipboardData transfers ownership on success.
         unsafe {
             EmptyClipboard()?;
-            SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(self.0.0)))?;
         }
+        self.publish_text(clipboard)
+    }
+
+    #[allow(unsafe_code)]
+    fn publish_text(mut self, _clipboard: &Clipboard) -> windows::core::Result<()> {
+        // SAFETY: The clipboard is open with a live owner and the allocation is unlocked.
+        unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(self.0.0)))? };
         self.0 = HGLOBAL::default();
         Ok(())
     }
@@ -212,4 +229,181 @@ pub fn write_clipboard_text(text: &str) -> Result<(), Box<dyn std::error::Error>
     let clipboard = Clipboard::open(Some(&owner))?;
     memory.publish(&clipboard)?;
     Ok(())
+}
+
+const RESTORE_WAIT: Duration = Duration::from_millis(150);
+
+pub(crate) struct TemporaryClipboard {
+    owner: ClipboardOwner,
+    saved: Vec<ClipboardFormat>,
+}
+
+impl TemporaryClipboard {
+    #[allow(unsafe_code)]
+    pub(crate) fn replace<E>(
+        text: &str,
+        clipboard_error: impl Fn(String) -> E,
+        before_replace: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let units: Vec<_> = text.encode_utf16().chain([0]).collect();
+        let convert = |error: windows::core::Error| clipboard_error(error.to_string());
+        let memory = ClipboardMemory::from_units(&units).map_err(&convert)?;
+        let owner = ClipboardOwner::new().map_err(&convert)?;
+        let clipboard = Clipboard::open(Some(&owner)).map_err(&convert)?;
+        let saved = clipboard.snapshot().map_err(&clipboard_error)?;
+        before_replace()?;
+        // SAFETY: The clipboard is open on this thread with a live owner.
+        unsafe { EmptyClipboard() }.map_err(&convert)?;
+        let mut temporary = Self { owner, saved };
+        if let Err(error) = memory.publish_text(&clipboard) {
+            let restored = temporary.restore_formats(&clipboard).err().unwrap_or(error);
+            drop(clipboard);
+            return Err(convert(restored));
+        }
+        Ok(temporary)
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn still_owns(&self) -> bool {
+        // SAFETY: This query takes no arguments and our owner remains live.
+        unsafe { GetClipboardOwner() }.is_ok_and(|hwnd| hwnd == self.owner.0)
+    }
+
+    pub(crate) fn restore(mut self) -> windows::core::Result<()> {
+        let started = Instant::now();
+        loop {
+            match Clipboard::open(Some(&self.owner)) {
+                Ok(clipboard) => {
+                    return if self.still_owns() {
+                        self.restore_formats(&clipboard)
+                    } else {
+                        // Keep a newer clipboard written by the user or another application.
+                        Ok(())
+                    };
+                }
+                Err(error) if started.elapsed() >= RESTORE_WAIT => return Err(error),
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn restore_formats(&mut self, clipboard: &Clipboard) -> windows::core::Result<()> {
+        // SAFETY: The clipboard is open on this thread with our live owner.
+        unsafe { EmptyClipboard()? };
+        let mut result = Ok(());
+        for format in self.saved.drain(..) {
+            if let Err(error) = format.publish(clipboard) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+}
+
+impl Clipboard {
+    #[allow(unsafe_code)]
+    fn snapshot(&self) -> Result<Vec<ClipboardFormat>, String> {
+        let mut formats = Vec::new();
+        let mut previous = 0;
+        loop {
+            // SAFETY: This guard keeps the clipboard open throughout enumeration.
+            let format = unsafe {
+                SetLastError(ERROR_SUCCESS);
+                let format = EnumClipboardFormats(previous);
+                if format == 0 && GetLastError() != ERROR_SUCCESS {
+                    return Err(windows::core::Error::from_thread().to_string());
+                }
+                format
+            };
+            if format == 0 {
+                return Ok(formats);
+            }
+            previous = format;
+            let format = u16::try_from(format).map_err(|error| error.to_string())?;
+            let mut name = [0; 64];
+            // SAFETY: The name buffer is writable. Built-in formats return no name.
+            let size = unsafe { GetClipboardFormatNameW(u32::from(format), &mut name) };
+            let name = &name[..usize::try_from(size).unwrap_or_default()];
+            // OLE uses these formats to describe the old clipboard owner's live data object.
+            // Preserve the actual data formats that Windows can render below.
+            if name.iter().copied().eq("DataObject".encode_utf16())
+                || name.iter().copied().eq("Ole Private Data".encode_utf16())
+            {
+                continue;
+            }
+            formats.push(ClipboardFormat::duplicate(format, self)?);
+        }
+    }
+}
+
+struct ClipboardFormat {
+    format: u16,
+    handle: HANDLE,
+}
+
+impl ClipboardFormat {
+    #[allow(unsafe_code)]
+    fn duplicate(format: u16, _clipboard: &Clipboard) -> Result<Self, String> {
+        let source_format = match CLIPBOARD_FORMAT(format) {
+            CF_DSPBITMAP => CF_BITMAP,
+            CF_DSPENHMETAFILE => CF_ENHMETAFILE,
+            CF_DSPMETAFILEPICT | CF_METAFILEPICT | CF_OWNERDISPLAY => {
+                return Err("Unsupported clipboard format".into());
+            }
+            format
+                if (CF_PRIVATEFIRST.0..=CF_PRIVATELAST.0).contains(&format.0)
+                    || (CF_GDIOBJFIRST.0..=CF_GDIOBJLAST.0).contains(&format.0) =>
+            {
+                return Err("Unsupported private clipboard format".into());
+            }
+            format => format,
+        };
+        // SAFETY: The clipboard remains open and owns the source handle. Use the
+        // Win32 copy function for its handle type, or require global memory.
+        let handle = unsafe {
+            let source = GetClipboardData(u32::from(format)).map_err(|error| error.to_string())?;
+            match source_format {
+                CF_ENHMETAFILE => HANDLE(CopyEnhMetaFileW(HENHMETAFILE(source.0), None).0),
+                CF_BITMAP | CF_PALETTE => OleDuplicateData(source, source_format, GMEM_MOVEABLE),
+                _ if GlobalSize(HGLOBAL(source.0)) > 0 => {
+                    OleDuplicateData(source, source_format, GMEM_MOVEABLE)
+                }
+                _ => return Err("Unsupported clipboard data handle".into()),
+            }
+        };
+        if handle.is_invalid() {
+            return Err("Could not duplicate clipboard data".into());
+        }
+        Ok(Self { format, handle })
+    }
+
+    #[allow(unsafe_code)]
+    fn publish(mut self, _clipboard: &Clipboard) -> windows::core::Result<()> {
+        // SAFETY: The clipboard is open and takes ownership of the unlocked handle on success.
+        unsafe { SetClipboardData(u32::from(self.format), Some(self.handle))? };
+        self.handle = HANDLE::default();
+        Ok(())
+    }
+}
+
+impl Drop for ClipboardFormat {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        if self.handle.is_invalid() {
+            return;
+        }
+        // SAFETY: These handles still belong to this snapshot. Match their allocation type.
+        unsafe {
+            match CLIPBOARD_FORMAT(self.format) {
+                CF_ENHMETAFILE | CF_DSPENHMETAFILE => {
+                    let _deleted = DeleteEnhMetaFile(Some(HENHMETAFILE(self.handle.0)));
+                }
+                CF_BITMAP | CF_DSPBITMAP | CF_PALETTE => {
+                    let _deleted = DeleteObject(HGDIOBJ(self.handle.0));
+                }
+                _ => drop(GlobalFree(Some(HGLOBAL(self.handle.0)))),
+            }
+        }
+    }
 }

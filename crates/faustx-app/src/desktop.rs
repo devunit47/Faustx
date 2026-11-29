@@ -8,26 +8,26 @@ use std::{
 
 use faustx_data::GameVersion;
 use faustx_win32::{
-    Command, CopyMode, ForegroundWindow, HotkeyPress, MemoryUsage, OverlayWindow, Resident,
-    app_data_directory, cursor_monitor, cursor_position, process_cpu_time, process_memory,
-    validate_hotkey_spec,
+    ChatError, ChatTarget, Command, CopyMode, ForegroundWindow, HotkeyPress, MemoryUsage,
+    OverlayWindow, Resident, app_data_directory, cursor_monitor, cursor_position, process_cpu_time,
+    process_memory, send_chat_command, validate_hotkey_spec, write_clipboard_text,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AssetSource, AsyncApp, Bounds, DisplayId, Entity,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
-    QuitMode, Size, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    QuitMode, Size, Task, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::{
-    model::{ClipboardLoad, Message, ModBounds, ModRow, Model},
+    model::{ClipboardLoad, Message, ModBounds, ModRow, Model, chat_error_message},
     overlay::{
         Overlay, OverlayInfo,
         toast::{self, Toast},
     },
     settings::{
-        MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset, SavedWindowBounds, Settings,
-        ToastCorner, WindowSizePreset,
+        ChatMode, MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset, SavedWindowBounds,
+        Settings, ToastCorner, WindowSizePreset,
     },
     theme, worker,
 };
@@ -121,6 +121,7 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
 
             if !self_test {
                 state.hotkey_status = startup_hotkey_status(&state.settings, &resident);
+                sync_chat_shortcuts(&mut state, &resident);
             }
             state.active_hotkey.clone_from(&resident.hotkey);
             state.unpinned_hotkey.clone_from(&resident.unpinned_hotkey);
@@ -145,6 +146,7 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
                 commands,
                 windows: [None, None],
                 toast: None,
+                chat_feedback: Task::ready(()),
                 last_display: [None, None],
                 last_game: None,
                 idle_memory: process_memory().ok(),
@@ -313,6 +315,7 @@ struct Desktop {
     commands: UnboundedSender<Command>,
     windows: [Option<OpenOverlay>; 2],
     toast: Option<OpenToast>,
+    chat_feedback: Task<()>,
     last_display: [Option<DisplayId>; 2],
     last_game: Option<GameVersion>,
     idle_memory: Option<MemoryUsage>,
@@ -328,6 +331,38 @@ impl Desktop {
         while let Some(command) = events.next().await {
             match command {
                 Command::Hotkey(press) => self.handle_hotkey(press, cx).await,
+                Command::ChatHotkey(target, template) => {
+                    if ForegroundWindow::capture() == Some(target) {
+                        let command = cx.update(|cx| {
+                            self.model
+                                .read(cx)
+                                .workflow
+                                .resolve_chat_command(&template, target.game_version())
+                        });
+                        match command {
+                            Ok(command) => {
+                                self.handle_chat(
+                                    command,
+                                    ChatTarget::Foreground(target),
+                                    false,
+                                    false,
+                                    cx,
+                                )
+                                .await;
+                            }
+                            Err(message) => self.show_chat_feedback(message, true, cx),
+                        }
+                    }
+                }
+                Command::ChatAction {
+                    text,
+                    game,
+                    copy_only,
+                    toast,
+                } => {
+                    self.handle_chat(text, ChatTarget::Activate(game), copy_only, toast, cx)
+                        .await;
+                }
                 Command::SyncToast => self.sync_toast(cx),
                 _ => {
                     if self.handle(&command, cx) {
@@ -342,7 +377,14 @@ impl Desktop {
         // Native window changes can dispatch GPUI events synchronously. Keep
         // them outside App updates, including when reading model settings below.
         match command {
-            Command::Hotkey(_) | Command::SyncToast => {}
+            Command::Hotkey(_)
+            | Command::ChatHotkey(..)
+            | Command::ChatAction { .. }
+            | Command::SyncToast => {}
+            Command::SyncChatShortcuts => self.model.update(cx, |model, cx| {
+                sync_chat_shortcuts(model, &self.resident);
+                cx.notify();
+            }),
             Command::ShowOverlay => {
                 if let Some(open) = self.open(Surface::Main) {
                     let _activated = if open.native.is_minimized() {
@@ -466,11 +508,16 @@ impl Desktop {
     }
 
     fn sync_toast(&mut self, cx: &mut AsyncApp) {
-        let Some((height, corner, border)) = cx.update(|cx| {
+        let Some((width, height, corner, border)) = cx.update(|cx| {
             let model = self.model.read(cx);
             let height = toast_height(model)?;
             let palette = model.themes.palette(model.selected_theme_id());
-            Some((height, model.settings.toast_corner, palette.window_border))
+            Some((
+                toast::width(model.resolved_font_size()),
+                height,
+                model.settings.toast_corner,
+                palette.window_border,
+            ))
         }) else {
             cx.update(|cx| self.close_toast(cx));
             return;
@@ -480,9 +527,9 @@ impl Desktop {
         else {
             return;
         };
-        let bounds = toast_bounds(area, dpi, corner, height);
+        let bounds = toast_bounds(area, dpi, corner, width, height);
         if self.toast.is_none() {
-            self.toast = self.open_toast(height, border, cx);
+            self.toast = self.open_toast(width, height, border, cx);
         }
         let Some(open) = &mut self.toast else { return };
         if open.border != border {
@@ -501,8 +548,14 @@ impl Desktop {
         open.view.update(cx, |_, cx| cx.notify());
     }
 
-    fn open_toast(&self, height: u16, border: u32, cx: &mut AsyncApp) -> Option<OpenToast> {
-        let preferred = size(px(f32::from(toast::WIDTH)), px(f32::from(height)));
+    fn open_toast(
+        &self,
+        width: u16,
+        height: u16,
+        border: u32,
+        cx: &mut AsyncApp,
+    ) -> Option<OpenToast> {
+        let preferred = size(px(f32::from(width)), px(f32::from(height)));
         let bounds = cx.update(|cx| WindowBounds::centered(None, preferred, cx));
         let options = WindowOptions {
             kind: WindowKind::PopUp,
@@ -630,6 +683,66 @@ impl Desktop {
         }
     }
 
+    async fn handle_chat(
+        &mut self,
+        command: String,
+        target: ChatTarget,
+        copy_only: bool,
+        toast: bool,
+        cx: &mut AsyncApp,
+    ) {
+        let copy = copy_only
+            || cx.update(|cx| self.model.read(cx).settings.chat_mode == ChatMode::CopyOnly);
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                if copy {
+                    if let ChatTarget::Foreground(window) = target
+                        && ForegroundWindow::capture() != Some(window)
+                    {
+                        return Err(ChatError::Focus);
+                    }
+                    write_clipboard_text(&command)
+                        .map_err(|error| ChatError::Clipboard(error.to_string()))
+                } else {
+                    send_chat_command(&command, target)
+                }
+            })
+            .await;
+        let notify = toast || (result.is_err() && matches!(target, ChatTarget::Foreground(_)));
+        let message = match result {
+            Ok(()) if copy => Message::new(
+                "コピーしました。ゲーム内チャットへ手動で貼り付けて送信してください",
+                "Copied. Paste and send it manually in game chat.",
+            ),
+            Ok(()) => Message::new("ゲーム内チャットへ送信しました", "Sent to game chat"),
+            Err(error) => chat_error_message(error),
+        };
+        self.show_chat_feedback(message, notify, cx);
+    }
+
+    fn show_chat_feedback(&mut self, message: Message, toast: bool, cx: &mut AsyncApp) {
+        let notify = self.model.update(cx, |model, cx| {
+            let notify = toast && model.settings.toast_notifications;
+            if notify {
+                model.workflow.chat_feedback = Some(message.clone());
+            }
+            model.status = message;
+            cx.notify();
+            notify
+        });
+        if notify {
+            let model = self.model.clone();
+            self.chat_feedback = cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                model.update(cx, |model, cx| {
+                    model.workflow.chat_feedback = None;
+                    cx.notify();
+                });
+            });
+        }
+    }
+
     fn save_hotkeys(&self, result: Result<(), String>, cx: &mut AsyncApp) {
         self.model.update(cx, |model, cx| {
             let message = match result {
@@ -643,6 +756,7 @@ impl Desktop {
                         .settings
                         .unpinned_hotkey
                         .clone_from(&model.unpinned_hotkey);
+                    sync_chat_shortcuts(model, &self.resident);
                     model.persist_settings();
                     let pinned = model.active_hotkey.as_deref().unwrap_or_default();
                     let unpinned = model.unpinned_hotkey.as_deref().unwrap_or_default();
@@ -965,16 +1079,29 @@ pub fn resize_price_overlay(native: OverlayWindow, preset: PriceWindowSizePreset
 }
 
 fn toast_height(model: &Model) -> Option<u16> {
-    let whispers = model.workflow.toast_whispers().count();
+    let whispers =
+        model.workflow.toast_whispers().count() + model.workflow.toast_purchase_replies().count();
     let live = model.workflow.toast_live_notices().count();
-    (model.settings.toast_notifications && (whispers > 0 || live > 0))
-        .then(|| toast::height(whispers, live, model.resolved_font_size()))
+    (model.settings.toast_notifications
+        && (whispers > 0 || live > 0 || model.workflow.chat_feedback.is_some()))
+    .then(|| toast::height(whispers, live, model.resolved_font_size()))
+}
+
+fn sync_chat_shortcuts(model: &mut Model, resident: &Resident) {
+    model.workflow.chat_shortcut_warnings = resident.set_chat_shortcuts(
+        model
+            .settings
+            .chat_shortcuts
+            .iter()
+            .map(|entry| (entry.hotkey.as_deref(), entry.command.as_str())),
+    );
 }
 
 fn toast_bounds(
     [left, top, right, bottom]: [i32; 4],
     dpi: u32,
     corner: ToastCorner,
+    width: u16,
     height: u16,
 ) -> [i32; 4] {
     let physical = |pixels| {
@@ -985,7 +1112,7 @@ fn toast_bounds(
     let space_y = bottom - top;
     let gap_x = physical(16).min((space_x - 1) / 2);
     let gap_y = physical(16).min((space_y - 1) / 2);
-    let width = physical(toast::WIDTH).min(space_x - 2 * gap_x);
+    let width = physical(width).min(space_x - 2 * gap_x);
     let height = physical(height).min(space_y - 2 * gap_y);
     let x = match corner {
         ToastCorner::TopLeft | ToastCorner::BottomLeft => left + gap_x,
@@ -1568,15 +1695,18 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     use crate::worker::{Event, workflow::WorkflowUpdate};
     use faustx_core::whisper::parse_client_log_line;
 
-    let Some(event) = parse_client_log_line(
-        "@From SelfTestBuyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard.",
-    ) else {
+    let events: Vec<_> = [
+        r#"@From SelfTestBuyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard (stash tab "Normal"; position: left 5, top 12)"#,
+        r#"@From SelfTestBuyerTwo: Hi, I would like to buy your Ring listed for 3 chaos in Standard (stash tab "Quad"; position: left 24, top 24)"#,
+    ].into_iter().filter_map(parse_client_log_line).collect();
+    let count = events.len();
+    if count != 2 {
         return false;
-    };
+    }
     let foreground = ForegroundWindow::capture();
     desktop.model.update(cx, |model, cx| {
         model.receive(Event::Workflow(WorkflowUpdate::MonitoringLog(true)));
-        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(vec![event])));
+        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(events)));
         cx.notify();
     });
     desktop.sync_toast(cx);
@@ -1595,14 +1725,16 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         open.window
             .update(cx, |_, window, _| {
                 let actual = window.viewport_size();
-                let width = px(f32::from(toast::WIDTH));
-                let height = px(f32::from(toast::height(1, 0, theme::DEFAULT_FONT_SIZE)));
+                let width = px(f32::from(toast::width(theme::DEFAULT_FONT_SIZE)));
+                let height = px(f32::from(toast::height(count, 0, theme::DEFAULT_FONT_SIZE)));
                 (width - px(1.)..=width + px(1.)).contains(&actual.width)
                     && (height - px(1.)..=height + px(1.)).contains(&actual.height)
             })
             .unwrap_or(false)
     });
-    println!("toast viewport matches the notification count: {viewport_ok}");
+    println!(
+        "toast viewport matches the notification count with normal and quad stashes: {viewport_ok}"
+    );
     desktop.model.update(cx, |model, cx| {
         model.workflow.dismiss_toasts();
         cx.notify();
@@ -1693,6 +1825,7 @@ mod tests {
     fn anchors_to_each_work_area_corner_and_scales_on_high_dpi() {
         let area = [-1280, -100, 0, 860];
         let height = toast::height(1, 1, theme::DEFAULT_FONT_SIZE);
+        let width = toast::width(theme::DEFAULT_FONT_SIZE);
         assert_eq!(height, 156);
         for (corner, x, y) in [
             (ToastCorner::TopLeft, -1264, -84),
@@ -1700,17 +1833,27 @@ mod tests {
             (ToastCorner::BottomLeft, -1264, 688),
             (ToastCorner::BottomRight, -376, 688),
         ] {
-            assert_eq!(toast_bounds(area, 96, corner, height), [x, y, 360, 156]);
+            assert_eq!(
+                toast_bounds(area, 96, corner, width, height),
+                [x, y, 360, 156]
+            );
         }
         assert_eq!(
-            toast_bounds(area, 144, ToastCorner::BottomRight, height),
+            toast_bounds(area, 144, ToastCorner::BottomRight, width, height),
             [-564, 602, 540, 234]
         );
         assert_eq!(
-            toast_bounds([10, 20, 210, 120], 96, ToastCorner::BottomRight, height),
+            toast_bounds(
+                [10, 20, 210, 120],
+                96,
+                ToastCorner::BottomRight,
+                width,
+                height
+            ),
             [26, 36, 168, 68]
         );
         assert!(toast::height(30, 30, theme::DEFAULT_FONT_SIZE) <= 320);
+        assert_eq!(toast::width(24), 540);
     }
 
     #[test]

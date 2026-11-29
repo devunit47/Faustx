@@ -1,7 +1,7 @@
 use faustx_data::Locale;
-use faustx_win32::{AlertSound, Command, CopyMode};
+use faustx_win32::{AlertSound, ChatShortcutIssue, Command, CopyMode, validate_chat_hotkey_spec};
 use gpui_kit::{
-    Context, Div, ParentElement, SharedString, Styled,
+    Context, Div, ParentElement, SharedString, Styled, Window,
     base::{Disableable, StyledExt},
     component::{
         Sizable,
@@ -21,9 +21,10 @@ use super::{
 };
 use crate::{
     desktop::resize_overlay,
-    model::{Message, Model},
+    model::{Message, Model, valid_chat_template},
     settings::{
-        MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset, ToastCorner, WindowSizePreset,
+        ChatMode, ChatShortcut, MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset,
+        ToastCorner, WindowSizePreset,
     },
     theme,
 };
@@ -42,6 +43,11 @@ impl Overlay {
                 "ホットキー",
                 "Hotkeys",
                 self.hotkey_controls(model, cx),
+            ))
+            .child(card(
+                "チャット操作",
+                "Chat actions",
+                self.chat_controls(model, cx),
             ))
             .child(card(
                 "査定と表示",
@@ -208,6 +214,262 @@ impl Overlay {
                             )
                     }))
             }))
+    }
+
+    fn chat_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().flex().gap_2().children([
+                (ChatMode::Direct, tr(locale, "直接送信", "Send directly")),
+                (ChatMode::CopyOnly, tr(locale, "コピーのみ", "Copy only")),
+            ].into_iter().enumerate().map(|(index, (mode, label))| {
+                Self::model_button(cx, ("chat-mode", index), label, move |model| {
+                    model.settings.chat_mode = mode;
+                }).highlight_selected(model.settings.chat_mode == mode)
+            })))
+            .child(div().font_semibold().child(tr(locale, "チャットコマンドのホットキー", "Chat command hotkeys")))
+            .child(hint(cx, tr(locale,
+                "PoE が前面のときだけ反応します。{last_whisper} は直近の取引ウィスパー、{last_incoming} は直近の全ウィスパーの受信相手です。",
+                "Active only while PoE is focused. {last_whisper} is the last incoming trade whisper sender. {last_incoming} is the last incoming whisper sender.")))
+            .children(model.settings.chat_shortcuts.iter().enumerate().map(|(index, shortcut)| {
+                Self::chat_shortcut_row(index, shortcut, model, cx)
+            }))
+            .child(self.chat_shortcut_editor(locale, cx))
+    }
+
+    fn chat_shortcut_row(
+        index: usize,
+        shortcut: &ChatShortcut,
+        model: &Model,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
+        let draft = shortcut.clone();
+        let warning = model
+            .workflow
+            .chat_shortcut_warnings
+            .iter()
+            .find(|(slot, _)| *slot == index)
+            .map(|(_, issue)| match issue {
+                ChatShortcutIssue::AppraisalConflict => tr(
+                    locale,
+                    "査定ホットキーと重複しています",
+                    "Conflicts with an appraisal hotkey",
+                )
+                .to_owned(),
+                ChatShortcutIssue::ChatConflict => tr(
+                    locale,
+                    "別のチャットホットキーと重複しています",
+                    "Conflicts with another chat hotkey",
+                )
+                .to_owned(),
+                ChatShortcutIssue::Invalid(error) => format!(
+                    "{} · {error}",
+                    tr(locale, "無効なホットキー", "Invalid hotkey")
+                ),
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child(format!(
+                        "{} · {} · {}",
+                        shortcut.name,
+                        shortcut.command,
+                        shortcut.hotkey.as_deref().unwrap_or(tr(
+                            locale,
+                            "未割り当て",
+                            "Unassigned"
+                        ))
+                    )))
+                    .child(
+                        Button::new(("edit-chat-shortcut", index))
+                            .small()
+                            .label(tr(locale, "編集", "Edit"))
+                            .on_click(cx.listener(move |overlay, _, window, cx| {
+                                overlay.set_chat_editor(Some(index), Some(&draft), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("delete-chat-shortcut", index))
+                            .small()
+                            .label(tr(locale, "削除", "Delete"))
+                            .on_click(cx.listener(move |overlay, _, window, cx| {
+                                overlay.update_model(cx, |model| {
+                                    if index < model.settings.chat_shortcuts.len() {
+                                        model.settings.chat_shortcuts.remove(index);
+                                    }
+                                });
+                                if let Some(editing) = overlay.chat_shortcut_edit {
+                                    if index == editing {
+                                        overlay.set_chat_editor(None, None, window, cx);
+                                    } else if index < editing {
+                                        overlay.chat_shortcut_edit = Some(editing - 1);
+                                    }
+                                }
+                                drop(overlay.commands.unbounded_send(Command::SyncChatShortcuts));
+                            })),
+                    ),
+            )
+            .children(warning.map(|warning| hint(cx, warning)))
+    }
+
+    fn chat_shortcut_editor(&self, locale: Locale, cx: &Context<Self>) -> Div {
+        let fields = [
+            Field::ChatShortcutName,
+            Field::ChatShortcutCommand,
+            Field::ChatShortcutKey,
+        ];
+        let [name, command, key] = fields.map(|field| self.value(field).trim());
+        let key = (!key.is_empty())
+            .then(|| validate_chat_hotkey_spec(key))
+            .transpose();
+        let valid_command = valid_chat_template(command);
+        let editing = self.chat_shortcut_edit.is_some();
+        let enabled = !name.is_empty()
+            && valid_command
+            && key.is_ok()
+            && fields.iter().all(|&field| !self.is_composing(field));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div().flex().flex_wrap().gap_2().children(
+                    [
+                        (fields[0], tr(locale, "表示名", "Display name"), 130.),
+                        (fields[1], tr(locale, "コマンド文", "Command"), 230.),
+                        (
+                            fields[2],
+                            tr(locale, "ホットキー（任意）", "Hotkey (optional)"),
+                            145.,
+                        ),
+                    ]
+                    .map(|(field, label, width)| {
+                        div()
+                            .w(px(width))
+                            .child(hint(cx, label))
+                            .child(Input::new(self.input(field)).small().aria_label(label))
+                    }),
+                ),
+            )
+            .children(key.as_ref().err().map(|error| {
+                hint(
+                    cx,
+                    format!(
+                        "{} · {error}",
+                        tr(locale, "無効なホットキー", "Invalid hotkey")
+                    ),
+                )
+            }))
+            .when(!command.is_empty() && !valid_command, |editor| {
+                editor.child(hint(
+                    cx,
+                    tr(
+                        locale,
+                        "コマンドを有効なプレースホルダを使った 1 行で入力してください。",
+                        "Enter a single command with valid placeholders.",
+                    ),
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("save-chat-shortcut")
+                            .small()
+                            .disabled(!enabled)
+                            .label(if editing {
+                                tr(locale, "保存", "Save")
+                            } else {
+                                tr(locale, "追加", "Add")
+                            })
+                            .on_click(cx.listener(|overlay, _, window, cx| {
+                                overlay.save_chat_shortcut(window, cx);
+                            })),
+                    )
+                    .when(editing, |row| {
+                        row.child(
+                            Button::new("cancel-chat-shortcut")
+                                .small()
+                                .label(tr(locale, "キャンセル", "Cancel"))
+                                .on_click(cx.listener(|overlay, _, window, cx| {
+                                    overlay.set_chat_editor(None, None, window, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn save_chat_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = {
+            let name = self.value(Field::ChatShortcutName).trim();
+            let command = self.value(Field::ChatShortcutCommand).trim();
+            let key = self.value(Field::ChatShortcutKey).trim();
+            let Ok(hotkey) = (!key.is_empty())
+                .then(|| validate_chat_hotkey_spec(key))
+                .transpose()
+            else {
+                return;
+            };
+            if name.is_empty() || !valid_chat_template(command) {
+                return;
+            }
+            ChatShortcut {
+                name: name.to_owned(),
+                command: command.to_owned(),
+                hotkey,
+            }
+        };
+        self.update_model(cx, |model| {
+            if let Some(index) = self.chat_shortcut_edit {
+                if let Some(shortcut) = model.settings.chat_shortcuts.get_mut(index) {
+                    *shortcut = draft;
+                }
+            } else {
+                model.settings.chat_shortcuts.push(draft);
+            }
+        });
+        self.set_chat_editor(None, None, window, cx);
+        drop(self.commands.unbounded_send(Command::SyncChatShortcuts));
+    }
+
+    fn set_chat_editor(
+        &mut self,
+        index: Option<usize>,
+        shortcut: Option<&ChatShortcut>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_shortcut_edit = index;
+        let [name, command, key] = shortcut.map_or([""; 3], |shortcut| {
+            [
+                shortcut.name.as_str(),
+                shortcut.command.as_str(),
+                shortcut.hotkey.as_deref().unwrap_or_default(),
+            ]
+        });
+        for (field, value) in [
+            (Field::ChatShortcutName, name),
+            (Field::ChatShortcutCommand, command),
+            (Field::ChatShortcutKey, key),
+        ] {
+            self.values[field as usize] = value.to_owned().into();
+            self.preedit[field as usize] = None;
+            self.input(field).update(cx, |input, cx| {
+                input.set_value(value.to_owned(), window, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn toast_controls(model: &Model, cx: &Context<Self>) -> Div {

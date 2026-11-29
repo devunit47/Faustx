@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 fn whisper(line: &str) -> Option<TradeWhisper> {
     parse_client_log_line(line).and_then(|event| match event {
         ClientLogEvent::TradeWhisper(whisper) => Some(whisper),
-        ClientLogEvent::Area(_) => None,
+        _ => None,
     })
 }
 
@@ -38,6 +38,7 @@ fn parses_bilingual_trade_whispers_with_tab_coordinates() {
         "1.5 divine in Hardcore Standard (stash tab \"~price 1.5 divine\"; position: left 5, top 12)"
     )).unwrap();
     assert_eq!(en.direction, WhisperDirection::Incoming);
+    assert_eq!(en.log_timestamp.as_deref(), Some("2026/11/27 10:00:00"));
     assert_eq!(en.player, "Buyer");
     assert_eq!(en.item_name, "Ailment Loop");
     close(en.price_amount.unwrap(), 1.5);
@@ -52,6 +53,7 @@ fn parses_bilingual_trade_whispers_with_tab_coordinates() {
         "@To Player: こんにちは、スタンダードで3 カオスオーブで出品されているあなたの指輪を購入したいです（スタッシュタブ「倉庫」、位置：左２、上４）",
     ).unwrap();
     assert_eq!(ja.direction, WhisperDirection::Outgoing);
+    assert_eq!(ja.log_timestamp, None);
     assert_eq!(ja.player, "Player");
     assert_eq!(ja.item_name, "指輪");
     close(ja.price_amount.unwrap(), 3.0);
@@ -95,7 +97,11 @@ fn parses_unpriced_whispers_exchange_and_area_events() {
             }))
         );
     }
-    assert!(parse_client_log_line("@From Player: Person has joined the area.").is_none());
+    assert!(matches!(
+        parse_client_log_line("@From Player: Person has joined the area."),
+        Some(ClientLogEvent::IncomingWhisper { player, message })
+            if player == "Player" && message == "Person has joined the area."
+    ));
     assert!(
         parse_client_log_line("#Player: @From Buyer: Hi, I would like to buy your Ring").is_none()
     );
