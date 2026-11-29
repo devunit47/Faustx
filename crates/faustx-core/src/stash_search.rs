@@ -1,0 +1,246 @@
+use crate::{
+    ParsedModifier,
+    modifier::{after_number, modifier_text, take_decimal},
+};
+
+/// 要確認: PoE 1 / PoE 2 の検索欄で許容される正確な文字数。
+pub const STASH_SEARCH_LIMIT: usize = 50;
+const TEXT_FRAGMENT_CHARS: usize = 24;
+const NUMBER_CONTEXT_CHARS: usize = 15;
+
+/// Uses the modifier text from the original clipboard language.
+#[must_use]
+pub fn stash_search<'a>(
+    modifiers: impl IntoIterator<Item = (&'a ParsedModifier, Option<f64>)>,
+) -> String {
+    let mut terms = Vec::new();
+    for (modifier, minimum) in modifiers {
+        if let Some(pattern) = modifier_pattern(modifier, minimum)
+            && !terms.contains(&pattern)
+        {
+            terms.push(pattern);
+        }
+    }
+    terms
+        .iter()
+        .map(|term| format!("\"{term}\""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn modifier_pattern(modifier: &ParsedModifier, minimum: Option<f64>) -> Option<String> {
+    let lines: Vec<_> = modifier
+        .raw_text
+        .lines()
+        .map(|line| modifier_text(line, modifier.kind).0)
+        .collect();
+    if let [line] = lines.as_slice()
+        && let [roll] = modifier.values.as_slice()
+        && roll.fract() == 0.0
+        && *roll >= 0.0
+        && let Some(minimum) =
+            minimum.filter(|value| value.is_finite() && *value >= 0.0 && *value < 1_000_000.0)
+        && let Some((before, token, after)) = single_number(line)
+    {
+        let left = tail(before, NUMBER_CONTEXT_CHARS);
+        let right = head(after, NUMBER_CONTEXT_CHARS);
+        if left.chars().chain(right.chars()).any(char::is_alphabetic) {
+            let left = if token.starts_with('+') {
+                format!("{}\\+", escape(left))
+            } else if left.is_empty() {
+                "\\b".into()
+            } else {
+                escape(left)
+            };
+            let right = if right.is_empty() {
+                "\\b".into()
+            } else {
+                escape(right)
+            };
+            return Some(format!(
+                "{left}{}{right}",
+                at_least(&minimum.ceil().to_string())
+            ));
+        }
+    }
+
+    lines
+        .into_iter()
+        .flat_map(text_fragments)
+        .map(str::trim)
+        .filter(|text| text.chars().any(char::is_alphabetic))
+        .max_by_key(|text| text.chars().filter(|ch| ch.is_alphabetic()).count())
+        .map(|text| escape(head(text, TEXT_FRAGMENT_CHARS).trim_end()))
+}
+
+fn next_number(text: &str) -> Option<(usize, &str, &str)> {
+    text.char_indices().find_map(|(index, _)| {
+        let candidate = &text[index..];
+        let remainder = after_number(candidate)?;
+        Some((index, candidate, remainder))
+    })
+}
+
+fn single_number(text: &str) -> Option<(&str, &str, &str)> {
+    let (start, candidate, after) = next_number(text)?;
+    let (_, after_decimal) = take_decimal(candidate)?;
+    let token = &candidate[..candidate.len() - after_decimal.len()];
+    (next_number(after).is_none()
+        && token
+            .strip_prefix('+')
+            .unwrap_or(token)
+            .bytes()
+            .all(|byte| byte.is_ascii_digit()))
+    .then_some((&text[..start], token, after))
+}
+
+fn text_fragments(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        if let Some((index, _, remainder)) = next_number(text) {
+            let fragment = &text[..index];
+            text = remainder;
+            Some(fragment)
+        } else {
+            Some(std::mem::take(&mut text))
+        }
+    })
+}
+
+fn head(text: &str, count: usize) -> &str {
+    text.char_indices()
+        .nth(count)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+fn tail(text: &str, count: usize) -> &str {
+    text.char_indices()
+        .rev()
+        .nth(count - 1)
+        .map_or(text, |(start, _)| &text[start..])
+}
+
+fn escape(text: &str) -> String {
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        if ch == '"' {
+            escaped.push_str("\\x22");
+            continue;
+        }
+        if r"\.^$|?*+()[]{}".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn digits(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => r"\d".into(),
+        _ => format!(r"\d{{{count}}}"),
+    }
+}
+
+fn digit_range(low: u8) -> String {
+    match low {
+        b'0' => r"\d".into(),
+        b'9' => "9".into(),
+        _ => format!("[{}-9]", char::from(low)),
+    }
+}
+
+// Each alternative fixes the prefix up to the first digit above the minimum.
+fn at_least(minimum: &str) -> String {
+    let mut alternatives = Vec::new();
+    for (index, digit) in minimum.bytes().enumerate().rev() {
+        let remaining = minimum.len() - index - 1;
+        if minimum.as_bytes()[index + 1..]
+            .iter()
+            .all(|&digit| digit == b'0')
+        {
+            alternatives.clear();
+            alternatives.push(format!(
+                "{}{}{}",
+                &minimum[..index],
+                digit_range(digit),
+                digits(remaining)
+            ));
+        } else if digit < b'9' {
+            alternatives.push(format!(
+                "{}{}{}",
+                &minimum[..index],
+                digit_range(digit + 1),
+                digits(remaining)
+            ));
+        }
+    }
+    alternatives.push(format!(r"\d{{{},}}", minimum.len() + 1));
+    format!("({})", alternatives.join("|"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GameVersion, parse_item_text};
+    use faustx_data::Catalog;
+
+    fn modifier(text: &str) -> ParsedModifier {
+        let input =
+            format!("Item Class: Maps\nRarity: Rare\nStorm Expanse\nDunes Map\n--------\n{text}");
+        parse_item_text(&input, &Catalog::default(), Some(GameVersion::Poe1))
+            .unwrap()
+            .modifiers
+            .remove(0)
+    }
+
+    #[test]
+    fn generates_integer_thresholds_across_digit_boundaries() {
+        for (minimum, expected) in [
+            ("0", r"(\d|\d{2,})"),
+            ("9", r"(9|\d{2,})"),
+            ("70", r"([7-9]\d|\d{3,})"),
+            ("73", r"(7[3-9]|[8-9]\d|\d{3,})"),
+            ("99", r"(99|\d{3,})"),
+            ("100", r"([1-9]\d{2}|\d{4,})"),
+            ("107", r"(10[7-9]|1[1-9]\d|[2-9]\d{2}|\d{4,})"),
+            ("9999", r"(9999|\d{5,})"),
+        ] {
+            assert_eq!(at_least(minimum), expected);
+        }
+    }
+
+    #[test]
+    fn uses_raw_language_and_joins_distinct_quoted_terms() {
+        let en = modifier("+80(70-90)% to Fire Resisance (implicit)");
+        let ja = modifier("モンスターのダメージが80%増加する");
+        let search = stash_search([(&en, Some(69.5)), (&ja, Some(70.0)), (&en, Some(70.0))]);
+        assert_eq!(
+            search,
+            r#""\+([7-9]\d|\d{3,})% to Fire Resis" "モンスターのダメージが([7-9]\d|\d{3,})%増加する""#
+        );
+        assert!(search.chars().count() > STASH_SEARCH_LIMIT);
+    }
+
+    #[test]
+    fn falls_back_to_literal_text_when_a_range_is_unsupported() {
+        for (line, expected) in [
+            ("Adds 12 to 29 Cold Damage", "\"Cold Damage\""),
+            (
+                "Enemies have -15% Chaos Resistance",
+                "\"% Chaos Resistance\"",
+            ),
+            ("10.5% increased Speed", "\"% increased Speed\""),
+            (
+                "Immune to \"Freeze\" [Map]",
+                r#""Immune to \x22Freeze\x22 \[Map\]""#,
+            ),
+        ] {
+            assert_eq!(stash_search([(&modifier(line), Some(10.0))]), expected);
+        }
+        assert!(stash_search([]).is_empty());
+    }
+}

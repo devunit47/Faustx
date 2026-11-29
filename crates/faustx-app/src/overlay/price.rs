@@ -16,6 +16,7 @@ use faustx_core::{
     ListedWithin, Locale, ParsedItem, ParsedModifier, ReferenceError, ReferencePrice,
     ReferencePriceResult, ReferenceSource, StatKind, TradeStatus, UnidentifiedCandidate,
     danger_mod::{DangerMod, supports_danger_mods},
+    stash_search::{STASH_SEARCH_LIMIT, stash_search},
     supports_reference_price,
     trade_client::{
         LISTINGS_PER_FETCH, PriceCheckResult, PriceSummary, summarize_listings,
@@ -149,6 +150,11 @@ impl Overlay {
         };
         panel
             .child(self.modifiers(selection, model, palette, cx))
+            .when(
+                selection.preset == AppraisalPreset::Finished
+                    && !selection.item.modifiers.is_empty(),
+                |panel| panel.child(Self::stash_search_controls(selection, locale, palette, cx)),
+            )
             .child(self.search_bar(model, cx))
             .children(
                 model
@@ -156,6 +162,62 @@ impl Overlay {
                     .as_ref()
                     .map(|prices| self.price_results(prices, model, palette, cx)),
             )
+    }
+
+    fn stash_search_controls(
+        selection: &ItemSelection,
+        locale: Locale,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let query = stash_search(selection.item.modifiers.iter().enumerate().filter_map(
+            |(index, modifier)| {
+                let row = ModRow::Modifier(index);
+                selection.row_selected(row).then(|| {
+                    let minimum = selection.bounds(row).effective_min(
+                        modifier.trade_value(),
+                        selection.margin,
+                        modifier.negated,
+                    );
+                    (modifier, minimum)
+                })
+            },
+        ));
+        let count = query.chars().count();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("copy-stash-search")
+                    .secondary()
+                    .small()
+                    .label(tr(locale, "スタッシュ検索をコピー", "Copy stash search"))
+                    .tooltip(tr(
+                        locale,
+                        "選択した個別 Mod を、コピー元の言語で検索します",
+                        "Search for selected individual modifiers in the copied item's language",
+                    ))
+                    .disabled(query.is_empty())
+                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                        overlay.copy_price_text(
+                            &query,
+                            Message::new("スタッシュ検索をコピーしました", "Stash search copied"),
+                            cx,
+                        );
+                    })),
+            )
+            .when(count > 0, |row| {
+                row.child(hint(cx, format!("{count} / {STASH_SEARCH_LIMIT}")).text_xs())
+            })
+            .when(count > STASH_SEARCH_LIMIT, |row| {
+                row.child(div().text_xs().text_color(rgb(palette.danger)).child(tr(
+                    locale,
+                    "想定の文字数上限を超えています",
+                    "Exceeds the estimated character limit",
+                )))
+            })
     }
 
     fn currency_panel(
