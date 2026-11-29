@@ -173,7 +173,6 @@ pub struct ChatShortcut {
 
 fn default_chat_shortcuts() -> Vec<ChatShortcut> {
     [
-        ("/hideout", "/hideout", Some("F5")),
         ("/exit", "/exit", None),
         ("@ thanks", "@{last_whisper} thanks", None),
     ]
@@ -538,7 +537,7 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn legacy_settings_enable_direct_chat_and_only_bind_f5() -> serde_json::Result<()> {
+    fn legacy_settings_enable_direct_chat_without_default_hotkeys() -> serde_json::Result<()> {
         let settings: Settings = serde_json::from_str(r#"{"schema_version":1}"#)?;
         assert_eq!(settings.chat_mode, ChatMode::Direct);
         assert_eq!(
@@ -547,11 +546,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|entry| (entry.command.as_str(), entry.hotkey.as_deref()))
                 .collect::<Vec<_>>(),
-            vec![
-                ("/hideout", Some("F5")),
-                ("/exit", None),
-                ("@{last_whisper} thanks", None)
-            ]
+            vec![("/exit", None), ("@{last_whisper} thanks", None)]
         );
         let settings: Settings = serde_json::from_str(
             r#"{"schema_version":1,"chat_mode":"copy_only","chat_shortcuts":[]}"#,
