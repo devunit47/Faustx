@@ -24,6 +24,28 @@ pub(super) struct ListingRow<'a> {
 }
 
 impl ListingRow<'_> {
+    pub fn purchase_whisper_tooltip(&self, locale: Locale) -> &'static str {
+        if self.first_listing.purchase_whisper().is_some() {
+            tr(
+                locale,
+                "クリックで購入ウィスパーをコピー",
+                "Click to copy the purchase whisper",
+            )
+        } else if self.first_listing.instant_buyout {
+            tr(
+                locale,
+                "即買い出品には購入ウィスパーがありません",
+                "Instant buyout has no purchase whisper",
+            )
+        } else {
+            tr(
+                locale,
+                "購入ウィスパーが取得できませんでした",
+                "No purchase whisper was received",
+            )
+        }
+    }
+
     pub fn first_detailed_item(&self) -> Option<(&PriceListing, &ListingItemDetails)> {
         let listing = self.detailed_item?;
         Some((listing, listing.item_details.as_ref()?))

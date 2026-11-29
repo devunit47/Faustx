@@ -2737,7 +2737,7 @@ impl Overlay {
                     .as_ref()
                     .and_then(|fixture| fixture.row_probe(index)),
             );
-            section = section.child(attach_listing_actions(row, &listing, revision, locale, cx));
+            section = section.child(attach_listing_actions(row, &listing, revision, cx));
         }
         section.child(
             section_body()
@@ -2923,7 +2923,6 @@ fn attach_listing_actions(
     row: Div,
     listing: &ListingRow<'_>,
     revision: u64,
-    locale: Locale,
     cx: &Context<Overlay>,
 ) -> impl IntoElement {
     let whisper = listing.first_listing.purchase_whisper().map(str::to_owned);
@@ -3040,25 +3039,7 @@ fn listing_price_cell(
     show_badge_tooltips: bool,
     cx: &Context<Overlay>,
 ) -> Div {
-    let whisper_hint = if listing.first_listing.purchase_whisper().is_some() {
-        tr(
-            locale,
-            "クリックで購入ウィスパーをコピー",
-            "Click to copy the purchase whisper",
-        )
-    } else if listing.first_listing.instant_buyout {
-        tr(
-            locale,
-            "即買い出品には購入ウィスパーがありません",
-            "Instant buyout has no purchase whisper",
-        )
-    } else {
-        tr(
-            locale,
-            "購入ウィスパーが取得できませんでした",
-            "No purchase whisper was received",
-        )
-    };
+    let whisper_hint = listing.purchase_whisper_tooltip(locale);
     let mut price = currency.to_owned();
     if listing.count > 1 {
         use std::fmt::Write as _;
