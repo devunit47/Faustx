@@ -4,6 +4,7 @@ mod equipment;
 #[cfg(test)]
 mod hidden_mod_tests;
 mod key_mods;
+mod update_check;
 mod workflow;
 
 use std::{
@@ -1048,6 +1049,7 @@ pub struct Model {
     pub available_fonts: Vec<String>,
     pub settings_warning: Option<String>,
     pub settings_save_warning: Option<String>,
+    pub update_check: update_check::UpdateCheck,
     saved_settings: Settings,
     pub busy: bool,
     leagues: HashMap<GameVersion, Vec<String>>,
@@ -1120,6 +1122,7 @@ impl Model {
             settings,
             settings_warning,
             settings_save_warning: None,
+            update_check: update_check::UpdateCheck::default(),
             themes,
             available_fonts: Vec::new(),
             busy: false,
@@ -4663,6 +4666,7 @@ mod tests {
                 seller_status: faustx_core::trade_client::SellerStatus::Unknown,
                 tab_wide_price: false,
                 instant_buyout: false,
+                whisper: None,
                 item_details: None,
                 indexed_at: None,
                 item_name: "Ring".into(),

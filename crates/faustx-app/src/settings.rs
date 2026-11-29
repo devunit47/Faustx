@@ -64,6 +64,91 @@ pub struct Settings {
     // Retained for schema v1 compatibility. Corruption is now set per item.
     pub saved_corrupted: CorruptedFilter,
     pub saved_mod_margin: u8,
+    #[serde(default)]
+    pub danger_mods: DangerMods,
+    #[serde(default)]
+    pub updates: UpdateSettings,
+}
+
+const UPDATE_REPOSITORY: Option<&str> = None;
+const UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub repository: Option<String>,
+    pub check_on_startup: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous: Option<CheckedRelease>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            repository: None,
+            check_on_startup: true,
+            previous: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CheckedRelease {
+    pub repository: String,
+    pub checked_at: u64,
+    pub cache: faustx_core::releases::ReleaseCache,
+}
+
+impl UpdateSettings {
+    pub fn release_repository(&self) -> Option<&str> {
+        self.repository
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .or(UPDATE_REPOSITORY)
+            .filter(|name| faustx_core::releases::valid_repository(name))
+    }
+
+    pub fn previous_check(&self) -> Option<&CheckedRelease> {
+        self.previous.as_ref().filter(|previous| {
+            self.release_repository()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&previous.repository))
+        })
+    }
+
+    pub fn startup_check_due(&self, now: u64) -> bool {
+        self.release_repository().is_some()
+            && self.check_on_startup
+            && self.previous_check().is_none_or(|previous| {
+                now < previous.checked_at || now - previous.checked_at >= UPDATE_INTERVAL_SECS
+            })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DangerMods {
+    poe1: Vec<faustx_core::danger_mod::DangerMod>,
+    poe2: Vec<faustx_core::danger_mod::DangerMod>,
+}
+
+impl DangerMods {
+    pub fn for_game(&self, game: GameVersion) -> &[faustx_core::danger_mod::DangerMod] {
+        match game {
+            GameVersion::Poe1 => &self.poe1,
+            GameVersion::Poe2 => &self.poe2,
+        }
+    }
+
+    pub fn for_game_mut(
+        &mut self,
+        game: GameVersion,
+    ) -> &mut Vec<faustx_core::danger_mod::DangerMod> {
+        match game {
+            GameVersion::Poe1 => &mut self.poe1,
+            GameVersion::Poe2 => &mut self.poe2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -211,6 +296,8 @@ impl Default for Settings {
             saved_listed_within: ListedWithin::default(),
             saved_corrupted: CorruptedFilter::default(),
             saved_mod_margin: 10,
+            danger_mods: DangerMods::default(),
+            updates: UpdateSettings::default(),
         }
     }
 }
@@ -697,6 +784,42 @@ pub(crate) mod tests {
 
         fs::write(&path, serde_json::to_vec(&settings)?)?;
         assert_eq!(Settings::load(Some(&directory.0)), (saved, None));
+        Ok(())
+    }
+
+    #[test]
+    fn release_checks_use_the_current_repository_and_a_24_hour_interval() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let mut settings = Settings::default();
+        assert!(settings.updates.check_on_startup);
+        assert_eq!(
+            settings.updates.startup_check_due(100),
+            UPDATE_REPOSITORY.is_some()
+        );
+        settings.updates.repository = Some("owner/repo".into());
+        assert!(settings.updates.startup_check_due(100));
+        settings.updates.previous = Some(CheckedRelease {
+            repository: "Owner/Repo".into(),
+            checked_at: 100,
+            cache: faustx_core::releases::ReleaseCache::default(),
+        });
+        settings.save(&directory.0)?;
+        let (mut settings, warning) = Settings::load(Some(&directory.0));
+        assert!(warning.is_none());
+        assert!(
+            !settings
+                .updates
+                .startup_check_due(100 + UPDATE_INTERVAL_SECS - 1)
+        );
+        assert!(
+            settings
+                .updates
+                .startup_check_due(100 + UPDATE_INTERVAL_SECS)
+        );
+        settings.updates.repository = Some("owner/other-repo".into());
+        assert!(settings.updates.startup_check_due(100));
+        settings.updates.check_on_startup = false;
+        assert!(!settings.updates.startup_check_due(100));
         Ok(())
     }
 

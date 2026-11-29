@@ -15,6 +15,8 @@ use faustx_core::{
     AffixKind, CorruptedFilter, EquipmentMetrics, FracturedFilter, GameVersion, ItemRarity,
     ListedWithin, Locale, ParsedItem, ParsedModifier, ReferenceError, ReferencePrice,
     ReferencePriceResult, ReferenceSource, StatKind, TradeStatus, UnidentifiedCandidate,
+    danger_mod::{DangerMod, supports_danger_mods},
+    stash_search::{STASH_SEARCH_LIMIT, stash_search},
     supports_reference_price,
     trade_client::{
         LISTINGS_PER_FETCH, PriceCheckResult, PriceSummary, summarize_listings,
@@ -48,7 +50,7 @@ use super::{
     kind_tag, pill_badge, section_body, section_card, section_header, segment, tr,
 };
 use crate::model::{
-    AppraisalPreset, HiddenModReason, ItemSelection, MinimumFilter, ModRow, Model,
+    AppraisalPreset, HiddenModReason, ItemSelection, Message, MinimumFilter, ModRow, Model,
     display_base_type, display_item_name, unknown_base_type,
 };
 use crate::theme::{Palette, category_text, readable_text, tint};
@@ -147,7 +149,12 @@ impl Overlay {
             );
         };
         panel
-            .child(self.modifiers(selection, locale, palette, cx))
+            .child(self.modifiers(selection, model, palette, cx))
+            .when(
+                selection.preset == AppraisalPreset::Finished
+                    && !selection.item.modifiers.is_empty(),
+                |panel| panel.child(Self::stash_search_controls(selection, locale, palette, cx)),
+            )
             .child(self.search_bar(model, cx))
             .children(
                 model
@@ -155,6 +162,62 @@ impl Overlay {
                     .as_ref()
                     .map(|prices| self.price_results(prices, model, palette, cx)),
             )
+    }
+
+    fn stash_search_controls(
+        selection: &ItemSelection,
+        locale: Locale,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let query = stash_search(selection.item.modifiers.iter().enumerate().filter_map(
+            |(index, modifier)| {
+                let row = ModRow::Modifier(index);
+                selection.row_selected(row).then(|| {
+                    let minimum = selection.bounds(row).effective_min(
+                        modifier.trade_value(),
+                        selection.margin,
+                        modifier.negated,
+                    );
+                    (modifier, minimum)
+                })
+            },
+        ));
+        let count = query.chars().count();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("copy-stash-search")
+                    .secondary()
+                    .small()
+                    .label(tr(locale, "スタッシュ検索をコピー", "Copy stash search"))
+                    .tooltip(tr(
+                        locale,
+                        "選択した個別 Mod を、コピー元の言語で検索します",
+                        "Search for selected individual modifiers in the copied item's language",
+                    ))
+                    .disabled(query.is_empty())
+                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                        overlay.copy_price_text(
+                            &query,
+                            Message::new("スタッシュ検索をコピーしました", "Stash search copied"),
+                            cx,
+                        );
+                    })),
+            )
+            .when(count > 0, |row| {
+                row.child(hint(cx, format!("{count} / {STASH_SEARCH_LIMIT}")).text_xs())
+            })
+            .when(count > STASH_SEARCH_LIMIT, |row| {
+                row.child(div().text_xs().text_color(rgb(palette.danger)).child(tr(
+                    locale,
+                    "想定の文字数上限を超えています",
+                    "Exceeds the estimated character limit",
+                )))
+            })
     }
 
     fn currency_panel(
@@ -571,18 +634,39 @@ impl Overlay {
     fn modifiers(
         &self,
         selection: &ItemSelection,
-        locale: Locale,
+        model: &Model,
         palette: Palette,
         cx: &Context<Self>,
     ) -> Div {
+        let locale = model.locale;
+        let registered = model.settings.danger_mods.for_game(selection.item.game);
+        let danger = danger_mods(&selection.item, registered);
+        let warning_count = danger
+            .iter()
+            .flatten()
+            .filter(|(_, marked)| *marked)
+            .count();
+        let danger_for_row = |row| match row {
+            ModRow::Modifier(index) => danger.as_ref()?.get(index),
+            _ => None,
+        };
         let total = selection.rows().count();
-        let mut section = section_card(palette).child(condition_toolbar(
-            selection,
-            self.roll_layout_check.as_ref(),
-            locale,
-            palette,
-            cx,
-        ));
+        let mut section = section_card(palette)
+            .child(condition_toolbar(
+                selection,
+                self.roll_layout_check.as_ref(),
+                locale,
+                palette,
+                cx,
+            ))
+            .when(warning_count != 0, |section| {
+                section.child(div().px_2().py_1().text_color(rgb(palette.danger)).child(
+                    match locale {
+                        Locale::Ja => format!("危険 Mod: {warning_count} 件"),
+                        Locale::En => format!("Dangerous mods: {warning_count}"),
+                    },
+                ))
+            });
         if selection.preset == AppraisalPreset::BaseItem {
             return section.child(
                 hint(
@@ -608,7 +692,7 @@ impl Overlay {
             );
         }
         let hidden_count = selection.hidden_filter_count();
-        if !selection.show_hidden_mods && hidden_count == total {
+        if !selection.show_hidden_mods && hidden_count == total && warning_count == 0 {
             let message = match locale {
                 Locale::Ja => format!("採用されにくい条件が {hidden_count} 件非表示です"),
                 Locale::En => format!("{hidden_count} low-priority filters hidden"),
@@ -636,9 +720,19 @@ impl Overlay {
                     .filter(|(_, modifier)| modifier.kind != StatKind::Implicit)
                     .map(|(index, _)| ModRow::Modifier(index)),
             )
-            .filter(|&row| selection.is_row_visible(row))
+            .filter(|&row| {
+                selection.is_row_visible(row)
+                    || danger_for_row(row).is_some_and(|(_, marked)| *marked)
+            })
         {
-            section = section.child(self.condition_row(selection, row, locale, palette, cx));
+            section = section.child(self.condition_row(
+                selection,
+                row,
+                danger_for_row(row),
+                locale,
+                palette,
+                cx,
+            ));
         }
         section
     }
@@ -647,6 +741,7 @@ impl Overlay {
         &self,
         selection: &ItemSelection,
         row: ModRow,
+        danger: Option<&(DangerMod, bool)>,
         locale: Locale,
         palette: Palette,
         cx: &Context<Self>,
@@ -703,20 +798,7 @@ impl Overlay {
                 )
             }
         };
-        let (id, name) = match row {
-            ModRow::Modifier(index) => (
-                ("mod-check", index),
-                selection.item.modifiers[index].raw_text.clone(),
-            ),
-            ModRow::Pseudo(index) => (
-                ("pseudo-check", index),
-                selection.item.pseudos[index].label.get(locale).to_owned(),
-            ),
-            ModRow::Equipment(index) => (
-                ("equipment-check", index),
-                selection.equipment[index].label(locale).to_owned(),
-            ),
-        };
+        let (id, name) = condition_checkbox_label(selection, row, locale);
         let check = Checkbox::new(id)
             .tooltip(tr(locale, "この条件を検索に使う", "Use this search filter"))
             .accessibility_label(name)
@@ -727,9 +809,13 @@ impl Overlay {
                     model.update_trade_filters(|item| item.set_row_selected(row, *checked));
                 });
             }));
+        let marked = danger.is_some_and(|(_, marked)| *marked);
         table_row(cx)
             .when(selection.row_selected(row), |row| {
                 row.bg(rgb(tint(palette.panel, palette.accent, 11)))
+            })
+            .when(marked, |row| {
+                row.bg(rgb(tint(palette.panel, palette.danger, 24)))
             })
             .child(div().w(px(20.)).flex_shrink_0().child(check))
             .child(
@@ -741,10 +827,14 @@ impl Overlay {
             )
             .child(tier_cell(tier, palette, cx))
             .child(
-                text.flex_1()
+                text.when(marked, |text| text.text_color(rgb(palette.danger)))
+                    .flex_1()
                     .min_w_0()
                     .children(self.roll_slider(selection, row, locale, cx)),
             )
+            .children(danger.map(|(entry, marked)| {
+                danger_mod_button(id.1, selection.item.game, entry, *marked, locale, cx)
+            }))
             .child(self.mod_bounds_controls(row, matched, locale))
     }
 
@@ -2625,7 +2715,7 @@ impl Overlay {
         let rows = listing_rows(listings, grouped, model.price_search_status);
         let amount_width = listing_amount_width(rows.iter().map(|row| row.amount));
         for (index, listing) in rows.into_iter().enumerate() {
-            let detailed_item = (!grouped).then(|| listing.first_detailed_item()).flatten();
+            let has_card = listing.first_detailed_item().is_some();
             let row = result_cells(
                 cx,
                 listing_price_cell(
@@ -2634,7 +2724,7 @@ impl Overlay {
                     index,
                     locale,
                     palette,
-                    (detailed_item.is_none(), model.settings.hide_seller_names),
+                    (!has_card, model.settings.hide_seller_names),
                     cx,
                 ),
                 div().child(listing.level_label()),
@@ -2647,18 +2737,7 @@ impl Overlay {
                     .as_ref()
                     .and_then(|fixture| fixture.row_probe(index)),
             );
-            if let Some((item, _)) = detailed_item {
-                let id = SharedString::from(item.id.clone());
-                section = section.child(div().id(("listing-results", revision)).child(
-                    row.id(id.clone()).on_hover(cx.listener(
-                        move |overlay, hovered, window, cx| {
-                            overlay.listing_hover_changed(&id, revision, *hovered, window, cx);
-                        },
-                    )),
-                ));
-            } else {
-                section = section.child(row);
-            }
+            section = section.child(attach_listing_actions(row, &listing, revision, cx));
         }
         section.child(
             section_body()
@@ -2755,6 +2834,117 @@ impl Overlay {
             cx.notify();
         });
     }
+
+    fn copy_price_text(&self, text: &str, success: Message, cx: &mut Context<Self>) {
+        let result = faustx_win32::write_clipboard_text(text);
+        self.model.update(cx, |model, cx| {
+            model.status = if result.is_ok() {
+                success
+            } else {
+                Message::new(
+                    "クリップボードにコピーできませんでした",
+                    "Could not copy to the clipboard",
+                )
+            };
+            cx.notify();
+        });
+    }
+}
+
+fn condition_checkbox_label(
+    selection: &ItemSelection,
+    row: ModRow,
+    locale: Locale,
+) -> ((&'static str, usize), String) {
+    match row {
+        ModRow::Modifier(index) => (
+            ("mod-check", index),
+            selection.item.modifiers[index].raw_text.clone(),
+        ),
+        ModRow::Pseudo(index) => (
+            ("pseudo-check", index),
+            selection.item.pseudos[index].label.get(locale).to_owned(),
+        ),
+        ModRow::Equipment(index) => (
+            ("equipment-check", index),
+            selection.equipment[index].label(locale).to_owned(),
+        ),
+    }
+}
+
+fn danger_mods(item: &ParsedItem, registered: &[DangerMod]) -> Option<Vec<(DangerMod, bool)>> {
+    supports_danger_mods(item).then(|| {
+        item.modifiers
+            .iter()
+            .map(|modifier| {
+                let entry = DangerMod::from_modifier(modifier);
+                let marked = registered.iter().any(|saved| saved.matches(&entry));
+                (entry, marked)
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+fn danger_mod_button(
+    index: usize,
+    game: GameVersion,
+    entry: &DangerMod,
+    marked: bool,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Button {
+    let entry = entry.clone();
+    Button::new(("danger-mod", index))
+        .ghost()
+        .small()
+        .label(if marked { "⚠" } else { "!" })
+        .tooltip(if marked {
+            tr(
+                locale,
+                "危険 Mod の登録を解除",
+                "Remove from dangerous mods",
+            )
+        } else {
+            tr(locale, "危険 Mod に登録", "Mark as dangerous")
+        })
+        .on_click(cx.listener(move |overlay, _, _, cx| {
+            overlay.update_model(cx, |model| {
+                let entries = model.settings.danger_mods.for_game_mut(game);
+                if entries.iter().any(|saved| saved.matches(&entry)) {
+                    entries.retain(|saved| !saved.matches(&entry));
+                } else {
+                    entries.push(entry.clone());
+                }
+            });
+        }))
+}
+
+fn attach_listing_actions(
+    row: Div,
+    listing: &ListingRow<'_>,
+    revision: u64,
+    cx: &Context<Overlay>,
+) -> impl IntoElement {
+    let whisper = listing.first_listing.purchase_whisper().map(str::to_owned);
+    let listing_id = SharedString::from(listing.first_listing.id.clone());
+    let row = row
+        .id(listing_id.clone())
+        .when_some(whisper, |row, whisper| {
+            row.cursor_pointer()
+                .on_click(cx.listener(move |overlay, _, _, cx| {
+                    overlay.copy_price_text(
+                        &whisper,
+                        Message::new("購入ウィスパーをコピーしました", "Purchase whisper copied"),
+                        cx,
+                    );
+                }))
+        })
+        .when(listing.first_detailed_item().is_some(), |row| {
+            row.on_hover(cx.listener(move |overlay, hovered, window, cx| {
+                overlay.listing_hover_changed(&listing_id, revision, *hovered, window, cx);
+            }))
+        });
+    div().id(("listing-results", revision)).child(row)
 }
 
 fn listing_summary<'a>(
@@ -2849,6 +3039,7 @@ fn listing_price_cell(
     (show_badge_tooltips, hide_seller_names): (bool, bool),
     cx: &Context<Overlay>,
 ) -> Div {
+    let whisper_hint = listing.purchase_whisper_tooltip(locale);
     let mut price = currency.to_owned();
     if listing.count > 1 {
         use std::fmt::Write as _;
@@ -2878,7 +3069,9 @@ fn listing_price_cell(
                         .child(listing.amount.to_string()),
                 )
                 .child(div().w(px(16.)).flex_shrink_0().text_center().child("×"))
-                .child(price),
+                .child(price)
+                .id(("purchase-whisper", index))
+                .tooltip(move |window, cx| Tooltip::new(whisper_hint).build(window, cx)),
         )
         .when(listing.has_afk, |cell| {
             cell.child(

@@ -125,6 +125,9 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
             state.active_hotkey.clone_from(&resident.hotkey);
             state.unpinned_hotkey.clone_from(&resident.unpinned_hotkey);
             let model = cx.new(|_| state);
+            if !self_test {
+                model.update(cx, |model, cx| model.check_for_update(false, cx));
+            }
             let appearance = model.read(cx).appearance();
             theme::apply(&appearance, cx);
             if let Some(updates) = updates {

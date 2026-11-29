@@ -91,7 +91,18 @@ pub struct PriceListing {
     #[serde(default)]
     pub instant_buyout: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whisper: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_details: Option<ListingItemDetails>,
+}
+
+impl PriceListing {
+    #[must_use]
+    pub fn purchase_whisper(&self) -> Option<&str> {
+        self.whisper
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1090,6 +1101,8 @@ struct ListingData {
     stash: Option<StashData>,
     fee: Option<Value>,
     hideout_token: Option<String>,
+    #[serde(default, deserialize_with = "from_json_or_default")]
+    whisper: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1200,6 +1213,7 @@ impl FetchedListing {
                     .listing
                     .hideout_token
                     .is_some_and(|token| !token.is_empty()),
+            whisper: self.listing.whisper.filter(|text| !text.trim().is_empty()),
             item_details: (!details.is_empty()).then_some(details),
         })
     }
@@ -1595,6 +1609,35 @@ mod tests {
     }
 
     #[test]
+    fn fetch_keeps_localized_purchase_whispers_verbatim() {
+        for whisper in [
+            "@Seller Hi, I would like to buy your item.",
+            "@出品者 アイテムを購入したいです。",
+        ] {
+            let response = serde_json::json!({
+                "id": "listing",
+                "listing": {"price": {"amount": 1, "currency": "chaos"}, "whisper": whisper}
+            });
+            let listing = serde_json::from_value::<FetchedListing>(response)
+                .unwrap()
+                .priced()
+                .unwrap();
+            assert_eq!(listing.purchase_whisper(), Some(whisper));
+        }
+        for whisper in [Value::Null, Value::Bool(false), Value::String(" ".into())] {
+            let response = serde_json::json!({
+                "id": "listing",
+                "listing": {"price": {"amount": 1, "currency": "chaos"}, "whisper": whisper}
+            });
+            let listing = serde_json::from_value::<FetchedListing>(response)
+                .unwrap()
+                .priced()
+                .unwrap();
+            assert!(listing.purchase_whisper().is_none());
+        }
+    }
+
+    #[test]
     fn detects_instant_buyout_from_fee_or_hideout_token() {
         for (fee, token, expected) in [
             (serde_json::json!(16069), None, true),
@@ -1719,6 +1762,7 @@ mod tests {
             seller_status: SellerStatus::Unknown,
             tab_wide_price: false,
             instant_buyout: false,
+            whisper: None,
             item_details: None,
         })
         .collect();
