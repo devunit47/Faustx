@@ -639,20 +639,8 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
-        let game = selection.item.game;
-        let registered = model.settings.danger_mods.for_game(game);
-        let danger = supports_danger_mods(&selection.item).then(|| {
-            selection
-                .item
-                .modifiers
-                .iter()
-                .map(|modifier| {
-                    let entry = DangerMod::from_modifier(modifier);
-                    let marked = registered.iter().any(|saved| saved.matches(&entry));
-                    (entry, marked)
-                })
-                .collect::<Vec<_>>()
-        });
+        let registered = model.settings.danger_mods.for_game(selection.item.game);
+        let danger = danger_mods(&selection.item, registered);
         let warning_count = danger
             .iter()
             .flatten()
@@ -810,20 +798,7 @@ impl Overlay {
                 )
             }
         };
-        let (id, name) = match row {
-            ModRow::Modifier(index) => (
-                ("mod-check", index),
-                selection.item.modifiers[index].raw_text.clone(),
-            ),
-            ModRow::Pseudo(index) => (
-                ("pseudo-check", index),
-                selection.item.pseudos[index].label.get(locale).to_owned(),
-            ),
-            ModRow::Equipment(index) => (
-                ("equipment-check", index),
-                selection.equipment[index].label(locale).to_owned(),
-            ),
-        };
+        let (id, name) = condition_checkbox_label(selection, row, locale);
         let check = Checkbox::new(id)
             .tooltip(tr(locale, "この条件を検索に使う", "Use this search filter"))
             .accessibility_label(name)
@@ -858,31 +833,7 @@ impl Overlay {
                     .children(self.roll_slider(selection, row, locale, cx)),
             )
             .children(danger.map(|(entry, marked)| {
-                let entry = entry.clone();
-                let game = selection.item.game;
-                Button::new(("danger-mod", id.1))
-                    .ghost()
-                    .small()
-                    .label(if *marked { "⚠" } else { "!" })
-                    .tooltip(if *marked {
-                        tr(
-                            locale,
-                            "危険 Mod の登録を解除",
-                            "Remove from dangerous mods",
-                        )
-                    } else {
-                        tr(locale, "危険 Mod に登録", "Mark as dangerous")
-                    })
-                    .on_click(cx.listener(move |overlay, _, _, cx| {
-                        overlay.update_model(cx, |model| {
-                            let entries = model.settings.danger_mods.for_game_mut(game);
-                            if entries.iter().any(|saved| saved.matches(&entry)) {
-                                entries.retain(|saved| !saved.matches(&entry));
-                            } else {
-                                entries.push(entry.clone());
-                            }
-                        });
-                    }))
+                danger_mod_button(id.1, selection.item.game, entry, *marked, locale, cx)
             }))
             .child(self.mod_bounds_controls(row, matched, locale))
     }
@@ -2764,22 +2715,7 @@ impl Overlay {
         let rows = listing_rows(listings, grouped, model.price_search_status);
         let amount_width = listing_amount_width(rows.iter().map(|row| row.amount));
         for (index, listing) in rows.into_iter().enumerate() {
-            let detailed_item = (!grouped).then(|| listing.first_detailed_item()).flatten();
-            let whisper = listing.first_listing.purchase_whisper().map(str::to_owned);
-            let whisper_hint = if listing.first_listing.instant_buyout {
-                tr(
-                    locale,
-                    "即買い出品には購入ウィスパーがありません",
-                    "Instant buyout has no purchase whisper",
-                )
-            } else {
-                tr(
-                    locale,
-                    "購入ウィスパーが取得できませんでした",
-                    "No purchase whisper was received",
-                )
-            };
-            let listing_id = SharedString::from(listing.first_listing.id.clone());
+            let has_card = listing.first_detailed_item().is_some();
             let row = result_cells(
                 cx,
                 listing_price_cell(
@@ -2788,7 +2724,7 @@ impl Overlay {
                     index,
                     locale,
                     palette,
-                    detailed_item.is_none(),
+                    !has_card,
                     cx,
                 ),
                 div().child(listing.level_label()),
@@ -2800,31 +2736,8 @@ impl Overlay {
                     .fixture
                     .as_ref()
                     .and_then(|fixture| fixture.row_probe(index)),
-            )
-            .id(listing_id.clone())
-            .map(|row| {
-                if let Some(whisper) = whisper {
-                    row.cursor_pointer()
-                        .on_click(cx.listener(move |overlay, _, _, cx| {
-                            overlay.copy_price_text(
-                                &whisper,
-                                Message::new(
-                                    "購入ウィスパーをコピーしました",
-                                    "Purchase whisper copied",
-                                ),
-                                cx,
-                            );
-                        }))
-                } else {
-                    row.tooltip(move |window, cx| Tooltip::new(whisper_hint).build(window, cx))
-                }
-            })
-            .when(detailed_item.is_some(), |row| {
-                row.on_hover(cx.listener(move |overlay, hovered, window, cx| {
-                    overlay.listing_hover_changed(&listing_id, revision, *hovered, window, cx);
-                }))
-            });
-            section = section.child(div().id(("listing-results", revision)).child(row));
+            );
+            section = section.child(attach_listing_actions(row, &listing, revision, locale, cx));
         }
         section.child(
             section_body()
@@ -2938,6 +2851,103 @@ impl Overlay {
     }
 }
 
+fn condition_checkbox_label(
+    selection: &ItemSelection,
+    row: ModRow,
+    locale: Locale,
+) -> ((&'static str, usize), String) {
+    match row {
+        ModRow::Modifier(index) => (
+            ("mod-check", index),
+            selection.item.modifiers[index].raw_text.clone(),
+        ),
+        ModRow::Pseudo(index) => (
+            ("pseudo-check", index),
+            selection.item.pseudos[index].label.get(locale).to_owned(),
+        ),
+        ModRow::Equipment(index) => (
+            ("equipment-check", index),
+            selection.equipment[index].label(locale).to_owned(),
+        ),
+    }
+}
+
+fn danger_mods(item: &ParsedItem, registered: &[DangerMod]) -> Option<Vec<(DangerMod, bool)>> {
+    supports_danger_mods(item).then(|| {
+        item.modifiers
+            .iter()
+            .map(|modifier| {
+                let entry = DangerMod::from_modifier(modifier);
+                let marked = registered.iter().any(|saved| saved.matches(&entry));
+                (entry, marked)
+            })
+            .collect::<Vec<_>>()
+    })
+}
+
+fn danger_mod_button(
+    index: usize,
+    game: GameVersion,
+    entry: &DangerMod,
+    marked: bool,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Button {
+    let entry = entry.clone();
+    Button::new(("danger-mod", index))
+        .ghost()
+        .small()
+        .label(if marked { "⚠" } else { "!" })
+        .tooltip(if marked {
+            tr(
+                locale,
+                "危険 Mod の登録を解除",
+                "Remove from dangerous mods",
+            )
+        } else {
+            tr(locale, "危険 Mod に登録", "Mark as dangerous")
+        })
+        .on_click(cx.listener(move |overlay, _, _, cx| {
+            overlay.update_model(cx, |model| {
+                let entries = model.settings.danger_mods.for_game_mut(game);
+                if entries.iter().any(|saved| saved.matches(&entry)) {
+                    entries.retain(|saved| !saved.matches(&entry));
+                } else {
+                    entries.push(entry.clone());
+                }
+            });
+        }))
+}
+
+fn attach_listing_actions(
+    row: Div,
+    listing: &ListingRow<'_>,
+    revision: u64,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> impl IntoElement {
+    let whisper = listing.first_listing.purchase_whisper().map(str::to_owned);
+    let listing_id = SharedString::from(listing.first_listing.id.clone());
+    let row = row
+        .id(listing_id.clone())
+        .when_some(whisper, |row, whisper| {
+            row.cursor_pointer()
+                .on_click(cx.listener(move |overlay, _, _, cx| {
+                    overlay.copy_price_text(
+                        &whisper,
+                        Message::new("購入ウィスパーをコピーしました", "Purchase whisper copied"),
+                        cx,
+                    );
+                }))
+        })
+        .when(listing.first_detailed_item().is_some(), |row| {
+            row.on_hover(cx.listener(move |overlay, hovered, window, cx| {
+                overlay.listing_hover_changed(&listing_id, revision, *hovered, window, cx);
+            }))
+        });
+    div().id(("listing-results", revision)).child(row)
+}
+
 fn listing_summary<'a>(
     summary: &'a PriceSummary,
     currency_name: impl Fn(&'a str) -> &'a str,
@@ -3030,6 +3040,25 @@ fn listing_price_cell(
     show_badge_tooltips: bool,
     cx: &Context<Overlay>,
 ) -> Div {
+    let whisper_hint = if listing.first_listing.purchase_whisper().is_some() {
+        tr(
+            locale,
+            "クリックで購入ウィスパーをコピー",
+            "Click to copy the purchase whisper",
+        )
+    } else if listing.first_listing.instant_buyout {
+        tr(
+            locale,
+            "即買い出品には購入ウィスパーがありません",
+            "Instant buyout has no purchase whisper",
+        )
+    } else {
+        tr(
+            locale,
+            "購入ウィスパーが取得できませんでした",
+            "No purchase whisper was received",
+        )
+    };
     let mut price = currency.to_owned();
     if listing.count > 1 {
         use std::fmt::Write as _;
@@ -3059,7 +3088,9 @@ fn listing_price_cell(
                         .child(listing.amount.to_string()),
                 )
                 .child(div().w(px(16.)).flex_shrink_0().text_center().child("×"))
-                .child(price),
+                .child(price)
+                .id(("purchase-whisper", index))
+                .tooltip(move |window, cx| Tooltip::new(whisper_hint).build(window, cx)),
         )
         .when(listing.has_afk, |cell| {
             cell.child(

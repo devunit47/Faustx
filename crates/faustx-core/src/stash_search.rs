@@ -3,7 +3,7 @@ use crate::{
     modifier::{after_number, modifier_text, take_decimal},
 };
 
-/// 要確認: PoE 1 / PoE 2 の検索欄で許容される正確な文字数。
+/// 要確認: `PoE` 1 / `PoE` 2 の検索欄で許容される正確な文字数。
 pub const STASH_SEARCH_LIMIT: usize = 50;
 const TEXT_FRAGMENT_CHARS: usize = 24;
 const NUMBER_CONTEXT_CHARS: usize = 15;
@@ -48,12 +48,12 @@ fn modifier_pattern(modifier: &ParsedModifier, minimum: Option<f64>) -> Option<S
             let left = if token.starts_with('+') {
                 format!("{}\\+", escape(left))
             } else if left.is_empty() {
-                "\\b".into()
+                r"(^|[^\d.+-])".into()
             } else {
                 escape(left)
             };
             let right = if right.is_empty() {
-                "\\b".into()
+                r"($|[^\d.])".into()
             } else {
                 escape(right)
             };
@@ -223,6 +223,20 @@ mod tests {
             r#""\+([7-9]\d|\d{3,})% to Fire Resis" "モンスターのダメージが([7-9]\d|\d{3,})%増加する""#
         );
         assert!(search.chars().count() > STASH_SEARCH_LIMIT);
+    }
+
+    #[test]
+    fn guards_numbers_without_literal_context_on_one_side() {
+        let leading = modifier("80% increased Speed");
+        let trailing = modifier("Monster Level is 80");
+        assert_eq!(
+            stash_search([(&leading, Some(70.0))]),
+            r#""(^|[^\d.+-])([7-9]\d|\d{3,})% increased Spe""#
+        );
+        assert_eq!(
+            stash_search([(&trailing, Some(70.0))]),
+            r#""nster Level is ([7-9]\d|\d{3,})($|[^\d.])""#
+        );
     }
 
     #[test]

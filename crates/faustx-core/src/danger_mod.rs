@@ -72,8 +72,8 @@ fn without_rolls(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{StatKind, parse_item_text};
-    use faustx_data::Catalog;
+    use crate::{LocalizedText, StatKind, parse_item_text};
+    use faustx_data::{Catalog, StatEntry};
 
     fn modifier(text: &str) -> ParsedModifier {
         let item =
@@ -83,6 +83,41 @@ mod tests {
         let modifier = item.modifiers.remove(0);
         assert_eq!(modifier.kind, StatKind::Explicit);
         modifier
+    }
+
+    #[test]
+    fn clipboard_copies_share_a_bilingual_catalog_identity() {
+        let catalog = Catalog {
+            stats: vec![StatEntry {
+                game: GameVersion::Poe1,
+                stat_id: "explicit.stat_1".into(),
+                template: LocalizedText::new(
+                    "モンスターのダメージが#%増加する",
+                    "Monsters deal #% increased Damage",
+                ),
+                kind: StatKind::Explicit,
+                local_categories: Vec::new(),
+            }],
+            ..Catalog::default()
+        };
+        let en = parse_item_text(
+            "Item Class: Maps\nRarity: Rare\nStorm Expanse\nDunes Map\n--------\nMonsters deal 30% increased Damage",
+            &catalog,
+            Some(GameVersion::Poe1),
+        ).unwrap();
+        let ja = parse_item_text(
+            "アイテムクラス: マップ\nレアリティ: レア\n嵐の領域\n砂丘のマップ\n--------\nモンスターのダメージが45%増加する",
+            &catalog,
+            Some(GameVersion::Poe1),
+        ).unwrap();
+        assert!(supports_danger_mods(&en));
+        assert!(supports_danger_mods(&ja));
+        assert_eq!(en.modifiers[0].stat_id.as_deref(), Some("explicit.stat_1"));
+        assert_eq!(ja.modifiers[0].stat_id.as_deref(), Some("explicit.stat_1"));
+        assert!(
+            DangerMod::from_modifier(&en.modifiers[0])
+                .matches(&DangerMod::from_modifier(&ja.modifiers[0]))
+        );
     }
 
     #[test]
