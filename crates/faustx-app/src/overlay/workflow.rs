@@ -1,12 +1,13 @@
 use std::{
     env,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use faustx_core::{
     GameVersion, Locale,
     live_search::LiveSearchNotification,
-    whisper::{TradeWhisper, WhisperAction, WhisperDirection},
+    whisper::{TradeWhisper, WhisperAction},
 };
 use faustx_win32::Command;
 use gpui_kit::{
@@ -28,7 +29,7 @@ use super::{
     vertical_divider,
 };
 use crate::{
-    model::{Model, WhisperRow},
+    model::{Model, PurchaseRow, WhisperRow},
     settings::ChatMode,
     theme::{Palette, category_text, readable_text, tint},
 };
@@ -94,16 +95,65 @@ fn existing_client_logs(roots: impl IntoIterator<Item = PathBuf>) -> Vec<ClientL
 }
 
 impl Overlay {
+    pub(super) fn schedule_purchase_expiry(&mut self, model: &Model, cx: &Context<Self>) {
+        let now = Instant::now();
+        let deadline = (self.tab == super::Tab::Whispers && self.show_sent_whispers)
+            .then(|| {
+                model
+                    .workflow
+                    .purchases
+                    .iter()
+                    .filter(|row| row.is_pending(now))
+                    .map(|row| row.expires_at)
+                    .min()
+            })
+            .flatten();
+        if self.purchase_expiry.as_ref().map(|(deadline, _)| *deadline) != deadline {
+            self.purchase_expiry = deadline.map(|deadline| {
+                let task = cx.spawn(async move |overlay, cx| {
+                    cx.background_executor()
+                        .timer(deadline.saturating_duration_since(Instant::now()))
+                        .await;
+                    drop(overlay.update(cx, |_, cx| cx.notify()));
+                });
+                (deadline, task)
+            });
+        }
+    }
+
     pub(super) fn whisper_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let palette = active_palette(model);
-        let whispers = &model.workflow.whispers;
+        let state = &model.workflow;
+        let sent = self.show_sent_whispers;
+        let count = if sent {
+            state.purchases.len()
+        } else {
+            state.whispers.len()
+        };
+        let now = Instant::now();
         let list = section_card(palette)
             .child(
                 section_header(palette)
                     .child(heading(tr(locale, "トレードウィスパー", "Trade whispers")))
+                    .children(
+                        [
+                            (false, tr(locale, "受信", "Received")),
+                            (true, tr(locale, "送信", "Sent")),
+                        ]
+                        .map(|(show_sent, label)| {
+                            Button::new(("whisper-direction", usize::from(show_sent)))
+                                .small()
+                                .label(label)
+                                .highlight_selected(sent == show_sent)
+                                .on_click(cx.listener(move |overlay, _, _, cx| {
+                                    overlay.show_sent_whispers = show_sent;
+                                    cx.notify();
+                                }))
+                        }),
+                    )
                     .child(pill_badge(
-                        whispers.len().to_string(),
+                        count.to_string(),
                         palette.categories().whisper,
                         palette,
                     ))
@@ -126,17 +176,40 @@ impl Overlay {
                             }),
                     ),
             )
-            .when(whispers.is_empty(), |list| {
+            .when(count == 0, |list| {
                 list.child(section_body().child(hint(
                     cx,
-                    tr(
-                        locale,
-                        "検出したトレードウィスパーはここに表示されます。",
-                        "Detected trade whispers will appear here.",
-                    ),
+                    if sent {
+                        tr(
+                            locale,
+                            "送信した取引依頼はここに表示されます。",
+                            "Sent trade requests will appear here.",
+                        )
+                    } else {
+                        tr(
+                            locale,
+                            "検出したトレードウィスパーはここに表示されます。",
+                            "Detected trade whispers will appear here.",
+                        )
+                    },
                 )))
             })
-            .children(whispers.iter().map(|row| Self::whisper_row(row, model, cx)));
+            .when(sent, |list| {
+                list.children(
+                    state
+                        .purchases
+                        .iter()
+                        .map(|row| Self::purchase_row(row, model, now, cx)),
+                )
+            })
+            .when(!sent, |list| {
+                list.children(
+                    state
+                        .whispers
+                        .iter()
+                        .map(|row| Self::whisper_row(row, model, cx)),
+                )
+            });
         column().child(self.whisper_monitor(model, cx)).child(list)
     }
 
@@ -226,6 +299,7 @@ impl Overlay {
         let locale = model.locale;
         let active = model.workflow.monitoring_log;
         let path = Field::ClientLogPath;
+        let sent = self.show_sent_whispers;
         action_row()
             .child(
                 Button::new("monitor-client-log")
@@ -254,10 +328,20 @@ impl Overlay {
                     cx,
                     "clear-whispers",
                     tr(locale, "クリア", "Clear"),
-                    |model| model.workflow.whispers.clear(),
+                    move |model| {
+                        if sent {
+                            model.workflow.purchases.clear();
+                        } else {
+                            model.workflow.whispers.clear();
+                        }
+                    },
                 )
                 .tooltip(tr(locale, "一覧クリア", "Clear whispers"))
-                .disabled(model.workflow.whispers.is_empty()),
+                .disabled(if sent {
+                    model.workflow.purchases.is_empty()
+                } else {
+                    model.workflow.whispers.is_empty()
+                }),
             )
     }
 
@@ -325,18 +409,13 @@ impl Overlay {
         let trade = &row.trade;
         let palette = active_palette(model);
         let colors = palette.categories();
-        let (direction, direction_color) = match trade.direction {
-            WhisperDirection::Incoming => (tr(locale, "着信", "Incoming"), colors.whisper),
-            WhisperDirection::Outgoing => (tr(locale, "発信", "Outgoing"), colors.equipment),
-        };
         let joined = model.workflow.player_in_area(&trade.player);
-        let incoming_joined = trade.direction == WhisperDirection::Incoming && joined;
-        let stripe = if incoming_joined {
+        let stripe = if joined {
             colors.live_search
         } else {
-            direction_color
+            colors.whisper
         };
-        let background = if incoming_joined {
+        let background = if joined {
             tint(palette.panel, stripe, 6)
         } else {
             palette.panel
@@ -351,7 +430,6 @@ impl Overlay {
             .child(
                 action_row()
                     .gap_1()
-                    .child(pill_badge(direction, direction_color, palette))
                     .child(
                         div()
                             .min_w_0()
@@ -471,16 +549,122 @@ impl Overlay {
             .label(label)
             .small()
             .on_click(cx.listener(move |overlay, _, _, cx| {
-                let Some(command) = overlay.model.read(cx).whisper_command(id, action) else {
+                let Some(command) = overlay
+                    .model
+                    .read(cx)
+                    .whisper_chat_action(id, action, false)
+                else {
                     return;
                 };
-                drop(overlay.commands.unbounded_send(Command::ChatAction {
-                    text: command,
-                    game: None,
-                    copy_only: false,
-                    toast: false,
-                }));
+                drop(overlay.commands.unbounded_send(command));
             }))
+    }
+
+    fn purchase_row(row: &PurchaseRow, model: &Model, now: Instant, cx: &Context<Self>) -> Div {
+        let trade = &row.trade;
+        let locale = model.locale;
+        let palette = active_palette(model);
+        let (status, color) = if row.completed {
+            (tr(locale, "完了", "Completed"), palette.success)
+        } else if !row.is_pending(now) {
+            (tr(locale, "期限切れ", "Expired"), palette.muted)
+        } else if row.reply.is_some() {
+            (tr(locale, "返信あり", "Replied"), palette.accent)
+        } else {
+            (
+                tr(locale, "返信待ち", "Awaiting reply"),
+                palette.categories().equipment,
+            )
+        };
+        striped_row(palette, Some(color))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .py_1()
+            .child(
+                action_row()
+                    .gap_2()
+                    .child(pill_badge(status, color, palette))
+                    .child(div().truncate().font_semibold().child(trade.player.clone()))
+                    .child(hint(cx, game_label(row.game)))
+                    .children(trade.league.as_ref().map(|league| hint(cx, league.clone())))
+                    .child(
+                        div().ml_auto().text_xs().child(
+                            trade.log_timestamp.clone().unwrap_or_else(|| {
+                                tr(locale, "時刻不明", "Time unavailable").into()
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                action_row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(trade.item_name.clone()),
+                    )
+                    .child(div().truncate().child(whisper_details(trade, locale))),
+            )
+            .children(
+                row.reply
+                    .as_ref()
+                    .map(|reply| hint(cx, reply.message.clone()).truncate()),
+            )
+            .child(Self::purchase_actions(row, locale, cx))
+    }
+
+    fn purchase_actions(row: &PurchaseRow, locale: Locale, cx: &Context<Self>) -> Div {
+        let id = row.id;
+        let chat_button = |key, label, command: Command| {
+            Button::new(row_id(key, id))
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |overlay, _, _, _| {
+                    drop(overlay.commands.unbounded_send(command.clone()));
+                }))
+        };
+        let copy_hideout = row.game == GameVersion::Poe2;
+        action_row()
+            .gap_1()
+            .child(chat_button(
+                "resend",
+                tr(locale, "再送", "Resend"),
+                row.resend(),
+            ))
+            .child(
+                chat_button(
+                    "visit-hideout",
+                    tr(locale, "相手のハイドアウトへ", "Visit hideout"),
+                    row.visit_hideout(),
+                )
+                .when(copy_hideout, |button| {
+                    button.tooltip(tr(
+                        locale,
+                        "PoE 2 はコマンドのコピーのみ",
+                        "Copies the command in PoE 2",
+                    ))
+                }),
+            )
+            .child(
+                Self::model_button(
+                    cx,
+                    row_id("complete-purchase", id),
+                    tr(locale, "完了", "Complete"),
+                    move |model| model.workflow.complete_purchase(id),
+                )
+                .disabled(row.completed),
+            )
+            .child(
+                Self::model_button(
+                    cx,
+                    row_id("delete-purchase", id),
+                    tr(locale, "削除", "Delete"),
+                    move |model| model.workflow.purchases.retain(|row| row.id != id),
+                )
+                .ghost(),
+            )
     }
 
     pub(super) fn live_controls(model: &Model, cx: &Context<Self>) -> Div {

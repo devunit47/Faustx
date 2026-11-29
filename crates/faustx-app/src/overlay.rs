@@ -123,6 +123,8 @@ pub struct Overlay {
     preedit: [Option<String>; FIELDS],
     synced_hotkeys: [Option<String>; 2],
     chat_shortcut_edit: Option<usize>,
+    show_sent_whispers: bool,
+    purchase_expiry: Option<(Instant, gpui_kit::Task<()>)>,
     bookmark_edit: saved::BookmarkEdit,
     confirming_folder: Option<String>,
     collapsed_folders: HashSet<String>,
@@ -224,6 +226,8 @@ impl Overlay {
             preedit: Default::default(),
             synced_hotkeys: [None, None],
             chat_shortcut_edit: None,
+            show_sent_whispers: false,
+            purchase_expiry: None,
             bookmark_edit: saved::BookmarkEdit::default(),
             confirming_folder: None,
             collapsed_folders: HashSet::new(),
@@ -1240,6 +1244,7 @@ impl Overlay {
 impl Render for Overlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
+        self.schedule_purchase_expiry(model, cx);
         let palette = active_palette(model);
         let (scroll_id, content) = match self.tab {
             Tab::Price => ("price-content", self.price_panel(model, palette, cx)),

@@ -1,13 +1,17 @@
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use faustx_core::{
-    Locale, SavedTradeStore,
+    GameVersion, Locale, SavedTradeStore,
     live_search::LiveSearchNotification,
     whisper::{ClientLogEvent, TradeWhisper, WhisperAction, WhisperDirection, format_chat_command},
 };
 
 use faustx_win32::{
-    AlertSound, ChatError, ChatShortcutIssue, is_single_chat_command, play_alert_sound,
+    AlertSound, ChatError, ChatShortcutIssue, Command, is_single_chat_command, play_alert_sound,
 };
 
 use super::{Message, Model};
@@ -19,11 +23,57 @@ use crate::worker::{
 
 const WHISPER_LIMIT: usize = 30;
 const NOTIFICATION_LIMIT: usize = 30;
+const PURCHASE_LIFETIME: Duration = Duration::from_mins(30);
 
 pub struct WhisperRow {
     pub id: usize,
     pub trade: TradeWhisper,
+    game: GameVersion,
     show_in_toast: bool,
+}
+
+pub struct PurchaseRow {
+    pub id: usize,
+    pub trade: TradeWhisper,
+    pub game: GameVersion,
+    pub completed: bool,
+    pub expires_at: Instant,
+    pub reply: Option<PurchaseReply>,
+}
+
+pub struct PurchaseReply {
+    pub id: usize,
+    pub message: String,
+    show_in_toast: bool,
+}
+
+impl PurchaseRow {
+    pub fn is_pending(&self, now: Instant) -> bool {
+        !self.completed && now < self.expires_at
+    }
+
+    pub fn resend(&self) -> Command {
+        self.chat_action(
+            format!("@{} {}", self.trade.player, self.trade.raw_message),
+            false,
+        )
+    }
+
+    pub fn visit_hideout(&self) -> Command {
+        self.chat_action(
+            format!("/hideout {}", self.trade.player),
+            self.game == GameVersion::Poe2,
+        )
+    }
+
+    fn chat_action(&self, text: String, copy_only: bool) -> Command {
+        Command::ChatAction {
+            text,
+            game: Some(self.game),
+            copy_only,
+            toast: false,
+        }
+    }
 }
 
 pub struct LiveNotice {
@@ -38,6 +88,8 @@ pub struct WorkflowModel {
     pub active_leagues: ActiveLeagues,
     pub monitoring_log: bool,
     pub whispers: VecDeque<WhisperRow>,
+    pub purchases: VecDeque<PurchaseRow>,
+    pub log_game: Option<GameVersion>,
     pub watched: HashSet<String>,
     pub periodic: bool,
     pub notifications: VecDeque<LiveNotice>,
@@ -61,6 +113,45 @@ impl WorkflowModel {
         self.whispers.retain(|row| row.id != id);
     }
 
+    pub fn complete_purchase(&mut self, id: usize) {
+        if let Some(row) = self.purchases.iter_mut().find(|row| row.id == id) {
+            row.completed = true;
+            if let Some(reply) = &mut row.reply {
+                reply.show_in_toast = false;
+            }
+        }
+    }
+
+    pub fn dismiss_purchase_reply(&mut self, id: usize) {
+        if let Some(reply) = self
+            .purchases
+            .iter_mut()
+            .filter_map(|row| row.reply.as_mut())
+            .find(|reply| reply.id == id)
+        {
+            reply.show_in_toast = false;
+        }
+    }
+
+    pub fn toast_purchase_replies(&self) -> impl Iterator<Item = (&PurchaseRow, &PurchaseReply)> {
+        self.purchases.iter().filter_map(|row| {
+            row.reply
+                .as_ref()
+                .filter(|reply| reply.show_in_toast)
+                .map(|reply| (row, reply))
+        })
+    }
+
+    fn hide_purchase_replies(&mut self) {
+        for reply in self
+            .purchases
+            .iter_mut()
+            .filter_map(|row| row.reply.as_mut())
+        {
+            reply.show_in_toast = false;
+        }
+    }
+
     pub fn dismiss_live_notice(&mut self, id: usize) {
         self.notifications.retain(|row| row.id != id);
     }
@@ -75,6 +166,7 @@ impl WorkflowModel {
 
     pub fn dismiss_toasts(&mut self) {
         self.chat_feedback = None;
+        self.hide_purchase_replies();
         self.whispers.retain(|row| !row.show_in_toast);
         self.notifications.retain(|row| !row.show_in_toast);
     }
@@ -91,11 +183,16 @@ impl WorkflowModel {
         self.last_incoming = None;
     }
 
-    pub fn resolve_chat_command(&self, template: &str) -> Result<String, Message> {
+    pub fn resolve_chat_command(
+        &self,
+        template: &str,
+        game: Option<GameVersion>,
+    ) -> Result<String, Message> {
+        let matching_game = self.log_game.is_none() || self.log_game == game;
         resolve_chat_template(
             template,
-            self.last_whisper.as_deref(),
-            self.last_incoming.as_deref(),
+            self.last_whisper.as_deref().filter(|_| matching_game),
+            self.last_incoming.as_deref().filter(|_| matching_game),
         )
         .map_err(|placeholder| match placeholder {
             Some(placeholder) => Message::new(
@@ -123,19 +220,40 @@ impl WorkflowModel {
         }
     }
 
-    fn add_log_events(&mut self, events: Vec<ClientLogEvent>, toast_enabled: bool) {
+    fn add_log_events(
+        &mut self,
+        events: Vec<ClientLogEvent>,
+        game: GameVersion,
+        now: Instant,
+        toast_enabled: bool,
+    ) -> bool {
+        let toast_enabled = toast_enabled && self.monitoring_log;
+        let game = self.log_game.unwrap_or(game);
+        let mut has_alert = false;
         for event in events {
             match event {
+                ClientLogEvent::TradeWhisper(trade)
+                    if trade.direction == WhisperDirection::Outgoing =>
+                {
+                    self.purchases.push_front(PurchaseRow {
+                        id: self.next_whisper_id,
+                        game,
+                        trade,
+                        completed: false,
+                        expires_at: now + PURCHASE_LIFETIME,
+                        reply: None,
+                    });
+                    self.next_whisper_id += 1;
+                    self.purchases.truncate(WHISPER_LIMIT);
+                }
                 ClientLogEvent::TradeWhisper(trade) => {
-                    if trade.direction == WhisperDirection::Incoming {
-                        self.last_whisper = Some(trade.player.clone());
-                        self.last_incoming = Some(trade.player.clone());
-                    }
+                    self.last_whisper = Some(trade.player.clone());
+                    self.last_incoming = Some(trade.player.clone());
+                    has_alert = true;
                     self.whispers.push_front(WhisperRow {
                         id: self.next_whisper_id,
-                        show_in_toast: toast_enabled
-                            && self.monitoring_log
-                            && trade.direction == WhisperDirection::Incoming,
+                        show_in_toast: toast_enabled,
+                        game,
                         trade,
                     });
                     self.next_whisper_id += 1;
@@ -147,11 +265,26 @@ impl WorkflowModel {
                 ClientLogEvent::Area(area) => {
                     self.present_players.remove(&area.player.to_lowercase());
                 }
-                ClientLogEvent::IncomingWhisper { player, .. } => {
+                ClientLogEvent::IncomingWhisper { player, message } => {
+                    let key = player.to_lowercase();
+                    if let Some(row) = self.purchases.iter_mut().find(|row| {
+                        row.game == game
+                            && row.is_pending(now)
+                            && row.trade.player.to_lowercase() == key
+                    }) {
+                        row.reply = Some(PurchaseReply {
+                            id: self.next_whisper_id,
+                            message,
+                            show_in_toast: toast_enabled,
+                        });
+                        self.next_whisper_id += 1;
+                        has_alert = true;
+                    }
                     self.last_incoming = Some(player);
                 }
             }
         }
+        has_alert
     }
 }
 
@@ -166,6 +299,7 @@ impl Model {
         self.settings.toast_notifications = enabled;
         if !enabled {
             self.workflow.chat_feedback = None;
+            self.workflow.hide_purchase_replies();
             for row in &mut self.workflow.whispers {
                 row.show_in_toast = false;
             }
@@ -198,11 +332,13 @@ impl Model {
             position: Some((5, 12)),
             raw_message: "Test notification".into(),
             locale: self.locale,
+            log_timestamp: None,
         };
         self.workflow.present_players.insert("testbuyer".into());
         self.workflow.whispers.push_front(WhisperRow {
             id: self.workflow.next_whisper_id,
             show_in_toast: true,
+            game: self.market.game,
             trade,
         });
         self.workflow.next_whisper_id += 1;
@@ -222,6 +358,8 @@ impl Model {
                 return;
             }
             path.clone_into(&mut self.workflow.log_path);
+            self.workflow.log_game =
+                Some(game_for_log(Path::new(path)).unwrap_or(self.market.game));
             Some(path.into())
         };
         self.workflow.log_error = None;
@@ -240,6 +378,21 @@ impl Model {
             .trade;
         let command = format_chat_command(&trade.player, action, Locale::En);
         (!command.is_empty()).then_some(command)
+    }
+
+    pub fn whisper_chat_action(
+        &self,
+        id: usize,
+        action: WhisperAction,
+        toast: bool,
+    ) -> Option<Command> {
+        let row = self.workflow.whispers.iter().find(|row| row.id == id)?;
+        Some(Command::ChatAction {
+            text: self.whisper_command(id, action)?,
+            game: Some(row.game),
+            copy_only: false,
+            toast,
+        })
     }
 
     pub fn watch_bookmark(&mut self, id: String) {
@@ -282,17 +435,15 @@ impl Model {
                 }
             }
             WorkflowUpdate::LogEvents(events) => {
-                if self.settings.whisper_alert_sound
-                    && self.workflow.monitoring_log
-                    && events.iter().any(|event| {
-                        matches!(event, ClientLogEvent::TradeWhisper(trade)
-                        if trade.direction == WhisperDirection::Incoming)
-                    })
-                {
+                let has_alert = self.workflow.add_log_events(
+                    events,
+                    self.market.game,
+                    Instant::now(),
+                    self.settings.toast_notifications,
+                );
+                if has_alert && self.settings.whisper_alert_sound && self.workflow.monitoring_log {
                     self.play_notification_sound(AlertSound::Whisper);
                 }
-                self.workflow
-                    .add_log_events(events, self.settings.toast_notifications);
                 Message::new("ログを読み取りました", "Read new log entries")
             }
             WorkflowUpdate::LogStopped(error) => {
@@ -389,6 +540,17 @@ impl Model {
         Message::new("ライブサーチをチェックしました", "Checked live searches")
     }
 }
+
+fn game_for_log(path: &Path) -> Option<GameVersion> {
+    let directory = path.parent()?.parent()?.file_name()?.to_str()?;
+    if directory.eq_ignore_ascii_case("Path of Exile 2") {
+        Some(GameVersion::Poe2)
+    } else if directory.eq_ignore_ascii_case("Path of Exile") {
+        Some(GameVersion::Poe1)
+    } else {
+        None
+    }
+}
 pub(crate) fn chat_error_message(error: ChatError) -> Message {
     match error {
         ChatError::InvalidCommand => Message::new(
@@ -473,18 +635,20 @@ mod tests {
             .into_iter()
             .filter_map(faustx_core::whisper::parse_client_log_line)
             .collect(),
+            GameVersion::Poe1,
+            Instant::now(),
             false,
         );
         assert_eq!(
             workflow
-                .resolve_chat_command("@{last_whisper} thanks")
+                .resolve_chat_command("@{last_whisper} thanks", Some(GameVersion::Poe1))
                 .ok()
                 .as_deref(),
             Some("@Buyer thanks")
         );
         assert_eq!(
             workflow
-                .resolve_chat_command("/invite {last_incoming}")
+                .resolve_chat_command("/invite {last_incoming}", Some(GameVersion::Poe1))
                 .ok()
                 .as_deref(),
             Some("/invite Visitor")
@@ -492,18 +656,18 @@ mod tests {
         workflow.whispers.clear();
         assert!(
             workflow
-                .resolve_chat_command("@{last_whisper} thanks")
+                .resolve_chat_command("@{last_whisper} thanks", Some(GameVersion::Poe1))
                 .is_ok()
         );
         workflow.stop_monitors();
         assert!(
             workflow
-                .resolve_chat_command("@{last_whisper} thanks")
+                .resolve_chat_command("@{last_whisper} thanks", Some(GameVersion::Poe1))
                 .is_err()
         );
         assert!(
             workflow
-                .resolve_chat_command("/invite {last_incoming}")
+                .resolve_chat_command("/invite {last_incoming}", Some(GameVersion::Poe1))
                 .is_err()
         );
     }
@@ -525,5 +689,101 @@ mod tests {
         for text in ["{seller}", "}/exit", "/hideout\n/exit"] {
             assert!(!valid_chat_template(text));
         }
+    }
+
+    #[test]
+    fn tracks_outgoing_requests_and_the_latest_matching_purchase_reply() {
+        let start = Instant::now();
+        let mut workflow = WorkflowModel {
+            monitoring_log: true,
+            log_game: Some(GameVersion::Poe2),
+            ..WorkflowModel::default()
+        };
+        let raw = "Hi, I would like to buy your Belt listed for 3 chaos in Standard (stash tab \"Sale\"; position: left 19, top 12)";
+        let sent =
+            format!("2026/11/27 10:00:00 100 abc [INFO Client 123] @To <Guild> Seller: {raw}");
+        let events = |lines: &[&str]| {
+            lines
+                .iter()
+                .filter_map(|line| faustx_core::whisper::parse_client_log_line(line))
+                .collect()
+        };
+        assert!(!workflow.add_log_events(
+            events(&[
+                "@To Seller: Hi, I would like to buy your Ring in Standard.",
+                "@To Seller: thanks",
+                &sent,
+                "@From Unrelated: hello",
+            ]),
+            GameVersion::Poe1,
+            start,
+            true
+        ));
+        assert_eq!(workflow.purchases.len(), 2);
+        assert!(workflow.whispers.is_empty());
+        let row = &workflow.purchases[0];
+        assert_eq!(row.trade.item_name, "Belt");
+        assert_eq!(row.trade.player, "Seller");
+        assert_eq!(row.trade.position, Some((19, 12)));
+        assert_eq!(row.trade.stash_tab.as_deref(), Some("Sale"));
+        assert_eq!(row.trade.league.as_deref(), Some("Standard"));
+        assert_eq!(row.trade.price_currency.as_deref(), Some("chaos"));
+        assert_eq!(
+            row.trade.log_timestamp.as_deref(),
+            Some("2026/11/27 10:00:00")
+        );
+        assert!(
+            matches!(row.resend(), Command::ChatAction { text, game: Some(GameVersion::Poe2), copy_only: false, .. } if text == format!("@Seller {raw}"))
+        );
+        assert!(
+            matches!(row.visit_hideout(), Command::ChatAction { text, copy_only: true, .. } if text == "/hideout Seller")
+        );
+
+        let id = row.id;
+        let reply = events(&["@From <Guild> SELLER: one minute"]);
+        assert!(workflow.add_log_events(reply.clone(), GameVersion::Poe1, start, true));
+        assert!(
+            workflow
+                .resolve_chat_command("@{last_incoming} thanks", Some(GameVersion::Poe1))
+                .is_err()
+        );
+        assert!(workflow.purchases[1].reply.is_none());
+        assert_eq!(
+            workflow
+                .toast_purchase_replies()
+                .next()
+                .map(|(row, reply)| (row.id, reply.message.as_str())),
+            Some((id, "one minute"))
+        );
+        workflow.dismiss_toasts();
+        assert_eq!(workflow.toast_purchase_replies().count(), 0);
+        assert!(workflow.purchases[0].reply.is_some());
+        workflow.complete_purchase(id);
+        assert!(!workflow.purchases[0].is_pending(start));
+        assert!(
+            workflow.purchases[1]
+                .is_pending(start + PURCHASE_LIFETIME.saturating_sub(Duration::from_secs(1)))
+        );
+        assert!(!workflow.add_log_events(
+            reply,
+            GameVersion::Poe1,
+            start + PURCHASE_LIFETIME,
+            true
+        ));
+        assert!(!workflow.purchases[1].is_pending(start + PURCHASE_LIFETIME));
+        assert_eq!(workflow.purchases.len(), 2);
+    }
+
+    #[test]
+    fn identifies_standard_install_log_paths_and_allows_custom_paths() {
+        assert_eq!(
+            game_for_log(Path::new(r"C:\GameLibrary\PATH OF EXILE 2\logs\Client.txt")),
+            Some(GameVersion::Poe2)
+        );
+        assert_eq!(
+            game_for_log(Path::new(r"C:\GameLibrary\Path of Exile\logs\Client.txt")),
+            Some(GameVersion::Poe1)
+        );
+        assert_eq!(game_for_log(Path::new(r"C:\fixture\Client.txt")), None);
     }
 }

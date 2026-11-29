@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{cmp::Reverse, collections::BTreeMap, time::Duration};
 
 use faustx_core::{live_search::LiveSearchNotification, whisper::WhisperAction};
 use faustx_data::Locale;
@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use super::{badge, pill_badge, tr, workflow::whisper_details};
 use crate::{
-    model::{LiveNotice, Message, Model, WhisperRow},
+    model::{LiveNotice, Message, Model, PurchaseReply, PurchaseRow, WhisperRow},
     theme::{DEFAULT_FONT_SIZE, Palette, tint},
 };
 
@@ -26,6 +26,11 @@ const WHISPER_HEIGHT: u16 = 60;
 const LIVE_HEIGHT: u16 = 30;
 const CARD_GAP: u16 = 4;
 pub const WIDTH: u16 = 360;
+
+enum WhisperNotice<'a> {
+    Incoming(&'a WhisperRow),
+    Reply(&'a PurchaseRow, &'a PurchaseReply),
+}
 
 pub fn height(whispers: usize, live: usize, font_size: u8) -> u16 {
     let whispers = u16::try_from(whispers.min(MAX_WHISPERS)).unwrap_or_default();
@@ -208,15 +213,12 @@ impl Toast {
                 ]
                 .map(|(action, key, label)| {
                     Self::button(cx, (key, id), label, move |toast, cx| {
-                        let Some(command) = toast.model.read(cx).whisper_command(id, action) else {
+                        let Some(command) =
+                            toast.model.read(cx).whisper_chat_action(id, action, true)
+                        else {
                             return;
                         };
-                        drop(toast.commands.unbounded_send(Command::ChatAction {
-                            text: command,
-                            game: None,
-                            copy_only: false,
-                            toast: true,
-                        }));
+                        drop(toast.commands.unbounded_send(command));
                     })
                 }),
             )
@@ -227,6 +229,71 @@ impl Toast {
                 move |toast, cx| {
                     toast.model.update(cx, |model, cx| {
                         model.workflow.dismiss_whisper(id);
+                        cx.notify();
+                    });
+                },
+            ))
+    }
+
+    fn purchase_reply(
+        row: &PurchaseRow,
+        reply: &PurchaseReply,
+        model: &Model,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = reply.id;
+        let locale = model.locale;
+        let color = palette.categories().whisper;
+        div()
+            .flex()
+            .items_center()
+            .h(rems(f32::from(WHISPER_HEIGHT) / 16.))
+            .flex_shrink_0()
+            .gap_1()
+            .px_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(tint(palette.border_strong, color, 52)))
+            .bg(rgb(tint(palette.panel, color, 10)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .items_center()
+                            .child(badge(
+                                tr(locale, "購入依頼への返信", "Purchase reply"),
+                                rgb(color).into(),
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_semibold()
+                                    .child(row.trade.player.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(palette.text_soft))
+                            .child(row.trade.item_name.clone()),
+                    )
+                    .child(div().truncate().child(reply.message.clone())),
+            )
+            .child(Self::button(
+                cx,
+                ("toast-dismiss-reply", id),
+                tr(locale, "消去", "Dismiss"),
+                move |toast, cx| {
+                    toast.model.update(cx, |model, cx| {
+                        model.workflow.dismiss_purchase_reply(id);
                         cx.notify();
                     });
                 },
@@ -305,7 +372,17 @@ impl Render for Toast {
         let model = self.model.read(cx);
         let palette = model.themes.palette(model.selected_theme_id());
         let workflow = &model.workflow;
-        let count = workflow.toast_whispers().count() + workflow.toast_live_notices().count();
+        let mut notices: Vec<_> = workflow
+            .toast_whispers()
+            .map(|row| (row.id, WhisperNotice::Incoming(row)))
+            .chain(
+                workflow
+                    .toast_purchase_replies()
+                    .map(|(row, reply)| (reply.id, WhisperNotice::Reply(row, reply))),
+            )
+            .collect();
+        notices.sort_unstable_by_key(|(id, _)| Reverse(*id));
+        let count = notices.len() + workflow.toast_live_notices().count();
         div()
             .size_full()
             .flex()
@@ -328,12 +405,14 @@ impl Render for Toast {
                     .flex()
                     .flex_col()
                     .gap(rems(f32::from(CARD_GAP) / 16.))
-                    .children(
-                        workflow
-                            .toast_whispers()
-                            .take(MAX_WHISPERS)
-                            .map(|row| Self::whisper(row, model, palette, cx)),
-                    )
+                    .children(notices.into_iter().take(MAX_WHISPERS).map(
+                        |(_, notice)| match notice {
+                            WhisperNotice::Incoming(row) => Self::whisper(row, model, palette, cx),
+                            WhisperNotice::Reply(row, reply) => {
+                                Self::purchase_reply(row, reply, model, palette, cx)
+                            }
+                        },
+                    ))
                     .children(
                         workflow
                             .toast_live_notices()

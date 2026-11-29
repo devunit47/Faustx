@@ -331,7 +331,10 @@ impl Desktop {
                 Command::ChatHotkey(target, template) => {
                     if ForegroundWindow::capture() == Some(target) {
                         let command = cx.update(|cx| {
-                            self.model.read(cx).workflow.resolve_chat_command(&template)
+                            self.model
+                                .read(cx)
+                                .workflow
+                                .resolve_chat_command(&template, target.game_version())
                         });
                         match command {
                             Ok(command) => {
@@ -1062,7 +1065,8 @@ pub fn resize_price_overlay(native: OverlayWindow, preset: PriceWindowSizePreset
 }
 
 fn toast_height(model: &Model) -> Option<u16> {
-    let whispers = model.workflow.toast_whispers().count();
+    let whispers =
+        model.workflow.toast_whispers().count() + model.workflow.toast_purchase_replies().count();
     let live = model.workflow.toast_live_notices().count();
     (model.settings.toast_notifications
         && (whispers > 0 || live > 0 || model.workflow.chat_feedback.is_some()))

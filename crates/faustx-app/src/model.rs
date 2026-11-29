@@ -40,7 +40,7 @@ use currency_rates::CurrencyRates;
 pub use currency_rates::WatchPairError;
 pub use faustx_core::SavedAppraisalPreset as AppraisalPreset;
 use workflow::WorkflowModel;
-pub use workflow::{LiveNotice, WhisperRow};
+pub use workflow::{LiveNotice, PurchaseReply, PurchaseRow, WhisperRow};
 pub(crate) use workflow::{chat_error_message, valid_chat_template};
 
 pub fn display_item_name(item: &ParsedItem, locale: Locale) -> String {
@@ -4637,13 +4637,14 @@ mod tests {
         assert!(model.workflow.player_in_area("Buyer"));
         model.workflow.dismiss_whisper(id);
         assert_eq!(model.workflow.toast_whispers().count(), 0);
-        assert_eq!(model.workflow.whispers.len(), 3);
+        assert_eq!(model.workflow.whispers.len(), 2);
+        assert_eq!(model.workflow.purchases.len(), 1);
 
         model.receive(event(vec![incoming]));
         model.set_toast_notifications(false);
         model.set_toast_notifications(true);
         assert_eq!(model.workflow.toast_whispers().count(), 0);
-        assert_eq!(model.workflow.whispers.len(), 4);
+        assert_eq!(model.workflow.whispers.len(), 3);
     }
 
     #[test]

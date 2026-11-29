@@ -25,6 +25,8 @@ pub struct TradeWhisper {
     pub position: Option<(u32, u32)>,
     pub raw_message: String,
     pub locale: Locale,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_timestamp: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -45,17 +47,17 @@ pub enum ClientLogEvent {
 #[must_use]
 pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
     let line = line.trim().trim_start_matches('\u{feff}');
-    let body = if line.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && let Some((_, log)) = line.split_once("[INFO Client")
+    let (body, prefix) = if line.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && let Some((prefix, log)) = line.split_once("[INFO Client")
     {
-        log.split_once("] ")?.1
+        (log.split_once("] ")?.1, prefix)
     } else {
-        line
-    }
-    .trim();
+        (line, "")
+    };
+    let body = body.trim();
     if body.starts_with('@') {
         let (direction, player, message) = whisper_parts(body)?;
-        return parse_whisper(direction, player, message)
+        return parse_whisper(direction, player, message, log_timestamp(prefix))
             .map(ClientLogEvent::TradeWhisper)
             .or_else(|| {
                 (direction == WhisperDirection::Incoming).then(|| ClientLogEvent::IncomingWhisper {
@@ -83,6 +85,20 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
         }
     }
     None
+}
+
+fn log_timestamp(prefix: &str) -> Option<&str> {
+    let timestamp = prefix.get(..19)?;
+    let valid = timestamp
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| match index {
+            4 | 7 => byte == b'/',
+            10 => byte == b' ',
+            13 | 16 => byte == b':',
+            _ => byte.is_ascii_digit(),
+        });
+    valid.then_some(timestamp)
 }
 
 fn parse_player(player: &str) -> Option<&str> {
@@ -121,6 +137,7 @@ fn parse_whisper(
     direction: WhisperDirection,
     player: &str,
     raw_message: &str,
+    timestamp: Option<&str>,
 ) -> Option<TradeWhisper> {
     let (message, stash_tab, position) = split_stash(raw_message);
     let (locale, item, price, league) = if let Some((item, price, league)) = parse_english(message)
@@ -149,6 +166,7 @@ fn parse_whisper(
         position,
         raw_message: raw_message.to_owned(),
         locale,
+        log_timestamp: timestamp.map(str::to_owned),
     })
 }
 
