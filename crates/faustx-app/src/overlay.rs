@@ -1056,6 +1056,11 @@ impl Overlay {
                     cx.theme().warning,
                 ))
             })
+            .children(
+                model
+                    .available_release()
+                    .map(|release| Self::release_button("footer-release", release, locale, cx)),
+            )
             .when(self.info.surface == Surface::Main, |row| {
                 let memory = self.visible_memory.map_or_else(
                     || "WS —".to_owned(),

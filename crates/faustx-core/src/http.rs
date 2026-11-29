@@ -63,6 +63,11 @@ pub struct UreqTransport {
 impl UreqTransport {
     #[must_use]
     pub fn new(timeout: Duration) -> Self {
+        Self::with_user_agent(timeout, "Faustx/0.1")
+    }
+
+    #[must_use]
+    pub fn with_user_agent(timeout: Duration, user_agent: &'static str) -> Self {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
@@ -71,7 +76,7 @@ impl UreqTransport {
             .tls_config(tls)
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
-            .user_agent("Faustx/0.1")
+            .user_agent(user_agent)
             .build();
         Self {
             agent: config.into(),

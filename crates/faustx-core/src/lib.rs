@@ -17,6 +17,7 @@ pub mod poe_ninja;
 pub mod query;
 mod rate_limit;
 mod record_id;
+pub mod releases;
 pub mod saved_trade;
 pub mod service;
 pub mod stash_search;
