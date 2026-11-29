@@ -1,10 +1,16 @@
 use crate::{
-    ParsedModifier,
+    GameVersion, ParsedModifier,
     modifier::{after_number, modifier_text, take_decimal},
 };
 
-/// 要確認: `PoE` 1 / `PoE` 2 の検索欄で許容される正確な文字数。
-pub const STASH_SEARCH_LIMIT: usize = 50;
+/// 実機確認済み: `PoE` 1 / `PoE` 2 とも検索欄の上限は 250 文字（日本語・英数字ともバイト数ではなく文字数）で、
+/// 251 文字目以降は入力されない。
+#[must_use]
+pub const fn stash_search_limit(game: GameVersion) -> usize {
+    match game {
+        GameVersion::Poe1 | GameVersion::Poe2 => 250,
+    }
+}
 const TEXT_FRAGMENT_CHARS: usize = 24;
 const NUMBER_CONTEXT_CHARS: usize = 15;
 
@@ -13,17 +19,44 @@ const NUMBER_CONTEXT_CHARS: usize = 15;
 pub fn stash_search<'a>(
     modifiers: impl IntoIterator<Item = (&'a ParsedModifier, Option<f64>)>,
 ) -> String {
-    let mut terms = Vec::new();
+    type Term = (String, Option<(String, String)>, Option<f64>);
+    let mut terms: Vec<Term> = Vec::new();
     for (modifier, minimum) in modifiers {
-        if let Some(pattern) = modifier_pattern(modifier, minimum)
-            && !terms.contains(&pattern)
-        {
-            terms.push(pattern);
+        if let Some(pattern) = modifier_pattern(modifier, minimum) {
+            let line = modifier
+                .raw_text
+                .lines()
+                .next()
+                .map(|line| modifier_text(line, modifier.kind).0);
+            let context = line.and_then(single_number).map(|(before, token, after)| {
+                (
+                    format!("{before}{}", if token.starts_with('+') { "+" } else { "" }),
+                    after.to_owned(),
+                )
+            });
+            let threshold = minimum
+                .filter(|value| value.is_finite() && *value >= 0.0 && *value < 1_000_000.0)
+                .filter(|_| {
+                    modifier.values.len() == 1
+                        && modifier.values[0].fract() == 0.0
+                        && modifier.values[0] >= 0.0
+                        && context.is_some()
+                });
+            if let Some(existing) = terms
+                .iter_mut()
+                .find(|(old, key, _)| old == &pattern || (context.is_some() && *key == context))
+            {
+                if threshold.is_some() && (existing.2.is_none() || threshold > existing.2) {
+                    *existing = (pattern, context, threshold);
+                }
+            } else {
+                terms.push((pattern, context, threshold));
+            }
         }
     }
     terms
         .iter()
-        .map(|term| format!("\"{term}\""))
+        .map(|(term, _, _)| format!("\"{term}\""))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -222,7 +255,19 @@ mod tests {
             search,
             r#""\+([7-9]\d|\d{3,})% to Fire Resis" "モンスターのダメージが([7-9]\d|\d{3,})%増加する""#
         );
-        assert!(search.chars().count() > STASH_SEARCH_LIMIT);
+        assert!(search.chars().count() < stash_search_limit(GameVersion::Poe1));
+    }
+
+    #[test]
+    fn combines_matching_contexts_and_preserves_distinct_terms() {
+        let life = modifier("最大ライフ +25");
+        let other = modifier("最大マナ +9");
+        assert_eq!(
+            stash_search([(&life, Some(25.0)), (&life, Some(9.0)), (&other, Some(9.0))]),
+            r#""最大ライフ \+(2[5-9]|[3-9]\d|\d{3,})($|[^\d.])" "最大マナ \+(9|\d{2,})($|[^\d.])""#
+        );
+        assert_eq!(stash_search_limit(GameVersion::Poe1), 250);
+        assert_eq!(stash_search_limit(GameVersion::Poe2), 250);
     }
 
     #[test]

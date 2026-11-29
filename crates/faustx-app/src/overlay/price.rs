@@ -16,7 +16,7 @@ use faustx_core::{
     ListedWithin, Locale, ParsedItem, ParsedModifier, ReferenceError, ReferencePrice,
     ReferencePriceResult, ReferenceSource, StatKind, TradeStatus, UnidentifiedCandidate,
     danger_mod::{DangerMod, supports_danger_mods},
-    stash_search::{STASH_SEARCH_LIMIT, stash_search},
+    stash_search::{stash_search, stash_search_limit},
     supports_reference_price,
     trade_client::{
         LISTINGS_PER_FETCH, PriceCheckResult, PriceSummary, summarize_listings,
@@ -184,6 +184,7 @@ impl Overlay {
             },
         ));
         let count = query.chars().count();
+        let limit = stash_search_limit(selection.item.game);
         div()
             .flex()
             .flex_wrap()
@@ -209,9 +210,9 @@ impl Overlay {
                     })),
             )
             .when(count > 0, |row| {
-                row.child(hint(cx, format!("{count} / {STASH_SEARCH_LIMIT}")).text_xs())
+                row.child(hint(cx, format!("{count} / {limit}")).text_xs())
             })
-            .when(count > STASH_SEARCH_LIMIT, |row| {
+            .when(count > limit, |row| {
                 row.child(div().text_xs().text_color(rgb(palette.danger)).child(tr(
                     locale,
                     "想定の文字数上限を超えています",
