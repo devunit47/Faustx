@@ -3,6 +3,7 @@ pub mod atomic_file;
 pub mod bulk;
 pub mod compare;
 pub mod custom_rates;
+pub mod danger_mod;
 pub mod equipment;
 pub mod exchange;
 pub mod history;

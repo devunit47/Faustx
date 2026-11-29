@@ -63,6 +63,34 @@ pub struct Settings {
     // Retained for schema v1 compatibility. Corruption is now set per item.
     pub saved_corrupted: CorruptedFilter,
     pub saved_mod_margin: u8,
+    #[serde(default)]
+    pub danger_mods: DangerMods,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DangerMods {
+    poe1: Vec<faustx_core::danger_mod::DangerMod>,
+    poe2: Vec<faustx_core::danger_mod::DangerMod>,
+}
+
+impl DangerMods {
+    pub fn for_game(&self, game: GameVersion) -> &[faustx_core::danger_mod::DangerMod] {
+        match game {
+            GameVersion::Poe1 => &self.poe1,
+            GameVersion::Poe2 => &self.poe2,
+        }
+    }
+
+    pub fn for_game_mut(
+        &mut self,
+        game: GameVersion,
+    ) -> &mut Vec<faustx_core::danger_mod::DangerMod> {
+        match game {
+            GameVersion::Poe1 => &mut self.poe1,
+            GameVersion::Poe2 => &mut self.poe2,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -209,6 +237,7 @@ impl Default for Settings {
             saved_listed_within: ListedWithin::default(),
             saved_corrupted: CorruptedFilter::default(),
             saved_mod_margin: 10,
+            danger_mods: DangerMods::default(),
         }
     }
 }

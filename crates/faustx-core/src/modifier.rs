@@ -288,7 +288,7 @@ fn kind_marker(text: &str) -> Option<StatKind> {
     })
 }
 
-fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKind) {
+pub(super) fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKind) {
     let mut kind = None;
     loop {
         line = without_unscalable_suffix(line);
@@ -591,6 +591,10 @@ fn take_number(text: &str) -> Option<(Number, &str)> {
         (Some((min, max)), tail)
     });
     Some((Number { value, roll }, remainder))
+}
+
+pub(super) fn after_number(text: &str) -> Option<&str> {
+    take_number(text).map(|(_, remainder)| remainder)
 }
 
 fn parse_range(text: &str) -> Option<(f64, f64, &str)> {

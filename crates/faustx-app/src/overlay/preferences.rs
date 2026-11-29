@@ -72,10 +72,58 @@ impl Overlay {
                 Self::data_settings(model, cx),
             ))
             .child(card(
+                "危険 Mod",
+                "Dangerous mods",
+                Self::danger_mod_controls(model, cx),
+            ))
+            .child(card(
                 "システム情報",
                 "System information",
                 self.system_info(model, cx),
             ))
+    }
+
+    fn danger_mod_controls(model: &Model, cx: &Context<Self>) -> Div {
+        use faustx_data::GameVersion::{Poe1, Poe2};
+
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children([Poe1, Poe2].map(|game| {
+                let entries = model.settings.danger_mods.for_game(game);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().child(game_label(game)))
+                    .when(entries.is_empty(), |group| {
+                        group.child(hint(cx, tr(locale, "登録なし", "No entries")))
+                    })
+                    .children(entries.iter().enumerate().map(|(index, entry)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(entry.label.clone()))
+                            .child(
+                                Button::new((game_label(game), index))
+                                    .small()
+                                    .secondary()
+                                    .label(tr(locale, "削除", "Remove"))
+                                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                                        overlay.update_model(cx, |model| {
+                                            let entries =
+                                                model.settings.danger_mods.for_game_mut(game);
+                                            if index < entries.len() {
+                                                entries.remove(index);
+                                            }
+                                        });
+                                    })),
+                            )
+                    }))
+            }))
     }
 
     fn toast_controls(model: &Model, cx: &Context<Self>) -> Div {
