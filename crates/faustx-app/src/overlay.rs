@@ -7,6 +7,7 @@ pub(crate) mod toast;
 mod workflow;
 
 use std::{
+    collections::HashSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -120,6 +121,7 @@ pub struct Overlay {
     synced_hotkeys: [Option<String>; 2],
     bookmark_edit: saved::BookmarkEdit,
     confirming_folder: Option<String>,
+    collapsed_folders: HashSet<String>,
     collapsible: CollapsibleControls,
     currency_registration: exchange::CurrencyRegistration,
     model: Entity<Model>,
@@ -219,6 +221,7 @@ impl Overlay {
             synced_hotkeys: [None, None],
             bookmark_edit: saved::BookmarkEdit::default(),
             confirming_folder: None,
+            collapsed_folders: HashSet::new(),
             collapsible: CollapsibleControls::default(),
             currency_registration: exchange::CurrencyRegistration::new(state.market.game),
             model,

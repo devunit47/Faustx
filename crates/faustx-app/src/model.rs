@@ -16,12 +16,14 @@ use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
     FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope,
     ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
-    SavedAppraisalQueryShape, SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, StatKind,
-    TradeQuery, TradeStatus, build_trade_query, compare_items, official_trade_url, parse_item_text,
+    SavedAppraisalQueryShape, SavedTradeStore, StatKind, TradeQuery, TradeStatus,
+    build_trade_query, compare_items, official_trade_url, parse_item_text,
     query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
 };
+#[cfg(test)]
+use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
 use faustx_data::Catalog;
 use faustx_win32::open_url_in_browser;
 use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
@@ -1988,6 +1990,7 @@ impl Model {
         }
     }
 
+    #[cfg(test)]
     pub fn saved_bookmarks(
         &self,
         query: &str,
