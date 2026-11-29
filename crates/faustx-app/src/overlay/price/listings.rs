@@ -9,6 +9,7 @@ use crate::overlay::tr;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct ListingRow<'a> {
+    pub first_listing: &'a PriceListing,
     detailed_item: Option<&'a PriceListing>,
     pub amount: f64,
     pub currency: &'a str,
@@ -87,6 +88,7 @@ pub(super) fn listing_rows<'a>(
                 index.insert(key, rows.len());
             }
             rows.push(ListingRow {
+                first_listing: listing,
                 detailed_item: (!grouped).then_some(listing),
                 amount: listing.amount,
                 currency: &listing.currency,
@@ -232,6 +234,7 @@ mod tests {
             seller_status: SellerStatus::Unknown,
             tab_wide_price: false,
             instant_buyout: false,
+            whisper: None,
             item_details: (id == "b").then(|| ListingItemDetails {
                 frame_type: Some(2),
                 ..ListingItemDetails::default()
@@ -301,6 +304,7 @@ mod tests {
                 seller_status: SellerStatus::Unknown,
                 tab_wide_price: false,
                 instant_buyout: false,
+                whisper: None,
                 item_details: None,
                 indexed_at: Some(time.into()),
                 item_name: String::new(),
@@ -326,12 +330,14 @@ mod tests {
             ),
         ];
         listings[2].seller_status = SellerStatus::Afk;
+        listings[2].whisper = Some("@Seller second listing".into());
         listings[4].seller_status = SellerStatus::Offline;
         listings[4].tab_wide_price = true;
         let rows = listing_rows(&listings, true, TradeStatus::Any);
         assert_eq!(
             rows[0],
             ListingRow {
+                first_listing: &listings[0],
                 detailed_item: None,
                 amount: 50.0,
                 currency: "chaos",
@@ -346,6 +352,7 @@ mod tests {
             }
         );
         assert_eq!(rows.len(), 3);
+        assert!(rows[0].first_listing.purchase_whisper().is_none());
         assert_eq!(rows[1].currency, "divine");
         assert_eq!(rows[2].amount.to_bits(), 50.5_f64.to_bits());
         assert_eq!(rows[0].level_label(), "83–85");
@@ -378,6 +385,7 @@ mod tests {
             seller_status,
             tab_wide_price: false,
             instant_buyout,
+            whisper: None,
             item_details: None,
         });
         let warnings = |rows: Vec<ListingRow<'_>>| {

@@ -4663,6 +4663,7 @@ mod tests {
                 seller_status: faustx_core::trade_client::SellerStatus::Unknown,
                 tab_wide_price: false,
                 instant_buyout: false,
+                whisper: None,
                 item_details: None,
                 indexed_at: None,
                 item_name: "Ring".into(),

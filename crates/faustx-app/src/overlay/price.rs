@@ -48,7 +48,7 @@ use super::{
     kind_tag, pill_badge, section_body, section_card, section_header, segment, tr,
 };
 use crate::model::{
-    AppraisalPreset, HiddenModReason, ItemSelection, MinimumFilter, ModRow, Model,
+    AppraisalPreset, HiddenModReason, ItemSelection, Message, MinimumFilter, ModRow, Model,
     display_base_type, display_item_name, unknown_base_type,
 };
 use crate::theme::{Palette, category_text, readable_text, tint};
@@ -2626,6 +2626,21 @@ impl Overlay {
         let amount_width = listing_amount_width(rows.iter().map(|row| row.amount));
         for (index, listing) in rows.into_iter().enumerate() {
             let detailed_item = (!grouped).then(|| listing.first_detailed_item()).flatten();
+            let whisper = listing.first_listing.purchase_whisper().map(str::to_owned);
+            let whisper_hint = if listing.first_listing.instant_buyout {
+                tr(
+                    locale,
+                    "即買い出品には購入ウィスパーがありません",
+                    "Instant buyout has no purchase whisper",
+                )
+            } else {
+                tr(
+                    locale,
+                    "購入ウィスパーが取得できませんでした",
+                    "No purchase whisper was received",
+                )
+            };
+            let listing_id = SharedString::from(listing.first_listing.id.clone());
             let row = result_cells(
                 cx,
                 listing_price_cell(
@@ -2646,19 +2661,31 @@ impl Overlay {
                     .fixture
                     .as_ref()
                     .and_then(|fixture| fixture.row_probe(index)),
-            );
-            if let Some((item, _)) = detailed_item {
-                let id = SharedString::from(item.id.clone());
-                section = section.child(div().id(("listing-results", revision)).child(
-                    row.id(id.clone()).on_hover(cx.listener(
-                        move |overlay, hovered, window, cx| {
-                            overlay.listing_hover_changed(&id, revision, *hovered, window, cx);
-                        },
-                    )),
-                ));
-            } else {
-                section = section.child(row);
-            }
+            )
+            .id(listing_id.clone())
+            .map(|row| {
+                if let Some(whisper) = whisper {
+                    row.cursor_pointer()
+                        .on_click(cx.listener(move |overlay, _, _, cx| {
+                            overlay.copy_price_text(
+                                &whisper,
+                                Message::new(
+                                    "購入ウィスパーをコピーしました",
+                                    "Purchase whisper copied",
+                                ),
+                                cx,
+                            );
+                        }))
+                } else {
+                    row.tooltip(move |window, cx| Tooltip::new(whisper_hint).build(window, cx))
+                }
+            })
+            .when(detailed_item.is_some(), |row| {
+                row.on_hover(cx.listener(move |overlay, hovered, window, cx| {
+                    overlay.listing_hover_changed(&listing_id, revision, *hovered, window, cx);
+                }))
+            });
+            section = section.child(div().id(("listing-results", revision)).child(row));
         }
         section.child(
             section_body()
@@ -2752,6 +2779,21 @@ impl Overlay {
     fn set_listing_grouping(&mut self, grouped: bool, cx: &mut Context<Self>) {
         self.model.update(cx, |model, cx| {
             model.set_grouped_listings(grouped);
+            cx.notify();
+        });
+    }
+
+    fn copy_price_text(&self, text: &str, success: Message, cx: &mut Context<Self>) {
+        let result = faustx_win32::write_clipboard_text(text);
+        self.model.update(cx, |model, cx| {
+            model.status = if result.is_ok() {
+                success
+            } else {
+                Message::new(
+                    "クリップボードにコピーできませんでした",
+                    "Could not copy to the clipboard",
+                )
+            };
             cx.notify();
         });
     }

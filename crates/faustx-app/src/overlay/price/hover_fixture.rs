@@ -184,6 +184,7 @@ fn results() -> PriceCheckResult {
             seller_status: SellerStatus::default(),
             tab_wide_price: false,
             instant_buyout: false,
+            whisper: None,
             item_details: Some(ListingItemDetails::default()),
         })
         .collect();
