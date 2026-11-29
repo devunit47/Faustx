@@ -24,7 +24,7 @@ use faustx_core::{
     },
 };
 use faustx_data::{Catalog, builtin_currency_icon};
-use faustx_win32::CopyMode;
+use faustx_win32::{Command, CopyMode};
 use gpui_kit::{
     Anchor, AnyElement, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
     ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window,
@@ -2726,7 +2726,8 @@ impl Overlay {
                     palette,
                     (!has_card, model.settings.hide_seller_names),
                     cx,
-                ),
+                )
+                .children(listing_whisper_button(&listing, model, game, cx)),
                 div().child(listing.level_label()),
                 hint(cx, listing.indexed_label(now, locale)),
             )
@@ -2945,6 +2946,38 @@ fn attach_listing_actions(
             }))
         });
     div().id(("listing-results", revision)).child(row)
+}
+
+fn listing_whisper_button(
+    listing: &ListingRow<'_>,
+    model: &Model,
+    game: GameVersion,
+    cx: &Context<Overlay>,
+) -> Option<Button> {
+    let text = listing
+        .sendable_purchase_whisper(model.settings.chat_mode)?
+        .to_owned();
+    let locale = model.locale;
+    Some(
+        Button::new("send-purchase-whisper")
+            .small()
+            .secondary()
+            .label(tr(locale, "送信", "Send"))
+            .tooltip(tr(
+                locale,
+                "購入ウィスパーをゲーム内チャットに送信",
+                "Send the purchase whisper to game chat",
+            ))
+            .on_click(cx.listener(move |overlay, _, _, cx| {
+                cx.stop_propagation();
+                drop(overlay.commands.unbounded_send(Command::ChatAction {
+                    text: text.clone(),
+                    game: Some(game),
+                    copy_only: false,
+                    toast: true,
+                }));
+            })),
+    )
 }
 
 fn listing_summary<'a>(

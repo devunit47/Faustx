@@ -4,8 +4,9 @@ use faustx_core::{
     Locale, TradeStatus,
     trade_client::{ListingItemDetails, PriceListing, SellerStatus},
 };
+use faustx_win32::is_single_chat_command;
 
-use crate::overlay::tr;
+use crate::{overlay::tr, settings::ChatMode};
 
 #[derive(Debug, PartialEq)]
 pub(super) struct ListingRow<'a> {
@@ -37,6 +38,16 @@ impl ListingRow<'_> {
     pub fn account_label(&self, hide: bool) -> Option<Cow<'_, str>> {
         self.account
             .map(|account| format_seller_name(account, hide))
+    }
+
+    pub fn sendable_purchase_whisper(&self, mode: ChatMode) -> Option<&str> {
+        if mode != ChatMode::Direct || self.first_listing.instant_buyout {
+            return None;
+        }
+        let whisper = self.first_listing.purchase_whisper()?;
+        let (recipient, message) = whisper.strip_prefix('@')?.split_once(' ')?;
+        (!recipient.is_empty() && !message.trim().is_empty() && is_single_chat_command(whisper))
+            .then_some(whisper)
     }
 
     pub fn purchase_whisper_tooltip(&self, locale: Locale) -> &'static str {
@@ -257,6 +268,52 @@ fn parse_timestamp(value: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sends_only_an_eligible_first_listing_and_preserves_the_recipient() {
+        let text = "@Seller Hi, I'd like to buy your Ring in Standard.";
+        let mut listing = PriceListing {
+            id: "first".into(),
+            amount: 1.,
+            currency: "chaos".into(),
+            account_name: Some("RealAccount#1234".into()),
+            indexed_at: None,
+            item_name: "Ring".into(),
+            item_level: None,
+            seller_status: SellerStatus::Unknown,
+            tab_wide_price: false,
+            instant_buyout: false,
+            whisper: Some(text.into()),
+            item_details: None,
+        };
+        let other = PriceListing {
+            id: "second".into(),
+            whisper: Some("@Other Hi, I'd like to buy your Amulet in Standard.".into()),
+            ..listing.clone()
+        };
+        let rows = listing_rows([&listing, &other], true, TradeStatus::Any);
+        assert_eq!(rows[0].account_label(true).as_deref(), Some("****#1234"));
+        assert_eq!(rows[0].first_listing.purchase_whisper(), Some(text));
+        assert_eq!(
+            rows[0].sendable_purchase_whisper(ChatMode::Direct),
+            Some(text)
+        );
+        assert_eq!(rows[0].sendable_purchase_whisper(ChatMode::CopyOnly), None);
+
+        for (instant_buyout, whisper) in [
+            (false, None),
+            (false, Some("   ")),
+            (false, Some("/hideout")),
+            (false, Some("@Seller   ")),
+            (false, Some("@Seller hi\n/exit")),
+            (true, Some(text)),
+        ] {
+            listing.instant_buyout = instant_buyout;
+            listing.whisper = whisper.map(str::to_owned);
+            let rows = listing_rows([&listing, &other], true, TradeStatus::Any);
+            assert_eq!(rows[0].sendable_purchase_whisper(ChatMode::Direct), None);
+        }
+    }
 
     #[test]
     fn only_individual_rows_with_details_are_tooltip_targets() {
