@@ -11,10 +11,13 @@ use gpui_kit::{
     component::{Sizable, button::Button},
     div,
     prelude::FluentBuilder,
-    px, rems, rgb,
+    rems, rgb,
 };
 
-use super::{badge, pill_badge, tr, workflow::whisper_details};
+use super::{
+    badge, pill_badge, tr,
+    workflow::{stash_view, whisper_price},
+};
 use crate::{
     model::{LiveNotice, Message, Model, PurchaseReply, PurchaseRow, WhisperRow},
     theme::{DEFAULT_FONT_SIZE, Palette, tint},
@@ -25,7 +28,7 @@ const MAX_LIVE: usize = 2;
 const WHISPER_HEIGHT: u16 = 60;
 const LIVE_HEIGHT: u16 = 30;
 const CARD_GAP: u16 = 4;
-pub const WIDTH: u16 = 360;
+const WIDTH: u16 = 360;
 
 enum WhisperNotice<'a> {
     Incoming(&'a WhisperRow),
@@ -40,6 +43,10 @@ pub fn height(whispers: usize, live: usize, font_size: u8) -> u16 {
         + live * LIVE_HEIGHT
         + (whispers + live).saturating_sub(1) * CARD_GAP;
     (base * u16::from(font_size)).div_ceil(u16::from(DEFAULT_FONT_SIZE))
+}
+
+pub fn width(font_size: u8) -> u16 {
+    (WIDTH * u16::from(font_size.max(DEFAULT_FONT_SIZE))).div_ceil(u16::from(DEFAULT_FONT_SIZE))
 }
 
 pub struct Toast {
@@ -121,25 +128,17 @@ impl Toast {
         let locale = model.locale;
         let id = row.id;
         let trade = &row.trade;
-        let details = whisper_details(trade, locale);
         let color = palette.categories().whisper;
-        div()
+        let details = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
-            .justify_center()
-            .h(rems(f32::from(WHISPER_HEIGHT) / 16.))
-            .flex_shrink_0()
-            .px_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(tint(palette.border_strong, color, 52)))
-            .bg(rgb(tint(palette.panel, color, 10)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .min_w_0()
                     .h(rems(1.))
                     .child(
                         div()
@@ -158,7 +157,7 @@ impl Toast {
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .gap_1()
                     .h(rems(1.))
                     .text_color(rgb(palette.text_soft))
                     .child(
@@ -168,7 +167,33 @@ impl Toast {
                             .truncate()
                             .child(trade.item_name.clone()),
                     )
-                    .child(div().max_w(px(184.)).truncate().child(details)),
+                    .children(
+                        whisper_price(trade)
+                            .map(|price| div().min_w_0().max_w(rems(6.)).truncate().child(price)),
+                    ),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .h(rems(f32::from(WHISPER_HEIGHT) / 16.))
+            .flex_shrink_0()
+            .px_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(tint(palette.border_strong, color, 52)))
+            .bg(rgb(tint(palette.panel, color, 10)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(rems(2.))
+                    .child(details)
+                    .children(
+                        stash_view(trade, locale, palette, 30.)
+                            .map(|view| view.max_w(rems(10.5)).text_color(rgb(palette.text_soft))),
+                    ),
             )
             .child(Self::whisper_actions(id, locale, cx))
     }

@@ -505,11 +505,16 @@ impl Desktop {
     }
 
     fn sync_toast(&mut self, cx: &mut AsyncApp) {
-        let Some((height, corner, border)) = cx.update(|cx| {
+        let Some((width, height, corner, border)) = cx.update(|cx| {
             let model = self.model.read(cx);
             let height = toast_height(model)?;
             let palette = model.themes.palette(model.selected_theme_id());
-            Some((height, model.settings.toast_corner, palette.window_border))
+            Some((
+                toast::width(model.resolved_font_size()),
+                height,
+                model.settings.toast_corner,
+                palette.window_border,
+            ))
         }) else {
             cx.update(|cx| self.close_toast(cx));
             return;
@@ -519,9 +524,9 @@ impl Desktop {
         else {
             return;
         };
-        let bounds = toast_bounds(area, dpi, corner, height);
+        let bounds = toast_bounds(area, dpi, corner, width, height);
         if self.toast.is_none() {
-            self.toast = self.open_toast(height, border, cx);
+            self.toast = self.open_toast(width, height, border, cx);
         }
         let Some(open) = &mut self.toast else { return };
         if open.border != border {
@@ -540,8 +545,14 @@ impl Desktop {
         open.view.update(cx, |_, cx| cx.notify());
     }
 
-    fn open_toast(&self, height: u16, border: u32, cx: &mut AsyncApp) -> Option<OpenToast> {
-        let preferred = size(px(f32::from(toast::WIDTH)), px(f32::from(height)));
+    fn open_toast(
+        &self,
+        width: u16,
+        height: u16,
+        border: u32,
+        cx: &mut AsyncApp,
+    ) -> Option<OpenToast> {
+        let preferred = size(px(f32::from(width)), px(f32::from(height)));
         let bounds = cx.update(|cx| WindowBounds::centered(None, preferred, cx));
         let options = WindowOptions {
             kind: WindowKind::PopUp,
@@ -1087,6 +1098,7 @@ fn toast_bounds(
     [left, top, right, bottom]: [i32; 4],
     dpi: u32,
     corner: ToastCorner,
+    width: u16,
     height: u16,
 ) -> [i32; 4] {
     let physical = |pixels| {
@@ -1097,7 +1109,7 @@ fn toast_bounds(
     let space_y = bottom - top;
     let gap_x = physical(16).min((space_x - 1) / 2);
     let gap_y = physical(16).min((space_y - 1) / 2);
-    let width = physical(toast::WIDTH).min(space_x - 2 * gap_x);
+    let width = physical(width).min(space_x - 2 * gap_x);
     let height = physical(height).min(space_y - 2 * gap_y);
     let x = match corner {
         ToastCorner::TopLeft | ToastCorner::BottomLeft => left + gap_x,
@@ -1680,15 +1692,18 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     use crate::worker::{Event, workflow::WorkflowUpdate};
     use faustx_core::whisper::parse_client_log_line;
 
-    let Some(event) = parse_client_log_line(
-        "@From SelfTestBuyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard.",
-    ) else {
+    let events: Vec<_> = [
+        r#"@From SelfTestBuyer: Hi, I would like to buy your Ring listed for 3 chaos in Standard (stash tab "Normal"; position: left 5, top 12)"#,
+        r#"@From SelfTestBuyerTwo: Hi, I would like to buy your Ring listed for 3 chaos in Standard (stash tab "Quad"; position: left 24, top 24)"#,
+    ].into_iter().filter_map(parse_client_log_line).collect();
+    let count = events.len();
+    if count != 2 {
         return false;
-    };
+    }
     let foreground = ForegroundWindow::capture();
     desktop.model.update(cx, |model, cx| {
         model.receive(Event::Workflow(WorkflowUpdate::MonitoringLog(true)));
-        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(vec![event])));
+        model.receive(Event::Workflow(WorkflowUpdate::LogEvents(events)));
         cx.notify();
     });
     desktop.sync_toast(cx);
@@ -1707,14 +1722,16 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         open.window
             .update(cx, |_, window, _| {
                 let actual = window.viewport_size();
-                let width = px(f32::from(toast::WIDTH));
-                let height = px(f32::from(toast::height(1, 0, theme::DEFAULT_FONT_SIZE)));
+                let width = px(f32::from(toast::width(theme::DEFAULT_FONT_SIZE)));
+                let height = px(f32::from(toast::height(count, 0, theme::DEFAULT_FONT_SIZE)));
                 (width - px(1.)..=width + px(1.)).contains(&actual.width)
                     && (height - px(1.)..=height + px(1.)).contains(&actual.height)
             })
             .unwrap_or(false)
     });
-    println!("toast viewport matches the notification count: {viewport_ok}");
+    println!(
+        "toast viewport matches the notification count with normal and quad stashes: {viewport_ok}"
+    );
     desktop.model.update(cx, |model, cx| {
         model.workflow.dismiss_toasts();
         cx.notify();
@@ -1805,6 +1822,7 @@ mod tests {
     fn anchors_to_each_work_area_corner_and_scales_on_high_dpi() {
         let area = [-1280, -100, 0, 860];
         let height = toast::height(1, 1, theme::DEFAULT_FONT_SIZE);
+        let width = toast::width(theme::DEFAULT_FONT_SIZE);
         assert_eq!(height, 156);
         for (corner, x, y) in [
             (ToastCorner::TopLeft, -1264, -84),
@@ -1812,17 +1830,27 @@ mod tests {
             (ToastCorner::BottomLeft, -1264, 688),
             (ToastCorner::BottomRight, -376, 688),
         ] {
-            assert_eq!(toast_bounds(area, 96, corner, height), [x, y, 360, 156]);
+            assert_eq!(
+                toast_bounds(area, 96, corner, width, height),
+                [x, y, 360, 156]
+            );
         }
         assert_eq!(
-            toast_bounds(area, 144, ToastCorner::BottomRight, height),
+            toast_bounds(area, 144, ToastCorner::BottomRight, width, height),
             [-564, 602, 540, 234]
         );
         assert_eq!(
-            toast_bounds([10, 20, 210, 120], 96, ToastCorner::BottomRight, height),
+            toast_bounds(
+                [10, 20, 210, 120],
+                96,
+                ToastCorner::BottomRight,
+                width,
+                height
+            ),
             [26, 36, 168, 68]
         );
         assert!(toast::height(30, 30, theme::DEFAULT_FONT_SIZE) <= 320);
+        assert_eq!(toast::width(24), 540);
     }
 
     #[test]
