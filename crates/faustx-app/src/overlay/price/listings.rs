@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use faustx_core::{
     Locale, TradeStatus,
@@ -22,7 +22,22 @@ pub(super) struct ListingRow<'a> {
     levels: Option<(u32, u32)>,
 }
 
+fn format_seller_name(account: &str, hide: bool) -> Cow<'_, str> {
+    if !hide {
+        return Cow::Borrowed(account);
+    }
+    match account.rsplit_once('#') {
+        Some((_, suffix)) if !suffix.is_empty() => Cow::Owned(format!("****#{suffix}")),
+        _ => Cow::Borrowed("****"),
+    }
+}
+
 impl ListingRow<'_> {
+    pub fn account_label(&self, hide: bool) -> Option<Cow<'_, str>> {
+        self.account
+            .map(|account| format_seller_name(account, hide))
+    }
+
     pub fn first_detailed_item(&self) -> Option<(&PriceListing, &ListingItemDetails)> {
         let listing = self.detailed_item?;
         Some((listing, listing.item_details.as_ref()?))
@@ -400,6 +415,25 @@ mod tests {
         for grouped in [false, true] {
             let rows = listing_rows(&listings, grouped, TradeStatus::Instant);
             assert!(rows.iter().all(|row| !row.has_offline && !row.has_afk));
+        }
+    }
+}
+
+#[cfg(test)]
+mod seller_mask_tests {
+    use super::format_seller_name;
+
+    #[test]
+    fn masks_seller_names_only_when_enabled() {
+        for (name, masked) in [
+            ("SellerName#1234", "****#1234"),
+            ("Foo#Bar#1234", "****#1234"),
+            ("#1234", "****#1234"),
+            ("LegacyAccount", "****"),
+            ("SellerName#", "****"),
+        ] {
+            assert_eq!(format_seller_name(name, true), masked);
+            assert_eq!(format_seller_name(name, false), name);
         }
     }
 }

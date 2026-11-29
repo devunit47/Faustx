@@ -2634,7 +2634,7 @@ impl Overlay {
                     index,
                     locale,
                     palette,
-                    detailed_item.is_none(),
+                    (detailed_item.is_none(), model.settings.hide_seller_names),
                     cx,
                 ),
                 div().child(listing.level_label()),
@@ -2846,7 +2846,7 @@ fn listing_price_cell(
     index: usize,
     locale: Locale,
     palette: Palette,
-    show_badge_tooltips: bool,
+    (show_badge_tooltips, hide_seller_names): (bool, bool),
     cx: &Context<Overlay>,
 ) -> Div {
     let mut price = currency.to_owned();
@@ -2931,8 +2931,8 @@ fn listing_price_cell(
         })
         .children(
             listing
-                .account
-                .map(|account| hint(cx, account.to_owned()).text_xs()),
+                .account_label(hide_seller_names)
+                .map(|account| hint(cx, account.into_owned()).text_xs()),
         )
 }
 

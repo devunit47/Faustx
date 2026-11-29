@@ -57,6 +57,7 @@ pub struct Settings {
     pub remember_trade_filters: bool,
     pub grouped_listings: bool,
     pub unique_seller_listings: bool,
+    pub hide_seller_names: bool,
     pub saved_trade_status: TradeStatus,
     pub saved_price_currency: Option<String>,
     pub saved_listed_within: ListedWithin,
@@ -204,6 +205,7 @@ impl Default for Settings {
             remember_trade_filters: true,
             grouped_listings: true,
             unique_seller_listings: true,
+            hide_seller_names: false,
             saved_trade_status: TradeStatus::default(),
             saved_price_currency: None,
             saved_listed_within: ListedWithin::default(),
@@ -619,6 +621,7 @@ pub(crate) mod tests {
             client_log_path: Some("logs/Client.txt".into()),
             hotkey: Some("Ctrl+Alt+D".into()),
             unpinned_hotkey: Some("Alt+D".into()),
+            hide_seller_names: true,
             poe_only_hotkey: false,
             copy_mode: CopyMode::ManualOnly,
             auto_search_on_hotkey: false,
@@ -641,6 +644,7 @@ pub(crate) mod tests {
         };
         settings.save(&directory.0)?;
         assert_eq!(Settings::load(Some(&directory.0)), (settings.clone(), None));
+        settings.hide_seller_names = false;
         settings.client_log_path = None;
         settings.hotkey = None;
         settings.save(&directory.0)?;
@@ -670,6 +674,7 @@ pub(crate) mod tests {
         assert!(settings.auto_hide_on_blur);
         assert!(settings.grouped_listings);
         assert!(settings.unique_seller_listings);
+        assert!(!settings.hide_seller_names);
         assert_eq!(settings.minimize_behavior, MinimizeBehavior::Taskbar);
         assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);
         assert_eq!(settings.position_mode, OverlayPositionMode::Remembered);

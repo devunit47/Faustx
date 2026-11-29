@@ -481,6 +481,20 @@ impl Overlay {
             .flex_wrap()
             .gap_2()
             .child(
+                Switch::new("hide-seller-names")
+                    .small()
+                    .label(tr(
+                        locale,
+                        "価格一覧で出品者名を隠す（****#1234）",
+                        "Hide seller names in price listings (****#1234)",
+                    ))
+                    .checked(model.settings.hide_seller_names)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay
+                            .update_model(cx, |model| model.settings.hide_seller_names = *enabled);
+                    })),
+            )
+            .child(
                 Switch::new("poe-only")
                     .small()
                     .label(tr(locale, "PoE アクティブ時のみ", "Only in PoE"))
