@@ -37,6 +37,7 @@ pub struct AreaEvent {
 #[serde(tag = "kind", content = "event", rename_all = "snake_case")]
 pub enum ClientLogEvent {
     TradeWhisper(TradeWhisper),
+    IncomingWhisper { player: String, message: String },
     Area(AreaEvent),
 }
 
@@ -53,7 +54,15 @@ pub fn parse_client_log_line(line: &str) -> Option<ClientLogEvent> {
     }
     .trim();
     if body.starts_with('@') {
-        return parse_whisper(body).map(ClientLogEvent::TradeWhisper);
+        let (direction, player, message) = whisper_parts(body)?;
+        return parse_whisper(direction, player, message)
+            .map(ClientLogEvent::TradeWhisper)
+            .or_else(|| {
+                (direction == WhisperDirection::Incoming).then(|| ClientLogEvent::IncomingWhisper {
+                    player: player.to_owned(),
+                    message: message.to_owned(),
+                })
+            });
     }
     let body = body.strip_prefix(": ").unwrap_or(body);
     for (suffix, joined) in [
@@ -93,15 +102,26 @@ fn valid_player(player: &str) -> bool {
             .all(|character| character.is_alphanumeric() || matches!(character, '_' | '-'))
 }
 
-fn parse_whisper(line: &str) -> Option<TradeWhisper> {
+fn whisper_parts(line: &str) -> Option<(WhisperDirection, &str, &str)> {
     let (direction, rest) = [
         ("@From ", WhisperDirection::Incoming),
         ("@To ", WhisperDirection::Outgoing),
     ]
     .into_iter()
     .find_map(|(prefix, direction)| line.strip_prefix(prefix).map(|rest| (direction, rest)))?;
-    let (sender, message) = rest.split_once(':')?;
-    let raw_message = message.trim();
+    let (player, message) = rest.split_once(':')?;
+    let message = message.trim();
+    if message.is_empty() {
+        return None;
+    }
+    Some((direction, parse_player(player)?, message))
+}
+
+fn parse_whisper(
+    direction: WhisperDirection,
+    player: &str,
+    raw_message: &str,
+) -> Option<TradeWhisper> {
     let (message, stash_tab, position) = split_stash(raw_message);
     let (locale, item, price, league) = if let Some((item, price, league)) = parse_english(message)
     {
@@ -117,7 +137,7 @@ fn parse_whisper(line: &str) -> Option<TradeWhisper> {
     let price = price.and_then(parse_price);
     Some(TradeWhisper {
         direction,
-        player: parse_player(sender)?.to_owned(),
+        player: player.to_owned(),
         item_name: item.to_owned(),
         price_amount: price.map(|(amount, _)| amount),
         price_currency: price.map(|(_, currency)| currency.to_owned()),

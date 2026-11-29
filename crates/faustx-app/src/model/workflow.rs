@@ -6,7 +6,9 @@ use faustx_core::{
     whisper::{ClientLogEvent, TradeWhisper, WhisperAction, WhisperDirection, format_chat_command},
 };
 
-use faustx_win32::{AlertSound, play_alert_sound};
+use faustx_win32::{
+    AlertSound, ChatError, ChatShortcutIssue, is_single_chat_command, play_alert_sound,
+};
 
 use super::{Message, Model};
 use crate::settings::ActiveLeagues;
@@ -43,6 +45,10 @@ pub struct WorkflowModel {
     pub log_error: Option<Message>,
     present_players: HashSet<String>,
     next_whisper_id: usize,
+    last_whisper: Option<String>,
+    last_incoming: Option<String>,
+    pub chat_feedback: Option<Message>,
+    pub chat_shortcut_warnings: Vec<(usize, ChatShortcutIssue)>,
     next_notice_id: usize,
 }
 
@@ -68,6 +74,7 @@ impl WorkflowModel {
     }
 
     pub fn dismiss_toasts(&mut self) {
+        self.chat_feedback = None;
         self.whispers.retain(|row| !row.show_in_toast);
         self.notifications.retain(|row| !row.show_in_toast);
     }
@@ -76,6 +83,27 @@ impl WorkflowModel {
         self.monitoring_log = false;
         self.periodic = false;
         self.present_players.clear();
+        self.reset_chat_contacts();
+    }
+
+    fn reset_chat_contacts(&mut self) {
+        self.last_whisper = None;
+        self.last_incoming = None;
+    }
+
+    pub fn resolve_chat_command(&self, template: &str) -> Result<String, Message> {
+        resolve_chat_template(
+            template,
+            self.last_whisper.as_deref(),
+            self.last_incoming.as_deref(),
+        )
+        .map_err(|placeholder| match placeholder {
+            Some(placeholder) => Message::new(
+                format!("{placeholder} に使う相手のウィスパーがありません"),
+                format!("No whisper available for {placeholder}"),
+            ),
+            None => chat_error_message(ChatError::InvalidCommand),
+        })
     }
 
     pub(super) fn reconcile(&mut self, store: &SavedTradeStore, edited: Option<&str>) {
@@ -99,6 +127,10 @@ impl WorkflowModel {
         for event in events {
             match event {
                 ClientLogEvent::TradeWhisper(trade) => {
+                    if trade.direction == WhisperDirection::Incoming {
+                        self.last_whisper = Some(trade.player.clone());
+                        self.last_incoming = Some(trade.player.clone());
+                    }
                     self.whispers.push_front(WhisperRow {
                         id: self.next_whisper_id,
                         show_in_toast: toast_enabled
@@ -115,6 +147,9 @@ impl WorkflowModel {
                 ClientLogEvent::Area(area) => {
                     self.present_players.remove(&area.player.to_lowercase());
                 }
+                ClientLogEvent::IncomingWhisper { player, .. } => {
+                    self.last_incoming = Some(player);
+                }
             }
         }
     }
@@ -130,6 +165,7 @@ impl Model {
     pub fn set_toast_notifications(&mut self, enabled: bool) {
         self.settings.toast_notifications = enabled;
         if !enabled {
+            self.workflow.chat_feedback = None;
             for row in &mut self.workflow.whispers {
                 row.show_in_toast = false;
             }
@@ -195,19 +231,6 @@ impl Model {
         );
     }
 
-    pub fn report_whisper_copy(&mut self, result: Result<(), String>) {
-        self.status = match result {
-            Ok(()) => Message::new(
-                "コピーしました。ゲーム内チャットへ手動で貼り付けて送信してください",
-                "Copied. Paste and send it manually in game chat.",
-            ),
-            Err(error) => Message::new(
-                format!("コピーに失敗しました · {error}"),
-                format!("Could not copy the command · {error}"),
-            ),
-        };
-    }
-
     pub fn whisper_command(&self, id: usize, action: WhisperAction) -> Option<String> {
         let trade = &self
             .workflow
@@ -248,6 +271,7 @@ impl Model {
             WorkflowUpdate::MonitoringLog(active) => {
                 self.workflow.monitoring_log = active;
                 self.workflow.present_players.clear();
+                self.workflow.reset_chat_contacts();
                 if active {
                     Message::new("Client.txt の監視を開始しました", "Watching Client.txt")
                 } else {
@@ -274,6 +298,7 @@ impl Model {
             WorkflowUpdate::LogStopped(error) => {
                 self.workflow.monitoring_log = false;
                 self.workflow.present_players.clear();
+                self.workflow.reset_chat_contacts();
                 self.workflow.log_error = Some(Message::new(
                     format!("Client.txt を読み取れず監視を停止しました · {error}"),
                     format!("Could not read Client.txt. Monitoring stopped. · {error}"),
@@ -362,5 +387,143 @@ impl Model {
             ),
         });
         Message::new("ライブサーチをチェックしました", "Checked live searches")
+    }
+}
+pub(crate) fn chat_error_message(error: ChatError) -> Message {
+    match error {
+        ChatError::InvalidCommand => Message::new(
+            "チャットコマンドは有効なプレースホルダを使った 1 行で入力してください",
+            "Enter a single chat command with valid placeholders",
+        ),
+        ChatError::WindowMissing => Message::new(
+            "PoE のウィンドウが見つかりません",
+            "Could not find a PoE window",
+        ),
+        ChatError::Focus => Message::new(
+            "PoE を前面にできなかったか、送信中にフォーカスが移りました",
+            "Could not focus PoE, or focus changed during chat input",
+        ),
+        ChatError::Busy => Message::new(
+            "別の入力操作が実行中です",
+            "Another input operation is in progress",
+        ),
+        ChatError::KeysHeld => Message::new(
+            "キーを離してからチャット操作をやり直してください",
+            "Release the keys and try the chat action again",
+        ),
+        ChatError::Input => Message::new(
+            "チャット入力に失敗しました",
+            "Could not enter the chat command",
+        ),
+        ChatError::Clipboard(error) => Message::new(
+            format!("クリップボードを使えませんでした · {error}"),
+            format!("Could not use the clipboard · {error}"),
+        ),
+        ChatError::RestoreClipboard(error) => Message::new(
+            format!("クリップボードの復元に失敗しました · {error}"),
+            format!("Could not restore the clipboard · {error}"),
+        ),
+    }
+}
+
+fn resolve_chat_template(
+    template: &str,
+    last_whisper: Option<&str>,
+    last_incoming: Option<&str>,
+) -> Result<String, Option<&'static str>> {
+    let mut pending = template;
+    let mut command = String::with_capacity(template.len());
+    while let Some((prefix, rest)) = pending.split_once(['{', '}']) {
+        command.push_str(prefix);
+        let placeholder = pending.get(prefix.len()..).ok_or(None)?;
+        let (name, value) = [
+            ("{last_whisper}", last_whisper),
+            ("{last_incoming}", last_incoming),
+        ]
+        .into_iter()
+        .find(|(name, _)| placeholder.starts_with(name))
+        .ok_or(None)?;
+        command.push_str(value.ok_or(Some(name))?);
+        pending = &rest[name.len() - 1..];
+    }
+    command.push_str(pending);
+    if !is_single_chat_command(&command) {
+        return Err(None);
+    }
+    Ok(command)
+}
+
+pub(crate) fn valid_chat_template(template: &str) -> bool {
+    resolve_chat_template(template, Some("Player"), Some("Player")).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_distinct_whisper_contacts_without_using_outgoing_or_test_rows() {
+        let mut workflow = WorkflowModel::default();
+        workflow.add_log_events(
+            [
+                "@From Buyer: Hi, I would like to buy your Ring in Standard.",
+                "@To Seller: Hi, I would like to buy your Ring in Standard.",
+                "@From <Guild> Visitor: hello",
+            ]
+            .into_iter()
+            .filter_map(faustx_core::whisper::parse_client_log_line)
+            .collect(),
+            false,
+        );
+        assert_eq!(
+            workflow
+                .resolve_chat_command("@{last_whisper} thanks")
+                .ok()
+                .as_deref(),
+            Some("@Buyer thanks")
+        );
+        assert_eq!(
+            workflow
+                .resolve_chat_command("/invite {last_incoming}")
+                .ok()
+                .as_deref(),
+            Some("/invite Visitor")
+        );
+        workflow.whispers.clear();
+        assert!(
+            workflow
+                .resolve_chat_command("@{last_whisper} thanks")
+                .is_ok()
+        );
+        workflow.stop_monitors();
+        assert!(
+            workflow
+                .resolve_chat_command("@{last_whisper} thanks")
+                .is_err()
+        );
+        assert!(
+            workflow
+                .resolve_chat_command("/invite {last_incoming}")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_unknown_placeholders_and_multi_line_templates() {
+        assert_eq!(
+            resolve_chat_template("@{last_whisper} thanks", None, Some("Visitor")),
+            Err(Some("{last_whisper}"))
+        );
+        assert_eq!(
+            resolve_chat_template("/hideout {last_incoming}", Some("Buyer"), None),
+            Err(Some("{last_incoming}"))
+        );
+        assert_eq!(
+            resolve_chat_template("{last_incoming}{last_whisper}", Some("B"), Some("A")),
+            Ok("AB".into())
+        );
+        for text in ["{seller}", "}/exit", "/hideout\n/exit"] {
+            assert!(!valid_chat_template(text));
+        }
     }
 }

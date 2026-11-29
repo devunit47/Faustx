@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 fn whisper(line: &str) -> Option<TradeWhisper> {
     parse_client_log_line(line).and_then(|event| match event {
         ClientLogEvent::TradeWhisper(whisper) => Some(whisper),
-        ClientLogEvent::Area(_) => None,
+        _ => None,
     })
 }
 
@@ -95,7 +95,11 @@ fn parses_unpriced_whispers_exchange_and_area_events() {
             }))
         );
     }
-    assert!(parse_client_log_line("@From Player: Person has joined the area.").is_none());
+    assert!(matches!(
+        parse_client_log_line("@From Player: Person has joined the area."),
+        Some(ClientLogEvent::IncomingWhisper { player, message })
+            if player == "Player" && message == "Person has joined the area."
+    ));
     assert!(
         parse_client_log_line("#Player: @From Buyer: Hi, I would like to buy your Ring").is_none()
     );

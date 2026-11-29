@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     io,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::Relaxed},
         mpsc,
     },
@@ -32,7 +32,7 @@ use windows::Win32::{
             VK_OEM_7, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_NEC_EQUAL, VK_OEM_PERIOD,
             VK_OEM_PLUS, VK_PAUSE, VK_PLAY, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SCROLL,
             VK_SEPARATOR, VK_SHIFT, VK_SLEEP, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
-            VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+            VK_V, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
         },
         WindowsAndMessaging::{
             CallNextHookEx, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetCursorPos, GetMessageW,
@@ -45,8 +45,9 @@ use windows::Win32::{
 };
 
 use crate::{
-    Command, ForegroundWindow, GameVersion, OverlayWindow, clipboard_sequence_number,
-    read_clipboard_text,
+    Command, ForegroundWindow, GameVersion, OverlayWindow,
+    clipboard::TemporaryClipboard,
+    clipboard_sequence_number, read_clipboard_text,
     window::{current_process_id, window_process_id},
 };
 
@@ -288,6 +289,137 @@ fn send_copy(target: ForegroundWindow, advanced: bool) -> bool {
     copied
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ChatTarget {
+    Foreground(ForegroundWindow),
+    Activate(Option<GameVersion>),
+}
+
+#[derive(Debug)]
+pub enum ChatError {
+    InvalidCommand,
+    WindowMissing,
+    Focus,
+    Busy,
+    KeysHeld,
+    Input,
+    Clipboard(String),
+    RestoreClipboard(String),
+}
+
+/// Checks that chat input contains exactly one nonempty line.
+#[must_use]
+pub fn is_single_chat_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && !command
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+}
+
+/// Sends one chat command in response to an explicit user action.
+///
+/// # Errors
+/// Returns an error if the text is invalid, the game cannot be focused,
+/// another input operation is active, or input or clipboard access fails.
+pub fn send_chat_command(command: &str, destination: ChatTarget) -> Result<(), ChatError> {
+    if !is_single_chat_command(command) {
+        return Err(ChatError::InvalidCommand);
+    }
+    let target = match destination {
+        ChatTarget::Foreground(window) if window.game_version().is_some() => window,
+        ChatTarget::Foreground(_) => return Err(ChatError::WindowMissing),
+        ChatTarget::Activate(game) => {
+            ForegroundWindow::find_game(game).ok_or(ChatError::WindowMissing)?
+        }
+    };
+    let _target_guard = CopyTarget::acquire(target).ok_or(ChatError::Busy)?;
+    if ForegroundWindow::current() != Some(target)
+        && matches!(destination, ChatTarget::Activate(_))
+        && target.activate_game()
+    {
+        let started = Instant::now();
+        while ForegroundWindow::current() != Some(target) && started.elapsed() < RELEASE_WAIT {
+            thread::sleep(POLL);
+        }
+    }
+    check_chat_focus(target)?;
+    let started = Instant::now();
+    while !chat_keys_released() {
+        check_chat_focus(target)?;
+        if started.elapsed() >= RELEASE_WAIT {
+            return Err(ChatError::KeysHeld);
+        }
+        thread::sleep(POLL);
+    }
+    let [open, paste, submit] = chat_keys();
+    let clipboard = TemporaryClipboard::replace(command, ChatError::Clipboard, || {
+        send_chat_chord(target, open)
+    })?;
+    let result = (|| {
+        check_chat_clipboard(&clipboard)?;
+        send_chat_chord(target, paste)?;
+        // Let the game's UI consume the clipboard before ending the transaction.
+        thread::sleep(Duration::from_millis(35));
+        check_chat_clipboard(&clipboard)?;
+        send_chat_chord(target, submit)
+    })();
+    clipboard
+        .restore()
+        .map_err(|error| ChatError::RestoreClipboard(error.to_string()))?;
+    result
+}
+
+fn check_chat_focus(target: ForegroundWindow) -> Result<(), ChatError> {
+    (ForegroundWindow::current() == Some(target))
+        .then_some(())
+        .ok_or(ChatError::Focus)
+}
+
+fn check_chat_clipboard(clipboard: &TemporaryClipboard) -> Result<(), ChatError> {
+    if !clipboard.still_owns() {
+        return Err(ChatError::Clipboard(
+            "Clipboard changed before submit".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn chat_keys_released() -> bool {
+    modifiers().is_empty() && !key_down(VK_RETURN.0) && !key_down(VK_V.0)
+}
+
+const fn chat_keys() -> [&'static [VIRTUAL_KEY]; 3] {
+    [&[VK_RETURN], &[VK_LCONTROL, VK_V], &[VK_RETURN]]
+}
+
+fn send_chat_chord(target: ForegroundWindow, keys: &[VIRTUAL_KEY]) -> Result<(), ChatError> {
+    check_chat_focus(target)?;
+    if !chat_keys_released() {
+        return Err(ChatError::KeysHeld);
+    }
+    let mut held = 0;
+    let result = keys.iter().try_for_each(|&key| {
+        check_chat_focus(target)?;
+        if inject(&[key_input(key, KEYBD_EVENT_FLAGS::default())]) != 1 {
+            return Err(ChatError::Input);
+        }
+        held += 1;
+        thread::sleep(POLL);
+        Ok(())
+    });
+    let mut released = true;
+    for &key in keys[..held].iter().rev() {
+        let input = [key_input(key, KEYEVENTF_KEYUP)];
+        released &= inject(&input) == 1 || inject(&input) == 1;
+    }
+    thread::sleep(POLL);
+    result?;
+    if !released {
+        return Err(ChatError::Input);
+    }
+    check_chat_focus(target)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct HookShortcut {
     vk: u16,
@@ -297,6 +429,10 @@ pub(crate) struct HookShortcut {
 impl HookShortcut {
     fn encode(vk: u16, modifiers: Modifiers) -> u64 {
         (u64::from(vk) << 16) | u64::from(modifiers.bits())
+    }
+
+    pub(crate) fn supports_chat(self) -> bool {
+        has_keyup(self.vk)
     }
 }
 
@@ -425,6 +561,7 @@ fn virtual_key(code: Code, modifiers: Modifiers) -> Option<u16> {
 struct HookConfig {
     // Publish both shortcuts together so reconfiguration cannot mix the old and new pair.
     shortcuts: AtomicU64,
+    chat_shortcuts: RwLock<Vec<(HookShortcut, Arc<str>)>>,
     poe_only: AtomicBool,
     overlays: [AtomicIsize; 2],
     outside_click_target: AtomicIsize,
@@ -492,6 +629,14 @@ impl KeyboardHook {
         self.config.poe_only.store(value, Relaxed);
     }
 
+    pub(crate) fn set_chat_shortcuts(&self, shortcuts: Vec<(HookShortcut, Arc<str>)>) {
+        *self
+            .config
+            .chat_shortcuts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = shortcuts;
+    }
+
     pub(crate) fn set_overlays(&self, windows: [isize; 2]) {
         for (slot, hwnd) in self.config.overlays.iter().zip(windows) {
             slot.store(hwnd, Relaxed);
@@ -530,7 +675,7 @@ impl Drop for KeyboardHook {
 struct HookState {
     config: Arc<HookConfig>,
     sender: UnboundedSender<Command>,
-    captured: Option<HotkeyPress>,
+    captured: Option<(u16, Command)>,
 }
 
 thread_local! {
@@ -689,12 +834,13 @@ fn allowed_foreground(poe_only: bool, game: Option<GameVersion>, own_overlay: bo
 
 impl HookState {
     fn handle(&mut self, vk: u32, up: bool) -> bool {
-        if let Some(press) = self.captured
-            && u32::from(press.trigger) == vk
+        if self
+            .captured
+            .as_ref()
+            .is_some_and(|(trigger, _)| u32::from(*trigger) == vk)
         {
-            if up {
-                self.captured = None;
-                drop(self.sender.unbounded_send(Command::Hotkey(press)));
+            if up && let Some((_, command)) = self.captured.take() {
+                drop(self.sender.unbounded_send(command));
             }
             return true;
         }
@@ -714,7 +860,7 @@ impl HookState {
 
     fn capture_press(&mut self, trigger: u16, modifiers: Modifiers) -> bool {
         let Some(pinned) = self.config.match_pin_mode(trigger, modifiers) else {
-            return false;
+            return self.capture_chat(trigger, modifiers);
         };
         let foreground = ForegroundWindow::current();
         let previous = foreground.filter(|window| !window.is_current_process());
@@ -735,11 +881,35 @@ impl HookState {
             trigger,
         };
         if has_keyup(trigger) {
-            self.captured = Some(press);
+            self.captured = Some((trigger, Command::Hotkey(press)));
         } else {
             // Pause/Break can arrive without a separate release event.
             drop(self.sender.unbounded_send(Command::Hotkey(press)));
         }
+        true
+    }
+
+    fn capture_chat(&mut self, trigger: u16, modifiers: Modifiers) -> bool {
+        let key = HookShortcut {
+            vk: trigger,
+            modifiers,
+        };
+        let shortcuts = self.config.chat_shortcuts.try_read();
+        let Some(template) = shortcuts.as_ref().ok().and_then(|shortcuts| {
+            shortcuts
+                .iter()
+                .find(|(shortcut, _)| *shortcut == key)
+                .map(|(_, template)| Arc::clone(template))
+        }) else {
+            return false;
+        };
+        drop(shortcuts);
+        let Some(target) =
+            ForegroundWindow::capture().filter(|window| window.game_version().is_some())
+        else {
+            return false;
+        };
+        self.captured = Some((trigger, Command::ChatHotkey(target, template)));
         true
     }
 }
@@ -747,6 +917,48 @@ impl HookState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_sequence_opens_pastes_and_submits_once() {
+        assert_eq!(
+            chat_keys(),
+            [&[VK_RETURN][..], &[VK_LCONTROL, VK_V], &[VK_RETURN]]
+        );
+        assert!(is_single_chat_command("@Player ありがとうございました！"));
+        for command in [
+            "",
+            "  ",
+            "/hideout\n/exit",
+            "/hideout\r/exit",
+            "/hideout\0",
+            "/hideout\u{2028}/exit",
+        ] {
+            assert!(!is_single_chat_command(command));
+        }
+    }
+
+    #[test]
+    fn captured_hotkey_emits_one_command_on_release() {
+        let (sender, mut commands) = futures::channel::mpsc::unbounded();
+        let mut state = HookState {
+            config: Arc::default(),
+            sender,
+            captured: None,
+        };
+        let trigger = VK_F1.0 + 4;
+        state.captured = Some((trigger, Command::SyncChatShortcuts));
+        for _ in 0..3 {
+            assert!(state.handle(u32::from(trigger), false));
+        }
+        assert!(commands.try_recv().is_err());
+        assert!(state.handle(u32::from(trigger), true));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SyncChatShortcuts)
+        ));
+        assert!(!state.handle(u32::from(trigger), true));
+        assert!(commands.try_recv().is_err());
+    }
 
     #[test]
     fn detects_clicks_outside_price_window_and_its_popups() {

@@ -63,6 +63,40 @@ pub struct Settings {
     // Retained for schema v1 compatibility. Corruption is now set per item.
     pub saved_corrupted: CorruptedFilter,
     pub saved_mod_margin: u8,
+    #[serde(default)]
+    pub chat_mode: ChatMode,
+    #[serde(default = "default_chat_shortcuts")]
+    pub chat_shortcuts: Vec<ChatShortcut>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMode {
+    #[default]
+    Direct,
+    CopyOnly,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChatShortcut {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub hotkey: Option<String>,
+}
+
+fn default_chat_shortcuts() -> Vec<ChatShortcut> {
+    [
+        ("/hideout", "/hideout", Some("F5")),
+        ("/exit", "/exit", None),
+        ("@ thanks", "@{last_whisper} thanks", None),
+    ]
+    .map(|(name, command, hotkey)| ChatShortcut {
+        name: name.into(),
+        command: command.into(),
+        hotkey: hotkey.map(str::to_owned),
+    })
+    .into()
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -209,6 +243,8 @@ impl Default for Settings {
             saved_listed_within: ListedWithin::default(),
             saved_corrupted: CorruptedFilter::default(),
             saved_mod_margin: 10,
+            chat_mode: ChatMode::default(),
+            chat_shortcuts: default_chat_shortcuts(),
         }
     }
 }
@@ -411,6 +447,30 @@ pub(crate) mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn legacy_settings_enable_direct_chat_and_only_bind_f5() -> serde_json::Result<()> {
+        let settings: Settings = serde_json::from_str(r#"{"schema_version":1}"#)?;
+        assert_eq!(settings.chat_mode, ChatMode::Direct);
+        assert_eq!(
+            settings
+                .chat_shortcuts
+                .iter()
+                .map(|entry| (entry.command.as_str(), entry.hotkey.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("/hideout", Some("F5")),
+                ("/exit", None),
+                ("@{last_whisper} thanks", None)
+            ]
+        );
+        let settings: Settings = serde_json::from_str(
+            r#"{"schema_version":1,"chat_mode":"copy_only","chat_shortcuts":[]}"#,
+        )?;
+        assert_eq!(settings.chat_mode, ChatMode::CopyOnly);
+        assert!(settings.chat_shortcuts.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn watched_currency_rates_round_trip_with_schema_one() -> io::Result<()> {

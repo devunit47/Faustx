@@ -200,23 +200,23 @@ impl Toast {
                         "toast-sold",
                         tr(locale, "売切れ", "Sold"),
                     ),
+                    (
+                        WhisperAction::Kick,
+                        "toast-kick",
+                        tr(locale, "キック", "Kick"),
+                    ),
                 ]
                 .map(|(action, key, label)| {
                     Self::button(cx, (key, id), label, move |toast, cx| {
                         let Some(command) = toast.model.read(cx).whisper_command(id, action) else {
                             return;
                         };
-                        cx.spawn(async move |toast, cx| {
-                            let message = match faustx_win32::write_clipboard_text(&command) {
-                                Ok(()) => Message::new("コピーしました", "Copied"),
-                                Err(error) => Message::new(
-                                    format!("コピーに失敗しました · {error}"),
-                                    format!("Could not copy · {error}"),
-                                ),
-                            };
-                            drop(toast.update(cx, |toast, cx| toast.show_feedback(message, cx)));
-                        })
-                        .detach();
+                        drop(toast.commands.unbounded_send(Command::ChatAction {
+                            text: command,
+                            game: None,
+                            copy_only: false,
+                            toast: true,
+                        }));
                     })
                 }),
             )
@@ -348,8 +348,10 @@ impl Render for Toast {
                     .truncate()
                     .text_color(rgb(palette.text_soft))
                     .children(
-                        self.feedback
+                        workflow
+                            .chat_feedback
                             .as_ref()
+                            .or(self.feedback.as_ref())
                             .map(|status| status.text(model.locale).to_owned()),
                     ),
             )

@@ -27,6 +27,14 @@ const SELF_TEST_HOTKEY: &str = "Ctrl+Alt+Shift+F11";
 #[derive(Clone, Debug)]
 pub enum Command {
     Hotkey(HotkeyPress),
+    ChatHotkey(ForegroundWindow, Arc<str>),
+    ChatAction {
+        text: String,
+        game: Option<crate::GameVersion>,
+        copy_only: bool,
+        toast: bool,
+    },
+    SyncChatShortcuts,
     OverlayBlurred(OverlayWindow),
     OutsideClick(OverlayWindow),
     Toggle(Option<ForegroundWindow>),
@@ -44,6 +52,13 @@ pub enum Command {
     MinimizeMain,
     HideWindow(OverlayWindow),
     Quit,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum ChatShortcutIssue {
+    Invalid(String),
+    AppraisalConflict,
+    ChatConflict,
 }
 
 /// Owns the tray on the GUI thread and the hooks on their input thread.
@@ -70,6 +85,22 @@ impl fmt::Debug for Resident {
 }
 
 impl Resident {
+    /// Applies chat shortcuts and returns the index and reason for each skipped entry.
+    /// Appraisal shortcuts take precedence, followed by the first chat shortcut for each key.
+    pub fn set_chat_shortcuts<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    ) -> Vec<(usize, ChatShortcutIssue)> {
+        let appraisal = self
+            .shortcuts
+            .map(|pair| pair.map(|shortcut| shortcut.hook));
+        let (shortcuts, issues) = chat_shortcuts(appraisal, entries);
+        if let Some(hook) = &self.hook {
+            hook.set_chat_shortcuts(shortcuts);
+        }
+        issues
+    }
+
     #[must_use]
     pub fn start_with_hotkeys(
         pinned: Option<&str>,
@@ -250,6 +281,57 @@ impl Shortcut {
             hook: HookShortcut::try_from(key)?,
         })
     }
+
+    fn parse_chat(spec: &str) -> Result<Self, String> {
+        let key = spec
+            .trim()
+            .parse::<HotKey>()
+            .map_err(|error| error.to_string())?;
+        let hook = HookShortcut::try_from(key)?;
+        if !hook.supports_chat() {
+            return Err(
+                "Pause / Break はチャットに使えません (Pause / Break is unsupported)".into(),
+            );
+        }
+        Ok(Self { key, hook })
+    }
+}
+
+type ChatBindings = Vec<(HookShortcut, Arc<str>)>;
+type ChatIssues = Vec<(usize, ChatShortcutIssue)>;
+
+fn chat_shortcuts<'a>(
+    appraisal: Option<[HookShortcut; 2]>,
+    entries: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+) -> (ChatBindings, ChatIssues) {
+    let mut bindings = Vec::new();
+    let mut issues = Vec::new();
+    for (index, (spec, template)) in entries.into_iter().enumerate() {
+        let Some(spec) = spec else { continue };
+        let issue = match Shortcut::parse_chat(spec) {
+            Ok(shortcut) if appraisal.is_some_and(|keys| keys.contains(&shortcut.hook)) => {
+                ChatShortcutIssue::AppraisalConflict
+            }
+            Ok(shortcut) if bindings.iter().any(|(key, _)| *key == shortcut.hook) => {
+                ChatShortcutIssue::ChatConflict
+            }
+            Ok(shortcut) => {
+                bindings.push((shortcut.hook, Arc::<str>::from(template)));
+                continue;
+            }
+            Err(error) => ChatShortcutIssue::Invalid(error),
+        };
+        issues.push((index, issue));
+    }
+    (bindings, issues)
+}
+
+/// Validates and normalizes a chat shortcut, including unmodified keys.
+///
+/// # Errors
+/// Returns an error if the key is unsupported or the syntax is invalid.
+pub fn validate_chat_hotkey_spec(spec: &str) -> Result<String, String> {
+    Ok(hotkey_label(Shortcut::parse_chat(spec)?.key))
 }
 
 fn startup_shortcuts(
@@ -415,6 +497,34 @@ fn make_icon() -> Result<Icon, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disables_conflicts_by_windows_key_identity() -> Result<(), String> {
+        let appraisal =
+            startup_shortcuts(None, None, &mut Vec::new())?.map(|shortcut| shortcut.hook);
+        let (bindings, issues) = chat_shortcuts(
+            Some(appraisal),
+            [
+                (Some("F5"), "/hideout"),
+                (Some("f5"), "/exit"),
+                (Some("option+keyD"), "/oos"),
+                (None, "@{last_whisper} thanks"),
+                (Some("Ctrl+"), "/exit"),
+            ],
+        );
+        assert_eq!(validate_chat_hotkey_spec("f5")?, "F5");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(&*bindings[0].1, "/hideout");
+        assert!(matches!(
+            &issues[..],
+            [
+                (1, ChatShortcutIssue::ChatConflict),
+                (2, ChatShortcutIssue::AppraisalConflict),
+                (4, ChatShortcutIssue::Invalid(_)),
+            ]
+        ));
+        Ok(())
+    }
 
     #[test]
     fn resolves_startup_shortcuts_independently() -> Result<(), String> {

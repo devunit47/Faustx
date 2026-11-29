@@ -22,10 +22,14 @@ pub use browser::open_url_in_browser;
 #[cfg(windows)]
 pub use clipboard::{clipboard_sequence_number, read_clipboard_text, write_clipboard_text};
 #[cfg(windows)]
-pub use input::{CopyMode, HotkeyPress, cursor_position};
+pub use input::{
+    ChatError, ChatTarget, CopyMode, HotkeyPress, cursor_position, is_single_chat_command,
+    send_chat_command,
+};
 #[cfg(windows)]
 pub use resident::{
-    Command, DEFAULT_PINNED_HOTKEY, DEFAULT_UNPINNED_HOTKEY, Resident, validate_hotkey_spec,
+    ChatShortcutIssue, Command, DEFAULT_PINNED_HOTKEY, DEFAULT_UNPINNED_HOTKEY, Resident,
+    validate_chat_hotkey_spec, validate_hotkey_spec,
 };
 #[cfg(windows)]
 pub use sound::{AlertSound, play_alert_sound};

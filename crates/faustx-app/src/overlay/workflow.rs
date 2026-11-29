@@ -8,6 +8,7 @@ use faustx_core::{
     live_search::LiveSearchNotification,
     whisper::{TradeWhisper, WhisperAction, WhisperDirection},
 };
+use faustx_win32::Command;
 use gpui_kit::{
     Context, Div, ParentElement, SharedString, Styled,
     base::{Disableable, StyledExt},
@@ -28,6 +29,7 @@ use super::{
 };
 use crate::{
     model::{Model, WhisperRow},
+    settings::ChatMode,
     theme::{Palette, category_text, readable_text, tint},
 };
 
@@ -110,11 +112,18 @@ impl Overlay {
                             .ml_auto()
                             .text_xs()
                             .text_color(rgb(readable_text(palette.secondary, palette.surface)))
-                            .child(tr(
-                                locale,
-                                "コピー後にゲーム内チャットへ貼り付け",
-                                "Paste copied commands into game chat",
-                            )),
+                            .child(match model.settings.chat_mode {
+                                ChatMode::Direct => tr(
+                                    locale,
+                                    "ゲーム内チャットに直接送信",
+                                    "Send directly to game chat",
+                                ),
+                                ChatMode::CopyOnly => tr(
+                                    locale,
+                                    "コピー後にゲーム内チャットへ貼り付け",
+                                    "Paste copied commands into game chat",
+                                ),
+                            }),
                     ),
             )
             .when(whispers.is_empty(), |list| {
@@ -465,16 +474,12 @@ impl Overlay {
                 let Some(command) = overlay.model.read(cx).whisper_command(id, action) else {
                     return;
                 };
-                let model = overlay.model.downgrade();
-                cx.spawn(async move |_, cx| {
-                    let result = faustx_win32::write_clipboard_text(&command)
-                        .map_err(|error| error.to_string());
-                    drop(model.update(cx, |model, cx| {
-                        model.report_whisper_copy(result);
-                        cx.notify();
-                    }));
-                })
-                .detach();
+                drop(overlay.commands.unbounded_send(Command::ChatAction {
+                    text: command,
+                    game: None,
+                    copy_only: false,
+                    toast: false,
+                }));
             }))
     }
 

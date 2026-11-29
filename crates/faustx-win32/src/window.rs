@@ -30,17 +30,18 @@ use windows::{
             HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                CreateIconFromResourceEx, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-                GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-                GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
-                ICON_SMALL, IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTCOLOR, MA_NOACTIVATE,
-                SM_CXSMICON, SPI_GETWORKAREA, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow,
-                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-                WINDOW_LONG_PTR_INDEX, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_SETICON, WS_CAPTION,
-                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX,
-                WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WindowFromPoint,
+                CreateIconFromResourceEx, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+                GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+                HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic, IsWindow, IsWindowVisible,
+                LR_DEFAULTCOLOR, MA_NOACTIVATE, SM_CXSMICON, SPI_GETWORKAREA, SW_MINIMIZE,
+                SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
+                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+                ShowWindowAsync, SystemParametersInfoW, WINDOW_LONG_PTR_INDEX, WM_MOUSEACTIVATE,
+                WM_NCDESTROY, WM_SETICON, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+                WS_THICKFRAME, WindowFromPoint,
             },
         },
     },
@@ -119,6 +120,31 @@ impl ForegroundWindow {
         self.process_id == current_process_id()
     }
 
+    pub(crate) fn find_game(game: Option<GameVersion>) -> Option<Self> {
+        if let Some(current) = Self::current()
+            && current
+                .game_version()
+                .is_some_and(|version| game.is_none_or(|game| version == game))
+        {
+            return Some(current);
+        }
+        let mut search = (game, None);
+        // SAFETY: EnumWindows invokes the callback synchronously with this live search state.
+        drop(unsafe { EnumWindows(Some(find_game_window), LPARAM((&raw mut search) as isize)) });
+        search.1
+    }
+
+    pub(crate) fn activate_game(self) -> bool {
+        let hwnd = HWND(self.id() as _);
+        // SAFETY: The query and asynchronous restore accept this captured HWND.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _shown = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+        self.restore()
+    }
+
     #[must_use]
     pub fn restore(self) -> bool {
         let hwnd = HWND(self.handle.get() as _);
@@ -148,6 +174,25 @@ impl ForegroundWindow {
         // Some clients use an unversioned executable name for a PoE 2 window.
         Some(game_from_title(&String::from_utf16_lossy(title)).unwrap_or(executable_game))
     }
+}
+
+unsafe extern "system" fn find_game_window(hwnd: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: The caller supplies a live search state until enumeration returns.
+    let (game, target) =
+        unsafe { &mut *(data.0 as *mut (Option<GameVersion>, Option<ForegroundWindow>)) };
+    // SAFETY: These queries accept any top-level HWND from EnumWindows.
+    if unsafe { !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok() } {
+        return true.into();
+    }
+    if let Some(window) = ForegroundWindow::from_hwnd(hwnd)
+        && window
+            .game_version()
+            .is_some_and(|version| game.is_none_or(|game| version == game))
+    {
+        *target = Some(window);
+        return false.into();
+    }
+    true.into()
 }
 
 fn game_from_process(process_id: u32) -> Option<GameVersion> {

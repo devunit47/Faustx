@@ -96,9 +96,12 @@ enum Field {
     Hotkey,
     UnpinnedHotkey,
     FontFamily,
+    ChatShortcutName,
+    ChatShortcutCommand,
+    ChatShortcutKey,
 }
 
-const FIELDS: usize = Field::FontFamily as usize + 1;
+const FIELDS: usize = Field::ChatShortcutKey as usize + 1;
 
 pub struct OverlayInfo {
     pub surface: Surface,
@@ -119,6 +122,7 @@ pub struct Overlay {
     values: [SharedString; FIELDS],
     preedit: [Option<String>; FIELDS],
     synced_hotkeys: [Option<String>; 2],
+    chat_shortcut_edit: Option<usize>,
     bookmark_edit: saved::BookmarkEdit,
     confirming_folder: Option<String>,
     collapsed_folders: HashSet<String>,
@@ -219,6 +223,7 @@ impl Overlay {
             values,
             preedit: Default::default(),
             synced_hotkeys: [None, None],
+            chat_shortcut_edit: None,
             bookmark_edit: saved::BookmarkEdit::default(),
             confirming_folder: None,
             collapsed_folders: HashSet::new(),
@@ -298,6 +303,9 @@ impl Overlay {
             faustx_win32::DEFAULT_PINNED_HOTKEY,
             faustx_win32::DEFAULT_UNPINNED_HOTKEY,
             theme::DEFAULT_FONT_FAMILY,
+            "",
+            "",
+            "F5 / Ctrl+F5",
         ]
         .map(|placeholder| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder)));
         inputs[Field::ClientLogPath as usize].update(cx, |state, cx| {

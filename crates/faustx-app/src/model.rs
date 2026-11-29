@@ -41,6 +41,7 @@ pub use currency_rates::WatchPairError;
 pub use faustx_core::SavedAppraisalPreset as AppraisalPreset;
 use workflow::WorkflowModel;
 pub use workflow::{LiveNotice, WhisperRow};
+pub(crate) use workflow::{chat_error_message, valid_chat_template};
 
 pub fn display_item_name(item: &ParsedItem, locale: Locale) -> String {
     if matches!(
