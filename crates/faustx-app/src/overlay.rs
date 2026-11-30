@@ -72,7 +72,6 @@ enum Tab {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PriceView {
     Appraisal,
-    Comparison,
     History,
 }
 

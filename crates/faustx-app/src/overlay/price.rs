@@ -149,11 +149,7 @@ impl Overlay {
         {
             return Self::currency_panel(&selection.item, model, palette, cx);
         }
-        let view = if self.price_view == PriceView::Comparison && model.comparison.is_none() {
-            PriceView::Appraisal
-        } else {
-            self.price_view
-        };
+        let view = self.price_view;
         let overview = section_card(palette)
             .child(
                 section_header(palette)
@@ -191,7 +187,6 @@ impl Overlay {
             .child(match view {
                 PriceView::History => Self::history_panel(model, cx),
                 PriceView::Appraisal => self.appraisal_panel(model, palette, cx),
-                PriceView::Comparison => comparison_panel(model, palette, cx),
             })
     }
 
@@ -445,25 +440,11 @@ impl Overlay {
     fn price_actions(model: &Model, view: PriceView, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let has_search = model.item.is_some() || model.external_search.is_some();
-        let baseline_set = model.comparison_baseline.is_some();
-        let can_set_baseline = model
-            .item
-            .as_ref()
-            .is_some_and(|item| !item.item.raw_text.is_empty());
         let save = tr(
             locale,
             "現在の検索条件を保存トレードに追加",
             "Save current filters to Saved Trades",
         );
-        let baseline = if baseline_set {
-            tr(locale, "比較元のセットを解除", "Clear comparison baseline")
-        } else {
-            tr(
-                locale,
-                "このアイテムを比較元にセット",
-                "Set as comparison baseline",
-            )
-        };
         let count = model.local.history.len();
         let history = match locale {
             Locale::Ja => format!("履歴 ({count}件)"),
@@ -486,21 +467,6 @@ impl Overlay {
                         .label(tr(locale, "査定に戻る", "Back to appraisal")),
                 )
             })
-            .when(
-                view != PriceView::History && model.comparison.is_some(),
-                |row| {
-                    row.child(
-                        segment(cx).children([
-                            Self::price_view_button("appraisal", PriceView::Appraisal, cx)
-                                .label(tr(locale, "査定", "Appraisal"))
-                                .highlight_selected(view == PriceView::Appraisal),
-                            Self::price_view_button("comparison", PriceView::Comparison, cx)
-                                .label(tr(locale, "比較", "Compare"))
-                                .highlight_selected(view == PriceView::Comparison),
-                        ]),
-                    )
-                },
-            )
             .child(Self::reload_item_button(locale, cx))
             .child(
                 utility_button(Button::new("save-trade"), IconName::BookmarkPlus)
@@ -511,17 +477,6 @@ impl Overlay {
                         overlay.update_model(cx, Model::save_prices);
                     })),
             )
-            .when(can_set_baseline || baseline_set, |row| {
-                row.child(
-                    utility_button(Button::new("comparison-baseline"), IconName::Scale)
-                        .tooltip(baseline)
-                        .accessibility_label(baseline)
-                        .highlight_selected(baseline_set)
-                        .on_click(cx.listener(|overlay, _, _, cx| {
-                            overlay.update_model(cx, Model::toggle_comparison_baseline);
-                        })),
-                )
-            })
             .child(
                 utility_button(
                     Self::price_view_button("history", history_target, cx),
@@ -1698,140 +1653,6 @@ fn compact_number(value: f64) -> String {
         .to_owned()
 }
 
-fn comparison_panel(model: &Model, palette: Palette, cx: &Context<Overlay>) -> Div {
-    let (Some(baseline), Some(candidate), Some(comparison)) =
-        (&model.comparison_baseline, &model.item, &model.comparison)
-    else {
-        return div();
-    };
-    let locale = model.locale;
-    let readable = |color| rgb(readable_text(color, palette.panel)).into();
-    let colors = [
-        readable(palette.success),
-        readable(palette.danger),
-        readable(palette.secondary),
-    ];
-    let mut panel = section_card(palette)
-        .child(section_header(palette).child(heading(format!(
-            "{} → {}",
-            display_item_name(baseline, locale),
-            display_item_name(&candidate.item, locale)
-        ))))
-        .child(
-            comparison_columns(
-                tr(locale, "項目", "Stat").into(),
-                [
-                    tr(locale, "比較元", "Baseline").into(),
-                    tr(locale, "比較対象", "Candidate").into(),
-                    tr(locale, "増減", "Change").into(),
-                ],
-                colors[2],
-                cx,
-            )
-            .bg(rgb(palette.surface)),
-        );
-    if comparison.metrics.is_empty() && comparison.stats.is_empty() {
-        panel = panel.child(section_body().child(hint(
-            cx,
-            tr(
-                locale,
-                "比較できる装備値・Mod はありません",
-                "No comparable equipment metrics or modifiers",
-            ),
-        )));
-    }
-    panel
-        .children(comparison.metrics.iter().map(|row| {
-            comparison_row(
-                metric_label(&row.metric, locale),
-                row.baseline,
-                row.candidate,
-                row.delta,
-                colors,
-                cx,
-            )
-        }))
-        .children(comparison.stats.iter().map(|row| {
-            let label = row.label.get(locale);
-            let label = if label.is_empty() {
-                &row.stat_id
-            } else {
-                label
-            };
-            comparison_row(
-                label.into(),
-                row.baseline_value,
-                row.candidate_value,
-                Some(row.delta),
-                colors,
-                cx,
-            )
-        }))
-}
-
-fn comparison_row(
-    label: String,
-    baseline: Option<f64>,
-    candidate: Option<f64>,
-    delta: Option<f64>,
-    [success, danger, muted]: [gpui_kit::Hsla; 3],
-    cx: &Context<Overlay>,
-) -> Div {
-    let number = |value: Option<f64>| value.map_or_else(|| "—".to_owned(), compact_number);
-    let (change, color) = match delta {
-        Some(delta) if delta > 0.0 => (format!("+{}", compact_number(delta)), success),
-        Some(delta) if delta < 0.0 => (compact_number(delta), danger),
-        Some(_) => ("0".to_owned(), muted),
-        None => ("—".to_owned(), muted),
-    };
-    comparison_columns(
-        label,
-        [number(baseline), number(candidate), change],
-        color,
-        cx,
-    )
-}
-
-fn comparison_columns(
-    label: String,
-    [baseline, candidate, delta]: [String; 3],
-    delta_color: gpui_kit::Hsla,
-    cx: &Context<Overlay>,
-) -> Div {
-    let value = |text: String| div().w(px(72.)).flex_shrink_0().text_right().child(text);
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_2()
-        .py_1()
-        .text_sm()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(div().flex_1().min_w_0().child(label))
-        .child(value(baseline))
-        .child(value(candidate))
-        .child(value(delta).text_color(delta_color))
-}
-
-fn metric_label(metric: &str, locale: Locale) -> String {
-    let base = metric.trim_end_matches("_at_q20");
-    let label = match base {
-        "physical_dps" => tr(locale, "物理 DPS", "Physical DPS"),
-        "total_dps" => tr(locale, "総 DPS", "Total DPS"),
-        "armour" => tr(locale, "アーマー", "Armour"),
-        "evasion" => tr(locale, "回避力", "Evasion"),
-        "energy_shield" => tr(locale, "エナジーシールド", "Energy Shield"),
-        "ward" => tr(locale, "ウォード", "Ward"),
-        _ => base,
-    };
-    if metric.ends_with("_at_q20") {
-        format!("{label} Q20")
-    } else {
-        label.into()
-    }
-}
-
 fn equipment_badges(metrics: &EquipmentMetrics, palette: Palette) -> Option<Div> {
     let labels = equipment_labels(metrics);
     (!labels.is_empty()).then(|| {
@@ -2836,8 +2657,7 @@ impl Overlay {
 
     pub(super) fn can_hover_listing(&self, model: &Model, revision: u64) -> bool {
         self.tab == Tab::Price
-            && (self.price_view == PriceView::Appraisal
-                || (self.price_view == PriceView::Comparison && model.comparison.is_none()))
+            && self.price_view == PriceView::Appraisal
             && !model.settings.grouped_listings
             && model.price_results_revision == revision
             && model.prices.is_some()

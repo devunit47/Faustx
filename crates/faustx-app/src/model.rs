@@ -19,10 +19,10 @@ use std::{
 
 use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
-    AutoBoundMode, BookmarkPatch, FracturedFilter, GameSavedTrades, GameVersion, ItemComparison,
-    ItemRarity, LEGACY_SAVED_TRADES_FILE, Locale, MarketScope, ParsedItem, QueryOptions,
-    RangeFilter, ReferenceError, ReferencePriceResult, SavedAppraisalQueryShape,
-    SavedTradeBookmark, StatKind, TradeQuery, TradeStatus, build_trade_query, compare_items,
+    AutoBoundMode, BookmarkPatch, FracturedFilter, GameSavedTrades, GameVersion, ItemRarity,
+    LEGACY_SAVED_TRADES_FILE, Locale, MarketScope, ParsedItem, QueryOptions, RangeFilter,
+    ReferenceError, ReferencePriceResult, SavedAppraisalQueryShape, SavedTradeBookmark, StatKind,
+    TradeQuery, TradeStatus, build_trade_query,
     live_search::BookmarkKey,
     official_trade_url, parse_item_text,
     query::StatBounds,
@@ -1138,8 +1138,6 @@ pub struct Model {
     price_filters_dirty: bool,
     pub price_results_revision: u64,
     pub reference_price: Option<Result<ReferencePriceResult, ReferenceError>>,
-    pub comparison_baseline: Option<ParsedItem>,
-    pub comparison: Option<ItemComparison>,
     pub workflow: WorkflowModel,
     pub local: LocalData,
     saved_folders: [Option<String>; 2],
@@ -1216,8 +1214,6 @@ impl Model {
             price_filters_dirty: false,
             price_results_revision: 0,
             reference_price: None,
-            comparison_baseline: None,
-            comparison: None,
             workflow,
             local: LocalData::default(),
             saved_folders: [None, None],
@@ -1261,7 +1257,6 @@ impl Model {
             };
             self.editing_bookmark = None;
             self.set_item(None);
-            self.clear_comparison();
             self.clipboard_pending = None;
             self.clear_market_results();
             if self.catalog_needs_sync(game) {
@@ -1540,7 +1535,6 @@ impl Model {
                 self.appraisal_requests.trade = pending_trade;
                 self.clear_reference_price();
                 self.appraisal_requests.reference = pending_reference;
-                self.update_comparison();
             }
             if unidentified {
                 self.appraisal_requests.reference = true;
@@ -1569,7 +1563,6 @@ impl Model {
         });
         self.item_revision = self.item_revision.wrapping_add(1);
         self.clear_reference_price();
-        self.update_comparison();
     }
 
     pub fn remember_trade_filters(&mut self, enabled: bool) {
@@ -1648,33 +1641,6 @@ impl Model {
         {
             selection.save_trade_filters(&mut self.settings);
         }
-    }
-    pub fn toggle_comparison_baseline(&mut self) {
-        if self.comparison_baseline.is_some() {
-            self.clear_comparison();
-        } else if let Some(selection) = &self.item
-            && !selection.item.raw_text.is_empty()
-        {
-            self.comparison_baseline = Some(selection.item.clone());
-        }
-    }
-
-    fn clear_comparison(&mut self) {
-        self.comparison_baseline = None;
-        self.comparison = None;
-    }
-
-    fn update_comparison(&mut self) {
-        self.comparison = self
-            .comparison_baseline
-            .as_ref()
-            .zip(self.item.as_ref())
-            .filter(|(baseline, selection)| {
-                baseline.game == selection.item.game
-                    && !selection.item.raw_text.is_empty()
-                    && baseline.raw_text != selection.item.raw_text
-            })
-            .map(|(baseline, selection)| compare_items(baseline, &selection.item));
     }
 
     pub fn available_leagues(&self) -> Vec<String> {
@@ -2070,7 +2036,6 @@ impl Model {
         }
         if self.market.game != search.query.game {
             self.editing_bookmark = None;
-            self.clear_comparison();
         }
         self.market = MarketScope {
             game: search.query.game,
@@ -2091,7 +2056,6 @@ impl Model {
         };
         self.item_revision = self.item_revision.wrapping_add(1);
         self.price_filters_dirty = false;
-        self.update_comparison();
         if let Some(item) = &self.item {
             search.appraisal = Some(item.snapshot());
         } else {
@@ -4506,42 +4470,6 @@ mod tests {
             model.reference_price,
             Some(Ok(ReferencePriceResult::Unidentified { .. }))
         ));
-    }
-
-    #[test]
-    fn pins_baseline_compares_a_different_copy_and_clears_comparison() {
-        let (mut model, _) = ready_model();
-        assert_ne!(
-            model.parse_clipboard(ITEM.to_owned(), None, false),
-            ClipboardLoad::Ignored
-        );
-        model.toggle_comparison_baseline();
-        assert!(model.comparison_baseline.is_some());
-        assert_ne!(
-            model.parse_clipboard(ITEM.to_owned(), None, false),
-            ClipboardLoad::Ignored
-        );
-        assert!(model.comparison.is_none());
-        assert_ne!(
-            model.parse_clipboard(ITEM.replace("+80", "+90"), None, false),
-            ClipboardLoad::Ignored
-        );
-        let comparison = model.comparison.as_ref().unwrap();
-        assert!(
-            comparison
-                .stats
-                .iter()
-                .any(|row| (row.delta - 10.0).abs() < 1e-9)
-        );
-        model.toggle_comparison_baseline();
-        assert!(model.comparison_baseline.is_none() && model.comparison.is_none());
-        model.toggle_comparison_baseline();
-        model.switch_game(if model.market.game == GameVersion::Poe1 {
-            GameVersion::Poe2
-        } else {
-            GameVersion::Poe1
-        });
-        assert!(model.comparison_baseline.is_none() && model.comparison.is_none());
     }
 
     #[test]
