@@ -318,7 +318,7 @@ pub fn format_chat_command(player: &str, action: WhisperAction, locale: Locale) 
     }
 }
 
-const ANCHOR_BYTES: u64 = 64;
+const ANCHOR_BYTES: usize = 4 * 1024;
 const POLL_BYTES: usize = 256 * 1024;
 
 #[derive(Debug)]
@@ -385,16 +385,25 @@ impl ClientLogTailer {
             self.pending.clear();
             return Ok(Vec::new());
         }
-        file.seek(SeekFrom::Start(self.offset))?;
+        // Reading the anchor positioned this handle at the previously read offset.
         let mut bytes = Vec::new();
         (&mut file)
             .take(POLL_BYTES as u64)
             .read_to_end(&mut bytes)?;
         let new_offset = file.stream_position()?;
-        let anchor = read_anchor(&mut file, new_offset)?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
 
         self.offset = new_offset;
-        self.anchor = anchor;
+        if let Some(start) = bytes.len().checked_sub(ANCHOR_BYTES) {
+            self.anchor.clear();
+            self.anchor.extend_from_slice(&bytes[start..]);
+        } else {
+            let discard = (self.anchor.len() + bytes.len()).saturating_sub(ANCHOR_BYTES);
+            drop(self.anchor.drain(..discard));
+            self.anchor.extend_from_slice(&bytes);
+        }
         self.pending.extend(bytes);
         let mut lines = self.pending.split_inclusive(|byte| *byte == b'\n');
         let mut events = Vec::new();
@@ -420,7 +429,7 @@ impl ClientLogTailer {
 }
 
 fn read_anchor(file: &mut File, offset: u64) -> io::Result<Vec<u8>> {
-    let length = offset.min(ANCHOR_BYTES);
+    let length = offset.min(ANCHOR_BYTES as u64);
     file.seek(SeekFrom::Start(offset - length))?;
     let mut anchor = Vec::new();
     file.take(length).read_to_end(&mut anchor)?;

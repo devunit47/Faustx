@@ -550,6 +550,7 @@ pub enum TradeClientError {
     Json(serde_json::Error),
     Catalog(std::io::Error),
     InvalidQuery,
+    Cancelled,
     Api {
         status: u16,
         code: Option<i64>,
@@ -568,6 +569,7 @@ impl fmt::Display for TradeClientError {
             Self::Json(error) => write!(out, "invalid Trade data: {error}"),
             Self::Catalog(error) => write!(out, "invalid catalog: {error}"),
             Self::InvalidQuery => out.write_str("invalid official Trade query"),
+            Self::Cancelled => out.write_str("Trade request cancelled"),
             Self::Api {
                 status,
                 code,
@@ -612,12 +614,28 @@ pub(crate) fn compile_catalog(catalog: &Catalog) -> CompiledCatalog {
 }
 
 /// Reuse a client for its response cache. Inject shared limits for clients using the same API.
+#[derive(Clone)]
 pub struct TradeClient {
     transport: Arc<dyn HttpTransport>,
     catalog: Arc<CompiledCatalog>,
     started: Instant,
-    state: Mutex<ClientState>,
+    state: Arc<Mutex<ClientState>>,
     rate_limits: GggRateLimits,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RequestOptions<'a> {
+    bypass_cache: bool,
+    cancelled: Option<&'a dyn Fn() -> bool>,
+}
+
+impl RequestOptions<'_> {
+    fn check_cancelled(self) -> Result<(), TradeClientError> {
+        if self.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(TradeClientError::Cancelled);
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for TradeClient {
@@ -645,7 +663,7 @@ impl TradeClient {
             transport,
             catalog,
             started: Instant::now(),
-            state: Mutex::new(ClientState::default()),
+            state: Arc::default(),
             rate_limits: GggRateLimits::default(),
         }
     }
@@ -662,6 +680,13 @@ impl TradeClient {
 
     pub(crate) fn set_catalog(&mut self, catalog: Arc<CompiledCatalog>) {
         self.catalog = catalog;
+    }
+
+    pub(crate) fn independent_cache(&self) -> Self {
+        Self {
+            state: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// # Errors
@@ -720,17 +745,43 @@ impl TradeClient {
         result_locale: Locale,
         max_fetch: usize,
     ) -> Result<PriceCheckResult, TradeClientError> {
-        self.search_prices_with_cache_policy(query, league, result_locale, max_fetch, false)
+        self.search(
+            query,
+            league,
+            result_locale,
+            max_fetch,
+            RequestOptions::default(),
+        )
     }
 
-    pub(crate) fn search_prices_with_cache_policy(
+    /// # Errors
+    /// Returns an error if search or listing retrieval fails or is cancelled.
+    pub fn search_request(
+        &self,
+        request: &crate::PriceCheckRequest,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<PriceCheckResult, TradeClientError> {
+        self.search(
+            &request.query,
+            &request.league,
+            request.result_locale,
+            request.max_fetch,
+            RequestOptions {
+                bypass_cache: request.bypass_cache,
+                cancelled,
+            },
+        )
+    }
+
+    fn search(
         &self,
         query: &TradeQuery,
         league: &str,
         result_locale: Locale,
         max_fetch: usize,
-        bypass_cache: bool,
+        options: RequestOptions<'_>,
     ) -> Result<PriceCheckResult, TradeClientError> {
+        options.check_cancelled()?;
         if !query.has_valid_raw_official_payload() {
             return Err(TradeClientError::InvalidQuery);
         }
@@ -743,13 +794,8 @@ impl TradeClient {
         let fetch_host = locale_host(result_locale);
         let url = format!("{search_host}/api/{search}/{league_segment}");
         let payload = query.to_official_payload(self.catalog.as_ref());
-        let result: SearchResponse = self.request(
-            search_policy,
-            url,
-            Some(&payload),
-            bypass_cache,
-            decode_json,
-        )?;
+        let result: SearchResponse =
+            self.request(search_policy, url, Some(&payload), options, decode_json)?;
         let fetched_id_count = result.result.len().min(max_fetch).min(LISTINGS_PER_FETCH);
         let listings = self.fetch_listings_with_fallback(
             query.game,
@@ -757,7 +803,7 @@ impl TradeClient {
             search_host,
             &result.id,
             &result.result[..fetched_id_count],
-            bypass_cache,
+            options,
         )?;
         if result.result.len() > fetched_id_count {
             // Keep the search host as the fallback for later pages.
@@ -820,7 +866,7 @@ impl TradeClient {
             search_host,
             search_id,
             ids,
-            false,
+            RequestOptions::default(),
         )?;
         listings.retain(|listing| ids.contains(&listing.id));
         Ok(listings)
@@ -833,13 +879,13 @@ impl TradeClient {
         search_host: &str,
         search_id: &str,
         ids: &[String],
-        bypass_cache: bool,
+        options: RequestOptions<'_>,
     ) -> Result<Vec<PriceListing>, TradeClientError> {
-        match self.fetch_listings(game, fetch_host, search_id, ids, bypass_cache) {
+        match self.fetch_listings(game, fetch_host, search_id, ids, options) {
             Err(TradeClientError::Api {
                 status: 400 | 404, ..
             }) if fetch_host != search_host => {
-                self.fetch_listings(game, search_host, search_id, ids, bypass_cache)
+                self.fetch_listings(game, search_host, search_id, ids, options)
             }
             result => result,
         }
@@ -851,7 +897,7 @@ impl TradeClient {
         host: &str,
         search_id: &str,
         ids: &[String],
-        bypass_cache: bool,
+        options: RequestOptions<'_>,
     ) -> Result<Vec<PriceListing>, TradeClientError> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -868,7 +914,7 @@ impl TradeClient {
             segments.join(",")
         );
         let fetched: Envelope<Option<FetchedListing>> =
-            self.request(policy, url, None, bypass_cache, decode_json)?;
+            self.request(policy, url, None, options, decode_json)?;
         let mut listings: Vec<_> = fetched
             .result
             .into_iter()
@@ -933,7 +979,7 @@ impl TradeClient {
                 endpoint,
                 format!("{host}/api/{api}/data/{name}"),
                 None,
-                false,
+                RequestOptions::default(),
                 |body| {
                     let _: Envelope<serde::de::IgnoredAny> = decode_json(body)?;
                     Ok(Arc::clone(body))
@@ -952,7 +998,7 @@ impl TradeClient {
         endpoint: &'static str,
         url: String,
     ) -> Result<T, TradeClientError> {
-        self.request(endpoint, url, None, false, decode_json)
+        self.request(endpoint, url, None, RequestOptions::default(), decode_json)
     }
 
     fn request<T>(
@@ -960,7 +1006,7 @@ impl TradeClient {
         endpoint: &'static str,
         url: String,
         payload: Option<&Value>,
-        bypass_cache: bool,
+        options: RequestOptions<'_>,
         decode: impl Fn(&Arc<str>) -> Result<T, TradeClientError>,
     ) -> Result<T, TradeClientError> {
         let key = CacheKey {
@@ -973,7 +1019,9 @@ impl TradeClient {
             .lock()
             .map_err(|_| TradeClientError::StateUnavailable)?;
         let now = self.started.elapsed();
-        if !bypass_cache && let Some(body) = state.cache.get(&key, now) {
+        if !options.bypass_cache
+            && let Some(body) = state.cache.get(&key, now)
+        {
             return decode(body);
         }
         let host = if key.url.starts_with(JA_HOST) {
@@ -981,14 +1029,18 @@ impl TradeClient {
         } else {
             GggHost::TradeEn
         };
-        let mut limiter = self
-            .rate_limits
-            .lock(host)
-            .map_err(|_| TradeClientError::StateUnavailable)?;
+        let mut limiter = match options.cancelled {
+            Some(cancelled) => self.rate_limits.lock_cancellable(host, cancelled),
+            None => self.rate_limits.lock(host).map(Some).map_err(|_| ()),
+        }
+        .map_err(|()| TradeClientError::StateUnavailable)?
+        .ok_or(TradeClientError::Cancelled)?;
+        options.check_cancelled()?;
         let retry_after = limiter.wait_time(endpoint, self.rate_limits.elapsed());
         if !retry_after.is_zero() {
             return Err(TradeClientError::RateLimited { retry_after });
         }
+        options.check_cancelled()?;
         let response = match payload {
             Some(body) => self.transport.post_json(&key.url, body),
             None => self.transport.get(&key.url),
@@ -1001,6 +1053,7 @@ impl TradeClient {
             RateLimitHeaders::parse(&response.headers),
         );
         drop(limiter);
+        options.check_cancelled()?;
         if response.status == 429 {
             return Err(TradeClientError::RateLimited { retry_after });
         }
@@ -1303,6 +1356,69 @@ pub fn summarize_listings<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_request_queued_behind_the_host_lock_never_sends_it() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        struct NoSend;
+        impl HttpTransport for NoSend {
+            fn get(&self, _: &str) -> Result<crate::http::HttpResponse, HttpError> {
+                unreachable!("a cancelled request must not send");
+            }
+
+            fn post_json(
+                &self,
+                _: &str,
+                _: &Value,
+            ) -> Result<crate::http::HttpResponse, HttpError> {
+                unreachable!("a cancelled request must not send");
+            }
+        }
+
+        let client = TradeClient::new(Arc::new(NoSend), Arc::new(Catalog::builtin_seed()));
+        let held = client.rate_limits.lock(GggHost::TradeEn).unwrap();
+        let cancellation = AtomicBool::new(false);
+        let (waiting, ready) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let cancel = &cancellation;
+            let client = &client;
+            scope.spawn(move || {
+                let checks = AtomicUsize::new(0);
+                let cancelled = || {
+                    if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                        waiting.send(()).unwrap();
+                    }
+                    cancel.load(Ordering::Relaxed)
+                };
+                let result = client.request::<Value>(
+                    "poe1/fetch",
+                    format!("{EN_HOST}/api/trade/fetch/listing"),
+                    None,
+                    RequestOptions {
+                        bypass_cache: true,
+                        cancelled: Some(&cancelled),
+                    },
+                    decode_json,
+                );
+                finished.send(result).unwrap();
+            });
+            let timeout = Duration::from_secs(5);
+            let started = ready.recv_timeout(timeout);
+            cancellation.store(true, Ordering::Relaxed);
+            let exited_before_release = completion.recv_timeout(timeout);
+            drop(held);
+            started.unwrap();
+            assert!(matches!(
+                exited_before_release.unwrap(),
+                Err(TradeClientError::Cancelled)
+            ));
+        });
+    }
 
     fn modifier(text: &str, tier: Option<&str>) -> ListingMod {
         ListingMod {

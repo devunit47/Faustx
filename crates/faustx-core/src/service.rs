@@ -1155,13 +1155,19 @@ impl CoreService {
         &self,
         request: &PriceCheckRequest,
     ) -> Result<PriceCheckResult, TradeClientError> {
-        self.trade.search_prices_with_cache_policy(
-            &request.query,
-            &request.league,
-            request.result_locale,
-            request.max_fetch,
-            request.bypass_cache,
-        )
+        self.trade.search_request(request, None)
+    }
+
+    /// A handle for performing foreground Trade requests off the service thread.
+    #[must_use]
+    pub fn trade_client(&self) -> TradeClient {
+        self.trade.clone()
+    }
+
+    /// Live checks bypass the response cache and share the host limiter with foreground Trade.
+    #[must_use]
+    pub fn live_trade_client(&self) -> TradeClient {
+        self.trade.independent_cache()
     }
 
     /// # Errors

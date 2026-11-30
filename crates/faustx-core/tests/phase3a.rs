@@ -205,6 +205,81 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
     fs::remove_file(path).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn tailer_detects_replacement_with_the_same_timestamp_and_old_anchor() {
+    use std::{
+        fs::{File, FileTimes},
+        os::windows::fs::FileTimesExt as _,
+    };
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path =
+        std::env::temp_dir().join(format!("Faustx-replace-{}-{nonce}.log", std::process::id()));
+    let replacement = path.with_extension("replacement");
+    let mut original = vec![b'x'; 8 * 1024];
+    original[8191] = b'\n';
+    fs::write(&path, &original).unwrap();
+    let created = fs::metadata(&path).unwrap().created().unwrap();
+    let mut tailer = ClientLogTailer::new(&path).unwrap();
+    let replace = |bytes: &[u8]| {
+        let mut file = File::create(&replacement).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_times(FileTimes::new().set_created(created))
+            .unwrap();
+        drop(file);
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().created().unwrap(), created);
+    };
+
+    let mut contents = original.clone();
+    contents[8192 - 128] = b'y';
+    contents.extend_from_slice(b"Rotated has joined the area.\n");
+    replace(&contents);
+    assert!(tailer.poll_events().unwrap().is_empty());
+
+    replace(&contents);
+    assert!(tailer.poll_events().unwrap().is_empty());
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"After has joined the area.\n").unwrap();
+    assert!(matches!(&tailer.poll_events().unwrap()[..],
+        [ClientLogEvent::Area(event)] if event.player == "After"));
+    drop(file);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tailer_detects_truncate_and_regrowth_between_polls() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path =
+        std::env::temp_dir().join(format!("Faustx-regrow-{}-{nonce}.log", std::process::id()));
+    let mut original = vec![b'x'; 8 * 1024];
+    original[8191] = b'\n';
+    fs::write(&path, &original).unwrap();
+    let mut tailer = ClientLogTailer::new(&path).unwrap();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    original[8192 - 128] = b'y';
+    file.write_all(&original).unwrap();
+    file.write_all(b"Regrown has joined the area.\n").unwrap();
+    assert!(tailer.poll_events().unwrap().is_empty());
+    file.write_all(b"New has joined the area.\n").unwrap();
+    assert!(matches!(&tailer.poll_events().unwrap()[..],
+        [ClientLogEvent::Area(event)] if event.player == "New"));
+    drop(file);
+    fs::remove_file(path).unwrap();
+}
+
 struct Digest;
 
 impl HttpTransport for Digest {

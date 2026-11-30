@@ -19,7 +19,7 @@ use super::{Message, Model};
 use crate::settings::ActiveLeagues;
 use crate::worker::{
     Job, JobError,
-    workflow::{WorkflowJob, WorkflowUpdate},
+    workflow::{LiveRun, LiveUpdate, WorkflowJob, WorkflowUpdate},
 };
 
 const WHISPER_LIMIT: usize = 30;
@@ -92,9 +92,12 @@ pub struct WorkflowModel {
     pub purchases: VecDeque<PurchaseRow>,
     pub log_game: Option<GameVersion>,
     pub watched: HashSet<BookmarkKey>,
+    watch_runs: HashMap<BookmarkKey, LiveRun>,
     pub stopped_bookmarks: HashMap<BookmarkKey, Message>,
     pub periodic: bool,
     pub checking_live: bool,
+    periodic_run: Option<LiveRun>,
+    manual_run: Option<LiveRun>,
     pub notifications: VecDeque<LiveNotice>,
     pub live_status: Option<Message>,
     pub log_error: Option<Message>,
@@ -175,11 +178,35 @@ impl WorkflowModel {
     }
 
     pub(super) fn stop_monitors(&mut self) {
+        Self::cancel_run(self.periodic_run.as_ref());
+        Self::cancel_run(self.manual_run.as_ref());
+        for (_, run) in self.watch_runs.drain() {
+            run.cancel();
+        }
         self.monitoring_log = false;
         self.periodic = false;
         self.checking_live = false;
         self.present_players.clear();
         self.reset_chat_contacts();
+    }
+
+    fn cancel_run(run: Option<&LiveRun>) {
+        if let Some(run) = run {
+            run.cancel();
+        }
+    }
+
+    fn run_cancelled(run: Option<&LiveRun>) -> bool {
+        run.is_some_and(LiveRun::cancelled)
+    }
+
+    fn stop_live_if_unwatched(&mut self) {
+        if self.watched.is_empty() {
+            Self::cancel_run(self.periodic_run.as_ref());
+            Self::cancel_run(self.manual_run.as_ref());
+            self.periodic = false;
+            self.checking_live = false;
+        }
     }
 
     fn reset_chat_contacts(&mut self) {
@@ -214,6 +241,7 @@ impl WorkflowModel {
             .collect();
         self.watched
             .retain(|(game, id)| ids.contains(&(*game, id.as_str())));
+        self.watch_runs.retain(|id, _| self.watched.contains(id));
         let edited = edited.map(|(game, id)| (*game, id.as_str()));
         self.stopped_bookmarks.retain(|(game, id), _| {
             let key = (*game, id.as_str());
@@ -223,10 +251,7 @@ impl WorkflowModel {
             let key = (row.notice.game, row.notice.bookmark_id.as_str());
             ids.contains(&key) && edited != Some(key)
         });
-        if self.watched.is_empty() {
-            self.periodic = false;
-            self.checking_live = false;
-        }
+        self.stop_live_if_unwatched();
     }
 
     fn add_log_events(
@@ -434,39 +459,49 @@ impl Model {
 
     pub fn watch_bookmark(&mut self, id: BookmarkKey) {
         if self.workflow.watched.contains(&id) {
-            self.send_live_stop(WorkflowJob::WatchBookmark(id, false));
+            self.apply_workflow(WorkflowUpdate::WatchingBookmark(id.clone(), None));
+            self.send_live_stop(WorkflowJob::WatchBookmark(id, None));
             return;
         }
         self.submit(
-            Job::Workflow(WorkflowJob::WatchBookmark(id, true)),
+            Job::Workflow(WorkflowJob::WatchBookmark(id, Some(LiveRun::default()))),
             Message::new("監視対象を更新中…", "Updating watched searches…"),
         );
     }
 
     pub fn toggle_periodic_live(&mut self) {
         if self.workflow.periodic {
+            WorkflowModel::cancel_run(self.workflow.periodic_run.as_ref());
+            let message = self.apply_workflow(WorkflowUpdate::Periodic(false));
+            self.workflow.live_status = Some(message);
             self.send_live_stop(WorkflowJob::Periodic(None));
             return;
         }
         if !self.can_start_live() {
             return;
         }
+        let run = LiveRun::default();
+        self.workflow.periodic_run = Some(run.clone());
         self.submit(
-            Job::Workflow(WorkflowJob::Periodic(Some(self.locale))),
+            Job::Workflow(WorkflowJob::Periodic(Some((self.locale, run)))),
             Message::new("定期チェックを設定中…", "Updating periodic checks…"),
         );
     }
 
     pub fn check_live(&mut self) {
         if self.workflow.checking_live {
+            WorkflowModel::cancel_run(self.workflow.manual_run.as_ref());
+            self.apply_workflow(WorkflowUpdate::ManualChecking(false));
             self.send_live_stop(WorkflowJob::CancelLiveCheck);
             return;
         }
         if !self.can_start_live() {
             return;
         }
+        let run = LiveRun::default();
+        self.workflow.manual_run = Some(run.clone());
         self.submit(
-            Job::Workflow(WorkflowJob::CheckLive(self.locale)),
+            Job::Workflow(WorkflowJob::CheckLive(self.locale, run)),
             Message::new("監視対象をチェック中…", "Checking watched searches…"),
         );
     }
@@ -487,6 +522,48 @@ impl Model {
         {
             self.worker_stopped();
         }
+    }
+
+    pub(super) fn apply_live_update(&mut self, live: LiveUpdate) {
+        if live.run.cancelled()
+            || live
+                .bookmark
+                .as_ref()
+                .is_some_and(|id| !self.workflow.watched.contains(id))
+        {
+            return;
+        }
+        self.apply_workflow(live.update);
+    }
+
+    fn apply_live_stopped(
+        &mut self,
+        watched: &[BookmarkKey],
+        periodic: bool,
+        checking: bool,
+    ) -> Message {
+        self.workflow.watched.retain(|id| watched.contains(id));
+        self.workflow
+            .watch_runs
+            .retain(|id, _| self.workflow.watched.contains(id));
+        self.workflow.periodic &= periodic;
+        self.workflow.checking_live &= checking;
+        Message::new("監視対象を更新しました", "Updated watched searches")
+    }
+
+    fn apply_watching_bookmark(&mut self, id: BookmarkKey, run: Option<LiveRun>) -> Message {
+        if let Some(run) = run {
+            self.workflow.stopped_bookmarks.remove(&id);
+            self.workflow.watch_runs.insert(id.clone(), run);
+            self.workflow.watched.insert(id);
+        } else {
+            if let Some(run) = self.workflow.watch_runs.remove(&id) {
+                run.cancel();
+            }
+            self.workflow.watched.remove(&id);
+            self.workflow.stop_live_if_unwatched();
+        }
+        Message::new("監視対象を更新しました", "Updated watched searches")
     }
 
     pub(super) fn apply_workflow(&mut self, update: WorkflowUpdate) -> Message {
@@ -526,20 +603,10 @@ impl Model {
                 ));
                 Message::new("ログ監視を停止しました", "Log monitoring stopped")
             }
-            WorkflowUpdate::WatchingBookmark(id, enabled) => {
-                if enabled {
-                    self.workflow.stopped_bookmarks.remove(&id);
-                    self.workflow.watched.insert(id);
-                } else {
-                    self.workflow.watched.remove(&id);
-                    if self.workflow.watched.is_empty() {
-                        self.workflow.periodic = false;
-                        self.workflow.checking_live = false;
-                    }
-                }
-                Message::new("監視対象を更新しました", "Updated watched searches")
-            }
+            WorkflowUpdate::WatchingBookmark(id, run) => self.apply_watching_bookmark(id, run),
             WorkflowUpdate::Periodic(active) => {
+                let active =
+                    active && !WorkflowModel::run_cancelled(self.workflow.periodic_run.as_ref());
                 self.workflow.periodic = active;
                 self.workflow.live_status = None;
                 if active {
@@ -549,6 +616,8 @@ impl Model {
                 }
             }
             WorkflowUpdate::ManualChecking(active) => {
+                let active =
+                    active && !WorkflowModel::run_cancelled(self.workflow.manual_run.as_ref());
                 self.workflow.checking_live = active;
                 let message = if active {
                     Message::new("監視対象をチェック中…", "Checking watched searches…")
@@ -558,6 +627,11 @@ impl Model {
                 self.workflow.live_status = Some(message.clone());
                 message
             }
+            WorkflowUpdate::LiveStopped {
+                watched,
+                periodic,
+                checking,
+            } => self.apply_live_stopped(&watched, periodic, checking),
             WorkflowUpdate::BookmarkStopped {
                 id,
                 reason,
@@ -565,8 +639,9 @@ impl Model {
                 checking,
             } => {
                 self.workflow.watched.remove(&id);
-                self.workflow.periodic = periodic;
-                self.workflow.checking_live = checking;
+                self.workflow.watch_runs.remove(&id);
+                self.workflow.periodic &= periodic;
+                self.workflow.checking_live &= checking;
                 self.workflow.stopped_bookmarks.insert(
                     id,
                     Message::new(
@@ -582,7 +657,7 @@ impl Model {
                 checking,
                 error,
             } => {
-                self.workflow.checking_live = checking;
+                self.workflow.checking_live &= checking;
                 self.apply_live_check(notifications, periodic, error)
             }
         }
@@ -595,7 +670,7 @@ impl Model {
         error: Option<JobError>,
     ) -> Message {
         let toast_enabled = self.settings.toast_notifications && self.workflow.periodic;
-        self.workflow.periodic = periodic;
+        self.workflow.periodic &= periodic;
         let count: usize = notifications
             .iter()
             .map(|notice| notice.new_listings.len())

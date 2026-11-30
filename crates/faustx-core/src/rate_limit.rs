@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,10 +196,30 @@ impl GggRateLimits {
     // Keep the host locked through send and observation. Requests targeting
     // different endpoints may turn out to share a policy.
     pub(crate) fn lock(&self, host: GggHost) -> LockResult<MutexGuard<'_, RateLimiter>> {
+        self.host(host).lock()
+    }
+
+    pub(crate) fn lock_cancellable(
+        &self,
+        host: GggHost,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<MutexGuard<'_, RateLimiter>>, ()> {
+        let limiter = self.host(host);
+        while !cancelled() {
+            match limiter.try_lock() {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(TryLockError::Poisoned(_)) => return Err(()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        Ok(None)
+    }
+
+    fn host(&self, host: GggHost) -> &Mutex<RateLimiter> {
         match host {
-            GggHost::TradeEn => self.0.trade_en.lock(),
-            GggHost::TradeJa => self.0.trade_ja.lock(),
-            GggHost::Exchange => self.0.exchange.lock(),
+            GggHost::TradeEn => &self.0.trade_en,
+            GggHost::TradeJa => &self.0.trade_ja,
+            GggHost::Exchange => &self.0.exchange,
         }
     }
 }

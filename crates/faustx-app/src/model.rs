@@ -2235,6 +2235,7 @@ impl Model {
             Event::Workflow(update) => {
                 self.apply_workflow(update);
             }
+            Event::LiveWorkflow(update) => self.apply_live_update(update),
         }
         self.run_pending_watched_rates();
     }
@@ -2611,7 +2612,7 @@ mod tests {
     use super::*;
     use crate::worker::{
         HistoryAction,
-        workflow::{WorkflowJob, WorkflowUpdate},
+        workflow::{LiveRun, WorkflowJob, WorkflowUpdate},
     };
     use faustx_core::{
         CoreService, SearchHistoryEntry, live_search::LiveSearchNotification,
@@ -5846,16 +5847,102 @@ mod tests {
     }
 
     #[test]
+    fn removing_last_watch_cancels_a_start_still_waiting_for_acknowledgement() {
+        let (mut model, jobs) = ready_model();
+        let key = (GameVersion::Poe1, "watch".into());
+        model.workflow.watched.insert(key.clone());
+        model.toggle_periodic_live();
+        let Job::Workflow(WorkflowJob::Periodic(Some((_, run)))) = jobs.try_recv().unwrap() else {
+            unreachable!("expected periodic check");
+        };
+        model.watch_bookmark(key);
+        assert!(run.cancelled());
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::Periodic(true),
+        ))));
+        assert!(!model.workflow.periodic);
+        assert!(model.workflow.watched.is_empty());
+    }
+
+    #[test]
+    fn stopped_manual_check_ignores_a_queued_result_after_restart() {
+        use crate::worker::workflow::LiveUpdate;
+
+        let (mut model, jobs) = ready_model();
+        let key = (GameVersion::Poe1, "watch".into());
+        model.workflow.watched.insert(key.clone());
+        model.check_live();
+        let Job::Workflow(WorkflowJob::CheckLive(_, old_run)) = jobs.try_recv().unwrap() else {
+            unreachable!("expected manual check");
+        };
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::ManualChecking(true),
+        ))));
+        model.check_live();
+        assert!(!model.workflow.checking_live);
+        assert!(old_run.cancelled());
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Workflow(WorkflowJob::CancelLiveCheck))
+        ));
+        model.check_live();
+        let Job::Workflow(WorkflowJob::CheckLive(_, new_run)) = jobs.try_recv().unwrap() else {
+            unreachable!("expected restarted check");
+        };
+        model.receive(Event::Complete(Ok(Output::Workflow(
+            WorkflowUpdate::ManualChecking(true),
+        ))));
+
+        model.receive(Event::LiveWorkflow(LiveUpdate {
+            run: old_run,
+            bookmark: Some(key.clone()),
+            update: WorkflowUpdate::LiveChecked {
+                notifications: vec![LiveSearchNotification {
+                    game: key.0,
+                    bookmark_id: key.1.clone(),
+                    title: "Watch".into(),
+                    league: "Standard".into(),
+                    official_trade_url: empty_result().official_trade_url,
+                    new_listings: Vec::new(),
+                    matched_target_count: 0,
+                    matched_target_listings: Vec::new(),
+                    checked_at_unix_secs: 0,
+                }],
+                periodic: false,
+                checking: false,
+                error: Some(JobError::RateLimit(17)),
+            },
+        }));
+        assert!(model.workflow.checking_live);
+        assert!(model.trade_retry_wait().is_none());
+        assert!(model.workflow.notifications.is_empty());
+        model.receive(Event::LiveWorkflow(LiveUpdate {
+            run: new_run,
+            bookmark: Some(key),
+            update: WorkflowUpdate::LiveChecked {
+                notifications: Vec::new(),
+                periodic: false,
+                checking: false,
+                error: None,
+            },
+        }));
+        assert!(!model.workflow.checking_live);
+    }
+
+    #[test]
     fn rate_limit_stops_periodic_checks_and_keeps_delivered_notifications() {
         let (mut model, jobs) = ready_model();
         assert!(!model.workflow.periodic);
         model.watch_bookmark((GameVersion::Poe1, "watch".into()));
         assert!(matches!(
             jobs.try_recv(),
-            Ok(Job::Workflow(WorkflowJob::WatchBookmark(_, true)))
+            Ok(Job::Workflow(WorkflowJob::WatchBookmark(_, Some(_))))
         ));
         model.receive(Event::Complete(Ok(Output::Workflow(
-            WorkflowUpdate::WatchingBookmark((GameVersion::Poe1, "watch".into()), true),
+            WorkflowUpdate::WatchingBookmark(
+                (GameVersion::Poe1, "watch".into()),
+                Some(LiveRun::default()),
+            ),
         ))));
         model.toggle_periodic_live();
         assert!(matches!(
@@ -5908,6 +5995,8 @@ mod tests {
         model.busy = true;
         model.toggle_periodic_live();
         model.check_live();
+        assert!(!model.workflow.periodic);
+        assert!(!model.workflow.checking_live);
         assert!(matches!(
             jobs.try_recv(),
             Ok(Job::Workflow(WorkflowJob::Periodic(None)))
@@ -5997,10 +6086,13 @@ mod tests {
         let bookmark = model.saved_bookmarks("fixture").next().unwrap().1;
         model.watch_bookmark((bookmark.game, bookmark.id.clone()));
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::Workflow(WorkflowJob::WatchBookmark(watched, true))) if watched == (GameVersion::Poe1, id.clone()))
+            matches!(jobs.try_recv(), Ok(Job::Workflow(WorkflowJob::WatchBookmark(watched, Some(_)))) if watched == (GameVersion::Poe1, id.clone()))
         );
         model.receive(Event::Complete(Ok(Output::Workflow(
-            WorkflowUpdate::WatchingBookmark((GameVersion::Poe1, id.clone()), true),
+            WorkflowUpdate::WatchingBookmark(
+                (GameVersion::Poe1, id.clone()),
+                Some(LiveRun::default()),
+            ),
         ))));
         store.update_bookmark(
             &id,

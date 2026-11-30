@@ -1,6 +1,11 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -8,30 +13,44 @@ use faustx_core::{
     CoreService, GameSavedTrades, Locale, MarketScope, PriceCheckRequest, SyncExchangeRequest,
     exchange::latest_completed_hour,
     live_search::{BookmarkKey, LiveSearchEntry, LiveSearchNotification, LiveSearchTracker},
-    trade_client::TradeClientError,
+    trade_client::{PriceCheckResult, TradeClientError},
     whisper::{ClientLogEvent, ClientLogTailer},
 };
 
 use crate::settings::ActiveLeagues;
 
-use super::{JobError, TREND_HOURS, now};
+use super::{Job, JobError, TREND_HOURS, now};
 
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub enum WorkflowJob {
     MonitorLog(Option<PathBuf>),
-    WatchBookmark(BookmarkKey, bool),
-    Periodic(Option<Locale>),
-    CheckLive(Locale),
+    WatchBookmark(BookmarkKey, Option<LiveRun>),
+    Periodic(Option<(Locale, LiveRun)>),
+    CheckLive(Locale, LiveRun),
     CancelLiveCheck,
+}
+
+/// Each start operation owns a fresh token shared by the model and worker.
+#[derive(Clone, Debug, Default)]
+pub struct LiveRun(Arc<AtomicBool>);
+
+impl LiveRun {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 impl WorkflowJob {
     pub(super) fn is_live_stop(&self) -> bool {
         matches!(
             self,
-            Self::WatchBookmark(_, false) | Self::Periodic(None) | Self::CancelLiveCheck
+            Self::WatchBookmark(_, None) | Self::Periodic(None) | Self::CancelLiveCheck
         )
     }
 }
@@ -40,9 +59,14 @@ pub enum WorkflowUpdate {
     MonitoringLog(bool),
     LogEvents(Vec<ClientLogEvent>),
     LogStopped(String),
-    WatchingBookmark(BookmarkKey, bool),
+    WatchingBookmark(BookmarkKey, Option<LiveRun>),
     Periodic(bool),
     ManualChecking(bool),
+    LiveStopped {
+        watched: Vec<BookmarkKey>,
+        periodic: bool,
+        checking: bool,
+    },
     BookmarkStopped {
         id: BookmarkKey,
         reason: String,
@@ -57,14 +81,33 @@ pub enum WorkflowUpdate {
     },
 }
 
+pub struct LiveUpdate {
+    pub run: LiveRun,
+    pub bookmark: Option<BookmarkKey>,
+    pub update: WorkflowUpdate,
+}
+
+pub struct LiveResponse(Result<PriceCheckResult, TradeClientError>);
+
+struct LiveFlight {
+    id: BookmarkKey,
+    entry: LiveSearchEntry,
+    market: MarketScope,
+    run: LiveRun,
+    cancelled: LiveRun,
+    manual: bool,
+}
+
 #[derive(Default)]
 pub(super) struct WorkflowWorker {
     pub(super) active_leagues: ActiveLeagues,
     log: Option<(ClientLogTailer, Instant)>,
     live: LiveSearchTracker,
     watched: VecDeque<BookmarkKey>,
-    periodic: Option<(Locale, Instant)>,
-    manual: Option<(Locale, VecDeque<BookmarkKey>)>,
+    watch_runs: HashMap<BookmarkKey, LiveRun>,
+    periodic: Option<(Locale, Instant, LiveRun)>,
+    manual: Option<(Locale, VecDeque<BookmarkKey>, LiveRun)>,
+    flight: Option<LiveFlight>,
 }
 
 enum LiveCheckError {
@@ -74,24 +117,29 @@ enum LiveCheckError {
 
 impl WorkflowWorker {
     pub(super) fn new(active_leagues: ActiveLeagues) -> Self {
-        Self {
-            active_leagues,
-            ..Self::default()
-        }
+        let mut worker = Self::default();
+        worker.active_leagues = active_leagues;
+        worker
     }
 
     pub(super) fn next_timeout(&self) -> Option<Duration> {
+        let live_deadline = if self.flight.is_some() {
+            None
+        } else if self.manual.is_some() {
+            Some(Instant::now())
+        } else {
+            self.periodic.as_ref().map(|(_, deadline, _)| *deadline)
+        };
         self.log
             .as_ref()
             .map(|(_, deadline)| *deadline)
             .into_iter()
-            .chain(self.periodic.map(|(_, deadline)| deadline))
-            .chain(self.manual.as_ref().map(|_| Instant::now()))
+            .chain(live_deadline)
             .min()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 
-    pub(super) fn tick(&mut self, service: &mut CoreService) -> Option<WorkflowUpdate> {
+    pub(super) fn poll_log(&mut self) -> Option<WorkflowUpdate> {
         let time = Instant::now();
         if let Some((tailer, deadline)) = &mut self.log
             && *deadline <= time
@@ -106,31 +154,112 @@ impl WorkflowWorker {
                 }
             }
         }
-        if let Some((locale, pending)) = &mut self.manual {
-            let locale = *locale;
-            let id = pending
-                .iter()
-                .position(|id| self.watched.contains(id))
-                .and_then(|index| {
-                    drop(pending.drain(..index));
-                    pending.pop_front()
-                });
-            if pending.is_empty() || id.is_none() {
-                self.manual = None;
-            }
-            return Some(id.map_or_else(
-                || WorkflowUpdate::ManualChecking(false),
-                |id| self.check_live(service, locale, id),
-            ));
+        None
+    }
+
+    pub(super) fn start_live(
+        &mut self,
+        service: &CoreService,
+        replies: &Weak<mpsc::Sender<Job>>,
+    ) -> Option<LiveUpdate> {
+        if self.flight.is_some() {
+            return None;
         }
-        if let Some((locale, deadline)) = self.periodic
-            && deadline <= time
-        {
+        drop(self.manual.take_if(|(_, _, run)| run.cancelled()));
+        drop(self.periodic.take_if(|(_, _, run)| run.cancelled()));
+        let (locale, id, run, manual) = if let Some((locale, pending, run)) = &mut self.manual {
+            let locale = *locale;
+            pending.retain(|id| self.watched.contains(id));
+            let run = run.clone();
+            let Some(id) = pending.pop_front() else {
+                self.manual = None;
+                return Some(LiveUpdate {
+                    run,
+                    bookmark: None,
+                    update: WorkflowUpdate::ManualChecking(false),
+                });
+            };
+            (locale, id, run, true)
+        } else {
+            let (locale, deadline, run) = self.periodic.as_ref()?;
+            if *deadline > Instant::now() {
+                return None;
+            }
             let id = self.watched.front()?.clone();
             self.watched.rotate_left(1);
-            return Some(self.check_live(service, locale, id));
+            (*locale, id, run.clone(), false)
+        };
+        self.defer_periodic();
+        if run.cancelled() {
+            return None;
         }
-        None
+        let bookmark = match bookmark(service.game_saved_trades(), &id) {
+            Ok(bookmark) => bookmark,
+            Err(error) => {
+                return Some(self.live_update(id, run, manual, Err(LiveCheckError::Job(error))));
+            }
+        };
+        let market = MarketScope {
+            game: bookmark.game,
+            league: self.active_leagues.get(bookmark.game).to_owned(),
+        };
+        let entry = LiveSearchEntry {
+            bookmark_id: id.1.clone(),
+            title: bookmark.title.clone(),
+            game: bookmark.game,
+            league: market.league.clone(),
+            query: bookmark.query.clone(),
+            enabled: true,
+            target_price: bookmark.target_price.clone(),
+            alert_only_under_target: bookmark.alert_only_under_target,
+        };
+        let request = PriceCheckRequest {
+            query: entry.query.clone(),
+            league: market.league.clone(),
+            result_locale: locale,
+            max_fetch: 10,
+            bypass_cache: true,
+        };
+        let flight = LiveFlight {
+            id,
+            entry,
+            market,
+            run,
+            cancelled: LiveRun::default(),
+            manual,
+        };
+        let trade = service.live_trade_client();
+        let replies = replies.clone();
+        let run = flight.run.clone();
+        let cancelled = flight.cancelled.clone();
+        let watch = self.watch_runs.get(&flight.id).cloned();
+        let spawned = std::thread::Builder::new()
+            .name("faustx-live-search".into())
+            .spawn(move || {
+                let result = trade.search_request(
+                    &request,
+                    Some(&|| {
+                        run.cancelled()
+                            || cancelled.cancelled()
+                            || watch.as_ref().is_some_and(LiveRun::cancelled)
+                    }),
+                );
+                if let Some(replies) = replies.upgrade() {
+                    drop(replies.send(Job::LiveResponse(LiveResponse(result))));
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.flight = Some(flight);
+                None
+            }
+            Err(error) => Some(self.live_update(
+                flight.id,
+                flight.run,
+                manual,
+                Err(LiveCheckError::Job(JobError::Detail(error.to_string()))),
+            )),
+        }
     }
 
     pub(super) fn execute(
@@ -151,40 +280,61 @@ impl WorkflowWorker {
                     .transpose()?;
                 Ok(WorkflowUpdate::MonitoringLog(self.log.is_some()))
             }
-            WorkflowJob::WatchBookmark(id, enabled) => {
-                if enabled && !self.watched.contains(&id) {
-                    bookmark(service.game_saved_trades(), &id)?;
-                    self.watched.push_back(id.clone());
-                }
-                if !enabled {
+            WorkflowJob::WatchBookmark(id, run) => {
+                if let Some(run) = &run {
+                    if !self.watched.contains(&id) {
+                        bookmark(service.game_saved_trades(), &id)?;
+                        self.watched.push_back(id.clone());
+                    }
+                    self.watch_runs.insert(id.clone(), run.clone());
+                } else {
                     self.watched.retain(|watched| watched != &id);
+                    self.watch_runs.remove(&id);
+                    if let Some((_, pending, _)) = &mut self.manual {
+                        pending.retain(|watched| watched != &id);
+                    }
                     self.live.reset(&id);
+                    self.invalidate_bookmark(&id);
                     self.stop_if_empty();
                 }
-                Ok(WorkflowUpdate::WatchingBookmark(id, enabled))
+                Ok(WorkflowUpdate::WatchingBookmark(id, run))
             }
             WorkflowJob::Periodic(locale) => {
+                if let Some((_, _, run)) = self.periodic.take() {
+                    run.cancel();
+                }
                 self.periodic = locale
                     .filter(|_| !self.watched.is_empty())
-                    .map(|locale| (locale, Instant::now()));
+                    .map(|(locale, run)| (locale, Instant::now(), run));
                 Ok(WorkflowUpdate::Periodic(self.periodic.is_some()))
             }
-            WorkflowJob::CheckLive(locale) => {
+            WorkflowJob::CheckLive(locale, run) => {
                 if self.manual.is_none() && !self.watched.is_empty() {
-                    self.manual = Some((locale, self.watched.clone()));
+                    self.manual = Some((locale, self.watched.clone(), run));
                 }
                 Ok(WorkflowUpdate::ManualChecking(self.manual.is_some()))
             }
             WorkflowJob::CancelLiveCheck => {
-                self.manual = None;
+                if let Some((_, _, run)) = self.manual.take() {
+                    run.cancel();
+                }
                 Ok(WorkflowUpdate::ManualChecking(false))
             }
+        }
+    }
+
+    pub(super) fn live_stopped(&self) -> WorkflowUpdate {
+        WorkflowUpdate::LiveStopped {
+            watched: self.watched.iter().cloned().collect(),
+            periodic: self.periodic.is_some(),
+            checking: self.manual.is_some(),
         }
     }
 
     pub(super) fn reconcile(&mut self, store: &GameSavedTrades, edited: Option<&BookmarkKey>) {
         if let Some(id) = edited {
             self.live.reset(id);
+            self.invalidate_bookmark(id);
         }
         self.watched.retain(|id| {
             let found = bookmark(store, id).is_ok();
@@ -193,17 +343,33 @@ impl WorkflowWorker {
             }
             found
         });
+        self.watch_runs.retain(|id, _| self.watched.contains(id));
+        if let Some(flight) = &self.flight
+            && !self.watched.contains(&flight.id)
+        {
+            flight.cancelled.cancel();
+        }
         self.stop_if_empty();
+    }
+
+    fn invalidate_bookmark(&self, id: &BookmarkKey) {
+        if let Some(flight) = &self.flight
+            && flight.id == *id
+        {
+            flight.cancelled.cancel();
+        }
     }
 
     fn stop_if_empty(&mut self) {
         if self.watched.is_empty() {
+            self.cancel_flight();
             self.periodic = None;
             self.manual = None;
         }
     }
 
     pub(super) fn stop_for_rate_limit(&mut self, seconds: u64) -> WorkflowUpdate {
+        self.cancel_flight();
         self.periodic = None;
         self.manual = None;
         WorkflowUpdate::LiveChecked {
@@ -214,34 +380,84 @@ impl WorkflowWorker {
         }
     }
 
-    fn check_live(
-        &mut self,
-        service: &mut CoreService,
-        locale: Locale,
-        id: BookmarkKey,
-    ) -> WorkflowUpdate {
-        let result = self.check_bookmark(service, locale, &id);
-        if let Some((_, deadline)) = &mut self.periodic {
+    fn cancel_flight(&self) {
+        if let Some(flight) = &self.flight {
+            flight.cancelled.cancel();
+        }
+    }
+
+    fn defer_periodic(&mut self) {
+        if let Some((_, deadline, _)) = &mut self.periodic {
             *deadline = Instant::now() + LIVE_INTERVAL;
         }
-        let (notification, error) = match result {
-            Ok(notification) => (notification, None),
+    }
+
+    pub(super) fn finish_live(
+        &mut self,
+        service: &mut CoreService,
+        response: LiveResponse,
+    ) -> Option<LiveUpdate> {
+        let flight = self.flight.take()?;
+        if flight.run.cancelled()
+            || flight.cancelled.cancelled()
+            || self
+                .watch_runs
+                .get(&flight.id)
+                .is_some_and(LiveRun::cancelled)
+        {
+            return None;
+        }
+        self.defer_periodic();
+        let result = self.check_result(service, &flight, response.0);
+        Some(self.live_update(flight.id, flight.run, flight.manual, result))
+    }
+
+    fn live_update(
+        &mut self,
+        id: BookmarkKey,
+        run: LiveRun,
+        manual: bool,
+        result: Result<Option<LiveSearchNotification>, LiveCheckError>,
+    ) -> LiveUpdate {
+        if manual
+            && self
+                .manual
+                .as_ref()
+                .is_some_and(|(_, pending, _)| pending.is_empty())
+        {
+            self.manual = None;
+        }
+        let update = match result {
             Err(LiveCheckError::Job(JobError::RateLimit(seconds))) => {
-                return self.stop_for_rate_limit(seconds);
+                self.stop_for_rate_limit(seconds)
             }
-            Err(LiveCheckError::Job(error)) => (None, Some(error)),
             Err(LiveCheckError::Permanent(reason)) => {
                 self.watched.retain(|watched| watched != &id);
+                self.watch_runs.remove(&id);
                 self.live.reset(&id);
                 self.stop_if_empty();
-                return WorkflowUpdate::BookmarkStopped {
-                    id,
+                WorkflowUpdate::BookmarkStopped {
+                    id: id.clone(),
                     reason,
                     periodic: self.periodic.is_some(),
                     checking: self.manual.is_some(),
-                };
+                }
             }
+            Err(LiveCheckError::Job(error)) => self.live_checked(None, Some(error)),
+            Ok(notification) => self.live_checked(notification, None),
         };
+        LiveUpdate {
+            run,
+            bookmark: Some(id),
+            update,
+        }
+    }
+
+    fn live_checked(
+        &self,
+        notification: Option<LiveSearchNotification>,
+        error: Option<JobError>,
+    ) -> WorkflowUpdate {
         WorkflowUpdate::LiveChecked {
             notifications: notification.into_iter().collect(),
             periodic: self.periodic.is_some(),
@@ -250,57 +466,33 @@ impl WorkflowWorker {
         }
     }
 
-    fn check_bookmark(
+    fn check_result(
         &mut self,
         service: &mut CoreService,
-        locale: Locale,
-        id: &BookmarkKey,
+        flight: &LiveFlight,
+        result: Result<PriceCheckResult, TradeClientError>,
     ) -> Result<Option<LiveSearchNotification>, LiveCheckError> {
-        let bookmark = bookmark(service.game_saved_trades(), id).map_err(LiveCheckError::Job)?;
-        let market = MarketScope {
-            game: bookmark.game,
-            league: self.active_leagues.get(bookmark.game).to_owned(),
-        };
-        let entry = LiveSearchEntry {
-            bookmark_id: id.1.clone(),
-            title: bookmark.title.clone(),
-            game: bookmark.game,
-            league: market.league.clone(),
-            query: bookmark.query.clone(),
-            enabled: true,
-            target_price: bookmark.target_price.clone(),
-            alert_only_under_target: bookmark.alert_only_under_target,
-        };
-        let result = service
-            .search_prices(&PriceCheckRequest {
-                query: entry.query.clone(),
-                league: market.league.clone(),
-                result_locale: locale,
-                max_fetch: 10,
-                bypass_cache: true,
-            })
-            .map_err(|error| {
-                let permanent = match &error {
-                    TradeClientError::InvalidQuery => true,
-                    TradeClientError::Api { status, .. } => {
-                        (400..500).contains(status) && !matches!(status, 408 | 425 | 429)
-                    }
-                    _ => false,
-                };
-                if permanent {
-                    return LiveCheckError::Permanent(error.to_string());
+        let LiveFlight { entry, market, .. } = flight;
+        let result = result.map_err(|error| {
+            let permanent = match &error {
+                TradeClientError::InvalidQuery => true,
+                TradeClientError::Api { status, .. } => {
+                    (400..500).contains(status) && !matches!(status, 408 | 425 | 429)
                 }
-                LiveCheckError::Job(match JobError::from(error) {
-                    JobError::Detail(error) => {
-                        JobError::Detail(format!("{} · {error}", bookmark.title))
-                    }
-                    error @ JobError::RateLimit(_) => error,
-                })
-            })?;
+                _ => false,
+            };
+            if permanent {
+                return LiveCheckError::Permanent(error.to_string());
+            }
+            LiveCheckError::Job(match JobError::from(error) {
+                JobError::Detail(error) => JobError::Detail(format!("{} · {error}", entry.title)),
+                error @ JobError::RateLimit(_) => error,
+            })
+        })?;
         let checked_at = now().map_err(LiveCheckError::Job)?;
         if entry.target_price.is_some()
             && service
-                .exchange_snapshot(&market)
+                .exchange_snapshot(market)
                 .is_none_or(|snapshot| snapshot.latest_hour < latest_completed_hour(checked_at))
         {
             drop(service.load_cached_exchange(&SyncExchangeRequest {
@@ -311,9 +503,15 @@ impl WorkflowWorker {
         }
         Ok(self
             .live
-            .apply_result_with_rates(&entry, &result, checked_at, |amount, from, to| {
-                service.convert_live_price_at(&market, amount, from, to, checked_at)
+            .apply_result_with_rates(entry, &result, checked_at, |amount, from, to| {
+                service.convert_live_price_at(market, amount, from, to, checked_at)
             }))
+    }
+}
+
+impl Drop for WorkflowWorker {
+    fn drop(&mut self) {
+        self.cancel_flight();
     }
 }
 
@@ -404,10 +602,32 @@ mod tests {
         let key = (game, id);
         assert!(
             worker
-                .execute(WorkflowJob::WatchBookmark(key.clone(), true), service)
+                .execute(
+                    WorkflowJob::WatchBookmark(key.clone(), Some(LiveRun::default())),
+                    service
+                )
                 .is_ok()
         );
         key
+    }
+
+    fn check_once(
+        worker: &mut WorkflowWorker,
+        service: &mut CoreService,
+    ) -> Option<WorkflowUpdate> {
+        let (sender, replies) = mpsc::channel();
+        let sender = Arc::new(sender);
+        if let Some(result) = worker.start_live(service, &Arc::downgrade(&sender)) {
+            return Some(result.update);
+        }
+        worker.flight.as_ref()?;
+        let Job::LiveResponse(response) = replies.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            unreachable!("expected live response");
+        };
+        worker
+            .finish_live(service, response)
+            .map(|result| result.update)
     }
 
     #[test]
@@ -435,18 +655,18 @@ mod tests {
         assert!(worker.next_timeout().is_some());
         fs::remove_file(&path).unwrap();
         worker.log.as_mut().unwrap().1 = Instant::now();
-        assert!(worker.tick(&mut core).is_none());
+        assert!(worker.poll_log().is_none());
         assert!(worker.next_timeout().is_some());
         fs::write(&path, "ReplacementBuyer has joined the area.\n").unwrap();
         worker.log.as_mut().unwrap().1 = Instant::now();
-        assert!(worker.tick(&mut core).is_none());
+        assert!(worker.poll_log().is_none());
         writeln!(
             OpenOptions::new().append(true).open(&path).unwrap(),
             "NewBuyer has joined the area."
         )
         .unwrap();
         worker.log.as_mut().unwrap().1 = Instant::now();
-        let WorkflowUpdate::LogEvents(events) = worker.tick(&mut core).unwrap() else {
+        let WorkflowUpdate::LogEvents(events) = worker.poll_log().unwrap() else {
             unreachable!("expected new log entries");
         };
         assert!(matches!(&events[..], [ClientLogEvent::Area(area)] if area.player == "NewBuyer"));
@@ -482,24 +702,30 @@ mod tests {
             ));
         }
         assert!(matches!(
-            worker.execute(WorkflowJob::CheckLive(Locale::En), &mut service),
+            worker.execute(
+                WorkflowJob::CheckLive(Locale::En, LiveRun::default()),
+                &mut service
+            ),
             Ok(WorkflowUpdate::ManualChecking(true))
         ));
         assert!(requests.urls.lock().unwrap().is_empty());
         for checking in [true, false] {
             assert!(matches!(
-                worker.tick(&mut service),
+                check_once(&mut worker, &mut service),
                 Some(WorkflowUpdate::LiveChecked { error: None, checking: active, .. }) if active == checking
             ));
         }
         worker.active_leagues.set(game, "Second League");
         assert!(
             worker
-                .execute(WorkflowJob::Periodic(Some(Locale::En)), &mut service)
+                .execute(
+                    WorkflowJob::Periodic(Some((Locale::En, LiveRun::default()))),
+                    &mut service
+                )
                 .is_ok()
         );
         assert!(matches!(
-            worker.tick(&mut service),
+            check_once(&mut worker, &mut service),
             Some(WorkflowUpdate::LiveChecked { error: None, .. })
         ));
         assert_eq!(
@@ -529,11 +755,14 @@ mod tests {
         let invalid = watch_fixture(&mut worker, &mut service, &directory.0, game, false);
         let valid = watch_fixture(&mut worker, &mut service, &directory.0, game, false);
         assert!(matches!(
-            worker.execute(WorkflowJob::CheckLive(Locale::En), &mut service),
+            worker.execute(
+                WorkflowJob::CheckLive(Locale::En, LiveRun::default()),
+                &mut service
+            ),
             Ok(WorkflowUpdate::ManualChecking(true))
         ));
         assert!(matches!(
-            worker.tick(&mut service),
+            check_once(&mut worker, &mut service),
             Some(WorkflowUpdate::BookmarkStopped { id, reason, checking: true, .. })
                 if id == invalid && reason.contains("400")
         ));
@@ -542,15 +771,18 @@ mod tests {
             worker.execute(WorkflowJob::CancelLiveCheck, &mut service),
             Ok(WorkflowUpdate::ManualChecking(false))
         ));
-        assert!(worker.tick(&mut service).is_none());
+        assert!(check_once(&mut worker, &mut service).is_none());
         assert_eq!(worker.watched.len(), 1);
         assert_eq!(worker.watched.front(), Some(&valid));
         assert!(matches!(
-            worker.execute(WorkflowJob::Periodic(Some(Locale::En)), &mut service),
+            worker.execute(
+                WorkflowJob::Periodic(Some((Locale::En, LiveRun::default()))),
+                &mut service
+            ),
             Ok(WorkflowUpdate::Periodic(true))
         ));
         assert!(matches!(
-            worker.tick(&mut service),
+            check_once(&mut worker, &mut service),
             Some(WorkflowUpdate::LiveChecked {
                 error: None,
                 periodic: true,
@@ -560,11 +792,11 @@ mod tests {
         assert_eq!(requests.urls.lock().unwrap().len(), 2);
         worker.periodic.as_mut().unwrap().1 = Instant::now();
         assert!(matches!(
-            worker.tick(&mut service),
+            check_once(&mut worker, &mut service),
             Some(WorkflowUpdate::BookmarkStopped { id, reason, periodic: false, .. })
                 if id == valid && reason.contains("404")
         ));
-        assert!(worker.tick(&mut service).is_none());
+        assert!(check_once(&mut worker, &mut service).is_none());
         assert_eq!(requests.urls.lock().unwrap().len(), 3);
     }
 
@@ -573,7 +805,10 @@ mod tests {
         let mut worker = WorkflowWorker::default();
         let mut core = CoreService::default();
         assert!(matches!(
-            worker.execute(WorkflowJob::Periodic(Some(Locale::Ja)), &mut core),
+            worker.execute(
+                WorkflowJob::Periodic(Some((Locale::Ja, LiveRun::default()))),
+                &mut core
+            ),
             Ok(WorkflowUpdate::Periodic(false))
         ));
         worker
@@ -581,7 +816,10 @@ mod tests {
             .push_back((GameVersion::Poe1, "bookmark".into()));
         assert!(worker.next_timeout().is_none());
         assert!(matches!(
-            worker.execute(WorkflowJob::Periodic(Some(Locale::Ja)), &mut core),
+            worker.execute(
+                WorkflowJob::Periodic(Some((Locale::Ja, LiveRun::default()))),
+                &mut core
+            ),
             Ok(WorkflowUpdate::Periodic(true))
         ));
         assert!(worker.next_timeout().is_some());
@@ -597,5 +835,117 @@ mod tests {
         assert_eq!(worker.watched.len(), 1);
         worker.reconcile(&GameSavedTrades::default(), None);
         assert!(worker.watched.is_empty());
+    }
+
+    struct PausedSearch {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<u16>>,
+    }
+
+    impl HttpTransport for PausedSearch {
+        fn get(&self, _: &str) -> Result<HttpResponse, HttpError> {
+            unreachable!("a cancelled search must not fetch listings");
+        }
+
+        fn post_json(&self, _: &str, _: &Value) -> Result<HttpResponse, HttpError> {
+            self.started.send(()).unwrap();
+            let status = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(HttpResponse {
+                status,
+                headers: [("retry-after".into(), "17".into())].into(),
+                body: json!({"id":"search","result":["listing"]}).to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn cancelled_http_response_is_discarded_but_its_retry_after_is_shared() {
+        for status in [200, 429] {
+            let (started, request) = mpsc::channel();
+            let (release, response) = mpsc::channel();
+            let mut service = CoreService::with_transport(
+                faustx_data::Catalog::builtin_seed(),
+                Arc::new(PausedSearch {
+                    started,
+                    release: Mutex::new(response),
+                }),
+                None,
+            );
+            let directory = crate::settings::tests::TestDirectory::new().unwrap();
+            let log = directory.0.join("Client.txt");
+            fs::write(&log, "").unwrap();
+            let mut worker = WorkflowWorker::default();
+            let id = watch_fixture(
+                &mut worker,
+                &mut service,
+                &directory.0,
+                GameVersion::Poe1,
+                false,
+            );
+            let query = bookmark(service.game_saved_trades(), &id)
+                .unwrap()
+                .query
+                .clone();
+            let run = LiveRun::default();
+            worker
+                .execute(
+                    WorkflowJob::CheckLive(Locale::En, run.clone()),
+                    &mut service,
+                )
+                .unwrap();
+            let (sender, replies) = mpsc::channel();
+            let sender = Arc::new(sender);
+            let reply = Arc::downgrade(&sender);
+            assert!(worker.start_live(&service, &reply).is_none());
+            request.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(worker.next_timeout().is_none());
+
+            run.cancel();
+            assert!(matches!(
+                worker.execute(WorkflowJob::CancelLiveCheck, &mut service),
+                Ok(WorkflowUpdate::ManualChecking(false))
+            ));
+            worker
+                .execute(WorkflowJob::MonitorLog(Some(log.clone())), &mut service)
+                .unwrap();
+            fs::write(log, "NewBuyer has joined the area.\n").unwrap();
+            worker.log.as_mut().unwrap().1 = Instant::now();
+            assert!(
+                matches!(worker.poll_log(), Some(WorkflowUpdate::LogEvents(events)) if events.len() == 1)
+            );
+            let restarted = LiveRun::default();
+            worker
+                .execute(
+                    WorkflowJob::CheckLive(Locale::En, restarted.clone()),
+                    &mut service,
+                )
+                .unwrap();
+            assert!(worker.start_live(&service, &reply).is_none());
+            release.send(status).unwrap();
+            let Job::LiveResponse(response) = replies.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                unreachable!("expected live response");
+            };
+            assert!(worker.finish_live(&mut service, response).is_none());
+            assert!(worker.manual.is_some());
+            assert!(!restarted.cancelled());
+
+            assert!(matches!(
+                service.search_prices(&PriceCheckRequest {
+                    query,
+                    league: "Standard".into(),
+                    result_locale: Locale::En,
+                    max_fetch: 10,
+                    bypass_cache: true,
+                }),
+                Err(TradeClientError::RateLimited { retry_after }) if retry_after > Duration::from_secs(10)
+            ));
+            assert!(request.try_recv().is_err());
+        }
     }
 }

@@ -26,7 +26,7 @@ use faustx_core::{
 };
 use faustx_data::{CatalogView, CompiledCatalog, ImportReport, Locale};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use workflow::{WorkflowJob, WorkflowUpdate, WorkflowWorker};
+use workflow::{LiveResponse, LiveUpdate, WorkflowJob, WorkflowUpdate, WorkflowWorker};
 
 pub type Dictionary = Arc<CompiledCatalog>;
 pub type Jobs = Arc<mpsc::Sender<Job>>;
@@ -79,6 +79,8 @@ pub enum Job {
     Catalog(GameVersion),
     CatalogFetched(GameVersion, Result<OfficialTradeData, TradeClientError>),
     TradeRateLimited(u64),
+    TradeResponse(Option<u64>, Result<Output, JobError>),
+    LiveResponse(LiveResponse),
     WatchedRates {
         market: MarketScope,
         currency_ids: BTreeSet<String>,
@@ -163,6 +165,7 @@ pub enum Event {
     CatalogSynced(GameVersion, Dictionary, ImportReport, Option<String>),
     CatalogSyncFailed(GameVersion, JobError),
     Workflow(WorkflowUpdate),
+    LiveWorkflow(LiveUpdate),
 }
 
 impl Event {
@@ -322,7 +325,7 @@ fn run(
             .map_err(|error| warnings.push(format!("catalog.json · {error}")))
             .ok()
     });
-    let (catalog_jobs, mut catalog_syncing) = catalog_jobs
+    let (catalog_jobs, catalog_syncing) = catalog_jobs
         .map(|(sender, syncing)| (Some(sender), syncing))
         .unwrap_or_default();
     if events
@@ -342,10 +345,30 @@ fn run(
     }
     let settings = Settings::load(directory).0;
     if directory.is_some() {
-        start_league_fetcher(events.clone(), &settings, fetch, replies);
+        start_league_fetcher(events.clone(), &settings, fetch, replies.clone());
     }
-    let mut workflow = WorkflowWorker::new(settings.active_leagues());
+    let workflow = WorkflowWorker::new(settings.active_leagues());
     set_selected_exchange_leagues(&mut service, &workflow.active_leagues);
+    run_jobs(
+        directory,
+        (jobs, events, replies),
+        service,
+        workflow,
+        (catalog_jobs, catalog_syncing),
+    );
+}
+
+fn run_jobs(
+    directory: Option<&Path>,
+    (jobs, events, replies): (
+        &mpsc::Receiver<Job>,
+        &UnboundedSender<Event>,
+        Weak<mpsc::Sender<Job>>,
+    ),
+    mut service: CoreService,
+    mut workflow: WorkflowWorker,
+    (catalog_jobs, mut catalog_syncing): (Option<mpsc::Sender<GameVersion>>, Vec<GameVersion>),
+) {
     loop {
         let job = match workflow.next_timeout() {
             Some(timeout) => jobs.recv_timeout(timeout),
@@ -390,30 +413,84 @@ fn run(
                 workflow.active_leagues = leagues;
                 continue;
             }
-            Ok(Job::Workflow(job)) if job.is_live_stop() => workflow
-                .execute(job, &mut service)
-                .is_ok_and(|update| events.unbounded_send(Event::Workflow(update)).is_ok()),
-            Ok(job) => {
-                let trade_request_id = job.trade_request_id();
-                let result = execute(job, directory, &mut service, &mut workflow);
-                if let Err(error) = &result
-                    && !forward_trade_rate_limit(events, &mut workflow, error)
-                {
-                    break;
-                }
+            Ok(Job::Workflow(job)) if job.is_live_stop() => {
+                drop(workflow.execute(job, &mut service));
                 events
-                    .unbounded_send(Event::complete(trade_request_id, result))
+                    .unbounded_send(Event::Workflow(workflow.live_stopped()))
                     .is_ok()
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => workflow
-                .tick(&mut service)
-                .is_none_or(|update| events.unbounded_send(Event::Workflow(update)).is_ok()),
+            Ok(Job::LiveResponse(response)) => workflow
+                .finish_live(&mut service, response)
+                .is_none_or(|update| events.unbounded_send(Event::LiveWorkflow(update)).is_ok()),
+            Ok(job @ (Job::Prices(..) | Job::FetchMorePrices { .. } | Job::Leagues(_))) => {
+                spawn_trade(job, service.trade_client(), replies.clone(), events)
+            }
+            Ok(Job::TradeResponse(id, mut result)) => {
+                if let Ok(Output::Prices(output)) = &mut result {
+                    output.history_warning = directory.and_then(|directory| {
+                        record_search(&mut service, directory, &output.search, &output.prices).err()
+                    });
+                    output.history = history(&service);
+                }
+                deliver_result(events, &mut workflow, id, result)
+            }
+            Ok(job) => {
+                let result = execute(job, directory, &mut service, &mut workflow);
+                deliver_result(events, &mut workflow, None, result)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                workflow
+                    .poll_log()
+                    .is_none_or(|update| events.unbounded_send(Event::Workflow(update)).is_ok())
+                    && workflow
+                        .start_live(&service, &replies)
+                        .is_none_or(|update| {
+                            events.unbounded_send(Event::LiveWorkflow(update)).is_ok()
+                        })
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if !delivered {
             break;
         }
     }
+}
+
+fn spawn_trade(
+    job: Job,
+    trade: TradeClient,
+    replies: Weak<mpsc::Sender<Job>>,
+    events: &UnboundedSender<Event>,
+) -> bool {
+    let id = job.trade_request_id();
+    let spawned = std::thread::Builder::new()
+        .name("faustx-trade".into())
+        .spawn(move || {
+            let result = request_trade(&trade, job);
+            if let Some(replies) = replies.upgrade() {
+                drop(replies.send(Job::TradeResponse(id, result)));
+            }
+        });
+    spawned.is_ok()
+        || events
+            .unbounded_send(Event::complete(
+                id,
+                Err(JobError::Detail("Trade worker unavailable".into())),
+            ))
+            .is_ok()
+}
+
+fn deliver_result(
+    events: &UnboundedSender<Event>,
+    workflow: &mut WorkflowWorker,
+    id: Option<u64>,
+    result: Result<Output, JobError>,
+) -> bool {
+    result
+        .as_ref()
+        .err()
+        .is_none_or(|error| forward_trade_rate_limit(events, workflow, error))
+        && events.unbounded_send(Event::complete(id, result)).is_ok()
 }
 
 fn forward_trade_rate_limit(
@@ -614,22 +691,34 @@ fn load_local<E: std::fmt::Display>(
     }
 }
 
-fn execute(
-    job: Job,
-    directory: Option<&Path>,
-    service: &mut CoreService,
-    workflow: &mut WorkflowWorker,
-) -> Result<Output, JobError> {
+fn request_trade(client: &TradeClient, job: Job) -> Result<Output, JobError> {
     match job {
         Job::Leagues(game) => Ok(Output::Leagues(
             game,
-            service
+            client
                 .fetch_leagues(game)?
                 .into_iter()
                 .map(|league| league.id)
                 .collect(),
         )),
-        Job::Prices(search, locale, _) => prices(service, directory, search, locale),
+        Job::Prices(search, locale, _) => {
+            let prices = client.search_request(
+                &PriceCheckRequest {
+                    query: search.query.clone(),
+                    league: search.league.clone(),
+                    result_locale: locale,
+                    max_fetch: 10,
+                    bypass_cache: false,
+                },
+                None,
+            )?;
+            Ok(Output::Prices(Box::new(PricesOutput {
+                search,
+                prices,
+                history: Vec::new(),
+                history_warning: None,
+            })))
+        }
         Job::FetchMorePrices {
             game,
             search_id,
@@ -637,13 +726,24 @@ fn execute(
             locale,
             ..
         } => {
-            let listings = service.fetch_more_prices(game, &search_id, &ids, locale)?;
+            let listings = client.fetch_more_listings(game, &search_id, &ids, locale)?;
             Ok(Output::MorePrices {
                 search_id,
                 listings,
                 consumed: ids.len().min(LISTINGS_PER_FETCH),
             })
         }
+        _ => Err(JobError::Detail("Unexpected Trade job".into())),
+    }
+}
+
+fn execute(
+    job: Job,
+    directory: Option<&Path>,
+    service: &mut CoreService,
+    workflow: &mut WorkflowWorker,
+) -> Result<Output, JobError> {
+    match job {
         Job::ReferencePrice {
             market,
             item,
@@ -681,6 +781,11 @@ fn execute(
         Job::Catalog(_)
         | Job::CatalogFetched(..)
         | Job::TradeRateLimited(_)
+        | Job::Prices(..)
+        | Job::FetchMorePrices { .. }
+        | Job::Leagues(_)
+        | Job::TradeResponse(..)
+        | Job::LiveResponse(_)
         | Job::ActiveLeagues(_) => Err(JobError::Detail("Unexpected background job".into())),
         Job::WatchedRates {
             market,
@@ -727,29 +832,6 @@ fn lookup_search(
         title: crate::model::bilingual_name(Some(&hit.text), title, locale),
         appraisal: None,
     })
-}
-
-fn prices(
-    service: &mut CoreService,
-    directory: Option<&Path>,
-    search: Search,
-    locale: Locale,
-) -> Result<Output, JobError> {
-    let prices = service.search_prices(&PriceCheckRequest {
-        query: search.query.clone(),
-        league: search.league.clone(),
-        result_locale: locale,
-        max_fetch: 10,
-        bypass_cache: false,
-    })?;
-    let history_warning =
-        directory.and_then(|directory| record_search(service, directory, &search, &prices).err());
-    Ok(Output::Prices(Box::new(PricesOutput {
-        search,
-        prices,
-        history: history(service),
-        history_warning,
-    })))
 }
 
 fn record_search(
