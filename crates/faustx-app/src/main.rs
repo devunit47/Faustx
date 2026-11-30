@@ -1,5 +1,9 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod diagnostics;
 #[cfg(windows)]
 mod model;
 #[cfg(windows)]
@@ -14,6 +18,11 @@ mod worker;
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let self_test = args.iter().any(|arg| arg == "--self-test");
+    let console = self_test || args.iter().any(|arg| arg == "--console");
+    if console {
+        faustx_win32::attach_parent_console();
+    }
     let startup = if args.iter().any(|arg| arg == "--price-check") {
         Some(desktop::Surface::Price)
     } else if args.iter().any(|arg| arg == "--show") {
@@ -21,7 +30,15 @@ fn main() -> std::process::ExitCode {
     } else {
         None
     };
-    desktop::run(args.iter().any(|arg| arg == "--self-test"), startup)
+    let data_dir = (!self_test).then(faustx_win32::app_data_directory);
+    let settings = settings::Settings::load(data_dir.as_deref());
+    let verbose = settings.0.diagnostics.verbose_log;
+    diagnostics::run(
+        data_dir.as_deref(),
+        console || cfg!(debug_assertions),
+        verbose,
+        || desktop::run(self_test, startup, data_dir.clone(), settings),
+    )
 }
 
 #[cfg(not(windows))]

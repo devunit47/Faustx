@@ -499,8 +499,14 @@ impl Overlay {
             .accessibility_label(label)
             .on_click(cx.listener(|_, _, window, cx| {
                 cx.spawn_in(window, async move |overlay, cx| {
+                    let started = std::time::Instant::now();
                     let result =
                         faustx_win32::read_clipboard_text().map_err(|error| error.to_string());
+                    crate::desktop::log_copy_result(
+                        &result,
+                        CopyMode::ManualOnly,
+                        started.elapsed(),
+                    );
                     drop(cx.update(|window, cx| {
                         overlay.update(cx, |overlay, cx| {
                             overlay.update_model(cx, |model| model.load_manual_clipboard(result));

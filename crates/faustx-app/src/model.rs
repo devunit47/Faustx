@@ -3,6 +3,7 @@ use faustx_data::Catalog;
 mod appraisal;
 mod clipboard_trade;
 mod currency_rates;
+mod diagnostics;
 mod equipment;
 #[cfg(test)]
 mod hidden_mod_tests;
@@ -884,6 +885,8 @@ pub struct Model {
     pub pinned_only: bool,
     pub warnings: Vec<String>,
     pub status: Message,
+    pub diagnostic_status: Option<Message>,
+    pub crash_notice: Option<Message>,
     pub active_hotkey: Option<String>,
     pub unpinned_hotkey: Option<String>,
     pub hotkey_status: Option<Message>,
@@ -923,8 +926,11 @@ impl Model {
         (settings, settings_warning): (Settings, Option<String>),
     ) -> Self {
         let themes = Themes::load(data_dir.as_deref());
-        for warning in settings_warning.iter().chain(&themes.warnings) {
-            eprintln!("{warning}");
+        if settings_warning.is_some() {
+            log::warn!("settings.json could not be loaded; saving paused");
+        }
+        if !themes.warnings.is_empty() {
+            log::warn!("custom theme load warnings={}", themes.warnings.len());
         }
         let mut workflow = WorkflowModel::default();
         workflow.log_path = settings.client_log_path.clone().unwrap_or_default();
@@ -962,6 +968,8 @@ impl Model {
             pinned_only: false,
             warnings: Vec::new(),
             status,
+            diagnostic_status: None,
+            crash_notice: None,
             active_hotkey: None,
             unpinned_hotkey: None,
             hotkey_status: None,
@@ -1116,7 +1124,7 @@ impl Model {
             }
             Err(error) => {
                 let warning = format!("settings.json · {error}");
-                eprintln!("{warning}");
+                log::warn!("settings.json recovery failed: {}", error.kind());
                 self.settings_save_warning = Some(warning);
             }
         }
@@ -1135,7 +1143,7 @@ impl Model {
                 Err(error) => {
                     let warning = format!("settings.json · {error}");
                     if self.settings_save_warning.as_deref() != Some(&warning) {
-                        eprintln!("{warning}");
+                        log::warn!("settings.json save failed: {}", error.kind());
                     }
                     self.settings_save_warning = Some(warning);
                 }
@@ -1145,8 +1153,11 @@ impl Model {
 
     pub fn reload_themes(&mut self) {
         self.themes = Themes::load(self.data_dir.as_deref());
-        for warning in &self.themes.warnings {
-            eprintln!("{warning}");
+        if !self.themes.warnings.is_empty() {
+            log::warn!(
+                "custom theme reload warnings={}",
+                self.themes.warnings.len()
+            );
         }
     }
 
@@ -1545,6 +1556,7 @@ impl Model {
                 ClipboardLoad::New
             }
             Err(error) => {
+                log::debug!("item parse failed game={game:?} reason={error}");
                 self.status = Message::new(
                     format!("PoE アイテムを読み込めませんでした · {error}"),
                     format!("Could not parse a PoE item · {error}"),

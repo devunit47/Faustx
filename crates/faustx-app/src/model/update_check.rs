@@ -15,6 +15,7 @@ use super::{Message, Model};
 pub struct UpdateCheck {
     client: Option<Arc<ReleaseClient>>,
     pub checking: bool,
+    pub failed: bool,
     pub status: Option<Message>,
 }
 
@@ -46,7 +47,9 @@ impl Model {
             .map(|previous| previous.cache.clone())
             .unwrap_or_default();
         self.update_check.checking = true;
+        self.update_check.failed = false;
         self.update_check.status = None;
+        log::info!("update check started manual={manual}");
         self.settings.updates.previous = Some(CheckedRelease {
             repository: repository.clone(),
             checked_at: now,
@@ -76,9 +79,15 @@ impl Model {
                                 "No newer version found",
                             ));
                         }
+                        log::info!(
+                            "update check succeeded newer_release={}",
+                            model.available_release().is_some()
+                        );
                         model.save_settings();
                     }
                     Err(error) => {
+                        model.update_check.failed = true;
+                        log::warn!("update check failed: {}", update_failure_kind(&error));
                         model.update_check.status = Some(Message::new(
                             format!("更新確認に失敗しました · {error}"),
                             format!("Could not check for updates · {error}"),
@@ -105,5 +114,22 @@ impl Model {
             }
         })
         .detach();
+    }
+}
+
+fn update_failure_kind(error: &str) -> &str {
+    if let Some(status) = error
+        .strip_prefix("HTTP ")
+        .and_then(|text| text.split_whitespace().next())
+        && status.len() == 3
+        && status.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        status
+    } else if error.starts_with("HTTP request timed out") {
+        "timeout"
+    } else if error.starts_with("HTTP transport:") {
+        "transport"
+    } else {
+        "invalid response or local state"
     }
 }

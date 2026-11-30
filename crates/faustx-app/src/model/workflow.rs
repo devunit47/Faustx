@@ -420,8 +420,14 @@ impl Model {
                 return;
             }
             path.clone_into(&mut self.workflow.log_path);
-            self.workflow.log_game =
-                Some(game_for_log(Path::new(path)).unwrap_or(self.market.game));
+            let standard_game = game_for_log(Path::new(path));
+            let path_kind = if standard_game.is_some() {
+                "standard"
+            } else {
+                "custom"
+            };
+            log::info!("Client.txt monitor start requested path_kind={path_kind}");
+            self.workflow.log_game = Some(standard_game.unwrap_or(self.market.game));
             Some(path.into())
         };
         self.workflow.log_error = None;

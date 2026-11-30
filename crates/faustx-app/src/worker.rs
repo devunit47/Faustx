@@ -8,7 +8,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::settings::{ActiveLeagues, Settings};
+use crate::{
+    diagnostics,
+    settings::{ActiveLeagues, Settings},
+};
 use faustx_core::{
     BookmarkPatch, CoreService, GameSavedTrades, GameVersion, HistoryFilter, ImportSummary,
     LEGACY_SAVED_TRADES_FILE, MarketCurrency, MarketScope, ParsedItem, PriceCheckRequest,
@@ -24,7 +27,7 @@ use faustx_core::{
         TradeClient, TradeClientError,
     },
 };
-use faustx_data::{CatalogView, CompiledCatalog, ImportReport, Locale};
+use faustx_data::{CatalogSource, CatalogView, CompiledCatalog, ImportReport, Locale};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use workflow::{LiveResponse, LiveUpdate, WorkflowJob, WorkflowUpdate, WorkflowWorker};
 
@@ -277,14 +280,26 @@ fn start_with_fetchers(
 
 fn create_service(directory: Option<&Path>, warnings: &mut Vec<String>) -> CoreService {
     let catalog = directory.and_then(|directory| {
-        CompiledCatalog::load_or_build(directory)
-            .map_err(|error| warnings.push(format!("catalog.bin · {error}")))
+        CompiledCatalog::load_or_build_with_source(directory)
+            .map_err(|error| {
+                if error.kind() != io::ErrorKind::NotFound {
+                    log::warn!("catalog cache load failed: {}", error.kind());
+                }
+                warnings.push(format!("catalog.bin · {error}"));
+            })
             .ok()
     });
+    if matches!(catalog, Some((_, CatalogSource::Cache))) {
+        diagnostics::catalog_loaded("cache", directory.and_then(catalog_file_modified_at));
+    } else {
+        diagnostics::catalog_loaded("bundled", None);
+    }
     let transport = Arc::new(UreqTransport::default());
     let exchange_cache = directory.map(|path| path.join("exchange-cache"));
     let mut service = match catalog {
-        Some(catalog) => CoreService::with_compiled_catalog(catalog, transport, exchange_cache),
+        Some((catalog, _)) => {
+            CoreService::with_compiled_catalog(catalog, transport, exchange_cache)
+        }
         None => CoreService::with_transport(
             faustx_data::Catalog::builtin_seed(),
             transport,
@@ -508,6 +523,7 @@ fn forward_trade_rate_limit(
 
 fn load_local_stores(service: &mut CoreService, directory: &Path, warnings: &mut Vec<String>) {
     if let Err(error) = service.load_game_saved_trades(directory) {
+        log::warn!("saved trade store load failed");
         warnings.push(format!("{LEGACY_SAVED_TRADES_FILE} · {error}"));
     }
     load_local(directory, HISTORY_FILE, warnings, |path| {
@@ -596,13 +612,25 @@ fn finish_catalog_sync(
         Ok((report, warning.or(directory_error)))
     });
     match imported {
-        Ok((report, warning)) => Event::CatalogSynced(
-            game,
-            service.dictionary(),
-            report,
-            warning.map(|error| error.to_string()),
-        ),
-        Err(error) => Event::CatalogSyncFailed(game, error.into()),
+        Ok((report, warning)) => {
+            diagnostics::catalog_loaded(
+                "synchronized",
+                directory.and_then(catalog_file_modified_at),
+            );
+            if let Some(error) = &warning {
+                log::warn!("dictionary cache save failed: {}", error.kind());
+            }
+            Event::CatalogSynced(
+                game,
+                service.dictionary(),
+                report,
+                warning.map(|error| error.to_string()),
+            )
+        }
+        Err(error) => {
+            log::warn!("dictionary sync failed game={game:?}");
+            Event::CatalogSyncFailed(game, error.into())
+        }
     }
 }
 
@@ -687,6 +715,7 @@ fn load_local<E: std::fmt::Display>(
         Err(error) => Some(error.to_string()),
     };
     if let Some(error) = error {
+        log::warn!("local store load failed file={file}");
         warnings.push(format!("{file} · {error}"));
     }
 }

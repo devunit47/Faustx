@@ -84,9 +84,17 @@ pub struct Settings {
     #[serde(default)]
     pub updates: UpdateSettings,
     #[serde(default)]
+    pub diagnostics: DiagnosticsSettings,
+    #[serde(default)]
     pub chat_mode: ChatMode,
     #[serde(default = "default_chat_shortcuts")]
     pub chat_shortcuts: Vec<ChatShortcut>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DiagnosticsSettings {
+    pub verbose_log: bool,
 }
 
 const DEFAULT_ALERT_VOLUME: u8 = 100;
@@ -454,6 +462,7 @@ impl Default for Settings {
             saved_mod_margin: 10,
             danger_mods: DangerMods::default(),
             updates: UpdateSettings::default(),
+            diagnostics: DiagnosticsSettings::default(),
             chat_mode: ChatMode::default(),
             chat_shortcuts: default_chat_shortcuts(),
         }

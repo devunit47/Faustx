@@ -1,0 +1,56 @@
+name: "不具合を報告 / Bug report"
+description: "Faustx の不具合を報告する / Report a problem with Faustx"
+body:
+  - type: input
+    id: version
+    attributes:
+      label: "Faustx のバージョンとコミット / Faustx version and commit"
+      description: "設定 → 更新に表示されます。 / See Settings → Updates."
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: "Windows のバージョンとビルド / Windows version and build"
+      description: "Windows の winver で確認できます。 / Run winver on Windows."
+    validations:
+      required: true
+  - type: dropdown
+    id: game
+    attributes:
+      label: "ゲーム / Game"
+      options:
+        - PoE1
+        - PoE2
+        - "両方 / Both"
+        - "ゲーム外 / Outside the game"
+  - type: dropdown
+    id: language
+    attributes:
+      label: "Faustx の表示言語 / Faustx display language"
+      options:
+        - 日本語
+        - English
+  - type: textarea
+    id: steps
+    attributes:
+      label: "再現手順 / Steps to reproduce"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "期待した動作 / Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: "実際の動作 / Actual behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "診断情報 / Diagnostics"
+      description: "設定 → 診断情報を保存で作ったファイルの中身を確認し、公開したくない情報を削除してから、ここに手動で添付してください。 / Use Settings → Save diagnostics. Review the file, remove anything private, then attach it here."

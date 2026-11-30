@@ -1,0 +1,15 @@
+name: "機能を提案 / Feature request"
+description: "Faustx の使い方や改善を提案する / Suggest an improvement to Faustx"
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: "目的と困っていること / Goal and current difficulty"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "希望する動作 / Proposed behavior"
+    validations:
+      required: true

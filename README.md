@@ -99,6 +99,22 @@ cargo run --release -p faustx-app -- --self-test
 
 通常起動時のデータは `%LOCALAPPDATA%\Faustx` に保存します。環境変数が取得できない場合はカレントディレクトリ配下の `.dev-user-data\Faustx` を使います。保存トレードは `saved-trades.json`、検索履歴は `search-history.json`、カスタムレートは `custom-rates.json` に保存します。読み込みに失敗した場合はフッタに警告件数、設定に詳細を表示します。辞書は同梱版、読み込めなかったストアは空の状態で起動します。
 
+## 不具合の報告とログ
+
+1. 設定の「診断」で **診断情報を保存** を押します。Explorer に表示される `%LOCALAPPDATA%\Faustx\diagnostics\faustx-diagnostics-*.txt` を開きます。
+2. ファイルを読み、公開したくない情報を削除します。ファイルには環境概要、警告、クラッシュ記録、直近3日（UTC）のログを最大約2 MB、伏せ字にした設定が含まれます。
+3. **不具合を報告** から GitHub のフォームを開き、手順を記入してファイルを手動で添付します。ボタンを使うには `settings.json` の `updates.repository` に `owner/repo` を設定します。診断情報の自動送信はありません。
+
+ログは `%LOCALAPPDATA%\Faustx\logs\faustx-YYYYMMDD.log` に UTC 日付で記録します。起動時に7日を超えたログを削除し、合計20 MBを超える場合は古い順に削除します。Rust の panic は同じフォルダの `crash-*.txt` に記録し、次回起動時に通知します。ログフォルダは設定から開けます。
+
+プレイヤー名、キャラクター名、ウィスパー本文、`FAUSTX_GGG_CONTACT`、HTTP のクエリは記録しません。通常のログレベルは INFO です。設定で「詳細ログ」を有効にすると DEBUG になり、解析できたアイテムの本文を記録します。報告用に採取した後は設定を戻せます。Windows のユーザーフォルダのパス接頭辞は `%USERPROFILE%` または `%LOCALAPPDATA%` に置き換えます。
+
+PowerShell から `cargo run --release -p faustx-app -- --console` で起動すると、ログを親コンソールでも読めます。`$env:FAUSTX_LOG = 'debug'` のように `error`、`warn`、`info`、`debug`、`trace` を指定すると設定より優先されます。`--self-test` はコンソールに結果を出力し、ログファイルを作成しません。
+
+### 配布版のシンボル保管
+
+Windows MSVC で `cargo build --release --locked -p faustx-app` を実行すると、`target/release` に `faustx-app.exe` と `faustx_app.pdb` ができます。リリース用 ZIP には exe を入れ、PDB はビルドしたコミット、対応する exe、リリース版番号と一緒に別途保管してください。クラッシュ記録の `faustx-app.exe+0x…` はこの組み合わせでシンボルを引けます。`FAUSTX_BUILD_COMMIT` を指定すると、埋め込まれるコミット表示を上書きできます。
+
 ## テーマと設定ファイル
 
 「外観・テーマ」では文字サイズ（12〜24px）とフォントもその場で変更できます。フォント名でインストール済みの候補を検索でき、選択は `settings.json` の任意項目 `font_size` と `font_family` に保存されます。「既定に戻す」でテーマの指定に戻ります。カスタムテーマ JSON にも同じ項目を追加でき、省略時の既定は 16px と Yu Gothic UI です。指定したフォントが見つからない場合は代替フォントで表示し、「データ・辞書」に警告を表示します。

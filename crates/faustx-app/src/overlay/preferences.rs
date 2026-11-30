@@ -29,6 +29,7 @@ use crate::{
     theme,
 };
 
+mod diagnostics;
 mod sound;
 pub(super) use sound::SoundControls;
 
@@ -151,16 +152,36 @@ impl Overlay {
                 Self::data_settings(model, cx),
             ))
             .child(card(
+                "診断",
+                "Diagnostics",
+                Self::diagnostic_controls(model, cx),
+            ))
+            .child(card(
                 "危険 Mod の登録",
                 "Registered dangerous mods",
                 Self::danger_mod_controls(model, cx),
             ))
-            .children(Self::update_controls(model, cx).map(|body| card("更新", "Updates", body)))
+            .child(card(
+                "更新",
+                "Updates",
+                Self::update_card_content(model, cx),
+            ))
             .child(card(
                 "システム情報",
                 "System information",
                 self.system_info(model, cx),
             ))
+    }
+
+    fn update_card_content(model: &Model, cx: &Context<Self>) -> Div {
+        let version = crate::diagnostics::VERSION;
+        let commit = crate::diagnostics::COMMIT;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(setting_hint(cx, format!("Faustx {version} · {commit}")))
+            .children(Self::update_controls(model, cx))
     }
 
     fn update_controls(model: &Model, cx: &Context<Self>) -> Option<Div> {

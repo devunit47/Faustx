@@ -542,8 +542,9 @@ impl Render for Toast {
                     .text_color(rgb(palette.text_soft))
                     .children(
                         model
-                            .clipboard_trade
-                            .feedback()
+                            .crash_notice
+                            .as_ref()
+                            .or_else(|| model.clipboard_trade.feedback())
                             .or(workflow.chat_feedback.as_ref())
                             .or(self.feedback.as_ref())
                             .map(|status| status.text(model.locale).to_owned()),

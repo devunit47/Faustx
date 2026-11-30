@@ -93,6 +93,8 @@ Faustx/
 
 ## 4. 規約・安全性ガイドライン（厳守）
 
+配布後の診断は `faustx-app` が担当する。Core の `log` レコードを専用スレッドでファイルへ書き、Rust の panic では `faustx-win32` から取得したモジュール相対アドレスを添える。MCP はロガーを初期化しない。診断情報の保存と GitHub Issue への添付はユーザー操作で行う。
+
 - Grinding Gear Games Developer Policy 準拠：
   - ゲームメモリの読み取り・書き換えを行わない
   - ゲームプロセスへのコード注入を行わない

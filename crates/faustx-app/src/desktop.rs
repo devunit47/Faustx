@@ -9,9 +9,9 @@ use std::{
 use faustx_data::GameVersion;
 use faustx_win32::{
     ChatError, ChatTarget, Command, CopyMode, ForegroundWindow, HotkeyPress, MemoryUsage,
-    OverlayWindow, Resident, app_data_directory, clipboard_sequence_number, cursor_monitor,
-    cursor_position, process_cpu_time, process_memory, read_changed_external_clipboard_text,
-    send_chat_command, validate_hotkey_spec, write_clipboard_text,
+    OverlayWindow, Resident, clipboard_sequence_number, cursor_monitor, cursor_position,
+    process_cpu_time, process_memory, read_changed_external_clipboard_text, send_chat_command,
+    validate_hotkey_spec, write_clipboard_text,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    diagnostics,
     model::{ClipboardLoad, Message, ModBounds, ModRow, Model, chat_error_message},
     overlay::{
         Overlay, OverlayInfo,
@@ -141,7 +142,12 @@ fn header_icon_loads_as_a_multicolor_png() -> gpui_kit::Result<()> {
     Ok(())
 }
 
-pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
+pub fn run(
+    self_test: bool,
+    startup: Option<Surface>,
+    data_dir: Option<std::path::PathBuf>,
+    settings: (Settings, Option<String>),
+) -> ExitCode {
     let outcome = Rc::new(Cell::new(ExitCode::FAILURE));
     let (watchdog_done, done) = mpsc::channel::<()>();
     if self_test {
@@ -159,11 +165,25 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
         .run(move |cx| {
             cx.set_quit_mode(QuitMode::Explicit);
             gpui_kit::init(cx);
-            // Absence of a data directory also disables the worker's startup sync.
-            let data_dir = (!self_test).then(app_data_directory);
-            let settings = Settings::load(data_dir.as_deref());
+            log::info!("{}", diagnostics::environment(settings.0.locale));
+            let startup_crashes = data_dir
+                .as_deref()
+                .map(diagnostics::log_directory)
+                .map_or_else(Vec::new, |directory| {
+                    diagnostics::unacknowledged(&directory)
+                        .inspect_err(|error| {
+                            log::warn!("could not scan crash reports: {}", error.kind());
+                        })
+                        .unwrap_or_default()
+                });
             let (jobs, updates) = start_worker(data_dir.clone(), settings.0.game);
             let mut state = Model::with_settings(jobs, data_dir, settings);
+            if !startup_crashes.is_empty() {
+                state.crash_notice = Some(Message::new(
+                    "前回は異常終了しました",
+                    "Faustx previously crashed",
+                ));
+            }
             let pinned = state.settings.hotkey.as_deref();
             let unpinned = state.settings.unpinned_hotkey.as_deref();
             let (resident, commands, events) = if self_test {
@@ -175,6 +195,9 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
 
             if !self_test {
                 state.hotkey_status = startup_hotkey_status(&state.settings, &resident);
+                if state.hotkey_status.is_some() {
+                    log::warn!("startup hotkeys differ from saved assignments");
+                }
                 sync_chat_shortcuts(&mut state, &resident);
             }
             state.active_hotkey.clone_from(&resident.hotkey);
@@ -196,47 +219,24 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
                 })
                 .detach();
             }
-            let mut desktop = Desktop {
+            let desktop = Desktop {
                 resident,
                 commands,
                 windows: [None, None],
                 toast: None,
                 chat_feedback: Task::ready(()),
+                startup_crashes,
                 last_display: [None, None],
                 last_game: None,
                 idle_memory: process_memory().ok(),
                 model,
             };
-            println!("idle: {}", memory_label(desktop.idle_memory));
+            log::info!("idle: {}", memory_label(desktop.idle_memory));
 
             cx.spawn(async move |cx| {
-                if self_test {
-                    let passed = run_self_test(&mut desktop, cx).await;
-                    app_outcome.set(if passed {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    });
-                    desktop.handle(&Command::Quit, cx);
-                } else if startup.is_some()
-                    || desktop.resident.tray_ready
-                    || desktop.resident.hotkey.is_some()
-                {
-                    if let Some(surface) = startup {
-                        desktop.show(surface, ForegroundWindow::capture(), true, None, cx);
-                    }
-                    if desktop.windows.iter().all(Option::is_none)
-                        && !desktop.resident.tray_ready
-                        && desktop.resident.hotkey.is_none()
-                    {
-                        cx.update(|cx| cx.quit());
-                        return;
-                    }
-                    app_outcome.set(ExitCode::SUCCESS);
-                    desktop.run_commands(events, cx).await;
-                } else {
-                    cx.update(|cx| cx.quit());
-                }
+                desktop
+                    .run_startup(self_test, startup, events, &app_outcome, cx)
+                    .await;
             })
             .detach();
         });
@@ -282,24 +282,14 @@ fn startup_hotkey_status(settings: &Settings, resident: &Resident) -> Option<Mes
 }
 
 fn report_resident(resident: &Resident) {
-    if resident.tray_ready {
-        println!("Faustx はトレイ常駐中です。トレイを左クリックすると表示を切り替えます。");
-    } else {
-        println!("Faustx のトレイは利用できません。");
-    }
-    println!(
-        "ピン留め起動: {}",
-        resident.hotkey.as_deref().unwrap_or("未登録")
+    log::info!(
+        "resident tray={} hotkey_pinned={} hotkey_unpinned={}",
+        resident.tray_ready,
+        resident.hotkey.is_some(),
+        resident.unpinned_hotkey.is_some(),
     );
-    println!(
-        "ピン留めなし起動: {}",
-        resident.unpinned_hotkey.as_deref().unwrap_or("無効")
-    );
-    if resident.hotkey.is_some() {
-        println!("PoE で査定キーを押すと、設定したコピー方式でアイテムを査定します。");
-    }
-    for warning in &resident.warnings {
-        eprintln!("{warning}");
+    if !resident.warnings.is_empty() {
+        log::warn!("resident startup warnings={}", resident.warnings.len());
     }
 }
 
@@ -311,9 +301,12 @@ fn start_worker(
     Option<futures::channel::mpsc::UnboundedReceiver<worker::Event>>,
 ) {
     match worker::start(directory, initial_game) {
-        Ok((jobs, updates)) => (Some(jobs), Some(updates)),
+        Ok((jobs, updates)) => {
+            log::info!("core worker started");
+            (Some(jobs), Some(updates))
+        }
         Err(error) => {
-            eprintln!("ワーカーを起動できませんでした ({error})");
+            log::error!("ワーカーを起動できませんでした ({error})");
             (None, None)
         }
     }
@@ -440,6 +433,7 @@ struct Desktop {
     windows: [Option<OpenOverlay>; 2],
     toast: Option<OpenToast>,
     chat_feedback: Task<()>,
+    startup_crashes: Vec<std::path::PathBuf>,
     last_display: [Option<DisplayId>; 2],
     last_game: Option<GameVersion>,
     idle_memory: Option<MemoryUsage>,
@@ -447,6 +441,41 @@ struct Desktop {
 }
 
 impl Desktop {
+    async fn run_startup(
+        mut self,
+        self_test: bool,
+        startup: Option<Surface>,
+        events: futures::channel::mpsc::UnboundedReceiver<Command>,
+        outcome: &Cell<ExitCode>,
+        cx: &mut AsyncApp,
+    ) {
+        if self_test {
+            let passed = run_self_test(&mut self, cx).await;
+            outcome.set(if passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+            self.handle(&Command::Quit, cx);
+            return;
+        }
+        if let Some(surface) = startup {
+            self.show(surface, ForegroundWindow::capture(), true, None, cx);
+        }
+        if !self.startup_crashes.is_empty() {
+            self.sync_toast(cx);
+        }
+        if self.windows.iter().all(Option::is_none)
+            && !self.resident.tray_ready
+            && self.resident.hotkey.is_none()
+        {
+            cx.update(|cx| cx.quit());
+            return;
+        }
+        outcome.set(ExitCode::SUCCESS);
+        self.run_commands(events, cx).await;
+    }
+
     async fn run_commands(
         &mut self,
         mut events: futures::channel::mpsc::UnboundedReceiver<Command>,
@@ -555,7 +584,7 @@ impl Desktop {
                 if self.surface_for(*native) == Some(Surface::Main)
                     && let Err(error) = native.set_topmost(*pinned)
                 {
-                    eprintln!("メイン画面の最前面設定を変更できませんでした ({error})");
+                    log::warn!("メイン画面の最前面設定を変更できませんでした ({error})");
                 }
             }
             Command::SetPricePinned(native, pinned) => {
@@ -678,13 +707,30 @@ impl Desktop {
         // Win32 can synchronously deliver move/size events to GPUI.
         if open.bounds != Some(bounds) {
             if let Err(error) = open.native.show_toast_at(bounds) {
-                eprintln!("ミニ通知バーを配置できませんでした ({error})");
+                log::warn!("ミニ通知バーを配置できませんでした ({error})");
                 cx.update(|cx| self.close_toast(cx));
                 return;
             }
             open.bounds = Some(bounds);
         }
         open.view.update(cx, |_, cx| cx.notify());
+        if !self.startup_crashes.is_empty()
+            && cx.update(|cx| self.model.read(cx).crash_notice.is_some())
+        {
+            let crashes = std::mem::take(&mut self.startup_crashes);
+            let model = self.model.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .spawn(async move { diagnostics::acknowledge(crashes) })
+                    .await;
+                cx.background_executor().timer(Duration::from_secs(8)).await;
+                model.update(cx, |model, cx| {
+                    model.crash_notice = None;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn open_toast(
@@ -725,12 +771,12 @@ impl Desktop {
                     cx.new(|_| Toast::new(model, commands))
                 })
             })
-            .map_err(|error| eprintln!("ミニ通知バーを開けませんでした ({error:#})"))
+            .inspect_err(|error| log::warn!("ミニ通知バーを開けませんでした ({error:#})"))
             .ok()?;
         let configured = native.and_then(|native| match native.configure_toast(border) {
             Ok(()) => Some(native),
             Err(error) => {
-                eprintln!("ミニ通知バーを非アクティブにできませんでした ({error})");
+                log::warn!("ミニ通知バーを非アクティブにできませんでした ({error})");
                 None
             }
         });
@@ -777,18 +823,28 @@ impl Desktop {
                 open.view.update(cx, |view, _| view.preserve_on_next_blur());
             }
             if !focus_for_copy(target, cx).await {
+                log::warn!("item copy skipped: could not focus the game window");
                 return;
             }
             press.previous = Some(target);
             press.game = Some(game);
         }
         let mode = cx.update(|cx| self.model.read(cx).settings.copy_mode);
+        if let (Some(game), Some(window)) = (press.game, press.previous) {
+            log::info!(
+                "game detected game={game:?} exe={}",
+                window.game_executable_for_log()
+            );
+        }
         let in_game_auto_copy = press.game.is_some() && mode != CopyMode::ManualOnly;
+        let started = Instant::now();
         let result = cx
             .background_executor()
             .spawn(async move { press.copy_item(mode) })
             .await;
+        log_copy_result(&result, mode, started.elapsed());
         if press.game.is_some() && ForegroundWindow::capture() != press.previous {
+            log::debug!("item copy result ignored: focus changed");
             return;
         }
         let loaded = self.model.update(cx, |model, cx| {
@@ -846,6 +902,12 @@ impl Desktop {
             .spawn(async move {
                 if !copy && let Some(target) = target {
                     let result = send_chat_command(&command, target);
+                    match &result {
+                        Ok(()) => log::info!("direct chat input succeeded"),
+                        Err(error) => {
+                            log::warn!("direct chat input failed: {}", chat_failure_kind(error));
+                        }
+                    }
                     // A missing or ambiguous destination is reported before any input.
                     if foreground_only || !matches!(result, Err(ChatError::WindowMissing)) {
                         return (result, false);
@@ -909,6 +971,11 @@ impl Desktop {
     }
 
     fn save_hotkeys(&self, result: Result<(), String>, cx: &mut AsyncApp) {
+        if result.is_ok() {
+            log::info!("hotkey registration changed");
+        } else {
+            log::warn!("hotkey registration update failed");
+        }
         self.model.update(cx, |model, cx| {
             let message = match result {
                 Ok(()) => {
@@ -1021,14 +1088,7 @@ impl Desktop {
         if game.is_some() {
             self.last_game = game;
         }
-        let info = OverlayInfo {
-            surface,
-            initial_pinned: !is_main
-                && cx.update(|cx| self.model.read(cx).settings.initial_price_pin(pinned)),
-            tray_ready: self.resident.tray_ready,
-            idle_memory: self.idle_memory,
-            game: self.last_game,
-        };
+        let info = self.overlay_info(surface, pinned, cx);
         let model = self.model.clone();
         model.update(cx, |model, cx| {
             if surface == Surface::Main {
@@ -1044,6 +1104,9 @@ impl Desktop {
         let mut native = None;
         let result = cx.update(|cx| {
             gpui_kit::open_window(options, cx, |window, cx| {
+                if model.read(cx).data_dir.is_some() {
+                    diagnostics::record_gpu(window);
+                }
                 native = OverlayWindow::from_window(window);
                 let close_commands = commands.clone();
                 window.on_window_should_close(cx, move |_, _| {
@@ -1066,7 +1129,7 @@ impl Desktop {
                     native.configure()
                 };
                 if let Err(error) = configuration {
-                    eprintln!("ウィンドウを枠なしで表示できませんでした ({error})");
+                    log::warn!("ウィンドウを枠なしで表示できませんでした ({error})");
                     drop(window.update(cx, |_, window, _| window.remove_window()));
                     return;
                 }
@@ -1082,7 +1145,7 @@ impl Desktop {
                 });
                 native.apply_frame_appearance(palette.window_border);
                 if focus && !native.activate() {
-                    eprintln!("Windows がオーバーレイのフォーカス移動を許可しませんでした。");
+                    log::warn!("Windows がオーバーレイのフォーカス移動を許可しませんでした。");
                 }
                 self.windows[surface as usize] = Some(OpenOverlay {
                     window,
@@ -1096,10 +1159,26 @@ impl Desktop {
                 cx.update(|cx| self.refresh_memory(cx));
             }
             (Ok((window, _)), None) => {
-                eprintln!("オーバーレイの HWND を取得できませんでした。");
+                log::warn!("オーバーレイの HWND を取得できませんでした。");
                 drop(window.update(cx, |_, window, _| window.remove_window()));
             }
-            (Err(error), _) => eprintln!("オーバーレイを開けませんでした ({error:#})"),
+            (Err(error), _) => log::warn!("オーバーレイを開けませんでした ({error:#})"),
+        }
+    }
+
+    fn overlay_info(
+        &self,
+        surface: Surface,
+        pinned: Option<bool>,
+        cx: &mut AsyncApp,
+    ) -> OverlayInfo {
+        OverlayInfo {
+            surface,
+            initial_pinned: surface == Surface::Price
+                && cx.update(|cx| self.model.read(cx).settings.initial_price_pin(pinned)),
+            tray_ready: self.resident.tray_ready,
+            idle_memory: self.idle_memory,
+            game: self.last_game,
         }
     }
 
@@ -1179,9 +1258,9 @@ impl Desktop {
             && let Some(previous) = open.previous
         {
             if previous.restore() {
-                println!("focus restored");
+                log::debug!("focus restored");
             } else {
-                eprintln!("直前のウィンドウにフォーカスを戻せませんでした。");
+                log::warn!("直前のウィンドウにフォーカスを戻せませんでした。");
             }
         }
         let remember_position = open.remember_position && !open.native.is_minimized();
@@ -1211,7 +1290,7 @@ impl Desktop {
         // Defer sampling until GPUI releases the window and its renderer.
         cx.update(|cx| {
             cx.defer(move |_| {
-                println!("idle after hide: {}", memory_label(process_memory().ok()));
+                log::debug!("idle after hide: {}", memory_label(process_memory().ok()));
             });
         });
     }
@@ -1242,9 +1321,9 @@ impl Desktop {
         let usage = process_memory().ok();
         if self.windows.iter().all(Option::is_none) {
             self.idle_memory = usage;
-            println!("idle: {}", memory_label(usage));
+            log::debug!("idle: {}", memory_label(usage));
         } else {
-            println!("visible: {}", memory_label(usage));
+            log::debug!("visible: {}", memory_label(usage));
             for open in self.windows.iter().flatten() {
                 open.view
                     .update(cx, |overlay, cx| overlay.set_visible_memory(usage, cx));
@@ -1256,7 +1335,33 @@ impl Desktop {
 pub fn resize_price_overlay(native: OverlayWindow, (width, height): (u16, u16)) {
     // SetWindowPos delivers WM_SIZE synchronously. Call outside GPUI's AppCell borrow.
     if let Err(error) = native.resize_in_work_area(width, height) {
-        eprintln!("査定ウィンドウのサイズを設定できませんでした ({error})");
+        log::warn!("査定ウィンドウのサイズを設定できませんでした ({error})");
+    }
+}
+
+pub fn log_copy_result(result: &Result<Option<String>, String>, mode: CopyMode, elapsed: Duration) {
+    let elapsed = elapsed.as_millis();
+    match result {
+        Ok(Some(text)) if !text.trim().is_empty() => {
+            log::info!("item copy mode={mode:?} result=received elapsed_ms={elapsed}");
+        }
+        Ok(_) => log::debug!("item copy mode={mode:?} result=no_text elapsed_ms={elapsed}"),
+        Err(_) => log::warn!(
+            "item copy mode={mode:?} result=clipboard_or_input_failure elapsed_ms={elapsed}"
+        ),
+    }
+}
+
+fn chat_failure_kind(error: &ChatError) -> &'static str {
+    match error {
+        ChatError::InvalidCommand => "invalid command",
+        ChatError::WindowMissing => "game window missing or ambiguous",
+        ChatError::Focus => "game window unavailable or focus changed",
+        ChatError::Busy => "another copy or chat action in progress",
+        ChatError::KeysHeld => "modifier keys held",
+        ChatError::Input => "key injection failed",
+        ChatError::Clipboard(_) => "clipboard write failed",
+        ChatError::RestoreClipboard(_) => "clipboard restore failed",
     }
 }
 
@@ -1265,12 +1370,13 @@ fn toast_height(model: &Model) -> Option<u16> {
         model.workflow.toast_whispers().count() + model.workflow.toast_purchase_replies().count();
     let live = model.workflow.toast_live_notices().count();
     let copied_trade = model.clipboard_trade.notice.is_some();
-    (model.settings.toast_notifications
-        && (whispers > 0
-            || live > 0
-            || copied_trade
-            || model.clipboard_trade.feedback().is_some()
-            || model.workflow.chat_feedback.is_some()))
+    (model.crash_notice.is_some()
+        || (model.settings.toast_notifications
+            && (whispers > 0
+                || live > 0
+                || copied_trade
+                || model.clipboard_trade.feedback().is_some()
+                || model.workflow.chat_feedback.is_some())))
     .then(|| toast::height(whispers, live, copied_trade, model.resolved_font_size()))
 }
 
@@ -1446,7 +1552,7 @@ pub fn memory_label(usage: Option<MemoryUsage>) -> String {
 }
 
 async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
-    let directory = app_data_directory();
+    let directory = faustx_win32::app_data_directory();
     let directory_existed = directory.exists();
     let idle_ok = sample("idle", cx).await;
     desktop.show(Surface::Main, None, false, None, cx);

@@ -149,6 +149,10 @@ impl WorkflowWorker {
                 Ok(events) if !events.is_empty() => return Some(WorkflowUpdate::LogEvents(events)),
                 Ok(_) => {}
                 Err(error) => {
+                    log::warn!(
+                        "Client.txt monitor stopped after read error: {}",
+                        error.kind()
+                    );
                     self.log = None;
                     return Some(WorkflowUpdate::LogStopped(error.to_string()));
                 }
@@ -274,10 +278,16 @@ impl WorkflowWorker {
                         ClientLogTailer::new(&path)
                             .map(|tailer| (tailer, Instant::now() + LOG_INTERVAL))
                             .map_err(|error| {
+                                log::warn!("Client.txt monitor could not start: {}", error.kind());
                                 JobError::Detail(format!("{} · {error}", path.display()))
                             })
                     })
                     .transpose()?;
+                if self.log.is_some() {
+                    log::info!("Client.txt monitor started");
+                } else {
+                    log::info!("Client.txt monitor stopped");
+                }
                 Ok(WorkflowUpdate::MonitoringLog(self.log.is_some()))
             }
             WorkflowJob::WatchBookmark(id, run) => {
