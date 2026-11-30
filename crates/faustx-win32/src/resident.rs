@@ -49,6 +49,7 @@ pub enum Command {
     ResetOverlayPosition,
     SetHotkey(Option<String>),
     SetUnpinnedHotkey(Option<String>),
+    SetMainWindowHotkey(Option<String>),
     SwapHotkeys,
     SetPoeOnly(bool),
     SetTopmost(OverlayWindow, bool),
@@ -62,6 +63,7 @@ pub enum Command {
 pub enum ChatShortcutIssue {
     Invalid(String),
     AppraisalConflict,
+    MainWindowConflict,
     ChatConflict,
 }
 
@@ -71,9 +73,11 @@ pub struct Resident {
     hook: Option<KeyboardHook>,
     _self_test_hotkeys: Option<GlobalHotKeyManager>,
     shortcuts: Option<[Shortcut; 2]>,
+    main_window_shortcut: Option<Shortcut>,
     pub tray_ready: bool,
     pub hotkey: Option<String>,
     pub unpinned_hotkey: Option<String>,
+    pub main_window_hotkey: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -83,6 +87,7 @@ impl fmt::Debug for Resident {
             .field("tray_ready", &self.tray_ready)
             .field("hotkey", &self.hotkey)
             .field("unpinned_hotkey", &self.unpinned_hotkey)
+            .field("main_window_hotkey", &self.main_window_hotkey)
             .field("warnings", &self.warnings)
             .finish_non_exhaustive()
     }
@@ -90,7 +95,7 @@ impl fmt::Debug for Resident {
 
 impl Resident {
     /// Applies chat shortcuts and returns the index and reason for each skipped entry.
-    /// Appraisal shortcuts take precedence, followed by the first chat shortcut for each key.
+    /// Appraisal and main-window shortcuts take precedence over chat shortcuts.
     pub fn set_chat_shortcuts<'a>(
         &self,
         entries: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
@@ -98,7 +103,8 @@ impl Resident {
         let appraisal = self
             .shortcuts
             .map(|pair| pair.map(|shortcut| shortcut.hook));
-        let (shortcuts, issues) = chat_shortcuts(appraisal, entries);
+        let main_window = self.main_window_shortcut.map(|shortcut| shortcut.hook);
+        let (shortcuts, issues) = chat_shortcuts(appraisal, main_window, entries);
         if let Some(hook) = &self.hook {
             hook.set_chat_shortcuts(shortcuts);
         }
@@ -198,8 +204,10 @@ impl Resident {
             hook,
             _self_test_hotkeys: test_hotkeys,
             shortcuts: None,
+            main_window_shortcut: None,
             hotkey,
             unpinned_hotkey,
+            main_window_hotkey: None,
             warnings,
         }
     }
@@ -236,11 +244,36 @@ impl Resident {
         let slot = usize::from(!pinned);
         let other = 1 - slot;
         let shortcut = Shortcut::parse(spec.unwrap_or(DEFAULT_HOTKEYS[slot]))?;
+        if self
+            .main_window_shortcut
+            .is_some_and(|main| main.hook == shortcut.hook)
+        {
+            return Err(
+                "メイン画面のホットキーと重複しています (main window hotkey conflict)".into(),
+            );
+        }
         if shortcut.hook == shortcuts[other].hook {
             shortcuts.swap(slot, other);
         }
         shortcuts[slot] = shortcut;
         self.apply_shortcuts(shortcuts)
+    }
+
+    /// # Errors
+    /// Returns an error if the key is invalid, conflicts, or the hook is unavailable.
+    pub fn set_main_window_hotkey<'a>(
+        &mut self,
+        spec: Option<&str>,
+        chat_keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let shortcut = spec
+            .map(|spec| main_window_shortcut(spec, self.shortcuts, chat_keys))
+            .transpose()?;
+        let hook = self.hook.as_ref().ok_or("Keyboard hook unavailable")?;
+        hook.set_main_window_shortcut(shortcut.map(|shortcut| shortcut.hook));
+        self.main_window_shortcut = shortcut;
+        self.main_window_hotkey = shortcut.map(|shortcut| hotkey_label(shortcut.key));
+        Ok(())
     }
 
     /// # Errors
@@ -306,6 +339,7 @@ type ChatIssues = Vec<(usize, ChatShortcutIssue)>;
 
 fn chat_shortcuts<'a>(
     appraisal: Option<[HookShortcut; 2]>,
+    main_window: Option<HookShortcut>,
     entries: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
 ) -> (ChatBindings, ChatIssues) {
     let mut bindings = Vec::new();
@@ -315,6 +349,9 @@ fn chat_shortcuts<'a>(
         let issue = match Shortcut::parse_chat(spec) {
             Ok(shortcut) if appraisal.is_some_and(|keys| keys.contains(&shortcut.hook)) => {
                 ChatShortcutIssue::AppraisalConflict
+            }
+            Ok(shortcut) if main_window == Some(shortcut.hook) => {
+                ChatShortcutIssue::MainWindowConflict
             }
             Ok(shortcut) if bindings.iter().any(|(key, _)| *key == shortcut.hook) => {
                 ChatShortcutIssue::ChatConflict
@@ -328,6 +365,24 @@ fn chat_shortcuts<'a>(
         issues.push((index, issue));
     }
     (bindings, issues)
+}
+
+fn main_window_shortcut<'a>(
+    spec: &str,
+    appraisal: Option<[Shortcut; 2]>,
+    chat_keys: impl IntoIterator<Item = &'a str>,
+) -> Result<Shortcut, String> {
+    let shortcut = Shortcut::parse(spec)?;
+    if appraisal.is_some_and(|keys| keys.iter().any(|key| key.hook == shortcut.hook)) {
+        return Err("査定ホットキーと重複しています (appraisal hotkey conflict)".into());
+    }
+    if chat_keys
+        .into_iter()
+        .any(|spec| Shortcut::parse_chat(spec).is_ok_and(|key| key.hook == shortcut.hook))
+    {
+        return Err("チャットホットキーと重複しています (chat hotkey conflict)".into());
+    }
+    Ok(shortcut)
 }
 
 /// Validates and normalizes a chat shortcut, including unmodified keys.
@@ -454,7 +509,7 @@ fn create_tray(
             match button {
                 MouseButton::Left => {
                     // The receiver may already be gone during shutdown.
-                    drop(click_sender.unbounded_send(Command::Toggle(ForegroundWindow::capture())));
+                    drop(click_sender.unbounded_send(Command::ShowOverlay));
                 }
                 MouseButton::Right => {
                     *click_foreground
@@ -504,12 +559,14 @@ mod tests {
             startup_shortcuts(None, None, &mut Vec::new())?.map(|shortcut| shortcut.hook);
         let (bindings, issues) = chat_shortcuts(
             Some(appraisal),
+            Some(Shortcut::parse("Ctrl+F6")?.hook),
             [
                 (Some("F5"), "/hideout"),
                 (Some("f5"), "/exit"),
                 (Some("option+keyD"), "/oos"),
                 (None, "@{last_whisper} thanks"),
                 (Some("Ctrl+"), "/exit"),
+                (Some("control+f6"), "/hideout"),
             ],
         );
         assert_eq!(validate_chat_hotkey_spec("f5")?, "F5");
@@ -521,8 +578,19 @@ mod tests {
                 (1, ChatShortcutIssue::ChatConflict),
                 (2, ChatShortcutIssue::AppraisalConflict),
                 (4, ChatShortcutIssue::Invalid(_)),
+                (5, ChatShortcutIssue::MainWindowConflict),
             ]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn main_window_shortcut_rejects_both_appraisal_keys_and_chat_keys() -> Result<(), String> {
+        let appraisal = startup_shortcuts(None, None, &mut Vec::new())?;
+        for spec in ["option+keyD", "control+option+D", "ctrl+f6"] {
+            assert!(main_window_shortcut(spec, Some(appraisal), ["Ctrl+F6"]).is_err());
+        }
+        assert!(main_window_shortcut("Ctrl+F7", Some(appraisal), ["Ctrl+F6"]).is_ok());
         Ok(())
     }
 
@@ -581,6 +649,8 @@ mod tests {
         assert_eq!(resident.hotkey.as_deref(), Some(first));
         assert_eq!(resident.unpinned_hotkey.as_deref(), Some(second));
         assert!(resident.set_hotkey(true, Some("Ctrl+")).is_err());
+        resident.set_main_window_hotkey(Some("Ctrl+F7"), [])?;
+        assert!(resident.set_hotkey(true, Some("control+f7")).is_err());
         assert_eq!(resident.hotkey.as_deref(), Some(first));
         resident.set_hotkey(true, Some("option+f19"))?;
         assert_eq!(resident.hotkey.as_deref(), Some(second));
@@ -589,6 +659,7 @@ mod tests {
         assert_eq!(resident.hotkey.as_deref(), Some(first));
         assert_eq!(resident.unpinned_hotkey.as_deref(), Some(second));
         resident.swap_hotkeys()?;
+        assert_eq!(resident.main_window_hotkey.as_deref(), Some("Ctrl+F7"));
         assert_eq!(resident.hotkey.as_deref(), Some(second));
         assert_eq!(resident.unpinned_hotkey.as_deref(), Some(first));
         resident.set_hotkey(true, None)?;

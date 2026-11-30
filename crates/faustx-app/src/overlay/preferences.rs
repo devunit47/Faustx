@@ -403,6 +403,12 @@ impl Overlay {
                     "Conflicts with an appraisal hotkey",
                 )
                 .to_owned(),
+                ChatShortcutIssue::MainWindowConflict => tr(
+                    locale,
+                    "メイン画面のホットキーと重複しています",
+                    "Conflicts with the main window hotkey",
+                )
+                .to_owned(),
                 ChatShortcutIssue::ChatConflict => tr(
                     locale,
                     "別のチャットホットキーと重複しています",
@@ -768,6 +774,12 @@ impl Overlay {
             .gap_2()
             .child(self.hotkey_field(Field::Hotkey, pinned, locale, cx))
             .child(self.hotkey_field(Field::UnpinnedHotkey, unpinned, locale, cx))
+            .child(self.hotkey_field(
+                Field::MainWindowHotkey,
+                model.main_window_hotkey.as_deref(),
+                locale,
+                cx,
+            ))
             .child(setting_toggle(
                 tr(
                     locale,
@@ -802,21 +814,29 @@ impl Overlay {
         locale: Locale,
         cx: &Context<Self>,
     ) -> Div {
-        let (label, command): (_, fn(Option<String>) -> Command) = if matches!(field, Field::Hotkey)
-        {
-            (
+        let main_window = matches!(field, Field::MainWindowHotkey);
+        let (label, command): (_, fn(Option<String>) -> Command) = match field {
+            Field::Hotkey => (
                 tr(locale, "査定をピン留めで開く", "Open Price Check pinned"),
                 Command::SetHotkey,
-            )
-        } else {
-            (
+            ),
+            Field::UnpinnedHotkey => (
                 tr(
                     locale,
                     "査定をピン留めなしで開く",
                     "Open Price Check unpinned",
                 ),
                 Command::SetUnpinnedHotkey,
-            )
+            ),
+            Field::MainWindowHotkey => (
+                tr(
+                    locale,
+                    "メイン画面をアクティブにする",
+                    "Activate main window",
+                ),
+                Command::SetMainWindowHotkey,
+            ),
+            _ => unreachable!("expected a hotkey field"),
         };
         let draft = self.value(field).trim();
         let unchanged = active == Some(draft);
@@ -858,23 +878,29 @@ impl Overlay {
                     .child(
                         Button::new(("reset-hotkey", field as usize))
                             .small()
-                            .label(tr(locale, "既定に戻す", "Restore default"))
+                            .label(if main_window {
+                                tr(locale, "クリア", "Clear")
+                            } else {
+                                tr(locale, "既定に戻す", "Restore default")
+                            })
                             .on_click(cx.listener(move |overlay, _, _, _| {
                                 drop(overlay.commands.unbounded_send(command(None)));
                             })),
                     ),
             ))
-            .child(div().flex().flex_wrap().justify_end().gap_1().children(
-                ["Alt+D", "Ctrl+Alt+D", "Ctrl+D", "Ctrl+Alt+Space"].map(|spec| {
-                    Button::new((spec, field as usize))
-                        .small()
-                        .label(spec)
-                        .highlight_selected(active == Some(spec))
-                        .on_click(cx.listener(move |overlay, _, _, _| {
-                            drop(overlay.commands.unbounded_send(command(Some(spec.into()))));
-                        }))
-                }),
-            ))
+            .children((!main_window).then(|| {
+                div().flex().flex_wrap().justify_end().gap_1().children(
+                    ["Alt+D", "Ctrl+Alt+D", "Ctrl+D", "Ctrl+Alt+Space"].map(|spec| {
+                        Button::new((spec, field as usize))
+                            .small()
+                            .label(spec)
+                            .highlight_selected(active == Some(spec))
+                            .on_click(cx.listener(move |overlay, _, _, _| {
+                                drop(overlay.commands.unbounded_send(command(Some(spec.into()))));
+                            }))
+                    }),
+                )
+            }))
     }
 
     fn appraisal_controls(model: &Model, cx: &Context<Self>) -> Div {
