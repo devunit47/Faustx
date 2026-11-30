@@ -34,6 +34,10 @@ pub enum Command {
         copy_only: bool,
         toast: bool,
     },
+    PriceChatAction {
+        text: String,
+        game: crate::GameVersion,
+    },
     SyncChatShortcuts,
     OverlayBlurred(OverlayWindow),
     OutsideClick(OverlayWindow),

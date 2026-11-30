@@ -55,17 +55,15 @@ impl McpServer {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             return Some(rpc_error(&Value::Null, -32700, "Parse error").to_string());
         };
-        let id = &message["id"];
+        let id = message.get("id");
         let Some(method) = message["method"].as_str().filter(|method| {
             message["jsonrpc"] == "2.0"
                 && !method.is_empty()
-                && (id.is_null() || id.is_string() || id.is_number())
+                && id.is_none_or(|id| id.is_string() || id.is_i64() || id.is_u64())
         }) else {
             return Some(rpc_error(&Value::Null, -32600, "Invalid Request").to_string());
         };
-        if id.is_null() || method == "notifications/initialized" {
-            return None;
-        }
+        let id = id?;
         let empty = json!({});
         let params = message.get("params").unwrap_or(&empty);
         let outcome = if params.is_object() {
@@ -113,7 +111,7 @@ impl McpServer {
                         "structuredContent": value,
                         "isError": false
                     })),
-                    Err(tools::ToolError::Invalid(message)) => Err((-32602, message)),
+                    Err(tools::ToolError::UnknownTool(message)) => Err((-32602, message)),
                     Err(tools::ToolError::Execution(message)) => Ok(json!({
                         "content": [{"type": "text", "text": message}],
                         "isError": true

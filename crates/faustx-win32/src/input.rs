@@ -293,6 +293,7 @@ fn send_copy(target: ForegroundWindow, advanced: bool) -> bool {
 pub enum ChatTarget {
     Foreground(ForegroundWindow),
     Activate(Option<GameVersion>),
+    ActivateWindow(ForegroundWindow),
 }
 
 #[derive(Debug)]
@@ -326,15 +327,17 @@ pub fn send_chat_command(command: &str, destination: ChatTarget) -> Result<(), C
         return Err(ChatError::InvalidCommand);
     }
     let target = match destination {
-        ChatTarget::Foreground(window) if window.game_version().is_some() => window,
-        ChatTarget::Foreground(_) => return Err(ChatError::WindowMissing),
+        ChatTarget::Foreground(window) | ChatTarget::ActivateWindow(window) => {
+            window.game_version().ok_or(ChatError::WindowMissing)?;
+            window
+        }
         ChatTarget::Activate(game) => {
             ForegroundWindow::find_game(game).ok_or(ChatError::WindowMissing)?
         }
     };
     let _target_guard = CopyTarget::acquire(target).ok_or(ChatError::Busy)?;
     if ForegroundWindow::current() != Some(target)
-        && matches!(destination, ChatTarget::Activate(_))
+        && !matches!(destination, ChatTarget::Foreground(_))
         && target.activate_game()
     {
         let started = Instant::now();

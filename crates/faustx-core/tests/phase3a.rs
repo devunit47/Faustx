@@ -170,18 +170,38 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
     drop(file);
 
     fs::write(&path, b"New has left the area.\n").unwrap();
-    assert!(matches!(&tailer.poll_events().unwrap()[..],
-        [ClientLogEvent::Area(event)] if event.player == "New" && !event.joined));
+    assert!(tailer.poll_events().unwrap().is_empty());
     fs::write(
         &path,
         b"Different has joined the area.\nDifferent has left the area.\n",
     )
     .unwrap();
-    assert_eq!(tailer.poll_events().unwrap().len(), 2);
+    assert!(tailer.poll_events().unwrap().is_empty());
     fs::remove_file(&path).unwrap();
-    assert!(tailer.poll_events().is_err());
+    assert!(tailer.poll_events().unwrap().is_empty());
+    assert!(tailer.poll_events().unwrap().is_empty());
     fs::write(&path, b"Retry has joined the area.\n").unwrap();
-    assert_eq!(tailer.poll_events().unwrap().len(), 1);
+    assert!(tailer.poll_events().unwrap().is_empty());
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"NewBuyer has joined the area.\n").unwrap();
+    assert!(matches!(&tailer.poll_events().unwrap()[..],
+        [ClientLogEvent::Area(event)] if event.player == "NewBuyer" && event.joined));
+    drop(file);
+    let replacement = path.with_extension("rotated");
+    fs::rename(&path, &replacement).unwrap();
+    fs::write(
+        &path,
+        b"Replacement has left the area.\nReplacement partial",
+    )
+    .unwrap();
+    assert!(tailer.poll_events().unwrap().is_empty());
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b" has left the area.\nAfterRotation has left the area.\n")
+        .unwrap();
+    assert!(matches!(&tailer.poll_events().unwrap()[..],
+        [ClientLogEvent::Area(event)] if event.player == "AfterRotation" && !event.joined));
+    drop(file);
+    fs::remove_file(replacement).unwrap();
     fs::remove_file(path).unwrap();
 }
 

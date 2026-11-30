@@ -18,13 +18,13 @@ use crate::{HISTORY_FILE, McpServer, RATES_FILE};
 
 #[derive(Debug)]
 pub(crate) enum ToolError {
-    Invalid(String),
+    UnknownTool(String),
     Execution(String),
 }
 
 impl ToolError {
     fn invalid(message: &str) -> Self {
-        Self::Invalid(message.to_owned())
+        Self::execution(message)
     }
 
     pub(crate) fn execution(error: impl fmt::Display) -> Self {
@@ -35,7 +35,7 @@ impl ToolError {
 type ToolResult = Result<Value, ToolError>;
 
 fn decode<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolError> {
-    serde_json::from_value(arguments).map_err(|error| ToolError::Invalid(error.to_string()))
+    serde_json::from_value(arguments).map_err(ToolError::execution)
 }
 
 fn encode(value: impl Serialize) -> ToolResult {
@@ -187,7 +187,7 @@ impl McpServer {
                 self.reload_if_present(HISTORY_FILE, |core, path| core.load_search_history(path))?;
                 Ok(json!({"entries": self.core.list_history(&filter)}))
             }
-            _ => Err(ToolError::invalid("unknown tool")),
+            _ => Err(ToolError::UnknownTool(format!("Unknown tool: {name}"))),
         }
     }
 
@@ -233,6 +233,7 @@ impl McpServer {
     }
 
     fn build_trade_query(&self, args: BuildArgs) -> ToolResult {
+        let requested_base_match = args.text.is_some() && args.options.match_base_type;
         let query = match (args.text, args.hit) {
             (Some(text), None) => {
                 let request = ParseItemRequest {
@@ -259,11 +260,15 @@ impl McpServer {
         let (payload, url) =
             self.core
                 .trade_query_link(&query, &args.league, args.locale.unwrap_or(Locale::En));
-        Ok(json!({
+        let mut result = json!({
             "query": query,
             "payload": payload,
             "official_trade_url": url
-        }))
+        });
+        if requested_base_match && result["payload"]["query"].get("type").is_none() {
+            result["warnings"] = json!(["Exact base type could not be applied to this item."]);
+        }
+        Ok(result)
     }
 
     fn currency_rates(&mut self, args: RatesArgs) -> ToolResult {
@@ -587,6 +592,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "game_hint":game,"league":string,"locale":locale,
                 "options":{"type":"object","properties":{
                     "status":{"enum":["instant","available","online","any"]},
+                    "match_base_type":{"type":"boolean","default":true},
                     "min_margin":{"type":"number","minimum":0,"maximum":1},
                     "selected_stat_ids":{"type":"array","items":string}
                 }}}),

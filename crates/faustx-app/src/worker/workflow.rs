@@ -433,6 +433,13 @@ mod tests {
             Ok(WorkflowUpdate::MonitoringLog(true))
         ));
         assert!(worker.next_timeout().is_some());
+        fs::remove_file(&path).unwrap();
+        worker.log.as_mut().unwrap().1 = Instant::now();
+        assert!(worker.tick(&mut core).is_none());
+        assert!(worker.next_timeout().is_some());
+        fs::write(&path, "ReplacementBuyer has joined the area.\n").unwrap();
+        worker.log.as_mut().unwrap().1 = Instant::now();
+        assert!(worker.tick(&mut core).is_none());
         writeln!(
             OpenOptions::new().append(true).open(&path).unwrap(),
             "NewBuyer has joined the area."

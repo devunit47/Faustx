@@ -28,9 +28,7 @@ use crate::poe_ninja::{
     base_currency, currency_types, poe2_unique_types, positive, preferred_types, related_items,
     static_group_types, unique_types,
 };
-use crate::query::{
-    QueryOptions, build_trade_query, official_trade_query_url, query_from_lookup_hit,
-};
+use crate::query::{QueryOptions, build_trade_query, query_from_lookup_hit};
 use crate::saved_trade::{
     BookmarkPatch, GameSavedTrades, ImportSummary, LEGACY_SAVED_TRADES_FILE, SavedTradeBookmark,
     SavedTradeError, SavedTradeFolder, SavedTradeStore, saved_trades_file_name,
@@ -375,7 +373,7 @@ impl CoreService {
         locale: Locale,
     ) -> (serde_json::Value, String) {
         let payload = query.to_official_payload(self.catalog.as_ref());
-        let url = official_trade_query_url(query.game, locale, league, &payload);
+        let url = query.official_browser_url(self.catalog.as_ref(), locale, league, None);
         (payload, url)
     }
 
