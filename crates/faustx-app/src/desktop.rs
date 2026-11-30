@@ -11,7 +11,7 @@ use faustx_win32::{
     ChatError, ChatTarget, Command, CopyMode, ForegroundWindow, HotkeyPress, MemoryUsage,
     OverlayWindow, Resident, app_data_directory, clipboard_sequence_number, cursor_monitor,
     cursor_position, process_cpu_time, process_memory, read_changed_external_clipboard_text,
-    send_chat_command, trim_process_working_set, validate_hotkey_spec, write_clipboard_text,
+    send_chat_command, validate_hotkey_spec, write_clipboard_text,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
@@ -331,13 +331,9 @@ fn observe_worker(
                 event,
                 worker::Event::Complete(Err(worker::JobError::RateLimit(_)))
             );
-            let ready = matches!(event, worker::Event::Ready { .. });
             if model
                 .update(cx, |model, cx| {
                     model.receive(event);
-                    if ready {
-                        cx.defer(|_| trim_process_working_set());
-                    }
                     cx.notify();
                     if rate_limited && let Some(wait) = model.trade_retry_wait() {
                         cx.spawn(async move |model, cx| {
@@ -743,9 +739,6 @@ impl Desktop {
                 open.window
                     .update(cx, |_, window, _| window.remove_window()),
             );
-            if self.windows.iter().all(Option::is_none) {
-                cx.defer(|_| trim_process_working_set());
-            }
         }
     }
 
@@ -1168,12 +1161,8 @@ impl Desktop {
             window.remove_window();
         }));
         // Defer sampling until GPUI releases the window and its renderer.
-        let idle = self.windows.iter().all(Option::is_none) && self.toast.is_none();
         cx.update(|cx| {
             cx.defer(move |_| {
-                if idle {
-                    trim_process_working_set();
-                }
                 println!("idle after hide: {}", memory_label(process_memory().ok()));
             });
         });

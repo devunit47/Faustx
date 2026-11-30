@@ -39,7 +39,6 @@ pub use sound::{AlertSound, play_alert_sound};
 #[cfg(windows)]
 pub use window::{
     ForegroundWindow, OverlayWindow, cursor_monitor, process_cpu_time, process_memory,
-    trim_process_working_set,
 };
 
 /// Resolves the application data directory without creating it.
