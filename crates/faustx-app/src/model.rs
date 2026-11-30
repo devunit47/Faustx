@@ -1861,24 +1861,44 @@ impl Model {
     }
 
     pub fn search_reference_price(&mut self) {
-        self.request_reference_price(false);
+        if self.reference_price.is_some() {
+            self.refresh_reference_price();
+        } else {
+            self.request_reference_price(false);
+        }
+    }
+
+    pub fn refresh_reference_price(&mut self) {
+        self.submit_reference_price(false, true);
     }
 
     fn request_reference_price(&mut self, automatic: bool) {
+        self.submit_reference_price(automatic, false);
+    }
+
+    fn submit_reference_price(&mut self, automatic: bool, force_refresh: bool) {
         if self.can_submit()
             && let Some(selection) = &self.item
         {
             let message = if automatic {
                 self.status.clone()
+            } else if force_refresh {
+                Message::new("参考価格を更新中…", "Refreshing reference price…")
             } else {
                 Message::new("参考価格を取得中…", "Loading reference price…")
             };
             self.submit(
-                Job::ReferencePrice(self.market.clone(), Box::new(selection.item.clone())),
+                Job::ReferencePrice {
+                    market: self.market.clone(),
+                    item: Box::new(selection.item.clone()),
+                    force_refresh,
+                },
                 message,
             );
             if self.busy {
-                self.reference_price = None;
+                if !force_refresh {
+                    self.reference_price = None;
+                }
                 self.pending_result = Some(PendingResult::ReferencePrice { automatic });
             }
         }
@@ -3809,7 +3829,7 @@ mod tests {
             assert!(model.prices.is_some());
             if expects_reference {
                 assert!(
-                    matches!(jobs.try_recv(), Ok(Job::ReferencePrice(market, item))
+                    matches!(jobs.try_recv(), Ok(Job::ReferencePrice { market, item, force_refresh: false })
                     if market.game == game && item.raw_text == copy)
                 );
                 let trade_status = model.status.ja.clone();
@@ -3840,7 +3860,7 @@ mod tests {
                 model.load_manual_clipboard(Ok(Some(copy.into())));
             }
             assert!(
-                matches!(jobs.try_recv(), Ok(Job::ReferencePrice(market, item))
+                matches!(jobs.try_recv(), Ok(Job::ReferencePrice { market, item, force_refresh: false })
                 if market == model.market && item.raw_text == copy)
             );
             assert!(jobs.try_recv().is_err());
@@ -3985,7 +4005,7 @@ mod tests {
         )))));
         assert!(model.prices.is_none());
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::ReferencePrice(_, item)) if item.name == "Exalted Orb")
+            matches!(jobs.try_recv(), Ok(Job::ReferencePrice { item, force_refresh: false, .. }) if item.name == "Exalted Orb")
         );
         model.apply_hotkey_copy(Ok(Some(ITEM.into())), None);
         model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
@@ -4004,7 +4024,12 @@ mod tests {
         let (mut model, jobs) = ready_model();
         let text = "Item Class: Belts\nRarity: Unique\nHeavy Belt\n--------\nUnidentified";
         model.load_manual_clipboard(Ok(Some(text.into())));
-        let Job::ReferencePrice(market, item) = jobs.try_recv().unwrap() else {
+        let Job::ReferencePrice {
+            market,
+            item,
+            force_refresh: false,
+        } = jobs.try_recv().unwrap()
+        else {
             unreachable!("expected reference lookup");
         };
         assert_eq!(market, model.market);
@@ -4067,7 +4092,12 @@ mod tests {
             ClipboardLoad::Ignored
         );
         model.search_reference_price();
-        let Job::ReferencePrice(market, item) = jobs.try_recv().unwrap() else {
+        let Job::ReferencePrice {
+            market,
+            item,
+            force_refresh: false,
+        } = jobs.try_recv().unwrap()
+        else {
             unreachable!("reference job");
         };
         assert_eq!(market, model.market);
@@ -4081,7 +4111,7 @@ mod tests {
         )))));
         assert!(model.reference_price.is_none());
         model.search_reference_price();
-        assert!(matches!(jobs.try_recv(), Ok(Job::ReferencePrice(..))));
+        assert!(matches!(jobs.try_recv(), Ok(Job::ReferencePrice { .. })));
         model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
             ReferenceError::Unavailable,
         )))));
@@ -4089,6 +4119,42 @@ mod tests {
             model.reference_price,
             Some(Err(ReferenceError::Unavailable))
         );
+    }
+
+    #[test]
+    fn refresh_reference_price_forces_revalidation_and_keeps_the_displayed_quote() {
+        let (mut model, jobs) = ready_model();
+        assert_ne!(
+            model.parse_clipboard(ITEM.to_owned(), None, false),
+            ClipboardLoad::Ignored
+        );
+        let price = serde_json::from_value(serde_json::json!({
+            "name": "Storm Coil", "source": "poe_ninja",
+            "base_amount": 20.0, "base_currency": "Chaos Orb", "fetched_at_unix_secs": 1000,
+        }))
+        .unwrap();
+        let result = Some(Ok(ReferencePriceResult::Quote(price)));
+        model.reference_price.clone_from(&result);
+
+        model.refresh_reference_price();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::ReferencePrice { market, item, force_refresh: true })
+            if market == model.market && item.raw_text == ITEM)
+        );
+        assert_eq!(model.reference_price, result);
+
+        model.receive(Event::Complete(Ok(Output::ReferencePrice(
+            result.clone().unwrap(),
+        ))));
+        model.search_reference_price();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::ReferencePrice {
+                force_refresh: true,
+                ..
+            })
+        ));
+        assert_eq!(model.reference_price, result);
     }
 
     #[test]

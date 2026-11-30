@@ -10,11 +10,15 @@ use gpui_kit::{
         input::Input,
         tooltip::Tooltip,
     },
-    div, px, rgb,
+    div,
+    prelude::FluentBuilder,
+    px, rgb,
 };
 
 use super::{
-    Field, Overlay, SelectionButton, active_palette, command_card, hint, pill_badge,
+    Field, Overlay, SelectionButton, active_palette, command_card,
+    freshness::{Freshness, Stage},
+    hint, pill_badge,
     price::{
         currency_icon_sized, currency_number, currency_trend_label, major_currency_names,
         reference_source_label,
@@ -46,6 +50,14 @@ impl CurrencyRegistration {
     }
 }
 
+fn watched_rates_cooldown(
+    empty: bool,
+    missing: bool,
+    oldest: Option<&Freshness>,
+) -> Option<&Freshness> {
+    oldest.filter(|age| !empty && !missing && !age.can_refresh())
+}
+
 impl Overlay {
     pub(super) fn watch_currency_placeholder(locale: Locale) -> &'static str {
         tr(locale, "通貨名を入力してください", "Enter a currency name")
@@ -70,6 +82,78 @@ impl Overlay {
         self.input(field).update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+    }
+
+    fn watched_rates_refresh(model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let pairs = model.watched_rates();
+        let empty = pairs.is_empty();
+        let oldest = Freshness::most_urgent(
+            pairs
+                .iter()
+                .filter_map(|pair| model.watched_rate_price(&pair.from_id)),
+            locale,
+        );
+        let missing = pairs
+            .iter()
+            .any(|pair| model.watched_rate_price(&pair.from_id).is_none());
+        let cooldown = watched_rates_cooldown(empty, missing, oldest.as_ref());
+        let label = cooldown.map_or_else(
+            || tr(locale, "相場を更新", "Refresh rates"),
+            |age| age.refresh_label(locale),
+        );
+        let update = Self::model_button(
+            cx,
+            "refresh-watched-rates",
+            label,
+            Model::refresh_watched_rates,
+        )
+        .disabled(empty || !model.can_submit() || cooldown.is_some());
+        let update = if oldest.as_ref().is_none_or(|age| age.stage == Stage::Stale) {
+            update.primary()
+        } else {
+            update
+        };
+        let mut button = div().id("refresh-watched-rates-tooltip");
+        if let Some(age) = cooldown.or(oldest.as_ref().filter(|age| age.can_refresh())) {
+            let tooltip = age.tooltip.clone();
+            button =
+                button.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
+        }
+        div()
+            .ml_auto()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .children(
+                        oldest
+                            .as_ref()
+                            .map(|age| age.label("watched-rates-age", palette, cx)),
+                    )
+                    .child(button.child(update)),
+            )
+            .when(missing, |card| {
+                card.child(
+                    section_body().child(
+                        hint(
+                            cx,
+                            tr(
+                                locale,
+                                "未取得のレートは「相場を更新」で確認できます",
+                                "Select Refresh rates to load missing prices.",
+                            ),
+                        )
+                        .text_xs(),
+                    ),
+                )
+            })
     }
 
     pub(super) fn exchange_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -102,18 +186,7 @@ impl Overlay {
                         palette.categories().currency,
                         palette,
                     ))
-                    .child(
-                        div().ml_auto().child(
-                            Self::model_button(
-                                cx,
-                                "refresh-watched-rates",
-                                tr(locale, "相場を更新", "Refresh rates"),
-                                Model::refresh_watched_rates,
-                            )
-                            .primary()
-                            .disabled(empty || !model.can_submit()),
-                        ),
-                    ),
+                    .child(Self::watched_rates_refresh(model, palette, cx)),
             )
             .children(open.then(|| self.currency_registration_form(model, cx)));
 
@@ -691,6 +764,24 @@ mod tests {
 
     const LATEST: u64 = 100 * 3600;
 
+    #[test]
+    fn watched_rates_only_block_refresh_when_every_rate_is_fresh() {
+        let at = |age| {
+            super::super::freshness::freshness(
+                LATEST,
+                LATEST + 3600 + age,
+                Locale::En,
+                ReferenceSource::OfficialExchange,
+            )
+        };
+        let fresh = at(3599);
+        assert!(watched_rates_cooldown(false, false, Some(&fresh)).is_some());
+        assert!(watched_rates_cooldown(false, true, Some(&fresh)).is_none());
+        assert!(watched_rates_cooldown(false, false, None).is_none());
+        assert!(watched_rates_cooldown(false, false, Some(&at(3600))).is_none());
+        assert!(watched_rates_cooldown(false, false, Some(&at(4200))).is_none());
+    }
+
     fn trend(samples: &[(u64, f64)]) -> PriceTrend {
         PriceTrend {
             currency_id: String::new(),
@@ -845,6 +936,7 @@ mod tests {
     #[test]
     fn ninja_chart_keeps_the_last_seven_slots_and_requires_two_finite_points() {
         let mut price = ReferencePrice {
+            fetched_at_unix_secs: None,
             name: "Mirror".into(),
             source: ReferenceSource::PoeNinja,
             base_amount: 512.0,

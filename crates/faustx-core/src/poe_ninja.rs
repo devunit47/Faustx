@@ -311,6 +311,8 @@ pub enum ReferenceSource {
 pub struct ReferencePrice {
     pub name: String,
     pub source: ReferenceSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at_unix_secs: Option<u64>,
     pub base_amount: f64,
     pub base_currency: String,
     pub divine_amount: Option<f64>,
@@ -652,8 +654,18 @@ impl OverviewRow {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupMode {
+    Offline,
+    Online,
+    Refresh(u64),
+}
+
 struct CachedOverview {
     expires_at: Instant,
+    fetched_at_unix_secs: u64,
+    refresh_id: Option<u64>,
+    disk_body: Option<String>,
     etag: Option<String>,
     overview: Overview,
 }
@@ -749,6 +761,7 @@ pub struct PoeNinjaClient {
     cache: HashMap<String, CachedOverview>,
     disk: Option<PoeNinjaDiskCache>,
     retry_at: Option<Instant>,
+    refresh_id: u64,
 }
 
 impl fmt::Debug for PoeNinjaClient {
@@ -773,6 +786,7 @@ impl PoeNinjaClient {
             cache: HashMap::new(),
             disk: directory.map(|directory| PoeNinjaDiskCache { directory }),
             retry_at: None,
+            refresh_id: 0,
         }
     }
 
@@ -790,6 +804,11 @@ impl PoeNinjaClient {
         }
     }
 
+    pub(crate) fn begin_refresh(&mut self) -> LookupMode {
+        self.refresh_id = self.refresh_id.wrapping_add(1);
+        LookupMode::Refresh(self.refresh_id)
+    }
+
     pub(crate) fn lookup_best_effort(
         &mut self,
         market: &MarketScope,
@@ -798,12 +817,26 @@ impl PoeNinjaClient {
         base_type: Option<&str>,
         offline: &mut bool,
     ) -> Option<ReferencePrice> {
-        let cached = self.lookup(market, name, categories, base_type, None, true);
+        let cached = self.lookup(
+            market,
+            name,
+            categories,
+            base_type,
+            None,
+            LookupMode::Offline,
+        );
         cached.ok().or_else(|| {
             if *offline {
                 return None;
             }
-            match self.lookup(market, name, categories, base_type, None, false) {
+            match self.lookup(
+                market,
+                name,
+                categories,
+                base_type,
+                None,
+                LookupMode::Online,
+            ) {
                 Ok(quote) => Some(quote),
                 Err(ReferenceError::Unavailable) => None,
                 Err(_) => {
@@ -821,7 +854,7 @@ impl PoeNinjaClient {
         categories: &[&str],
         base_type: Option<&str>,
         item: Option<&ParsedItem>,
-        offline: bool,
+        mode: LookupMode,
     ) -> Result<ReferencePrice, ReferenceError> {
         let name = normalize(name);
         let base_type = base_type.map(normalize);
@@ -836,9 +869,10 @@ impl PoeNinjaClient {
                     .filter(|category| !preferred.contains(category)),
             );
         for &category in categories {
-            let Some(overview) = self.overview(market, category, offline, Instant::now())? else {
+            let Some(entry) = self.overview(market, category, mode, Instant::now())? else {
                 continue;
             };
+            let overview = &entry.overview;
             if category == "Currency" {
                 divine_rate = overview
                     .lines
@@ -878,6 +912,7 @@ impl PoeNinjaClient {
                 let mut price = ReferencePrice {
                     name: line.name.clone(),
                     source: ReferenceSource::PoeNinja,
+                    fetched_at_unix_secs: Some(entry.fetched_at_unix_secs),
                     base_amount: line.base_value,
                     base_currency: base_currency(market.game).into(),
                     divine_amount: line.divine_amount(divine_rate),
@@ -900,8 +935,8 @@ impl PoeNinjaClient {
                 };
                 if market.game == GameVersion::Poe2 && category.starts_with("Unique") {
                     let (base_rate, divine_rate) = self
-                        .overview(market, "Currency", offline, Instant::now())?
-                        .and_then(|overview| overview.primary_rates)
+                        .overview(market, "Currency", mode, Instant::now())?
+                        .and_then(|entry| entry.overview.primary_rates)
                         .ok_or(ReferenceError::Unavailable)?;
                     price.divine_amount = divine_rate
                         .map(|rate| price.base_amount * rate)
@@ -945,9 +980,20 @@ impl PoeNinjaClient {
 
     pub(crate) fn divine_in_base(&mut self, market: &MarketScope, offline: bool) -> Option<f64> {
         self.cached_currency_rate(market, "Divine Orb").or_else(|| {
-            self.lookup(market, "Divine Orb", &["Currency"], None, None, offline)
-                .ok()
-                .map(|quote| quote.base_amount)
+            self.lookup(
+                market,
+                "Divine Orb",
+                &["Currency"],
+                None,
+                None,
+                if offline {
+                    LookupMode::Offline
+                } else {
+                    LookupMode::Online
+                },
+            )
+            .ok()
+            .map(|quote| quote.base_amount)
         })
     }
 
@@ -955,64 +1001,60 @@ impl PoeNinjaClient {
         &mut self,
         market: &MarketScope,
         category: &str,
-        offline: bool,
+        mode: LookupMode,
         now: Instant,
-    ) -> Result<Option<&Overview>, ReferenceError> {
+    ) -> Result<Option<&CachedOverview>, ReferenceError> {
         let (url, exchange) = overview_url(market, category);
-        if self.fresh_overview(&url, now).is_some() {
-            return Ok(self.fresh_overview(&url, now));
-        }
-        let disk_entry = self.disk.as_ref().and_then(|disk| disk.load(&url));
-        let decode = |body: &str| decode_overview(body, market.game, category, exchange);
-        let stale = if let Some((entry, age)) = disk_entry
-            && (!offline || age < TTL)
-            && let Ok(overview) = decode(&entry.body)
-        {
-            if age < TTL {
-                self.insert_overview(
-                    url.clone(),
-                    overview,
-                    entry.etag,
-                    now,
-                    TTL.saturating_sub(age),
-                );
-                return Ok(self.fresh_overview(&url, now));
-            }
-            Some((entry, overview))
-        } else {
-            None
+        let refresh_id = match mode {
+            LookupMode::Refresh(id) => Some(id),
+            LookupMode::Offline | LookupMode::Online => None,
         };
-        if offline {
+        if self.cache.get(&url).is_some_and(|entry| {
+            now < entry.expires_at && refresh_id.is_none_or(|id| entry.refresh_id == Some(id))
+        }) {
+            return Ok(self.cache.get(&url));
+        }
+
+        let decode = |body: &str| decode_overview(body, market.game, category, exchange);
+        let disk_entry = (!self.cache.contains_key(&url))
+            .then(|| self.load_disk_overview(&url, now, decode))
+            .flatten();
+        if refresh_id.is_none()
+            && disk_entry
+                .as_ref()
+                .is_some_and(|entry| now < entry.expires_at)
+        {
+            if let Some(entry) = disk_entry {
+                self.insert_overview(url.clone(), entry, now);
+            }
+            return Ok(self.cache.get(&url));
+        }
+        if mode == LookupMode::Offline {
             return Ok(None);
         }
         if self.retry_at.is_some_and(|retry_at| now < retry_at) {
             return Err(ReferenceError::Status(429));
         }
-        let etag = if self.disk.is_some() {
-            stale.as_ref().and_then(|(entry, _)| entry.etag.as_deref())
-        } else {
-            self.cache.get(&url).and_then(|entry| entry.etag.as_deref())
-        };
+        let previous = self.cache.get(&url).or(disk_entry.as_ref());
+        let etag = previous.and_then(|entry| entry.etag.as_deref());
         let response = match etag {
             Some(etag) => self.transport.get_if_changed(&url, etag),
             None => self.transport.get(&url),
         }
         .map_err(ReferenceError::Http)?;
-        if response.status == 304 && etag.is_some() {
-            if let Some((mut entry, overview)) = stale {
-                if let Some(etag) = response.headers.get("etag") {
-                    entry.etag = Some(etag.clone());
-                }
-                if let Some(disk) = &self.disk
-                    && let Some(timestamp) = unix_secs()
-                {
-                    entry.fetched_at_unix_secs = timestamp;
-                    let _ = disk.save(&entry);
-                }
-                self.insert_overview(url.clone(), overview, entry.etag, now, TTL);
-            } else if let Some(entry) = self.cache.get_mut(&url) {
-                entry.expires_at = now + TTL;
+        let received_at = now.max(Instant::now());
+        let timestamp = unix_secs();
+        let entry = if response.status == 304 && etag.is_some() {
+            let Some(mut entry) = self.cache.remove(&url).or(disk_entry) else {
+                return Err(ReferenceError::Status(304));
+            };
+            entry.expires_at = now + TTL;
+            entry.fetched_at_unix_secs = timestamp.unwrap_or(entry.fetched_at_unix_secs);
+            entry.refresh_id = refresh_id;
+            if let Some(etag) = response.headers.get("etag") {
+                entry.etag = Some(etag.clone());
             }
+            entry
         } else {
             if !response.is_success() {
                 if response.status == 429 {
@@ -1021,7 +1063,6 @@ impl PoeNinjaClient {
                         .get("retry-after")
                         .and_then(|value| value.parse().ok())
                         .map_or(TTL, Duration::from_secs);
-                    let received_at = now.max(Instant::now());
                     self.retry_at = received_at
                         .checked_add(delay)
                         .or_else(|| received_at.checked_add(TTL));
@@ -1030,21 +1071,44 @@ impl PoeNinjaClient {
             }
             let overview = decode(&response.body)
                 .map_err(|error| ReferenceError::Http(HttpError::Decode(error.to_string())))?;
-            let etag = response.headers.get("etag").cloned();
-            if let Some(disk) = &self.disk
-                && let Some(fetched_at_unix_secs) = unix_secs()
-            {
-                let _ = disk.save(&DiskOverview {
-                    schema_version: DISK_SCHEMA_VERSION,
-                    url: url.clone(),
-                    fetched_at_unix_secs,
-                    etag: etag.clone(),
-                    body: response.body,
-                });
+            CachedOverview {
+                expires_at: now + TTL,
+                fetched_at_unix_secs: timestamp.unwrap_or_default(),
+                refresh_id,
+                disk_body: self.disk.as_ref().map(|_| response.body),
+                etag: response.headers.get("etag").cloned(),
+                overview,
             }
-            self.insert_overview(url.clone(), overview, etag, now, TTL);
+        };
+        if let (Some(disk), Some(body)) = (&self.disk, &entry.disk_body) {
+            let _ = disk.save(&DiskOverview {
+                schema_version: DISK_SCHEMA_VERSION,
+                url: url.clone(),
+                fetched_at_unix_secs: entry.fetched_at_unix_secs,
+                etag: entry.etag.clone(),
+                body: body.clone(),
+            });
         }
-        Ok(self.fresh_overview(&url, now))
+        self.insert_overview(url.clone(), entry, now);
+        Ok(self.cache.get(&url))
+    }
+
+    fn load_disk_overview(
+        &self,
+        url: &str,
+        now: Instant,
+        decode: impl FnOnce(&str) -> serde_json::Result<Overview>,
+    ) -> Option<CachedOverview> {
+        let (entry, age) = self.disk.as_ref()?.load(url)?;
+        let overview = decode(&entry.body).ok()?;
+        Some(CachedOverview {
+            expires_at: now + TTL.saturating_sub(age),
+            fetched_at_unix_secs: entry.fetched_at_unix_secs,
+            refresh_id: None,
+            disk_body: Some(entry.body),
+            etag: entry.etag,
+            overview,
+        })
     }
 
     fn fresh_overview(&self, url: &str, now: Instant) -> Option<&Overview> {
@@ -1054,14 +1118,7 @@ impl PoeNinjaClient {
             .map(|entry| &entry.overview)
     }
 
-    fn insert_overview(
-        &mut self,
-        url: String,
-        overview: Overview,
-        etag: Option<String>,
-        now: Instant,
-        remaining: Duration,
-    ) {
+    fn insert_overview(&mut self, url: String, entry: CachedOverview, now: Instant) {
         self.cache.retain(|_, entry| now < entry.expires_at);
         if self.cache.len() >= MAX_ENTRIES
             && !self.cache.contains_key(&url)
@@ -1073,14 +1130,7 @@ impl PoeNinjaClient {
         {
             self.cache.remove(&oldest);
         }
-        self.cache.insert(
-            url,
-            CachedOverview {
-                expires_at: now + remaining,
-                etag,
-                overview,
-            },
-        );
+        self.cache.insert(url, entry);
     }
 }
 
@@ -1209,11 +1259,13 @@ mod tests {
         assert_eq!(price.trend_currency, None);
         assert!(price.related.is_empty());
         assert_eq!(price.icon_url, None);
+        assert_eq!(price.fetched_at_unix_secs, None);
         let encoded = serde_json::to_value(price)?;
         assert!(encoded.get("sparkline_7d").is_none());
         assert!(encoded.get("trend_currency").is_none());
         assert!(encoded.get("related").is_none());
         assert!(encoded.get("icon_url").is_none());
+        assert!(encoded.get("fetched_at_unix_secs").is_none());
         Ok(())
     }
 
@@ -1221,6 +1273,7 @@ mod tests {
     struct Transport {
         gets: AtomicUsize,
         conditional_gets: AtomicUsize,
+        conditional_status: AtomicUsize,
     }
 
     impl HttpTransport for Transport {
@@ -1236,10 +1289,23 @@ mod tests {
         fn get_if_changed(&self, _url: &str, etag: &str) -> Result<HttpResponse, HttpError> {
             assert_eq!(etag, "\"sample\"");
             self.conditional_gets.fetch_add(1, Ordering::Relaxed);
-            Ok(HttpResponse {
-                status: 304,
-                headers: BTreeMap::new(),
-                body: String::new(),
+            let status = self.conditional_status.load(Ordering::Relaxed);
+            Ok(match status {
+                200 => HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([("etag".into(), r#""new""#.into())]),
+                    body: r#"{"lines":[{"name":"Sample","chaosValue":2}]}"#.into(),
+                },
+                429 => HttpResponse {
+                    status: 429,
+                    headers: BTreeMap::from([("retry-after".into(), "120".into())]),
+                    body: String::new(),
+                },
+                _ => HttpResponse {
+                    status: 304,
+                    headers: BTreeMap::new(),
+                    body: String::new(),
+                },
             })
         }
 
@@ -1286,7 +1352,18 @@ mod tests {
         client: &mut PoeNinjaClient,
         offline: bool,
     ) -> Result<Option<&Overview>, ReferenceError> {
-        client.overview(&disk_market(), "Currency", offline, Instant::now())
+        client
+            .overview(
+                &disk_market(),
+                "Currency",
+                if offline {
+                    LookupMode::Offline
+                } else {
+                    LookupMode::Online
+                },
+                Instant::now(),
+            )
+            .map(|entry| entry.map(|entry| &entry.overview))
     }
 
     #[test]
@@ -1345,6 +1422,100 @@ mod tests {
         assert_eq!(refreshed.body, saved.body);
         assert_eq!(refreshed.etag, saved.etag);
         assert!(disk_quote(&mut directory.client(&transport), true)?.is_some());
+        Ok(())
+    }
+
+    fn sample_quote(
+        client: &mut PoeNinjaClient,
+        mode: LookupMode,
+    ) -> Result<ReferencePrice, ReferenceError> {
+        client.lookup(&disk_market(), "Sample", &["Currency"], None, None, mode)
+    }
+
+    #[test]
+    fn force_refresh_revalidates_fresh_disk_and_memory_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let transport = Arc::new(Transport::default());
+        let mut client = directory.client(&transport);
+        let first = sample_quote(&mut client, LookupMode::Online)?;
+        let timestamp = first.fetched_at_unix_secs.unwrap_or_default();
+        assert!(timestamp > 0);
+        assert_eq!(sample_quote(&mut client, LookupMode::Offline)?, first);
+
+        let disk = PoeNinjaDiskCache {
+            directory: directory.0.clone(),
+        };
+        let url = overview_url(&disk_market(), "Currency").0;
+        let path = disk.path(&url);
+        let mut saved: DiskOverview = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved.fetched_at_unix_secs, timestamp);
+        saved.fetched_at_unix_secs -= 120;
+        fs::write(&path, serde_json::to_vec(&saved)?)?;
+        let mut restarted = directory.client(&transport);
+        assert_eq!(
+            sample_quote(&mut restarted, LookupMode::Offline)?.fetched_at_unix_secs,
+            Some(saved.fetched_at_unix_secs)
+        );
+
+        // Use a client that has yet to load the still-fresh disk entry.
+        let mut restarted = directory.client(&transport);
+        let force = restarted.begin_refresh();
+        let refreshed = sample_quote(&mut restarted, force)?;
+        assert!((refreshed.base_amount - first.base_amount).abs() < f64::EPSILON);
+        assert!(refreshed.fetched_at_unix_secs > Some(saved.fetched_at_unix_secs));
+        assert_eq!(sample_quote(&mut restarted, force)?, refreshed);
+        let revalidated: DiskOverview = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(
+            Some(revalidated.fetched_at_unix_secs),
+            refreshed.fetched_at_unix_secs
+        );
+        assert_eq!(revalidated.body, saved.body);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 1);
+
+        transport.conditional_status.store(200, Ordering::Relaxed);
+        let force = restarted.begin_refresh();
+        let updated = sample_quote(&mut restarted, force)?;
+        assert!((updated.base_amount - 2.0).abs() < f64::EPSILON);
+        assert!(updated.fetched_at_unix_secs >= refreshed.fetched_at_unix_secs);
+        assert_eq!(
+            sample_quote(&mut directory.client(&transport), LookupMode::Offline)?,
+            updated
+        );
+        assert_eq!(transport.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn force_refresh_respects_rate_limit_and_leaves_cached_quote_available()
+    -> Result<(), ReferenceError> {
+        let transport = Arc::new(Transport::default());
+        let mut client = PoeNinjaClient::new(transport.clone());
+        let first = sample_quote(&mut client, LookupMode::Online)?;
+        transport.conditional_status.store(429, Ordering::Relaxed);
+        for _ in 0..2 {
+            let force = client.begin_refresh();
+            assert_eq!(
+                sample_quote(&mut client, force),
+                Err(ReferenceError::Status(429))
+            );
+        }
+        assert_eq!(sample_quote(&mut client, LookupMode::Online)?, first);
+        assert_eq!(transport.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 1);
+
+        let url = overview_url(&disk_market(), "Currency").0;
+        if let Some(entry) = client.cache.get_mut(&url) {
+            entry.fetched_at_unix_secs -= 120;
+        }
+        client.retry_at = Some(Instant::now());
+        transport.conditional_status.store(304, Ordering::Relaxed);
+        let force = client.begin_refresh();
+        let refreshed = sample_quote(&mut client, force)?;
+        assert!((refreshed.base_amount - first.base_amount).abs() < f64::EPSILON);
+        assert!(refreshed.fetched_at_unix_secs >= first.fetched_at_unix_secs);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 2);
         Ok(())
     }
 
@@ -1423,7 +1594,7 @@ mod tests {
         };
         assert!(
             client
-                .overview(&market("First"), "SkillGem", false, start)?
+                .overview(&market("First"), "SkillGem", LookupMode::Online, start)?
                 .is_some()
         );
         let expiry = start + TTL;
@@ -1432,21 +1603,22 @@ mod tests {
                 .overview(
                     &market("First"),
                     "SkillGem",
-                    true,
+                    LookupMode::Offline,
                     start + Duration::from_secs(599)
                 )?
                 .is_some()
         );
         assert!(
             client
-                .overview(&market("First"), "SkillGem", true, expiry)?
+                .overview(&market("First"), "SkillGem", LookupMode::Offline, expiry)?
                 .is_none()
         );
         assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 0);
-        let refreshed = client.overview(&market("First"), "SkillGem", false, expiry)?;
+        let refreshed =
+            client.overview(&market("First"), "SkillGem", LookupMode::Online, expiry)?;
         assert_eq!(
             refreshed
-                .and_then(|overview| overview.lines.first())
+                .and_then(|entry| entry.overview.lines.first())
                 .map(|row| row.name.as_str()),
             Some("Sample")
         );
@@ -1457,19 +1629,24 @@ mod tests {
         for i in 0..MAX_ENTRIES {
             assert!(
                 client
-                    .overview(&market(&format!("League {i}")), "SkillGem", false, later)?
+                    .overview(
+                        &market(&format!("League {i}")),
+                        "SkillGem",
+                        LookupMode::Online,
+                        later
+                    )?
                     .is_some()
             );
         }
         assert_eq!(client.cache.len(), MAX_ENTRIES);
         assert!(
             client
-                .overview(&market("First"), "SkillGem", true, later)?
+                .overview(&market("First"), "SkillGem", LookupMode::Offline, later)?
                 .is_none()
         );
         assert!(
             client
-                .overview(&market("League 0"), "SkillGem", true, later)?
+                .overview(&market("League 0"), "SkillGem", LookupMode::Offline, later)?
                 .is_some()
         );
         Ok(())
@@ -1484,14 +1661,14 @@ mod tests {
             game: GameVersion::Poe1,
             league: league.into(),
         };
-        client.overview(&market("Expired"), "SkillGem", false, start)?;
+        client.overview(&market("Expired"), "SkillGem", LookupMode::Online, start)?;
         client.overview(
             &market("Fresh"),
             "SkillGem",
-            false,
+            LookupMode::Online,
             start + Duration::from_secs(1),
         )?;
-        client.overview(&market("New"), "SkillGem", false, start + TTL)?;
+        client.overview(&market("New"), "SkillGem", LookupMode::Online, start + TTL)?;
 
         assert_eq!(client.cache.len(), 2);
         assert!(

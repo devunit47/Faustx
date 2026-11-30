@@ -71,7 +71,11 @@ pub enum Job {
         ids: Vec<String>,
         locale: Locale,
     },
-    ReferencePrice(MarketScope, Box<ParsedItem>),
+    ReferencePrice {
+        market: MarketScope,
+        item: Box<ParsedItem>,
+        force_refresh: bool,
+    },
     Catalog(GameVersion),
     CatalogFetched(GameVersion, Result<OfficialTradeData, TradeClientError>),
     WatchedRates {
@@ -531,20 +535,33 @@ fn execute(
                 consumed: ids.len().min(LISTINGS_PER_FETCH),
             })
         }
-        Job::ReferencePrice(market, item) => {
-            if service.exchange_snapshot(&market).is_none()
+        Job::ReferencePrice {
+            market,
+            item,
+            force_refresh,
+        } => {
+            let currency = item.rarity == faustx_core::ItemRarity::Currency;
+            let sync_exchange = currency && force_refresh;
+            if (sync_exchange || service.exchange_snapshot(&market).is_none())
                 && let Ok(now_unix_secs) = now()
             {
-                drop(service.load_cached_exchange(&SyncExchangeRequest {
+                let request = SyncExchangeRequest {
                     market: market.clone(),
                     now_unix_secs,
                     hours: TREND_HOURS,
-                }));
+                };
+                if (!sync_exchange || service.sync_exchange(&request).is_err())
+                    && service.exchange_snapshot(&market).is_none()
+                {
+                    drop(service.load_cached_exchange(&request));
+                }
             }
-            let price = if item.rarity == faustx_core::ItemRarity::Currency {
-                service.resolve_currency_appraisal(&market, &item)
-            } else {
-                service.resolve_reference_price(&market, ReferenceTarget::Item(&item), false)
+            let target = ReferenceTarget::Item(&item);
+            let price = match (currency, force_refresh) {
+                (true, true) => service.refresh_currency_appraisal(&market, &item),
+                (true, false) => service.resolve_currency_appraisal(&market, &item),
+                (false, true) => service.refresh_reference_price(&market, target),
+                (false, false) => service.resolve_reference_price(&market, target, false),
             };
             Ok(Output::ReferencePrice(price))
         }
@@ -873,13 +890,7 @@ fn watched_rates(
             Some((id, trend))
         })
         .collect();
-    let prices = currency_ids
-        .into_iter()
-        .filter_map(|id| {
-            let price = service.resolve_currency_reference(&market, &id).ok()?;
-            Some((id, price))
-        })
-        .collect();
+    let prices = service.resolve_watched_currency_references(&market, currency_ids, force_sync);
     Ok(WatchedRatesOutput {
         market,
         prices,
@@ -1214,7 +1225,11 @@ mod tests {
         );
         assert!(service.exchange_snapshot(&market).is_none());
         let output = execute(
-            Job::ReferencePrice(market.clone(), Box::new(item)),
+            Job::ReferencePrice {
+                market: market.clone(),
+                item: Box::new(item),
+                force_refresh: false,
+            },
             None,
             &mut service,
             &mut WorkflowWorker::new(Settings::default().active_leagues()),

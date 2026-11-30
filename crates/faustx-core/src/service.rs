@@ -22,9 +22,9 @@ use crate::http::{HttpTransport, UreqTransport};
 use crate::model::{GameVersion, ItemRarity, Locale, ParsedItem, TradeQuery};
 use crate::parser::{ParseError, parse_item_text};
 use crate::poe_ninja::{
-    PoeNinjaClient, ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceSource,
-    ReferenceTarget, RelatedReferencePrice, UnidentifiedCandidate, all_types, base_currency,
-    currency_types, poe2_unique_types, positive, preferred_types, related_items,
+    LookupMode, PoeNinjaClient, ReferenceError, ReferencePrice, ReferencePriceResult,
+    ReferenceSource, ReferenceTarget, RelatedReferencePrice, UnidentifiedCandidate, all_types,
+    base_currency, currency_types, poe2_unique_types, positive, preferred_types, related_items,
     static_group_types, unique_types,
 };
 use crate::query::{
@@ -409,15 +409,43 @@ impl CoreService {
         target: ReferenceTarget<'_>,
         offline: bool,
     ) -> Result<ReferencePriceResult, ReferenceError> {
+        let mode = if offline {
+            LookupMode::Offline
+        } else {
+            LookupMode::Online
+        };
+        self.resolve_reference_price_with_mode(market, target, mode)
+    }
+
+    /// Revalidates the reference overview even within its cache lifetime.
+    ///
+    /// # Errors
+    /// Returns an error when the reference is unavailable or revalidation fails.
+    pub fn refresh_reference_price(
+        &mut self,
+        market: &MarketScope,
+        target: ReferenceTarget<'_>,
+    ) -> Result<ReferencePriceResult, ReferenceError> {
+        let mode = self.poe_ninja.begin_refresh();
+        self.resolve_reference_price_with_mode(market, target, mode)
+    }
+
+    fn resolve_reference_price_with_mode(
+        &mut self,
+        market: &MarketScope,
+        target: ReferenceTarget<'_>,
+        mode: LookupMode,
+    ) -> Result<ReferencePriceResult, ReferenceError> {
+        let offline = mode == LookupMode::Offline;
         if let ReferenceTarget::Item(item) = target
             && item.is_unidentified_unique()
         {
             if item.game != market.game || market.league.trim().is_empty() {
                 return Err(ReferenceError::Unavailable);
             }
-            return self.reference_candidates(market, item, offline);
+            return self.reference_candidates(market, item, mode);
         }
-        let mut price = self.reference_quote(market, target, offline)?;
+        let mut price = self.reference_quote(market, target, mode)?;
         if price.name == price.base_currency && price.divine_amount.is_none() {
             self.complete_divine_rate(market, &mut price, offline);
         }
@@ -461,7 +489,29 @@ impl CoreService {
         market: &MarketScope,
         item: &ParsedItem,
     ) -> Result<ReferencePriceResult, ReferenceError> {
-        let mut price = self.reference_quote(market, ReferenceTarget::Item(item), false)?;
+        self.currency_appraisal(market, item, LookupMode::Online)
+    }
+
+    /// Revalidates the fallback overview for a currency appraisal.
+    ///
+    /// # Errors
+    /// Returns an error when the quote is unavailable or revalidation fails.
+    pub fn refresh_currency_appraisal(
+        &mut self,
+        market: &MarketScope,
+        item: &ParsedItem,
+    ) -> Result<ReferencePriceResult, ReferenceError> {
+        let mode = self.poe_ninja.begin_refresh();
+        self.currency_appraisal(market, item, mode)
+    }
+
+    fn currency_appraisal(
+        &mut self,
+        market: &MarketScope,
+        item: &ParsedItem,
+        mode: LookupMode,
+    ) -> Result<ReferencePriceResult, ReferenceError> {
+        let mut price = self.reference_quote(market, ReferenceTarget::Item(item), mode)?;
         if price.divine_amount.is_none() && price.name != "Divine Orb" {
             self.complete_divine_rate(market, &mut price, false);
         }
@@ -477,6 +527,37 @@ impl CoreService {
         market: &MarketScope,
         currency_id: &str,
     ) -> Result<ReferencePrice, ReferenceError> {
+        self.currency_reference(market, currency_id, LookupMode::Online)
+    }
+
+    /// Resolves watched rates, revalidating each shared fallback overview once per refresh.
+    #[must_use]
+    pub fn resolve_watched_currency_references(
+        &mut self,
+        market: &MarketScope,
+        currency_ids: impl IntoIterator<Item = String>,
+        force_refresh: bool,
+    ) -> HashMap<String, ReferencePrice> {
+        let mode = if force_refresh {
+            self.poe_ninja.begin_refresh()
+        } else {
+            LookupMode::Online
+        };
+        currency_ids
+            .into_iter()
+            .filter_map(|id| {
+                let price = self.currency_reference(market, &id, mode).ok()?;
+                Some((id, price))
+            })
+            .collect()
+    }
+
+    fn currency_reference(
+        &mut self,
+        market: &MarketScope,
+        currency_id: &str,
+        mode: LookupMode,
+    ) -> Result<ReferencePrice, ReferenceError> {
         let entry = self
             .catalog
             .currencies()
@@ -491,7 +572,7 @@ impl CoreService {
                 reference_currency_types(entry),
                 None,
                 None,
-                false,
+                mode,
             )?
         };
         if price.name != "Divine Orb" {
@@ -524,31 +605,42 @@ impl CoreService {
         &mut self,
         market: &MarketScope,
         item: &ParsedItem,
-        mut offline: bool,
+        mode: LookupMode,
     ) -> Result<ReferencePriceResult, ReferenceError> {
-        let unidentified_candidates: Vec<_> =
-            unidentified_unique_candidates(self.catalog.as_ref(), item)
-                .into_iter()
-                .take(4)
-                .map(|entry| {
-                    let categories = match market.game {
-                        GameVersion::Poe1 => unique_types(entry.category),
-                        GameVersion::Poe2 => poe2_unique_types(entry.category),
-                    };
-                    let base = entry.base_type.as_ref().map(|base| base.en);
-                    let price = self.poe_ninja.lookup_best_effort(
+        let mut offline = mode == LookupMode::Offline;
+        let unidentified_candidates = unidentified_unique_candidates(self.catalog.as_ref(), item)
+            .into_iter()
+            .take(4)
+            .map(|entry| {
+                let categories = match market.game {
+                    GameVersion::Poe1 => unique_types(entry.category),
+                    GameVersion::Poe2 => poe2_unique_types(entry.category),
+                };
+                let base = entry.base_type.as_ref().map(|base| base.en);
+                let price = if matches!(mode, LookupMode::Refresh(_)) {
+                    match self
+                        .poe_ninja
+                        .lookup(market, entry.name.en, categories, base, None, mode)
+                    {
+                        Ok(price) => Some(price),
+                        Err(ReferenceError::Unavailable) => None,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    self.poe_ninja.lookup_best_effort(
                         market,
                         entry.name.en,
                         categories,
                         base,
                         &mut offline,
-                    );
-                    UnidentifiedCandidate {
-                        name: entry.name.to_owned(),
-                        price,
-                    }
+                    )
+                };
+                Ok(UnidentifiedCandidate {
+                    name: entry.name.to_owned(),
+                    price,
                 })
-                .collect();
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if unidentified_candidates.is_empty() {
             Err(ReferenceError::Unavailable)
         } else {
@@ -562,7 +654,7 @@ impl CoreService {
         &mut self,
         market: &MarketScope,
         target: ReferenceTarget<'_>,
-        offline: bool,
+        mode: LookupMode,
     ) -> Result<ReferencePrice, ReferenceError> {
         let item = match target {
             ReferenceTarget::Item(item) if item.game == market.game => Some(item),
@@ -603,7 +695,7 @@ impl CoreService {
                 let name = format!("{english} (Level {level})");
                 return self
                     .poe_ninja
-                    .lookup(market, &name, &["UncutGems"], None, None, offline);
+                    .lookup(market, &name, &["UncutGems"], None, None, mode);
             }
             let base_type = (item.rarity == ItemRarity::Unique)
                 .then(|| {
@@ -627,7 +719,7 @@ impl CoreService {
             (english, categories, None)
         };
         self.poe_ninja
-            .lookup(market, name, categories, base_type, item, offline)
+            .lookup(market, name, categories, base_type, item, mode)
     }
 
     fn local_reference_price(
@@ -682,6 +774,10 @@ impl CoreService {
             } else {
                 ReferenceSource::OfficialExchange
             },
+            fetched_at_unix_secs: rates
+                .snapshot
+                .filter(|_| !custom)
+                .map(|snapshot| snapshot.latest_hour),
             base_amount,
             base_currency: base_currency(market.game).into(),
             divine_amount,
@@ -837,13 +933,20 @@ impl CoreService {
                 let (name, categories) =
                     Self::reference_name(self.catalog.as_ref(), market.game, query);
                 let quote = client
-                    .lookup(market, name, categories, None, None, true)
+                    .lookup(market, name, categories, None, None, LookupMode::Offline)
                     .ok()
                     .or_else(|| {
                         if offline || cache_only {
                             return None;
                         }
-                        match client.lookup(market, name, categories, None, None, false) {
+                        match client.lookup(
+                            market,
+                            name,
+                            categories,
+                            None,
+                            None,
+                            LookupMode::Online,
+                        ) {
                             Ok(quote) => Some(quote),
                             Err(ReferenceError::Unavailable) => None,
                             Err(_) => {

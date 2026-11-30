@@ -348,6 +348,7 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
         .map(quote)
         .unwrap();
     assert_eq!(price.source, ReferenceSource::OfficialExchange);
+    assert_eq!(price.fetched_at_unix_secs, Some(3_600));
     near(Some(price.base_amount), 200.0);
     near(
         core.convert_live_price(&market, 1.0, "divine", "chaos"),
@@ -366,6 +367,7 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
         .map(quote)
         .unwrap();
     assert_eq!(price.source, ReferenceSource::CustomRate);
+    assert_eq!(price.fetched_at_unix_secs, None);
     assert_eq!(price.note.as_deref(), Some("manual"));
     near(Some(price.base_amount), 125.0);
     near(

@@ -1,5 +1,6 @@
 mod conditions;
 mod exchange;
+mod freshness;
 mod history;
 mod preferences;
 mod price;
@@ -173,6 +174,7 @@ impl Overlay {
         if info.surface == Surface::Main {
             model.update(cx, |model, _| model.editing_bookmark = None);
         }
+        freshness::observe_age(cx);
         let log_path = SharedString::from(model.read(cx).workflow.log_path.clone());
         let inputs = Self::create_fields(log_path.clone(), model.read(cx).locale, window, cx);
         let mut subscriptions =
