@@ -275,17 +275,21 @@ impl Overlay {
                 Button::new("copy-stash-search")
                     .secondary()
                     .small()
-                    .label(tr(locale, "スタッシュ検索をコピー", "Copy stash search"))
+                    .label(tr(
+                        locale,
+                        "選択 Mod で所持品を検索（Ctrl+F 用）",
+                        "Find owned items by selected mods (Ctrl+F)",
+                    ))
                     .tooltip(tr(
                         locale,
-                        "選択した個別 Mod を、コピー元の言語で検索します",
-                        "Search for selected individual modifiers in the copied item's language",
+                        "選択した個別 Mod の検索文字列をコピー元の言語でコピーします。ゲームのスタッシュ検索欄（Ctrl+F）に貼り付けると、条件に合う手持ちアイテムがハイライトされます",
+                        "Copies a search string for the selected modifiers in the item's language. Paste it into the in-game stash search (Ctrl+F) to highlight matching items you own",
                     ))
                     .disabled(query.is_empty())
                     .on_click(cx.listener(move |overlay, _, _, cx| {
                         overlay.copy_price_text(
                             &query,
-                            Message::new("スタッシュ検索をコピーしました", "Stash search copied"),
+                            Message::new("所持品検索の文字列をコピーしました", "Stash search string copied"),
                             cx,
                         );
                     })),
