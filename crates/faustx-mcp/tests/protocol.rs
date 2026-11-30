@@ -108,6 +108,26 @@ fn query() -> Value {
     json!({"game":"poe1","status":"available","stats":[],"name":"Headhunter"})
 }
 
+#[test]
+fn appraisal_query_matches_the_app_golden_cases() {
+    let dir = TestDirectory::new().unwrap();
+    let transport = Arc::new(Official {
+        offline: true,
+        ..Official::default()
+    });
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../faustx-app/src/model/query_characterization.json"
+    ))
+    .unwrap();
+    for name in ["poe1_rare_automatic_en", "poe2_gem_en", "poe2_unique_ja"] {
+        let case = &cases[name];
+        let actual = call(&mut server, "build_trade_query", case["mcp"].clone());
+        assert_eq!(actual, case["output"], "{name}");
+    }
+    assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
+}
+
 fn core_with_rate() -> Result<CoreService, CustomRateError> {
     let mut core = CoreService::default();
     core.set_custom_rate(CustomRateEntry {

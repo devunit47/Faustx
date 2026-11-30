@@ -29,8 +29,8 @@ pub mod trade_import;
 pub mod whisper;
 
 pub use appraisal::{
-    SavedAppraisal, SavedAppraisalPreset, SavedAppraisalQueryShape, SavedAppraisalStatRow,
-    SavedEquipmentFilter, SavedEquipmentMetric,
+    AppraisalConditions, AppraisalMinimum, AppraisalRows, SavedAppraisal, SavedAppraisalPreset,
+    SavedAppraisalQueryShape, SavedAppraisalStatRow, SavedEquipmentFilter, SavedEquipmentMetric,
 };
 pub use bulk::{
     BulkAssessRequest, BulkLineInput, BulkValuationItem, BulkValuationReport, parse_bulk_text,

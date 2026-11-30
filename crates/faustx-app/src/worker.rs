@@ -64,8 +64,9 @@ impl Search {
 
 pub enum Job {
     Leagues(GameVersion),
-    Prices(Search, Locale),
+    Prices(Search, Locale, u64),
     FetchMorePrices {
+        request_id: u64,
         game: GameVersion,
         search_id: String,
         ids: Vec<String>,
@@ -89,6 +90,15 @@ pub enum Job {
     History(HistoryAction),
     Workflow(WorkflowJob),
     ActiveLeagues(ActiveLeagues),
+}
+
+impl Job {
+    pub fn trade_request_id(&self) -> Option<u64> {
+        match self {
+            Self::Prices(_, _, id) | Self::FetchMorePrices { request_id: id, .. } => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 pub enum SavedAction {
@@ -149,10 +159,20 @@ pub enum Event {
         warnings: Vec<String>,
     },
     Complete(Result<Output, JobError>),
+    TradeComplete(u64, Result<Output, JobError>),
     LeaguesSynced(GameVersion, Vec<String>),
     CatalogSynced(GameVersion, Dictionary, ImportReport, Option<String>),
     CatalogSyncFailed(GameVersion, JobError),
     Workflow(WorkflowUpdate),
+}
+
+impl Event {
+    fn complete(trade_request_id: Option<u64>, result: Result<Output, JobError>) -> Self {
+        match trade_request_id {
+            Some(id) => Self::TradeComplete(id, result),
+            None => Self::Complete(result),
+        }
+    }
 }
 
 pub struct PricesOutput {
@@ -372,13 +392,16 @@ fn run(
                 .execute(job, &mut service)
                 .is_ok_and(|update| events.unbounded_send(Event::Workflow(update)).is_ok()),
             Ok(job) => {
+                let trade_request_id = job.trade_request_id();
                 let result = execute(job, directory, &mut service, &mut workflow);
                 if let Err(error) = &result
                     && !forward_trade_rate_limit(events, &mut workflow, error)
                 {
                     break;
                 }
-                events.unbounded_send(Event::Complete(result)).is_ok()
+                events
+                    .unbounded_send(Event::complete(trade_request_id, result))
+                    .is_ok()
             }
             Err(mpsc::RecvTimeoutError::Timeout) => workflow
                 .tick(&mut service)
@@ -601,12 +624,13 @@ fn execute(
                 .map(|league| league.id)
                 .collect(),
         )),
-        Job::Prices(search, locale) => prices(service, directory, search, locale),
+        Job::Prices(search, locale, _) => prices(service, directory, search, locale),
         Job::FetchMorePrices {
             game,
             search_id,
             ids,
             locale,
+            ..
         } => {
             let listings = service.fetch_more_prices(game, &search_id, &ids, locale)?;
             Ok(Output::MorePrices {
@@ -1317,7 +1341,7 @@ mod tests {
         .unwrap();
         let bookmark = &store.folders[0].bookmarks[0];
         model.search_prices();
-        let Job::Prices(expected, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(expected, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected a search job");
         };
         let prices = PriceCheckResult {
@@ -1359,7 +1383,7 @@ mod tests {
             model.settings.auto_select_key_mods = true;
             let revision = model.item_revision;
             model.replay_search(replay);
-            let Job::Prices(restored, _) = jobs.try_recv().unwrap() else {
+            let Job::Prices(restored, _, _) = jobs.try_recv().unwrap() else {
                 unreachable!("expected a replay job");
             };
             assert_ne!(model.item_revision, revision);
@@ -1370,7 +1394,7 @@ mod tests {
             model.receive(Event::Complete(Err(JobError::Detail("fixture".into()))));
             model.update_trade_filters(|item| item.preset = AppraisalPreset::Finished);
             model.search_prices();
-            let Job::Prices(edited, _) = jobs.try_recv().unwrap() else {
+            let Job::Prices(edited, _, _) = jobs.try_recv().unwrap() else {
                 unreachable!("expected an edited search job");
             };
             assert_eq!(edited.query.stats[0].min, Some(55.));

@@ -59,12 +59,12 @@ impl BoundSpec {
                     min: None,
                     ..bounds
                 }
-                .effective_min(roll, selection.margin, negated, mode),
+                .effective_min(roll, selection.margin_fraction(), negated, mode),
                 Bound::Max => ModBounds {
                     max: None,
                     ..bounds
                 }
-                .effective_max(roll, selection.margin, mode),
+                .effective_max(roll, selection.margin_fraction(), mode),
             };
             Self {
                 explicit: bound.get(bounds),
