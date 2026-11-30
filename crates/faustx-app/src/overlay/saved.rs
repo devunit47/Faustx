@@ -1,7 +1,8 @@
 use faustx_core::{
     BookmarkPatch, SavedTradeBookmark, SavedTradeFolder, TargetPrice, TargetPricePatch,
+    trade_conditions::ConditionEdits,
 };
-use faustx_data::normalize;
+use faustx_data::{CatalogView, normalize};
 use gpui_kit::{
     Context, Div, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
     Window,
@@ -19,9 +20,10 @@ use gpui_kit::{
 };
 
 use super::{
-    Field, Overlay, SavedView, SelectionButton, active_palette, command_card, game_label, hint,
-    kind_tag, pill_badge, preview, section_body, section_card, section_header, segment, sub_card,
-    tr,
+    Field, Overlay, SavedView, SelectionButton, active_palette, command_card,
+    conditions::{ConditionDraft, ConditionEditor},
+    game_label, hint, kind_tag, pill_badge, preview, section_body, section_card, section_header,
+    segment, sub_card, tr,
 };
 use crate::{
     model::Model,
@@ -44,6 +46,8 @@ pub(super) struct BookmarkEdit {
     folder: Option<String>,
     follow_league: bool,
     alert_only_under_target: bool,
+    pub(super) conditions: Option<ConditionDraft>,
+    condition_error: Option<&'static str>,
 }
 
 impl Overlay {
@@ -712,6 +716,20 @@ impl Overlay {
         self.bookmark_edit.folder = Some(folder_id.to_owned());
         self.bookmark_edit.follow_league = bookmark.follow_active_league;
         self.bookmark_edit.alert_only_under_target = bookmark.alert_only_under_target;
+        self.bookmark_edit.conditions = if bookmark.query.raw_official_payload.is_some() {
+            let catalog = self.model.read(cx).dictionary.clone();
+            ConditionDraft::for_official_query(
+                &bookmark.query,
+                catalog
+                    .as_deref()
+                    .map(|catalog| catalog as &dyn CatalogView),
+                window,
+                cx,
+            )
+        } else {
+            None
+        };
+        self.bookmark_edit.condition_error = None;
         self.update_model(cx, |model| {
             model.editing_bookmark = Some(bookmark.id.clone());
         });
@@ -774,36 +792,72 @@ impl Overlay {
                         }),
                 ),
             )
+            .children(
+                self.bookmark_edit
+                    .conditions
+                    .as_ref()
+                    .map(|draft| draft.render(ConditionEditor::Bookmark, model, cx)),
+            )
+            .children(
+                self.bookmark_edit
+                    .condition_error
+                    .map(|error| hint(cx, error)),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Self::model_button(
-                            cx,
-                            "apply-bookmark",
-                            tr(locale, "変更を保存", "Save changes"),
-                            move |model| {
-                                model.save_action(SavedAction::Edit(id.clone(), patch.clone()));
-                            },
-                        )
-                        .disabled(
-                            !model.can_submit()
-                                || price.is_none()
-                                || self.value(Field::BookmarkTitle).trim().is_empty()
-                                || EDIT_FIELDS
-                                    .into_iter()
-                                    .any(|field| self.is_composing(field)),
-                        ),
+                        Button::new("apply-bookmark")
+                            .small()
+                            .label(tr(locale, "変更を保存", "Save changes"))
+                            .on_click(cx.listener(move |overlay, _, window, cx| {
+                                overlay.save_bookmark_edit(&id, patch.clone(), window, cx);
+                            }))
+                            .disabled(
+                                !model.can_submit()
+                                    || price.is_none()
+                                    || self.value(Field::BookmarkTitle).trim().is_empty()
+                                    || EDIT_FIELDS
+                                        .into_iter()
+                                        .any(|field| self.is_composing(field)),
+                            ),
                     )
-                    .child(Self::model_button(
-                        cx,
-                        "cancel-bookmark",
-                        tr(locale, "キャンセル", "Cancel"),
-                        |model| model.editing_bookmark = None,
-                    )),
+                    .child(
+                        Button::new("cancel-bookmark")
+                            .small()
+                            .label(tr(locale, "キャンセル", "Cancel"))
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                overlay.bookmark_edit = BookmarkEdit::default();
+                                overlay.update_model(cx, |model| model.editing_bookmark = None);
+                            })),
+                    ),
             )
+    }
+
+    fn save_bookmark_edit(
+        &mut self,
+        id: &str,
+        patch: BookmarkPatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edits = match &self.bookmark_edit.conditions {
+            Some(draft) => {
+                let Some(edits) = draft.edits(window, cx) else {
+                    return;
+                };
+                edits
+            }
+            None => ConditionEdits::default(),
+        };
+        let mut result = Ok(());
+        self.update_model(cx, |model| {
+            result = model.save_bookmark_edit(id, patch, &edits);
+        });
+        self.bookmark_edit.condition_error = result.err();
+        cx.notify();
     }
 
     fn bookmark_patch(&self, price: Option<TargetPricePatch>) -> BookmarkPatch {

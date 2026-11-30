@@ -24,6 +24,7 @@ pub mod stash_search;
 mod statistics;
 mod trade_categories;
 pub mod trade_client;
+pub mod trade_conditions;
 pub mod trade_import;
 pub mod whisper;
 

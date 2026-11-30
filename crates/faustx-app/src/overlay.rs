@@ -1,3 +1,5 @@
+#[path = "overlay/saved/conditions.rs"]
+mod conditions;
 mod exchange;
 mod history;
 mod preferences;

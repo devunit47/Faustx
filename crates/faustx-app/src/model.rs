@@ -17,15 +17,16 @@ use std::{
 
 use equipment::{EquipmentRow, equipment_rows};
 #[cfg(test)]
-use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
+use faustx_core::SavedTradeFolder;
 use faustx_core::{
-    FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope,
-    ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
-    SavedAppraisalQueryShape, SavedTradeStore, StatKind, TradeQuery, TradeStatus,
-    build_trade_query, compare_items, official_trade_url, parse_item_text,
+    BookmarkPatch, FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale,
+    MarketScope, ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
+    SavedAppraisalQueryShape, SavedTradeBookmark, SavedTradeStore, StatKind, TradeQuery,
+    TradeStatus, build_trade_query, compare_items, official_trade_url, parse_item_text,
     query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
+    trade_conditions::{ConditionEdits, apply_edits},
 };
 use faustx_data::CatalogView;
 use faustx_win32::open_url_in_browser;
@@ -2027,6 +2028,37 @@ impl Model {
             Job::Saved(action),
             Message::new("保存トレードを処理中…", "Working with saved trades…"),
         );
+    }
+
+    fn saved_bookmark(&self, id: &str) -> Option<&SavedTradeBookmark> {
+        self.local
+            .saved
+            .folders
+            .iter()
+            .flat_map(|folder| &folder.bookmarks)
+            .find(|bookmark| bookmark.id == id)
+    }
+
+    pub fn save_bookmark_edit(
+        &mut self,
+        id: &str,
+        mut patch: BookmarkPatch,
+        edits: &ConditionEdits,
+    ) -> Result<(), &'static str> {
+        if !edits.is_empty() {
+            let Some(query) = self.saved_bookmark(id).map(|bookmark| &bookmark.query) else {
+                return Err("保存トレードが見つかりません / The saved trade was not found.");
+            };
+            let mut updated = query.clone();
+            if let Some(payload) = &query.raw_official_payload {
+                updated.raw_official_payload = Some(apply_edits(payload, edits)?);
+            }
+            if updated != *query {
+                patch.query = Some(updated);
+            }
+        }
+        self.save_action(SavedAction::Edit(id.to_owned(), patch));
+        Ok(())
     }
 
     pub fn import_clipboard(&mut self, result: Result<Option<String>, String>) {
@@ -4574,6 +4606,143 @@ mod tests {
         assert!(replayed.appraisal.is_none());
     }
 
+    fn imported_bookmark_store(
+        payload: &serde_json::Value,
+        catalog: &dyn CatalogView,
+    ) -> (SavedTradeStore, String) {
+        let imported = faustx_core::trade_import::parse_trade_import(
+            &payload.to_string(),
+            GameVersion::Poe1,
+            Locale::En,
+            catalog,
+        )
+        .unwrap();
+        let mut store = SavedTradeStore::default();
+        let folder = store.create_folder("Imported").unwrap();
+        let id = store
+            .add_bookmark(
+                &folder,
+                SavedTradeBookmark {
+                    id: String::new(),
+                    title: imported.title,
+                    game: GameVersion::Poe1,
+                    league: "Standard".into(),
+                    query: imported.query,
+                    appraisal: None,
+                    tags: vec![],
+                    note: String::new(),
+                    target_price_note: "unchanged".into(),
+                    follow_active_league: false,
+                    target_price: None,
+                    alert_only_under_target: false,
+                },
+            )
+            .unwrap();
+        (store, id)
+    }
+
+    #[test]
+    fn edited_official_bookmark_round_trips_through_storage_and_replay() {
+        use faustx_core::trade_conditions::{ConditionField, GroupEdits, StatEdits};
+        use serde_json::json;
+
+        let (mut model, jobs) = ready_model();
+        let directory = crate::settings::tests::TestDirectory::new().unwrap();
+        let saved_path = directory.0.join(SAVED_FILE);
+        let catalog = Catalog::builtin_seed();
+        let payload = json!({
+            "query": {
+                "status": {"option": "online"},
+                "stats": [{"type": "weight", "value": {"min": 5}, "filters": [
+                    {"id": "explicit.fixture", "value": {"weight": 1}}
+                ]}],
+                "filters": {"misc_filters": {"filters": {"corrupted": {"option": "false"}}}}
+            },
+            "sort": {"price": "desc"}
+        });
+        let (mut store, id) = imported_bookmark_store(&payload, &catalog);
+        model.local.saved = store.clone();
+        model.editing_bookmark = Some(id.clone());
+        model.workflow.watched.insert(id.clone());
+        let edits = ConditionEdits {
+            status: [(ConditionField::Option, Some("any".into()))].into(),
+            groups: [(
+                0,
+                GroupEdits {
+                    row: StatEdits {
+                        values: [(ConditionField::Min, Some("15".into()))].into(),
+                        ..StatEdits::default()
+                    },
+                    filters: [(
+                        0,
+                        StatEdits {
+                            values: [(ConditionField::Weight, Some("2.5".into()))].into(),
+                            ..StatEdits::default()
+                        },
+                    )]
+                    .into(),
+                },
+            )]
+            .into(),
+            ..ConditionEdits::default()
+        };
+        let invalid = ConditionEdits {
+            price: [(ConditionField::Max, Some("-1".into()))].into(),
+            ..ConditionEdits::default()
+        };
+        assert!(
+            model
+                .save_bookmark_edit(&id, BookmarkPatch::default(), &invalid)
+                .is_err()
+        );
+        assert!(jobs.try_recv().is_err());
+        model
+            .save_bookmark_edit(
+                &id,
+                BookmarkPatch {
+                    title: Some("Updated title".into()),
+                    ..BookmarkPatch::default()
+                },
+                &edits,
+            )
+            .unwrap();
+        let Job::Saved(SavedAction::Edit(edited, patch)) = jobs.try_recv().unwrap() else {
+            unreachable!("expected bookmark edit job");
+        };
+        assert_eq!(id, edited);
+        store.update_bookmark(&edited, patch).unwrap();
+        store.save_to_path(&saved_path).unwrap();
+        let store = SavedTradeStore::load_from_path(&saved_path).unwrap();
+        assert_eq!(store.schema_version, 1);
+        model.receive(Event::Complete(Ok(Output::Saved {
+            store,
+            imported: None,
+            edited_id: Some(edited),
+        })));
+        assert!(model.editing_bookmark.is_none());
+        assert!(model.workflow.watched.contains(&id));
+        let bookmark = model.saved_bookmarks("").next().unwrap().1;
+        assert_eq!(bookmark.target_price_note, "unchanged");
+        model.replay_search(Search {
+            league: bookmark
+                .effective_league(model.active_league(bookmark.game))
+                .to_owned(),
+            title: bookmark.title.clone(),
+            query: bookmark.query.clone(),
+            appraisal: bookmark.appraisal.clone(),
+        });
+        let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected replay search job");
+        };
+        let mut expected = payload;
+        expected["query"]["status"]["option"] = json!("any");
+        expected["query"]["stats"][0]["value"]["min"] = json!(15);
+        expected["query"]["stats"][0]["filters"][0]["value"]["weight"] = json!(2.5);
+        assert_eq!(replayed.query.to_official_payload(&catalog), expected);
+        assert_eq!(replayed.title, "Updated title");
+        assert_eq!(replayed.league, "Standard");
+    }
+
     #[test]
     fn deleting_a_folder_clears_filter_and_editor_after_persistence() {
         let (mut model, jobs) = ready_model();
@@ -4872,7 +5041,7 @@ mod tests {
         ))));
         store.update_bookmark(
             &id,
-            faustx_core::BookmarkPatch {
+            BookmarkPatch {
                 folder_id: Some(target.clone()),
                 ..Default::default()
             },
