@@ -41,6 +41,7 @@ struct TradeItem {
     #[serde(rename = "type")]
     base: String,
     name: Option<String>,
+    text: Option<String>,
     disc: Option<String>,
     flags: Option<ItemFlags>,
 }
@@ -58,6 +59,22 @@ impl TradeItem {
 
     fn name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.base)
+    }
+
+    fn numeric_type(&self) -> Option<&str> {
+        (self.name.is_none()
+            && !self.base.is_empty()
+            && self.base.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(self.base.as_str())
+    }
+
+    fn display_name(&self) -> &str {
+        if self.numeric_type().is_some()
+            && let Some(text) = self.text.as_deref().filter(|text| !text.trim().is_empty())
+        {
+            return text;
+        }
+        self.name()
     }
 
     fn same_shape(&self, other: &Self) -> bool {
@@ -181,11 +198,15 @@ fn import_items(game: GameVersion, en: &Snapshot, ja: &Snapshot) -> (Vec<ItemEnt
                 }),
                 kind: item_kind(&group.id, entry.is_unique()),
                 category: trade_category(game, &group.id).to_owned(),
-                name: LocalizedText::new(ja.map_or("", TradeItem::name), entry.name()),
+                name: LocalizedText::new(
+                    ja.map_or("", TradeItem::display_name),
+                    entry.display_name(),
+                ),
                 base_type: base
                     .map(|base| LocalizedText::new(ja.map_or("", |item| &item.base), base)),
                 aliases: Vec::new(),
                 discriminator: entry.disc.clone(),
+                trade_type: entry.numeric_type().map(str::to_owned),
             });
         }
     }
@@ -612,6 +633,7 @@ fn merge_item(current: &mut ItemEntry, incoming: ItemEntry) {
     }
     current.kind = incoming.kind;
     current.discriminator = incoming.discriminator;
+    current.trade_type = incoming.trade_type;
 }
 
 fn merge_stat(current: &mut StatEntry, incoming: StatEntry) {
@@ -810,6 +832,111 @@ mod tests {
     }
 
     const EMPTY: &str = r#"{"result":[]}"#;
+
+    #[test]
+    fn sync_replaces_numeric_labels_in_old_catalog_and_preserves_ids() {
+        let legacy = r#"{"result":[
+            {"id":"currency","entries":[{"type":"10021","disc":"scrying_orb"}]},
+            {"id":"map","entries":[{"type":"10021","disc":"blighted"},{"type":"10021","disc":"uberblighted"}]}
+        ]}"#;
+        let en = r#"{"result":[
+            {"id":"currency","entries":[{"type":"10021","text":"Scrying Orb (Strand)","disc":"scrying_orb"}]},
+            {"id":"map","entries":[
+                {"type":"10021","text":"Blighted Map (Strand)","disc":"blighted"},
+                {"type":"10021","text":"Blight-ravaged Map (Strand)","disc":"uberblighted"}
+            ]}
+        ]}"#;
+        let ja = r#"{"result":[
+            {"id":"map","entries":[
+                {"type":"10021","text":"荒廃に侵されたマップ (海岸)","disc":"uberblighted"},
+                {"type":"10021","text":"荒廃したマップ (海岸)","disc":"blighted"}
+            ]},
+            {"id":"currency","entries":[{"type":"10021","text":"占術のオーブ (海岸)","disc":"scrying_orb"}]}
+        ]}"#;
+        let (old_catalog, _) = join_items(legacy, legacy, EMPTY, EMPTY);
+        let mut old_json = serde_json::to_value(&old_catalog).unwrap();
+        for row in old_json["items"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("trade_type");
+        }
+        let mut catalog = Catalog::read_json(old_json.to_string().as_bytes()).unwrap();
+
+        let data = |items| TradeData {
+            items,
+            stats: EMPTY,
+            static_data: EMPTY,
+        };
+        let report = catalog
+            .merge_trade_data(GameVersion::Poe1, data(en), data(ja))
+            .unwrap();
+        assert_eq!(report.unpaired_items, 0);
+        assert_eq!(catalog.items.len(), 3);
+        let index = crate::CrossLocaleIndex::new(&catalog);
+        for (group, disc, en, ja) in [
+            (
+                "currency",
+                "scrying_orb",
+                "Scrying Orb (Strand)",
+                "占術のオーブ (海岸)",
+            ),
+            (
+                "map",
+                "blighted",
+                "Blighted Map (Strand)",
+                "荒廃したマップ (海岸)",
+            ),
+            (
+                "map",
+                "uberblighted",
+                "Blight-ravaged Map (Strand)",
+                "荒廃に侵されたマップ (海岸)",
+            ),
+        ] {
+            let id = format!("{group}:5:10021:0::{disc}");
+            let row = catalog.items.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.trade_type.as_deref(), Some("10021"));
+            assert_eq!(row.discriminator.as_deref(), Some(disc));
+            let name = LocalizedText::new(ja, en);
+            assert_eq!(row.name, name);
+            for query in [en, ja] {
+                let hits = index.lookup(&crate::LookupRequest {
+                    query: query.into(),
+                    ..crate::LookupRequest::default()
+                });
+                assert!(hits.iter().any(|hit| hit.id == id && hit.text == name));
+            }
+        }
+        assert!(
+            index
+                .lookup(&crate::LookupRequest {
+                    query: "10021".into(),
+                    ..crate::LookupRequest::default()
+                })
+                .is_empty()
+        );
+        let mut saved = Vec::new();
+        catalog.write_json(&mut saved).unwrap();
+        assert_eq!(Catalog::read_json(saved.as_slice()).unwrap(), catalog);
+    }
+
+    #[test]
+    fn uses_text_only_for_unnamed_numeric_types_with_labels() {
+        let items = r#"{"result":[{"id":"map","entries":[
+            {"type":"Strand","text":"Map (Strand)"},
+            {"type":"10021","name":"Unique Strand","text":"Map (Strand)"},
+            {"type":"12635","text":" "},
+            {"type":"","text":"Empty type"}
+        ]}]}"#;
+        let (catalog, missed) = join_items(items, items, EMPTY, EMPTY);
+        assert_eq!(missed, 0);
+        assert_eq!(
+            catalog
+                .items
+                .iter()
+                .map(|row| row.name.en.as_str())
+                .collect::<Vec<_>>(),
+            ["Strand", "Unique Strand", "12635", ""],
+        );
+    }
 
     #[test]
     fn matches_static_ids_without_sliding_over_missing_or_reordered_cards() {

@@ -285,6 +285,7 @@ fn item(
         base_type,
         aliases: Vec::new(),
         discriminator: None,
+        trade_type: None,
     }
 }
 

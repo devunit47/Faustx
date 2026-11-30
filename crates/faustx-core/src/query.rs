@@ -309,9 +309,10 @@ impl TradeQuery {
             "stats": self.stat_groups()
         });
         if let Some(item) = item {
+            let option = item.trade_type.as_deref().unwrap_or(&item.name.en);
             let selector = item.discriminator.as_ref().map_or_else(
-                || json!(item.name.en),
-                |disc| json!({ "option": item.name.en, "discriminator": disc }),
+                || json!(option),
+                |disc| json!({ "option": option, "discriminator": disc }),
             );
             let key = if item.kind == ItemKind::Unique {
                 "name"
@@ -446,7 +447,7 @@ impl TradeQuery {
             return true;
         };
         let japanese = if let Some(entry) = self.catalog_item(catalog) {
-            Some(entry.name.ja.as_str())
+            Some(entry.trade_type.as_deref().unwrap_or(&entry.name.ja))
         } else if let Some(entry) = self.catalog_currency(catalog) {
             Some(entry.name.ja.as_str())
         } else {
@@ -776,6 +777,40 @@ mod tests {
             query.equipment.armour = bounds;
             assert!(!query.has_valid_stat_filters());
         }
+    }
+
+    #[test]
+    fn dictionary_searches_keep_numeric_type_in_api_and_japanese_browser_payloads() {
+        let en = faustx_data::TradeData {
+            items: r#"{"result":[{"id":"map","entries":[
+                {"type":"10021","text":"Blighted Map (Strand)","disc":"blighted"}
+            ]}]}"#,
+            stats: r#"{"result":[]}"#,
+            static_data: r#"{"result":[]}"#,
+        };
+        let ja = faustx_data::TradeData {
+            items: r#"{"result":[{"id":"map","entries":[
+                {"type":"10021","text":"荒廃したマップ (海岸)","disc":"blighted"}
+            ]}]}"#,
+            ..en
+        };
+        let mut catalog = Catalog::default();
+        catalog.merge_trade_data(GameVersion::Poe1, en, ja).unwrap();
+        let hits =
+            faustx_data::CrossLocaleIndex::new(&catalog).lookup(&faustx_data::LookupRequest {
+                query: "荒廃したマップ".into(),
+                ..faustx_data::LookupRequest::default()
+            });
+        let query = query_from_lookup_hit(&hits[0], &catalog).unwrap();
+        let payload = query.to_official_payload(&catalog);
+        assert_eq!(
+            payload["query"]["type"],
+            json!({"option": "10021", "discriminator": "blighted"}),
+        );
+        assert_eq!(
+            query.official_browser_url(&catalog, Locale::Ja, "Standard", None),
+            official_trade_query_url(GameVersion::Poe1, Locale::Ja, "Standard", &payload),
+        );
     }
 
     #[test]

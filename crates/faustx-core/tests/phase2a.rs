@@ -681,6 +681,7 @@ fn english_and_japanese_lookup_hits_build_official_item_currency_and_stat_querie
         base_type: None,
         aliases: Vec::new(),
         discriminator: None,
+        trade_type: None,
     });
     let service = CoreService::new(catalog);
     let mut request = LookupRequest {

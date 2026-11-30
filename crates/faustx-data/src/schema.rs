@@ -66,6 +66,9 @@ pub struct ItemEntry {
     /// Official search option discriminator for variants such as legacy uniques.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discriminator: Option<String>,
+    /// Official type selector when the API supplies a numeric type and a separate label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_type: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

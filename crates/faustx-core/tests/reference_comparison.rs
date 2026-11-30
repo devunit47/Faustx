@@ -192,6 +192,7 @@ fn unidentified_catalog(game: GameVersion) -> Catalog {
             )),
             aliases: Vec::new(),
             discriminator: None,
+            trade_type: None,
         });
     }
     let mut excluded = catalog.items[0].clone();
@@ -530,6 +531,7 @@ fn poe2_reference_translates_names_and_reuses_rates_and_related_quotes() {
         base_type: None,
         aliases: Vec::new(),
         discriminator: None,
+        trade_type: None,
     });
     let mut core = CoreService::with_transport(catalog, transport.clone(), None);
     let market = MarketScope {
