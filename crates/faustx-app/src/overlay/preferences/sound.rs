@@ -13,7 +13,7 @@ use gpui_kit::{
     div, px,
 };
 
-use super::{Model, Overlay, hint, tr};
+use super::{Model, Overlay, setting_group, setting_hint, setting_row, tr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -124,9 +124,10 @@ impl SoundControls {
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(hint(cx, format!("{label} · {value}")))
-            .child(
+            .gap_1p5()
+            .child(setting_row(
+                label,
+                Some(setting_hint(cx, value)),
                 div()
                     .flex()
                     .items_center()
@@ -154,9 +155,11 @@ impl SoundControls {
                                 overlay.step_alert_volume(true, window, cx);
                             })),
                     ),
-            )
-            .children(
-                AlertSound::ALL.map(|sound| self.sound_row(sound, model, native_available, cx)),
+            ))
+            .child(
+                setting_group(tr(locale, "通知音の割り当て", "Sounds by event")).children(
+                    AlertSound::ALL.map(|sound| self.sound_row(sound, model, native_available, cx)),
+                ),
             )
     }
 
@@ -186,19 +189,19 @@ impl SoundControls {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().child(name))
-            .child(
-                hint(
-                    cx,
-                    path.unwrap_or(tr(locale, "内蔵チャイム", "Built-in chime"))
-                        .to_owned(),
-                )
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis_middle(),
-            )
-            .child(
+            .child(setting_row(
+                name,
+                Some(
+                    setting_hint(
+                        cx,
+                        path.unwrap_or(tr(locale, "内蔵チャイム", "Built-in chime"))
+                            .to_owned(),
+                    )
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle(),
+                ),
                 div()
                     .flex()
                     .flex_wrap()
@@ -232,8 +235,8 @@ impl SoundControls {
                                 overlay.preview_alert_sound(sound, cx);
                             })),
                     ),
-            )
-            .children(status.map(|status| hint(cx, status.text(locale))))
+            ))
+            .children(status.map(|status| setting_hint(cx, status.text(locale))))
     }
 }
 
