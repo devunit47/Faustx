@@ -140,33 +140,7 @@ impl Overlay {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        Self::clipboard_button(
-                            cx,
-                            "import-official-trade",
-                            tr(locale, "URL / JSON 取込", "Import URL / JSON"),
-                            Model::import_official_clipboard,
-                        )
-                        .disabled(!model.can_submit()),
-                    )
-                    .child(
-                        Self::clipboard_button(
-                            cx,
-                            "import-bookmarks",
-                            tr(locale, "インポート", "Import"),
-                            Model::import_clipboard,
-                        )
-                        .disabled(!model.can_submit()),
-                    )
-                    .child(
-                        Self::model_button(
-                            cx,
-                            "export-bookmarks",
-                            tr(locale, "JSON コピー", "Copy JSON"),
-                            move |model| model.save_action(SavedAction::Export(game, None)),
-                        )
-                        .disabled(!model.can_submit()),
-                    ),
+                    .children(Self::transfer_buttons(model, cx)),
             )
             .children(
                 self.collapsible
@@ -204,6 +178,49 @@ impl Overlay {
             ))
         });
         panel.child(section_card(palette).children(empty).children(rows))
+    }
+
+    fn transfer_buttons(model: &Model, cx: &Context<Self>) -> Vec<Button> {
+        let locale = model.locale;
+        let game = model.market.game;
+        vec![
+            Self::clipboard_button(
+                cx,
+                "import-official-trade",
+                tr(locale, "公式トレードを追加", "Add Official Trade"),
+                Model::import_official_clipboard,
+            )
+            .tooltip(tr(
+                locale,
+                "クリップボードの公式 Trade の検索 URL（検索条件付き）または検索 JSON を、\n保存トレードとして 1 件追加します。\n保存先は選択中のフォルダ（未選択なら「取込」フォルダ）です。\n検索 ID だけの URL は条件を復元できません。",
+                "Add one saved trade from an official Trade search URL (with filters)\nor search JSON in the clipboard.\nIt goes to the selected folder, or the \"Imported\" folder if none is selected.\nURLs with only a search ID cannot be restored.",
+            ))
+            .disabled(!model.can_submit()),
+            Self::clipboard_button(
+                cx,
+                "import-bookmarks",
+                tr(locale, "バックアップを取込", "Merge Backup"),
+                Model::import_clipboard,
+            )
+            .tooltip(tr(
+                locale,
+                "「バックアップをコピー」やフォルダの「JSON」でコピーした保存トレードの JSON を\nクリップボードから読み込み、今の保存トレードに追加（マージ）します。\n既存の保存トレードは消えません。",
+                "Read saved-trades JSON copied with \"Copy Backup\" or a folder's \"JSON\" button\nfrom the clipboard and merge it into your saved trades.\nExisting saved trades are kept.",
+            ))
+            .disabled(!model.can_submit()),
+            Self::model_button(
+                cx,
+                "export-bookmarks",
+                tr(locale, "バックアップをコピー", "Copy Backup"),
+                move |model| model.save_action(SavedAction::Export(game, None)),
+            )
+            .tooltip(tr(
+                locale,
+                "表示中のゲームの保存トレード（全フォルダ）を JSON でクリップボードにコピーします。\nバックアップや別 PC への移行に使い、「バックアップを取込」で読み込めます。",
+                "Copy all saved trades (every folder) for the current game to the clipboard as JSON.\nUse it for backups or moving to another PC; load it with \"Merge Backup\".",
+            ))
+            .disabled(!model.can_submit()),
+        ]
     }
 
     pub(super) fn bookmark_filter_label(locale: faustx_core::Locale) -> &'static str {
@@ -438,8 +455,8 @@ impl Overlay {
                 } else {
                     tr(
                         locale,
-                        "新規保存と公式 URL / JSON 取込の保存先に指定",
-                        "Set as destination for new saves and official URL / JSON imports",
+                        "新規保存と「公式トレードを追加」の保存先に指定",
+                        "Set as destination for new saves and \"Add Official Trade\"",
                     )
                 })
                 .disabled(!model.can_submit()),
@@ -451,8 +468,8 @@ impl Overlay {
                 .ghost()
                 .tooltip(tr(
                     locale,
-                    "このフォルダを JSON コピー",
-                    "Copy this folder as JSON",
+                    "このフォルダだけを JSON でコピー（「バックアップを取込」で読み込めます）",
+                    "Copy only this folder as JSON (load it with \"Merge Backup\")",
                 ))
                 .disabled(!model.can_submit()),
             )

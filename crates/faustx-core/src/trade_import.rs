@@ -26,7 +26,7 @@ const INVALID_URL: &str = "公式 Trade URL を貼り付けてください / Pas
 const MISSING_QUERY: &str = "検索 ID だけでは条件を取得できません。公式サイトで検索条件を開き、表示された URL をそのままコピーするか、検索 JSON を貼り付けてください / A search ID alone has no criteria. Open the search filters on the official site and copy the URL as shown, or paste search JSON.";
 const INVALID_JSON: &str = "公式検索 JSON が無効です / Invalid official search JSON.";
 const EMPTY_INPUT: &str = "入力が空です / The input is empty.";
-const SAVED_TRADES_JSON: &str = "保存トレードの JSON です。「インポート」を使用してください / This is a saved trades JSON. Use Import instead.";
+const SAVED_TRADES_JSON: &str = "保存トレードの JSON です。「バックアップを取込」を使用してください / This is a saved trades JSON. Use Merge Backup instead.";
 const EMPTY_QUERY: &str = "検索条件が空のため取り込めません。公式サイトで条件を設定した URL または検索 JSON をコピーしてください / Cannot import an empty search. Copy a URL or search JSON with at least one filter.";
 const QUERY_KEYS: [&str; 7] = [
     "name", "type", "term", "status", "stats", "filters", "category",
