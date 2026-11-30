@@ -130,8 +130,8 @@ pub struct Overlay {
     purchase_expiry: Option<(Instant, gpui_kit::Task<()>)>,
     bookmark_edit: saved::BookmarkEdit,
     external_conditions: price::ExternalConditions,
-    confirming_folder: Option<String>,
-    collapsed_folders: HashSet<String>,
+    confirming_folder: Option<(GameVersion, String)>,
+    collapsed_folders: HashSet<(GameVersion, String)>,
     collapsible: CollapsibleControls,
     currency_registration: exchange::CurrencyRegistration,
     model: Entity<Model>,
@@ -1628,7 +1628,19 @@ fn tr(locale: Locale, ja: &'static str, en: &'static str) -> &'static str {
     }
 }
 
-fn game_label(game: GameVersion) -> &'static str {
+fn game_color(game: GameVersion, palette: theme::Palette) -> u32 {
+    let colors = palette.categories();
+    match game {
+        GameVersion::Poe1 => colors.poe1,
+        GameVersion::Poe2 => colors.poe2,
+    }
+}
+
+fn game_tag(game: GameVersion, palette: theme::Palette) -> Div {
+    kind_tag(game_label(game), game_color(game, palette), palette).font_semibold()
+}
+
+pub(crate) fn game_label(game: GameVersion) -> &'static str {
     match game {
         GameVersion::Poe1 => "PoE 1",
         GameVersion::Poe2 => "PoE 2",

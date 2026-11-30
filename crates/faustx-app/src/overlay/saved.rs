@@ -1,6 +1,6 @@
 use faustx_core::{
-    BookmarkPatch, SavedTradeBookmark, SavedTradeFolder, TargetPrice, TargetPricePatch,
-    trade_conditions::ConditionEdits,
+    BookmarkPatch, GameVersion, SavedTradeBookmark, SavedTradeFolder, TargetPrice,
+    TargetPricePatch, trade_conditions::ConditionEdits,
 };
 use faustx_data::{CatalogView, normalize};
 use gpui_kit::{
@@ -22,8 +22,8 @@ use gpui_kit::{
 use super::{
     Field, Overlay, SavedView, SelectionButton, active_palette, command_card,
     conditions::{ConditionDraft, ConditionEditor},
-    game_label, hint, kind_tag, pill_badge, preview, section_body, section_card, section_header,
-    segment, sub_card, tr,
+    game_color, game_tag, hint, kind_tag, pill_badge, preview, section_body, section_card,
+    section_header, segment, striped_row, sub_card, tr,
 };
 use crate::{
     model::Model,
@@ -108,7 +108,8 @@ impl Overlay {
         let locale = model.locale;
         let query = self.value(Field::BookmarkFilter).trim();
         let searching = !query.is_empty();
-        let folders = &model.local.saved.folders;
+        let game = model.market.game;
+        let folders = &model.local.saved.get(game).folders;
         let palette = active_palette(model);
         let controls = section_body()
             .gap_1()
@@ -118,6 +119,7 @@ impl Overlay {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
+                    .child(game_tag(game, palette).flex_shrink_0())
                     .child(
                         div().flex_1().min_w(px(180.)).child(
                             Input::new(self.input(Field::BookmarkFilter))
@@ -161,7 +163,7 @@ impl Overlay {
                             cx,
                             "export-bookmarks",
                             tr(locale, "JSON コピー", "Copy JSON"),
-                            |model| model.save_action(SavedAction::Export(None)),
+                            move |model| model.save_action(SavedAction::Export(game, None)),
                         )
                         .disabled(!model.can_submit()),
                     ),
@@ -193,7 +195,7 @@ impl Overlay {
                 if searching {
                     tr(
                         locale,
-                        "検索に一致する保存トレードがありません。",
+                        "条件に一致する保存トレードがありません。",
                         "No matching saved trades.",
                     )
                 } else {
@@ -216,6 +218,7 @@ impl Overlay {
         model
             .local
             .saved
+            .get(model.market.game)
             .folders
             .iter()
             .map(|folder| folder.bookmarks.len())
@@ -224,6 +227,7 @@ impl Overlay {
 
     fn folder_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let game = model.market.game;
         let title = self.value(Field::FolderTitle).trim().to_owned();
         let create = Button::new("create-folder")
             .small()
@@ -233,7 +237,7 @@ impl Overlay {
             )
             .on_click(cx.listener(move |overlay, _, _, cx| {
                 overlay.update_model(cx, |model| {
-                    model.save_action(SavedAction::CreateFolder(title.clone()));
+                    model.save_action(SavedAction::CreateFolder(game, title.clone()));
                 });
             }));
         sub_card(active_palette(model))
@@ -270,8 +274,15 @@ impl Overlay {
     ) -> Div {
         let locale = model.locale;
         let palette = active_palette(model);
-        let forced_open = folder_forced_open(folder, searching, model.editing_bookmark.as_deref());
-        let expanded = forced_open || !self.collapsed_folders.contains(&folder.id);
+        let game = model.market.game;
+        let editing = model
+            .editing_bookmark
+            .as_ref()
+            .filter(|(editing_game, _)| *editing_game == game)
+            .map(|(_, id)| id.as_str());
+        let forced_open = folder_forced_open(folder, searching, editing);
+        let key = (game, folder.id.clone());
+        let expanded = forced_open || !self.collapsed_folders.contains(&key);
         let count = if searching {
             format!("{}/{}", bookmarks.len(), folder.bookmarks.len())
         } else {
@@ -280,9 +291,13 @@ impl Overlay {
         let watched = folder
             .bookmarks
             .iter()
-            .filter(|bookmark| model.workflow.watched.contains(&bookmark.id))
+            .filter(|bookmark| {
+                model
+                    .workflow
+                    .watched
+                    .contains(&(bookmark.game, bookmark.id.clone()))
+            })
             .count();
-        let toggle_id = folder.id.clone();
         let toggle_label = if expanded {
             tr(locale, "フォルダを折りたたむ", "Collapse folder")
         } else {
@@ -340,8 +355,8 @@ impl Overlay {
             )
             .disabled(forced_open)
             .on_click(cx.listener(move |overlay, _, _, cx| {
-                if !overlay.collapsed_folders.remove(&toggle_id) {
-                    overlay.collapsed_folders.insert(toggle_id.clone());
+                if !overlay.collapsed_folders.remove(&key) {
+                    overlay.collapsed_folders.insert(key.clone());
                 }
                 cx.notify();
             }));
@@ -389,11 +404,12 @@ impl Overlay {
 
     fn folder_actions(&self, model: &Model, folder: &SavedTradeFolder, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let game = model.market.game;
         let destination_id = folder.id.clone();
-        let destination = model.saved_folder.as_ref() == Some(&folder.id);
+        let destination = model.saved_folder(game) == Some(folder.id.as_str());
         let export_id = folder.id.clone();
-        let delete_id = folder.id.clone();
-        let confirming = self.confirming_folder.as_ref() == Some(&folder.id);
+        let delete_key = (game, folder.id.clone());
+        let confirming = self.confirming_folder.as_ref() == Some(&delete_key);
         div()
             .flex()
             .flex_wrap()
@@ -406,8 +422,9 @@ impl Overlay {
                     "save-to-folder",
                     tr(locale, "保存先", "Save here"),
                     move |model| {
-                        model.saved_folder = (model.saved_folder.as_ref() != Some(&destination_id))
+                        let next = (model.saved_folder(game) != Some(destination_id.as_str()))
                             .then(|| destination_id.clone());
+                        model.set_saved_folder(game, next);
                     },
                 )
                 .ghost()
@@ -421,15 +438,15 @@ impl Overlay {
                 } else {
                     tr(
                         locale,
-                        "新規保存と URL / JSON 取込の保存先に指定",
-                        "Set as destination for new saves and URL / JSON imports",
+                        "新規保存と公式 URL / JSON 取込の保存先に指定",
+                        "Set as destination for new saves and official URL / JSON imports",
                     )
                 })
                 .disabled(!model.can_submit()),
             )
             .child(
                 Self::model_button(cx, "export-folder", "JSON", move |model| {
-                    model.save_action(SavedAction::Export(Some(export_id.clone())));
+                    model.save_action(SavedAction::Export(game, Some(export_id.clone())));
                 })
                 .ghost()
                 .tooltip(tr(
@@ -450,13 +467,16 @@ impl Overlay {
                     })
                     .disabled(!model.can_submit())
                     .on_click(cx.listener(move |overlay, _, _, cx| {
-                        if overlay.confirming_folder.as_ref() == Some(&delete_id) {
+                        if overlay.confirming_folder.as_ref() == Some(&delete_key) {
                             overlay.update_model(cx, |model| {
-                                model.save_action(SavedAction::DeleteFolder(delete_id.clone()));
+                                model.save_action(SavedAction::DeleteFolder(
+                                    game,
+                                    delete_key.1.clone(),
+                                ));
                             });
                             overlay.confirming_folder = None;
                         } else {
-                            overlay.confirming_folder = Some(delete_id.clone());
+                            overlay.confirming_folder = Some(delete_key.clone());
                         }
                         cx.notify();
                     })),
@@ -484,16 +504,24 @@ impl Overlay {
         let league = bookmark.effective_league(model.active_league(bookmark.game));
         let palette = active_palette(model);
         let colors = palette.categories();
-        let watched = model.workflow.watched.contains(&bookmark.id);
+        let watched = model
+            .workflow
+            .watched
+            .contains(&(bookmark.game, bookmark.id.clone()));
         let target_hit = model.workflow.notifications.iter().any(|entry| {
-            entry.notice.bookmark_id == bookmark.id && entry.notice.matched_target_count > 0
+            entry.notice.game == bookmark.game
+                && entry.notice.bookmark_id == bookmark.id
+                && entry.notice.matched_target_count > 0
         });
         let background = if target_hit {
             tint(palette.panel, colors.live_search, 6)
         } else {
             palette.panel
         };
-        let editing = model.editing_bookmark.as_ref() == Some(&bookmark.id);
+        let editing = model
+            .editing_bookmark
+            .as_ref()
+            .is_some_and(|(game, id)| *game == bookmark.game && *id == bookmark.id);
         let title = div()
             .flex()
             .flex_wrap()
@@ -539,17 +567,14 @@ impl Overlay {
                 )
             }))
             .child(Self::bookmark_metadata(model, bookmark, league, background));
-        div()
+        striped_row(palette, Some(game_color(bookmark.game, palette)))
             .id(SharedString::from(bookmark.id.clone()))
             .bg(rgb(background))
             .text_color(rgb(readable_text(palette.text, background)))
             .flex()
             .flex_col()
             .gap_1()
-            .px_2()
             .py_1()
-            .border_b_1()
-            .border_color(rgb(palette.border))
             .child(
                 div()
                     .flex()
@@ -579,6 +604,7 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
+        let game = bookmark.game;
         let delete_id = bookmark.id.clone();
         let league = bookmark.effective_league(model.active_league(bookmark.game));
         let search = Search {
@@ -587,7 +613,7 @@ impl Overlay {
             title: bookmark.title.clone(),
             appraisal: bookmark.appraisal.clone(),
         };
-        let watch_id = bookmark.id.clone();
+        let watch_id = (game, bookmark.id.clone());
         let edit = bookmark.clone();
         let folder_id = folder.id.clone();
         div()
@@ -635,7 +661,7 @@ impl Overlay {
                     cx,
                     "delete-bookmark",
                     tr(locale, "削除", "Delete"),
-                    move |model| model.save_action(SavedAction::Delete(delete_id.clone())),
+                    move |model| model.save_action(SavedAction::Delete(game, delete_id.clone())),
                 )
                 .ghost()
                 .disabled(!model.can_submit()),
@@ -656,7 +682,7 @@ impl Overlay {
             .gap_1()
             .text_xs()
             .text_color(rgb(readable_text(palette.secondary, background)))
-            .child(format!("{} · {league}", game_label(bookmark.game)))
+            .child(league.to_owned())
             .children(
                 bookmark.tags.iter().map(|tag| {
                     kind_tag(format!("#{tag}"), palette.categories().equipment, palette)
@@ -737,7 +763,7 @@ impl Overlay {
         };
         self.bookmark_edit.condition_error = None;
         self.update_model(cx, |model| {
-            model.editing_bookmark = Some(bookmark.id.clone());
+            model.editing_bookmark = Some((bookmark.game, bookmark.id.clone()));
         });
         self.input(Field::BookmarkTitle)
             .read(cx)
@@ -752,16 +778,31 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
+        let game = bookmark.game;
         let id = bookmark.id.clone();
         let price = target_price_input(
             self.value(Field::BookmarkTargetAmount),
             self.value(Field::BookmarkTargetCurrency),
         );
         let patch = self.bookmark_patch(price.clone());
+        let league = if self.bookmark_edit.follow_league {
+            model.active_league(bookmark.game)
+        } else {
+            &bookmark.league
+        };
         div()
             .flex()
             .flex_col()
             .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(game_tag(bookmark.game, active_palette(model)))
+                    .child(hint(cx, league.to_owned()).text_xs()),
+            )
             .children(
                 EDIT_FIELDS
                     .into_iter()
@@ -779,13 +820,8 @@ impl Overlay {
             .child(hint(cx, tr(locale, "保存先フォルダ", "Destination folder")))
             .child(
                 div().flex().flex_wrap().gap_2().children(
-                    model
-                        .local
-                        .saved
-                        .folders
-                        .iter()
-                        .enumerate()
-                        .map(|(index, folder)| {
+                    model.local.saved.get(game).folders.iter().enumerate().map(
+                        |(index, folder)| {
                             let id = folder.id.clone();
                             Button::new(("move-bookmark-to", index))
                                 .small()
@@ -795,7 +831,8 @@ impl Overlay {
                                     overlay.bookmark_edit.folder = Some(id.clone());
                                     cx.notify();
                                 }))
-                        }),
+                        },
+                    ),
                 ),
             )
             .children(
@@ -819,7 +856,7 @@ impl Overlay {
                             .small()
                             .label(tr(locale, "変更を保存", "Save changes"))
                             .on_click(cx.listener(move |overlay, _, window, cx| {
-                                overlay.save_bookmark_edit(&id, patch.clone(), window, cx);
+                                overlay.save_bookmark_edit(game, &id, patch.clone(), window, cx);
                             }))
                             .disabled(
                                 !model.can_submit()
@@ -844,6 +881,7 @@ impl Overlay {
 
     fn save_bookmark_edit(
         &mut self,
+        game: GameVersion,
         id: &str,
         patch: BookmarkPatch,
         window: &mut Window,
@@ -860,7 +898,7 @@ impl Overlay {
         };
         let mut result = Ok(());
         self.update_model(cx, |model| {
-            result = model.save_bookmark_edit(id, patch, &edits);
+            result = model.save_bookmark_edit(game, id, patch, &edits);
         });
         self.bookmark_edit.condition_error = result.err();
         cx.notify();
@@ -996,9 +1034,9 @@ mod tests {
                 {
                     "id": "boots",
                     "title": "Boots",
-                    "game": "poe1",
+                    "game": "poe2",
                     "league": "Mirage",
-                    "query": {"game": "poe1", "status": "available", "stats": []}
+                    "query": {"game": "poe2", "status": "available", "stats": []}
                 }
             ]
         }))
@@ -1048,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn search_and_editing_force_the_folder_open() {
+    fn filters_and_editing_force_the_folder_open() {
         let folder = folder();
         assert!(folder_forced_open(&folder, true, None));
         assert!(folder_forced_open(&folder, false, Some("ring")));

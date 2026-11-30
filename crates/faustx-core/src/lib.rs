@@ -47,8 +47,9 @@ pub use poe_ninja::{
 };
 pub use query::{QueryOptions, build_trade_query, official_trade_url, query_from_lookup_hit};
 pub use saved_trade::{
-    BookmarkPatch, ImportSummary, SavedTradeBookmark, SavedTradeError, SavedTradeFolder,
-    SavedTradeStore, TargetPrice, TargetPricePatch,
+    BookmarkPatch, GameSavedTrades, ImportSummary, LEGACY_SAVED_TRADES_FILE, SavedTradeBookmark,
+    SavedTradeError, SavedTradeFolder, SavedTradeStore, TargetPrice, TargetPricePatch,
+    saved_trades_file_name,
 };
 pub use service::{
     BookmarkFilter, BookmarkMatch, ConvertCurrencyRequest, CoreService, HistoryFilter,

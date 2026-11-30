@@ -56,6 +56,8 @@ pub struct CategoryColors {
     pub rune: u32,
     pub pseudo: u32,
     pub equipment: u32,
+    pub poe1: u32,
+    pub poe2: u32,
     pub whisper: u32,
     pub live_search: u32,
     pub dict_item: u32,
@@ -83,6 +85,8 @@ impl Palette {
             rune: color(0x5b_cf_be),
             pseudo: color(0xd9_b4_f5),
             equipment: color(0xb2_bd_cf),
+            poe1: color(0xf0_a0_58),
+            poe2: color(0x63_c2_f2),
             whisper: color(0x83_b4_ff),
             live_search: color(0x91_d5_90),
             dict_item: color(0xfc_a3_62),
@@ -591,6 +595,7 @@ mod tests {
             let c = palette.categories();
             for group in [
                 &[c.rare, c.unique, c.magic, c.currency, c.gem, c.divination][..],
+                &[c.poe1, c.poe2],
                 &[
                     c.prefix,
                     c.suffix,

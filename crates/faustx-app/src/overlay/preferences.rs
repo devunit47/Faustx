@@ -1572,13 +1572,7 @@ impl Overlay {
 
     fn system_info(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let count: usize = model
-            .local
-            .saved
-            .folders
-            .iter()
-            .map(|folder| folder.bookmarks.len())
-            .sum();
+        let count = model.local.saved.all_bookmarks().count();
         div().flex().flex_col().items_start().gap_1().children(
             [
                 (

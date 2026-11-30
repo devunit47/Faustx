@@ -1,21 +1,20 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_core::exchange::{base_metadata, latest_completed_hour};
 use faustx_core::{
     BookmarkFilter, BulkAssessRequest, BulkLineInput, ConvertCurrencyRequest, GameVersion,
     HistoryFilter, Locale, MarketCurrency, MarketScope, ParseItemRequest, QueryOptions,
-    ReferenceTarget, SavedTradeBookmark, SyncExchangeRequest, TargetPrice, TradeQuery,
-    parse_bulk_text,
+    ReferenceTarget, SavedTradeBookmark, SavedTradeError, SavedTradeStore, SyncExchangeRequest,
+    TargetPrice, TradeQuery, parse_bulk_text,
     trade_import::{IMPORTED_FOLDER_TITLE, parse_trade_import},
 };
 use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::{HISTORY_FILE, McpServer, RATES_FILE, SAVED_FILE};
+use crate::{HISTORY_FILE, McpServer, RATES_FILE};
 
 #[derive(Debug)]
 pub(crate) enum ToolError {
@@ -135,6 +134,7 @@ struct ImportTradeArgs {
 
 #[derive(Deserialize)]
 struct ExportArgs {
+    game: Option<GameVersion>,
     folder_id: Option<String>,
 }
 
@@ -162,27 +162,29 @@ impl McpServer {
             "list_saved_trades" => {
                 let filter = decode::<BookmarkFilter>(arguments)?;
                 self.reload_saved_trades()?;
-                let store = self.core.saved_trades();
-                let folders: Vec<_> = store
-                    .folders
-                    .iter()
-                    .map(|folder| json!({"id": folder.id, "title": folder.title}))
-                    .collect();
-                Ok(json!({"folders": folders, "bookmarks": self.core.filter_bookmarks(&filter)}))
+                let mut folders = Vec::new();
+                let mut bookmarks = Vec::new();
+                for game in saved_games(filter.game) {
+                    let store = self.core.saved_trades_for(game);
+                    folders.extend(store.folders.iter().map(
+                        |folder| json!({"id": folder.id, "title": folder.title, "game": game}),
+                    ));
+                    bookmarks.extend(
+                        store
+                            .filter_bookmarks(None, filter.league.as_deref(), &filter.query)
+                            .into_iter()
+                            .map(|(folder, bookmark)| faustx_core::BookmarkMatch {
+                                folder_id: &folder.id,
+                                folder_title: &folder.title,
+                                bookmark,
+                            }),
+                    );
+                }
+                Ok(json!({"folders": folders, "bookmarks": bookmarks}))
             }
             "save_trade_bookmark" => self.save_bookmark(decode(arguments)?),
             "import_trade_url" => self.import_trade(decode(arguments)?),
-            "export_saved_trades" => {
-                let export: ExportArgs = decode(arguments)?;
-                self.reload_saved_trades()?;
-                let data = match export.folder_id {
-                    Some(id) => self.core.export_folder_json(&id),
-                    None => self.core.export_all_json(),
-                }
-                .map_err(ToolError::execution)?;
-                let value = serde_json::from_str::<Value>(&data).map_err(ToolError::execution)?;
-                Ok(value)
-            }
+            "export_saved_trades" => self.export_saved(decode(arguments)?),
             "list_search_history" => {
                 let filter = decode::<HistoryFilter>(arguments)?;
                 self.reload_if_present(HISTORY_FILE, |core, path| core.load_search_history(path))?;
@@ -433,8 +435,36 @@ impl McpServer {
 
     fn reload_saved_trades(&mut self) -> Result<(), ToolError> {
         self.core
-            .reload_saved_trades(self.data_dir.join(SAVED_FILE))
+            .reload_game_saved_trades(&self.data_dir)
             .map_err(ToolError::execution)
+    }
+
+    fn export_saved(&mut self, args: ExportArgs) -> ToolResult {
+        self.reload_saved_trades()?;
+        let mut exported = SavedTradeStore::default();
+        for game in saved_games(args.game) {
+            let store = self.core.saved_trades_for(game);
+            let incoming = if let Some(id) = &args.folder_id {
+                let Some(folder) = store.folders.iter().find(|folder| &folder.id == id) else {
+                    continue;
+                };
+                SavedTradeStore {
+                    folders: vec![folder.clone()],
+                    ..SavedTradeStore::default()
+                }
+            } else {
+                store.clone()
+            };
+            exported
+                .merge_store(incoming)
+                .map_err(ToolError::execution)?;
+        }
+        if let Some(id) = args.folder_id
+            && exported.folders.is_empty()
+        {
+            return Err(ToolError::execution(SavedTradeError::FolderNotFound(id)));
+        }
+        serde_json::to_value(exported).map_err(ToolError::execution)
     }
 
     fn import_trade(&mut self, args: ImportTradeArgs) -> ToolResult {
@@ -492,10 +522,10 @@ impl McpServer {
             target_price: args.target_price,
             alert_only_under_target: args.alert_only_under_target,
         };
-        fs::create_dir_all(&self.data_dir).map_err(ToolError::execution)?;
+        let game = bookmark.game;
         let (folder, bookmark) = self
             .core
-            .edit_saved_trades(&self.data_dir.join(SAVED_FILE), |store| {
+            .edit_game_saved_trades(&self.data_dir, game, |store| {
                 store.add_to_folder(
                     args.folder_id.as_deref(),
                     args.folder_title.as_deref().unwrap_or("MCP"),
@@ -503,8 +533,14 @@ impl McpServer {
                 )
             })
             .map_err(ToolError::execution)?;
-        Ok(json!({"folder_id": folder, "bookmark_id": bookmark}))
+        Ok(json!({"folder_id": folder, "bookmark_id": bookmark, "game": game}))
     }
+}
+
+fn saved_games(game: Option<GameVersion>) -> impl Iterator<Item = GameVersion> {
+    [GameVersion::Poe1, GameVersion::Poe2]
+        .into_iter()
+        .filter(move |&candidate| game.is_none_or(|game| candidate == game))
 }
 
 fn require_league(league: &str) -> Result<(), ToolError> {
@@ -597,8 +633,8 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         tool(
             "export_saved_trades",
-            "Export the versioned saved-trade JSON for all folders or one folder.",
-            json!({"folder_id":string}),
+            "Export saved-trade JSON for one or both games, optionally restricted to a folder ID.",
+            json!({"folder_id":string,"game":game}),
             &[],
         ),
         tool(

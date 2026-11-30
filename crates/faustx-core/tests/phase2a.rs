@@ -93,6 +93,132 @@ fn bookmark(id: &str) -> SavedTradeBookmark {
 }
 
 #[test]
+fn saved_trade_migration_partitions_folders_and_preserves_backup() {
+    use faustx_core::{LEGACY_SAVED_TRADES_FILE, saved_trades_file_name};
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.0.join(LEGACY_SAVED_TRADES_FILE);
+    let mut legacy = SavedTradeStore::default();
+    let one = legacy.create_folder("First").unwrap();
+    let two = legacy.create_folder("Second").unwrap();
+    let both = legacy.create_folder("Mixed").unwrap();
+    let empty = legacy.create_folder("Empty").unwrap();
+    let first = bookmark("");
+    let second = SavedTradeBookmark {
+        game: POE2,
+        query: query(POE2, "ring"),
+        ..bookmark("")
+    };
+    legacy.add_bookmark(&one, first.clone()).unwrap();
+    legacy.add_bookmark(&two, second.clone()).unwrap();
+    let first_id = legacy.add_bookmark(&both, first).unwrap();
+    let second_id = legacy.add_bookmark(&both, second).unwrap();
+    legacy.save_to_path(&path).unwrap();
+    let before = fs::read(&path).unwrap();
+
+    assert_eq!(
+        legacy.validate_for_game(POE1),
+        Err(SavedTradeError::GameMismatch(
+            legacy.folders[1].bookmarks[0].id.clone()
+        ))
+    );
+    let mut core = CoreService::default();
+    let split = core.load_game_saved_trades(&directory.0).unwrap().clone();
+    for (game, only, shared_id) in [(POE1, &one, first_id), (POE2, &two, second_id)] {
+        let store = split.get(game);
+        store.validate_for_game(game).unwrap();
+        assert_eq!(
+            store
+                .folders
+                .iter()
+                .map(|folder| &folder.id)
+                .collect::<Vec<_>>(),
+            vec![only, &both, &empty]
+        );
+        assert_eq!(store.folders[1].title, "Mixed");
+        assert_eq!(store.folders[1].bookmarks[0].id, shared_id);
+        assert_eq!(
+            *store,
+            SavedTradeStore::load_from_path(directory.0.join(saved_trades_file_name(game)))
+                .unwrap()
+        );
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!CoreService::migrate_legacy_saved_trades(&directory.0).unwrap());
+    let (first, second) = legacy.split_for_import(POE2);
+    assert_eq!(first.folders.len(), 2);
+    assert_eq!(second.folders[2].id, empty);
+    assert_eq!(second.folders.len(), 3);
+    let (first, second) = legacy.split_for_import(POE1);
+    assert_eq!(first.folders[2].id, empty);
+    assert_eq!(second.folders.len(), 2);
+}
+
+#[test]
+fn saved_trade_migration_preserves_invalid_legacy_and_skips_existing_game_file() {
+    use faustx_core::{LEGACY_SAVED_TRADES_FILE, saved_trades_file_name};
+
+    let directory = TempDir::new().unwrap();
+    let legacy = directory.0.join(LEGACY_SAVED_TRADES_FILE);
+    let first = directory.0.join(saved_trades_file_name(POE1));
+    let second = directory.0.join(saved_trades_file_name(POE2));
+    fs::write(&legacy, b"{invalid").unwrap();
+    assert!(CoreService::migrate_legacy_saved_trades(&directory.0).is_err());
+    assert!(!first.exists());
+    assert!(!second.exists());
+    let mut core = CoreService::default();
+    core.edit_game_saved_trades(&directory.0, POE2, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(fs::read(&legacy).unwrap(), b"{invalid");
+    SavedTradeStore::default().save_to_path(&second).unwrap();
+    assert!(!CoreService::migrate_legacy_saved_trades(&directory.0).unwrap());
+    assert!(!first.exists());
+    assert_eq!(fs::read(&legacy).unwrap(), b"{invalid");
+    core.reload_game_saved_trades(&directory.0).unwrap();
+
+    let mut wrong = SavedTradeStore::default();
+    let folder = wrong.create_folder("Wrong game").unwrap();
+    let id = wrong.add_bookmark(&folder, bookmark("")).unwrap();
+    let before = fs::read(&second).unwrap();
+    let replace = core.edit_game_saved_trades(&directory.0, POE2, |store| {
+        *store = wrong.clone();
+        Ok(())
+    });
+    assert_eq!(replace, Err(SavedTradeError::GameMismatch(id.clone())));
+    assert_eq!(fs::read(&second).unwrap(), before);
+    wrong.save_to_path(second).unwrap();
+    assert_eq!(
+        core.reload_game_saved_trades(&directory.0),
+        Err(SavedTradeError::GameMismatch(id))
+    );
+    assert_eq!(core.saved_trades_for(POE2), &SavedTradeStore::default());
+}
+
+#[test]
+fn failed_two_game_edit_restores_the_first_file() {
+    use faustx_core::saved_trades_file_name;
+
+    let directory = TempDir::new().unwrap();
+    let first = directory.0.join(saved_trades_file_name(POE1));
+    let second = directory.0.join(saved_trades_file_name(POE2));
+    let mut core = CoreService::default();
+    core.edit_game_saved_trades(&directory.0, POE1, |store| store.create_folder("Original"))
+        .unwrap();
+    let original = core.game_saved_trades().clone();
+    let original_bytes = fs::read(&first).unwrap();
+    let result = core.edit_all_game_saved_trades(&directory.0, |stores| {
+        stores.poe1.create_folder("First")?;
+        stores.poe2.create_folder("Second")?;
+        // Simulate a destination that becomes unwritable after both stores are loaded.
+        fs::create_dir(&second)?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(SavedTradeError::Io(_))));
+    assert_eq!(fs::read(first).unwrap(), original_bytes);
+    assert_eq!(core.game_saved_trades(), &original);
+}
+
+#[test]
 fn saved_trade_crud_filters_and_persists_through_service() {
     let directory = TempDir::new().unwrap();
     let path = directory.0.join("saved.json");

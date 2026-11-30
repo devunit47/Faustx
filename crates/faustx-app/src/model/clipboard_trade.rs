@@ -1,9 +1,6 @@
 use std::time::{Duration, Instant};
 
-use faustx_core::{
-    ImportSummary,
-    trade_import::{ImportedTrade, official_trade_url_has_query, parse_trade_import},
-};
+use faustx_core::trade_import::{ImportedTrade, official_trade_url_has_query, parse_trade_import};
 
 use crate::worker::{OfficialImport, SavedAction, Search};
 
@@ -93,7 +90,7 @@ impl Model {
             match parse_trade_import(input, self.market.game, self.locale, catalog) {
                 Ok(imported) => {
                     let search = self.imported_search(imported);
-                    if search.is_saved(&self.local.saved, catalog) {
+                    if search.is_saved(self.local.saved.get(search.query.game), catalog) {
                         ClipboardTradeNotice::AlreadySaved(search.title)
                     } else {
                         ClipboardTradeNotice::Offer(Box::new(search))
@@ -138,17 +135,17 @@ impl Model {
         ));
     }
 
-    pub(super) fn finish_copied_trade_save(&mut self, summary: Option<ImportSummary>) {
+    pub(super) fn finish_copied_trade_save(&mut self, saved: Option<bool>) {
         let Some(sequence) = self.clipboard_trade.saving.take() else {
             return;
         };
-        let feedback = match summary {
-            Some(summary) => {
+        let feedback = match saved {
+            Some(saved) => {
                 self.dismiss_copied_trade_notice(sequence);
-                if summary.added_bookmarks == 0 {
-                    Message::new("公式検索は保存済みです", "Official search already saved")
-                } else {
+                if saved {
                     Message::new("公式検索を保存しました", "Official search saved")
+                } else {
+                    Message::new("公式検索は保存済みです", "Official search already saved")
                 }
             }
             None => Message::new(

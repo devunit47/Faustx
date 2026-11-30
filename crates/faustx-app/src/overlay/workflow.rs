@@ -26,8 +26,8 @@ use gpui_kit::{
 };
 
 use super::{
-    Field, Overlay, SelectionButton, active_palette, command_card, game_label, heading, hint,
-    pill_badge, preview, section_body, section_card, section_header, striped_row, tr,
+    Field, Overlay, SelectionButton, active_palette, command_card, game_label, game_tag, heading,
+    hint, pill_badge, preview, section_body, section_card, section_header, striped_row, tr,
     vertical_divider,
 };
 use crate::{
@@ -944,6 +944,7 @@ impl Overlay {
             .border_color(rgb(palette.border))
             .child(
                 action_row()
+                    .child(game_tag(notice.game, palette).flex_shrink_0())
                     .child(
                         div()
                             .font_semibold()

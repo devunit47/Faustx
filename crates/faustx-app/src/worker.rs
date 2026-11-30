@@ -10,12 +10,14 @@ use std::{
 
 use crate::settings::{ActiveLeagues, Settings};
 use faustx_core::{
-    BookmarkPatch, CoreService, GameVersion, HistoryFilter, ImportSummary, MarketCurrency,
-    MarketScope, ParsedItem, PriceCheckRequest, ReferenceError, ReferencePrice,
-    ReferencePriceResult, ReferenceTarget, SavedAppraisal, SavedTradeBookmark, SavedTradeError,
-    SavedTradeStore, SearchHistoryEntry, SyncExchangeRequest, TradeQuery,
+    BookmarkPatch, CoreService, GameSavedTrades, GameVersion, HistoryFilter, ImportSummary,
+    LEGACY_SAVED_TRADES_FILE, MarketCurrency, MarketScope, ParsedItem, PriceCheckRequest,
+    ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceTarget, SavedAppraisal,
+    SavedTradeBookmark, SavedTradeError, SavedTradeStore, SearchHistoryEntry, SyncExchangeRequest,
+    TradeQuery,
     exchange::PriceTrend,
     http::UreqTransport,
+    live_search::BookmarkKey,
     service::LookupHit,
     trade_client::{
         LISTINGS_PER_FETCH, OfficialTradeData, PriceCheckResult, PriceListing, TradeClient,
@@ -31,7 +33,6 @@ pub type Jobs = Arc<mpsc::Sender<Job>>;
 type CatalogFetch =
     Box<dyn FnMut(&TradeClient, GameVersion) -> Result<OfficialTradeData, TradeClientError> + Send>;
 
-pub const SAVED_FILE: &str = "saved-trades.json";
 pub const HISTORY_FILE: &str = "search-history.json";
 pub const RATES_FILE: &str = "custom-rates.json";
 pub const TREND_HOURS: u8 = 24;
@@ -91,14 +92,35 @@ pub enum Job {
 }
 
 pub enum SavedAction {
-    CreateFolder(String),
-    DeleteFolder(String),
+    CreateFolder(GameVersion, String),
+    DeleteFolder(GameVersion, String),
     Add(Search, Option<String>),
-    Edit(String, BookmarkPatch),
-    Delete(String),
-    Export(Option<String>),
-    Import(String),
+    Edit(GameVersion, String, BookmarkPatch),
+    Delete(GameVersion, String),
+    Export(GameVersion, Option<String>),
+    Import(GameVersion, String),
     ImportOfficial(Search, OfficialImport),
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct SavedImportSummary {
+    pub poe1: ImportSummary,
+    pub poe2: ImportSummary,
+}
+
+impl SavedImportSummary {
+    fn for_game(game: GameVersion, summary: ImportSummary) -> Self {
+        match game {
+            GameVersion::Poe1 => Self {
+                poe1: summary,
+                ..Self::default()
+            },
+            GameVersion::Poe2 => Self {
+                poe2: summary,
+                ..Self::default()
+            },
+        }
+    }
 }
 
 pub enum OfficialImport {
@@ -114,7 +136,7 @@ pub enum HistoryAction {
 
 #[derive(Default)]
 pub struct LocalData {
-    pub saved: SavedTradeStore,
+    pub saved: GameSavedTrades,
     pub history: Vec<SearchHistoryEntry>,
 }
 
@@ -151,9 +173,10 @@ pub enum Output {
     ReferencePrice(Result<ReferencePriceResult, ReferenceError>),
     WatchedRates(WatchedRatesOutput),
     Saved {
-        store: SavedTradeStore,
-        imported: Option<ImportSummary>,
-        edited_id: Option<String>,
+        saved: GameSavedTrades,
+        imported: Option<SavedImportSummary>,
+        edited: Option<BookmarkKey>,
+        saved_game: Option<GameVersion>,
     },
     Export(Result<(), String>),
     History(Vec<SearchHistoryEntry>),
@@ -285,7 +308,7 @@ fn run(
             catalog_file_modified_at: directory.and_then(catalog_file_modified_at),
             catalog_syncing: catalog_syncing.clone(),
             local: LocalData {
-                saved: service.saved_trades().clone(),
+                saved: service.game_saved_trades().clone(),
                 history: history(&service),
             },
             warnings,
@@ -364,9 +387,9 @@ fn run(
 }
 
 fn load_local_stores(service: &mut CoreService, directory: &Path, warnings: &mut Vec<String>) {
-    load_local(directory, SAVED_FILE, warnings, |path| {
-        service.load_saved_trades(path).map(|_| ())
-    });
+    if let Err(error) = service.load_game_saved_trades(directory) {
+        warnings.push(format!("{LEGACY_SAVED_TRADES_FILE} · {error}"));
+    }
     load_local(directory, HISTORY_FILE, warnings, |path| {
         service.load_search_history(path)
     });
@@ -598,11 +621,8 @@ fn execute(
         } => watched_rates(service, market, currency_ids, force_sync).map(Output::WatchedRates),
         Job::Saved(action) => {
             let output = saved(service, directory, action)?;
-            if let Output::Saved {
-                store, edited_id, ..
-            } = &output
-            {
-                workflow.reconcile(store, edited_id.as_deref());
+            if let Output::Saved { saved, edited, .. } = &output {
+                workflow.reconcile(saved, edited.as_ref());
             }
             Ok(output)
         }
@@ -750,43 +770,82 @@ fn saved(
     directory: Option<&Path>,
     action: SavedAction,
 ) -> Result<Output, JobError> {
-    if let SavedAction::Export(folder) = action {
+    if let SavedAction::Export(game, folder) = action {
         if let Some(directory) = directory {
             service
-                .reload_saved_trades(directory.join(SAVED_FILE))
+                .reload_game_saved_trades(directory)
                 .map_err(|error| detail(&error))?;
         }
+        let store = service.saved_trades_for(game);
         let json = match folder {
-            Some(folder) => service.export_folder_json(&folder),
-            None => service.export_all_json(),
-        };
-        let json = json.map_err(|error| detail(&error))?;
+            Some(folder) => store.export_folder_json(&folder),
+            None => store.export_all_json(),
+        }
+        .map_err(|error| detail(&error))?;
         return Ok(Output::Export(
             faustx_win32::write_clipboard_text(&json).map_err(|error| error.to_string()),
         ));
     }
-    let path = data_path(directory, SAVED_FILE)?;
-    let catalog = service.dictionary();
-    let (imported, edited_id) = service
-        .edit_saved_trades(&path, |store| edit_saved(store, action, catalog.as_ref()))
-        .map_err(|error| detail(&error))?;
+    let directory = directory.ok_or_else(|| JobError::Detail("No data directory".into()))?;
+    let result = match action {
+        SavedAction::Import(game, json) => {
+            let (poe1, poe2) = SavedTradeStore::import_json(&json)
+                .map_err(|error| detail(&error))?
+                .split_for_import(game);
+            service.edit_all_game_saved_trades(directory, |stores| {
+                Ok(SavedEdit {
+                    imported: Some(SavedImportSummary {
+                        poe1: stores.poe1.merge_store(poe1)?,
+                        poe2: stores.poe2.merge_store(poe2)?,
+                    }),
+                    ..SavedEdit::default()
+                })
+            })
+        }
+        action => {
+            let game = match &action {
+                SavedAction::CreateFolder(game, _)
+                | SavedAction::DeleteFolder(game, _)
+                | SavedAction::Edit(game, ..)
+                | SavedAction::Delete(game, _) => *game,
+                SavedAction::Add(search, _) | SavedAction::ImportOfficial(search, _) => {
+                    search.query.game
+                }
+                SavedAction::Import(..) | SavedAction::Export(..) => unreachable!(),
+            };
+            let catalog = service.dictionary();
+            service.edit_game_saved_trades(directory, game, |store| {
+                edit_saved(store, action, catalog.as_ref())
+            })
+        }
+    }
+    .map_err(|error| detail(&error))?;
     Ok(Output::Saved {
-        store: service.saved_trades().clone(),
-        imported,
-        edited_id,
+        saved: service.game_saved_trades().clone(),
+        imported: result.imported,
+        edited: result.edited,
+        saved_game: result.saved_game,
     })
+}
+
+#[derive(Default)]
+struct SavedEdit {
+    imported: Option<SavedImportSummary>,
+    edited: Option<BookmarkKey>,
+    saved_game: Option<GameVersion>,
 }
 
 fn edit_saved(
     store: &mut SavedTradeStore,
     action: SavedAction,
     catalog: &dyn CatalogView,
-) -> Result<(Option<ImportSummary>, Option<String>), SavedTradeError> {
+) -> Result<SavedEdit, SavedTradeError> {
+    let mut result = SavedEdit::default();
     match action {
-        SavedAction::CreateFolder(title) => {
+        SavedAction::CreateFolder(_, title) => {
             drop(store.create_folder(title)?);
         }
-        SavedAction::DeleteFolder(id) => {
+        SavedAction::DeleteFolder(_, id) => {
             drop(store.delete_folder(&id)?);
         }
         SavedAction::Add(search, folder) => {
@@ -794,19 +853,16 @@ fn edit_saved(
                 Some(folder) => folder,
                 None => default_folder(store)?,
             };
+            result.saved_game = Some(search.query.game);
             drop(store.add_bookmark(&folder, new_bookmark(search))?);
         }
         SavedAction::ImportOfficial(search, source) => {
+            let game = search.query.game;
             let folder = match &source {
                 OfficialImport::Manual(folder) => folder.as_deref(),
                 OfficialImport::Clipboard if search.is_saved(store, catalog) => {
-                    return Ok((
-                        Some(ImportSummary {
-                            added_folders: 0,
-                            added_bookmarks: 0,
-                        }),
-                        None,
-                    ));
+                    result.imported = Some(SavedImportSummary::default());
+                    return Ok(result);
                 }
                 OfficialImport::Clipboard => None,
             };
@@ -816,27 +872,27 @@ fn edit_saved(
                 faustx_core::trade_import::IMPORTED_FOLDER_TITLE,
                 new_bookmark(search),
             )?);
+            result.saved_game = Some(game);
             if matches!(source, OfficialImport::Clipboard) {
-                return Ok((
-                    Some(ImportSummary {
+                result.imported = Some(SavedImportSummary::for_game(
+                    game,
+                    ImportSummary {
                         added_folders: store.folders.len() - folders_before,
                         added_bookmarks: 1,
-                    }),
-                    None,
+                    },
                 ));
             }
         }
-        SavedAction::Edit(id, patch) => {
+        SavedAction::Edit(game, id, patch) => {
             store.update_bookmark(&id, patch)?;
-            return Ok((None, Some(id)));
+            result.edited = Some((game, id));
         }
-        SavedAction::Delete(id) => {
+        SavedAction::Delete(_, id) => {
             drop(store.delete_bookmark(&id)?);
         }
-        SavedAction::Import(json) => return Ok((Some(store.import_json_merge(&json)?), None)),
-        SavedAction::Export(_) => {}
+        SavedAction::Import(..) | SavedAction::Export(..) => unreachable!(),
     }
-    Ok((None, None))
+    Ok(result)
 }
 
 fn new_bookmark(search: Search) -> SavedTradeBookmark {
@@ -942,10 +998,12 @@ mod tests {
         let (sender, jobs) = mpsc::channel();
         let mut service = CoreService::default();
         let mut model = Model::new(Some(Arc::new(sender)), Some(directory.0.clone()));
-        let manual_folder = model.local.saved.create_folder("Other").unwrap();
-        model.saved_folder = Some(manual_folder.clone());
-        let path = directory.0.join(SAVED_FILE);
-        model.local.saved.save_to_path(&path).unwrap();
+        let manual_folder = model.local.saved.poe1.create_folder("Other").unwrap();
+        model.set_saved_folder(GameVersion::Poe1, Some(manual_folder.clone()));
+        let path = directory
+            .0
+            .join(faustx_core::saved_trades_file_name(GameVersion::Poe1));
+        model.local.saved.poe1.save_to_path(&path).unwrap();
         let local = std::mem::take(&mut model.local);
         model.receive(Event::Ready {
             dictionary: service.dictionary(),
@@ -1024,6 +1082,111 @@ mod tests {
     }
 
     #[test]
+    fn official_import_uses_the_urls_game_and_preserves_both_destinations() {
+        use faustx_core::saved_trades_file_name;
+        let first = GameVersion::Poe1;
+        let second = GameVersion::Poe2;
+        let directory = crate::settings::tests::TestDirectory::new().unwrap();
+        let (sender, jobs) = mpsc::channel();
+        let mut service = CoreService::default();
+        let mut model = Model::new(Some(Arc::new(sender)), None);
+        for game in [first, second] {
+            let id = service
+                .edit_game_saved_trades(&directory.0, game, |store| {
+                    store.create_folder("Destination")
+                })
+                .unwrap();
+            model.set_saved_folder(game, Some(id));
+        }
+        model.receive(Event::Ready {
+            dictionary: service.dictionary(),
+            catalog_file_modified_at: None,
+            catalog_syncing: vec![first, second],
+            local: LocalData {
+                saved: service.game_saved_trades().clone(),
+                ..LocalData::default()
+            },
+            warnings: Vec::new(),
+        });
+        let first_id = model.saved_folder(first).unwrap().to_owned();
+        let second_id = model.saved_folder(second).unwrap().to_owned();
+        model.editing_bookmark = Some((first, "editing".into()));
+        model.switch_game(second);
+        assert!(model.editing_bookmark.is_none());
+        model.switch_game(first);
+        assert_eq!(model.market.game, first);
+        model.import_official_clipboard(Ok(Some(
+            "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22type%22%3A%22Divine%20Orb%22%7D".into()
+        )));
+        let Job::Saved(action @ SavedAction::ImportOfficial(_, OfficialImport::Manual(_))) =
+            jobs.try_recv().unwrap()
+        else {
+            unreachable!("expected an official import job");
+        };
+        model.receive(Event::Complete(saved(
+            &mut service,
+            Some(&directory.0),
+            action,
+        )));
+        assert!(model.status.text(Locale::En).contains("PoE 2 saved trades"));
+        for (game, id, count) in [(first, first_id, 0), (second, second_id, 1)] {
+            assert_eq!(model.saved_folder(game), Some(id.as_str()));
+            let store =
+                SavedTradeStore::load_from_path(directory.0.join(saved_trades_file_name(game)))
+                    .unwrap();
+            assert_eq!(store.folders[0].id, id);
+            assert_eq!(store.folders[0].bookmarks.len(), count);
+        }
+    }
+
+    #[test]
+    fn portable_import_reports_counts_and_assigns_empty_folders_to_the_active_game() {
+        use serde_json::json;
+        let directory = crate::settings::tests::TestDirectory::new().unwrap();
+        let (sender, jobs) = mpsc::channel();
+        let mut service = CoreService::default();
+        let mut model = Model::new(Some(Arc::new(sender)), None);
+        model.receive(Event::Ready {
+            dictionary: service.dictionary(),
+            catalog_file_modified_at: None,
+            catalog_syncing: Vec::new(),
+            local: LocalData::default(),
+            warnings: Vec::new(),
+        });
+        let bookmark = |game, id| {
+            json!({
+                "id": id, "title": id, "game": game, "league": "Standard",
+                "query": {"game": game, "status": "available", "stats": []}
+            })
+        };
+        let import = json!({"schema_version":1,"folders":[
+            {"id":"mixed","title":"Mixed","bookmarks":[bookmark("poe1", "first"), bookmark("poe2", "second")]},
+            {"id":"empty","title":"Empty","bookmarks":[]}
+        ]});
+        assert_eq!(model.market.game, GameVersion::Poe1);
+        model.import_clipboard(Ok(Some(import.to_string())));
+        let Job::Saved(action @ SavedAction::Import(GameVersion::Poe1, _)) =
+            jobs.try_recv().unwrap()
+        else {
+            unreachable!("expected an import for the active game");
+        };
+        model.receive(Event::Complete(saved(
+            &mut service,
+            Some(&directory.0),
+            action,
+        )));
+        assert_eq!(
+            model.status.text(Locale::En),
+            "PoE 1 (folders +2, saved +1) · PoE 2 (folders +1, saved +1)"
+        );
+        let stores = service.load_game_saved_trades(&directory.0).unwrap();
+        assert_eq!(stores.poe1.folders[1].id, "empty");
+        assert_eq!(stores.poe2.folders.len(), 1);
+        assert!(stores.find_bookmark(GameVersion::Poe1, "first").is_some());
+        assert!(stores.find_bookmark(GameVersion::Poe2, "second").is_some());
+    }
+
+    #[test]
     fn copied_search_id_has_no_save_action() {
         use crate::model::ClipboardTradeNotice;
 
@@ -1097,7 +1260,12 @@ mod tests {
             Some(&directory.0),
             action,
         )));
-        let store = SavedTradeStore::load_from_path(directory.0.join(SAVED_FILE)).unwrap();
+        let store = SavedTradeStore::load_from_path(
+            directory
+                .0
+                .join(faustx_core::saved_trades_file_name(GameVersion::Poe1)),
+        )
+        .unwrap();
         let bookmark = &store.folders[0].bookmarks[0];
         model.search_prices();
         let Job::Prices(expected, _) = jobs.try_recv().unwrap() else {
@@ -1550,8 +1718,11 @@ mod tests {
         );
         jobs.send(Job::Catalog(GameVersion::Poe2))
             .map_err(io::Error::other)?;
-        jobs.send(Job::Saved(SavedAction::CreateFolder("Independent".into())))
-            .map_err(io::Error::other)?;
+        jobs.send(Job::Saved(SavedAction::CreateFolder(
+            GameVersion::Poe1,
+            "Independent".into(),
+        )))
+        .map_err(io::Error::other)?;
         assert!(matches!(
             updates.recv_timeout(timeout),
             Ok(Event::Complete(Ok(Output::Saved { .. })))

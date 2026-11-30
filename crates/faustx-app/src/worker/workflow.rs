@@ -5,8 +5,8 @@ use std::{
 };
 
 use faustx_core::{
-    CoreService, Locale, MarketScope, PriceCheckRequest, SavedTradeStore, SyncExchangeRequest,
-    live_search::{LiveSearchEntry, LiveSearchNotification, LiveSearchTracker},
+    CoreService, GameSavedTrades, Locale, MarketScope, PriceCheckRequest, SyncExchangeRequest,
+    live_search::{BookmarkKey, LiveSearchEntry, LiveSearchNotification, LiveSearchTracker},
     whisper::{ClientLogEvent, ClientLogTailer},
 };
 
@@ -19,7 +19,7 @@ const LIVE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub enum WorkflowJob {
     MonitorLog(Option<PathBuf>),
-    WatchBookmark(String, bool),
+    WatchBookmark(BookmarkKey, bool),
     Periodic(Option<Locale>),
     CheckLive(Locale),
 }
@@ -28,7 +28,7 @@ pub enum WorkflowUpdate {
     MonitoringLog(bool),
     LogEvents(Vec<ClientLogEvent>),
     LogStopped(String),
-    WatchingBookmark(String, bool),
+    WatchingBookmark(BookmarkKey, bool),
     Periodic(bool),
     LiveChecked {
         notifications: Vec<LiveSearchNotification>,
@@ -42,7 +42,7 @@ pub(super) struct WorkflowWorker {
     pub(super) active_leagues: ActiveLeagues,
     log: Option<(ClientLogTailer, Instant)>,
     live: LiveSearchTracker,
-    watched: VecDeque<String>,
+    watched: VecDeque<BookmarkKey>,
     periodic: Option<(Locale, Instant)>,
 }
 
@@ -113,7 +113,7 @@ impl WorkflowWorker {
             }
             WorkflowJob::WatchBookmark(id, enabled) => {
                 if enabled && !self.watched.contains(&id) {
-                    bookmark(service.saved_trades(), &id)?;
+                    bookmark(service.game_saved_trades(), &id)?;
                     self.watched.push_back(id.clone());
                 }
                 if !enabled {
@@ -139,7 +139,7 @@ impl WorkflowWorker {
         }
     }
 
-    pub(super) fn reconcile(&mut self, store: &SavedTradeStore, edited: Option<&str>) {
+    pub(super) fn reconcile(&mut self, store: &GameSavedTrades, edited: Option<&BookmarkKey>) {
         if let Some(id) = edited {
             self.live.reset(id);
         }
@@ -171,7 +171,7 @@ impl WorkflowWorker {
         &mut self,
         service: &mut CoreService,
         locale: Locale,
-        ids: impl IntoIterator<Item = String>,
+        ids: impl IntoIterator<Item = BookmarkKey>,
     ) -> WorkflowUpdate {
         let mut notifications = Vec::new();
         let mut first_error = None;
@@ -199,9 +199,9 @@ impl WorkflowWorker {
         &mut self,
         service: &mut CoreService,
         locale: Locale,
-        id: &str,
+        id: &BookmarkKey,
     ) -> Result<Option<LiveSearchNotification>, JobError> {
-        let bookmark = bookmark(service.saved_trades(), id)?;
+        let bookmark = bookmark(service.game_saved_trades(), id)?;
         let market = MarketScope {
             game: bookmark.game,
             league: bookmark
@@ -209,7 +209,7 @@ impl WorkflowWorker {
                 .to_owned(),
         };
         let entry = LiveSearchEntry {
-            bookmark_id: id.to_owned(),
+            bookmark_id: id.1.clone(),
             title: bookmark.title.clone(),
             game: bookmark.game,
             league: market.league.clone(),
@@ -249,15 +249,12 @@ impl WorkflowWorker {
 }
 
 fn bookmark<'a>(
-    store: &'a SavedTradeStore,
-    id: &str,
+    store: &'a GameSavedTrades,
+    id: &BookmarkKey,
 ) -> Result<&'a faustx_core::SavedTradeBookmark, JobError> {
     store
-        .folders
-        .iter()
-        .flat_map(|folder| &folder.bookmarks)
-        .find(|bookmark| bookmark.id == id)
-        .ok_or_else(|| JobError::Detail(format!("Bookmark unavailable · {id}")))
+        .find_bookmark(id.0, &id.1)
+        .ok_or_else(|| JobError::Detail(format!("Bookmark unavailable · {}", id.1)))
 }
 
 #[cfg(test)]
@@ -345,41 +342,45 @@ mod tests {
         );
         let game = GameVersion::Poe2;
         let query = faustx_core::trade_import::parse_trade_import(
-            "{}",
+            r#"{"type":"Divine Orb"}"#,
             game,
             Locale::En,
             service.catalog(),
         )
         .unwrap()
         .query;
-        let folder = service.create_folder("Test".into()).unwrap();
+        let directory = crate::settings::tests::TestDirectory::new().unwrap();
         let mut active = ActiveLeagues::default();
         active.set(GameVersion::Poe1, "Other Game");
         active.set(game, "First League");
         let mut worker = WorkflowWorker::new(active);
         for follow_active_league in [true, false] {
             let id = service
-                .add_bookmark(
-                    &folder,
-                    SavedTradeBookmark {
-                        id: String::new(),
-                        title: "Fixture".into(),
-                        game,
-                        league: "Fixed".into(),
-                        query: query.clone(),
-                        appraisal: None,
-                        tags: vec![],
-                        note: String::new(),
-                        target_price_note: String::new(),
-                        follow_active_league,
-                        target_price: None,
-                        alert_only_under_target: false,
-                    },
-                )
-                .unwrap();
+                .edit_game_saved_trades(&directory.0, game, |store| {
+                    store.add_to_folder(
+                        None,
+                        "Test",
+                        SavedTradeBookmark {
+                            id: String::new(),
+                            title: "Fixture".into(),
+                            game,
+                            league: "Fixed".into(),
+                            query: query.clone(),
+                            appraisal: None,
+                            tags: vec![],
+                            note: String::new(),
+                            target_price_note: String::new(),
+                            follow_active_league,
+                            target_price: None,
+                            alert_only_under_target: false,
+                        },
+                    )
+                })
+                .unwrap()
+                .1;
             assert!(
                 worker
-                    .execute(WorkflowJob::WatchBookmark(id, true), &mut service)
+                    .execute(WorkflowJob::WatchBookmark((game, id), true), &mut service)
                     .is_ok()
             );
         }
@@ -415,7 +416,9 @@ mod tests {
             worker.execute(WorkflowJob::Periodic(Some(Locale::Ja)), &mut core),
             Ok(WorkflowUpdate::Periodic(false))
         ));
-        worker.watched.push_back("bookmark".into());
+        worker
+            .watched
+            .push_back((faustx_core::GameVersion::Poe1, "bookmark".into()));
         assert!(worker.next_timeout().is_none());
         assert!(matches!(
             worker.execute(WorkflowJob::Periodic(Some(Locale::Ja)), &mut core),
@@ -432,7 +435,7 @@ mod tests {
         ));
         assert!(worker.next_timeout().is_none());
         assert_eq!(worker.watched.len(), 1);
-        worker.reconcile(&SavedTradeStore::default(), None);
+        worker.reconcile(&GameSavedTrades::default(), None);
         assert!(worker.watched.is_empty());
     }
 }
