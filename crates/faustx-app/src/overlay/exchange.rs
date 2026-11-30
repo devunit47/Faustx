@@ -589,7 +589,6 @@ fn source_cell(model: &Model, pair: &WatchedCurrencyRate, index: usize) -> Div {
                 price.change_7d_percent.filter(|value| value.is_finite()),
             )
         }),
-        ReferenceSource::CustomRate => None,
     };
     let mut cell = div()
         .flex()
@@ -947,7 +946,6 @@ mod tests {
             change_7d_percent: Some(-5.0),
             trend_currency: Some("Divine Orb".into()),
             listing_count: None,
-            note: None,
             icon_url: None,
             sparkline_7d: vec![
                 Some(99.0),

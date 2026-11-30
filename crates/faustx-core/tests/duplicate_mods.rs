@@ -1,6 +1,4 @@
-use faustx_core::{
-    GameVersion, QueryOptions, StatKind, build_trade_query, compare_items, parse_item_text,
-};
+use faustx_core::{GameVersion, QueryOptions, StatKind, build_trade_query, parse_item_text};
 use faustx_data::{Catalog, LocalizedText, StatEntry};
 use serde_json::json;
 
@@ -133,10 +131,6 @@ fn multiline_local_matches_keep_all_ids_and_aggregate_in_both_directions() {
             (Some(32.0), None)
         };
         assert_eq!((query.stats[0].min, query.stats[0].max), (min, max));
-        let comparison = compare_items(&item, &parse(direction, 14));
-        assert_eq!(comparison.stats.len(), 1);
-        assert_eq!(comparison.stats[0].stat_id, "explicit.a");
-        assert!((comparison.stats[0].delta - 2.0).abs() < f64::EPSILON);
     }
 }
 

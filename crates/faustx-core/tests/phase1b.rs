@@ -1094,15 +1094,9 @@ fn ureq_returns_error_status_headers_and_body() {
             socket.read_exact(&mut byte).unwrap();
             request.push(byte[0]);
         }
-        assert!(
-            String::from_utf8(request)
-                .unwrap()
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case(concat!(
-                    "user-agent: Faustx/",
-                    env!("CARGO_PKG_VERSION")
-                )))
-        );
+        assert!(String::from_utf8(request).unwrap().lines().any(|line| {
+            line.eq_ignore_ascii_case(concat!("user-agent: Faustx/", env!("CARGO_PKG_VERSION")))
+        }));
         socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 6\r\nConnection: close\r\n\r\n\xE5\xBE\x85\xE6\xA9\x9F").unwrap();
     });
     let response = UreqTransport::default().get(&url).unwrap();

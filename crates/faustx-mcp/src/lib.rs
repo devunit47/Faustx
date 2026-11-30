@@ -12,7 +12,6 @@ mod tools;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 const HISTORY_FILE: &str = "search-history.json";
-const RATES_FILE: &str = "custom-rates.json";
 
 /// A synchronous JSON-RPC server for one MCP stdio connection.
 #[derive(Debug)]

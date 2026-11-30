@@ -2610,7 +2610,7 @@ mod tests {
 
     use super::*;
     use crate::worker::{
-        HistoryAction, RATES_FILE,
+        HistoryAction,
         workflow::{WorkflowJob, WorkflowUpdate},
     };
     use faustx_core::{
@@ -4549,24 +4549,25 @@ mod tests {
     fn market_changes_clear_watched_rates_and_ignore_an_old_result_on_return() {
         use crate::settings::{MajorCurrency, WatchedCurrencyRate};
         use crate::worker::WatchedRatesOutput;
-        use faustx_core::{CustomRateEntry, exchange::DIVINE_METADATA};
+        use faustx_core::exchange::DIVINE_METADATA;
 
         let (mut model, jobs) = ready_model();
         let market = model.market.clone();
         model.update_leagues(market.game, ["Current".into()]);
-        let mut service = CoreService::default();
-        service
-            .set_custom_rate(CustomRateEntry {
-                game: market.game,
-                league: market.league.clone(),
-                currency_id: DIVINE_METADATA.into(),
-                base_amount: 120.0,
-                note: String::new(),
-            })
-            .unwrap();
-        let price = service
-            .resolve_currency_reference(&market, "divine")
-            .unwrap();
+        let price = faustx_core::ReferencePrice {
+            name: "Divine Orb".into(),
+            source: faustx_core::ReferenceSource::OfficialExchange,
+            fetched_at_unix_secs: Some(3_600),
+            base_amount: 120.0,
+            base_currency: "Chaos Orb".into(),
+            divine_amount: Some(1.0),
+            change_7d_percent: None,
+            listing_count: None,
+            icon_url: None,
+            trend_currency: None,
+            sparkline_7d: Vec::new(),
+            related: Vec::new(),
+        };
         let trend = faustx_core::exchange::PriceTrend {
             currency_id: DIVINE_METADATA.into(),
             quote_currency: MajorCurrency::Base.metadata_id(market.game).into(),
@@ -5698,7 +5699,7 @@ mod tests {
         let (mut model, jobs) = ready_model();
         model.warnings = vec![
             format!("{HISTORY_FILE} · invalid JSON"),
-            format!("{RATES_FILE} · invalid JSON"),
+            format!("{LEGACY_SAVED_TRADES_FILE} · invalid JSON"),
         ];
         model.submit(Job::History(HistoryAction::ClearUnpinned), searching());
         assert!(matches!(
@@ -5707,7 +5708,10 @@ mod tests {
         ));
         model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
         assert!(model.local.history.is_empty());
-        assert_eq!(model.warnings, [format!("{RATES_FILE} · invalid JSON")]);
+        assert_eq!(
+            model.warnings,
+            [format!("{LEGACY_SAVED_TRADES_FILE} · invalid JSON")]
+        );
         assert!(!model.busy);
     }
 

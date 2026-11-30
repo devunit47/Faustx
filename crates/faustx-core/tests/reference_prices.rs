@@ -4,9 +4,8 @@ use std::sync::{Arc, Mutex};
 use faustx_core::exchange::{DIVINE_METADATA, base_metadata};
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
 use faustx_core::{
-    BulkAssessRequest, CoreService, CustomRateEntry, GameVersion, ItemComparison, MarketScope,
-    ParseItemRequest, ParsedItem, ReferenceError, ReferencePrice, ReferencePriceResult,
-    ReferenceSource, ReferenceTarget, SyncExchangeRequest, parse_bulk_text,
+    CoreService, GameVersion, MarketScope, ParseItemRequest, ParsedItem, ReferenceError,
+    ReferencePrice, ReferencePriceResult, ReferenceSource, ReferenceTarget, SyncExchangeRequest,
     unidentified_unique_candidates,
 };
 use faustx_data::{Catalog, CurrencyEntry, ItemEntry, ItemKind, LocalizedText};
@@ -300,7 +299,7 @@ fn parse(core: &CoreService, text: &str) -> ParsedItem {
 }
 
 #[test]
-fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
+fn prioritizes_synchronized_exchange_over_poe_ninja() {
     let transport = Arc::new(MarketTransport::default());
     let mut core = CoreService::with_transport(Catalog::builtin_seed(), transport.clone(), None);
     let market = market();
@@ -357,26 +356,6 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     near(
         core.convert_live_price_at(&market, 1.0, "divine", "chaos", 7_200 + 86_400),
         150.0,
-    );
-    core.set_custom_rate(CustomRateEntry {
-        game: market.game,
-        league: market.league.clone(),
-        currency_id: "divine".into(),
-        base_amount: 125.0,
-        note: "manual".into(),
-    })
-    .unwrap();
-    let price = core
-        .resolve_reference_price(&market, target, false)
-        .map(quote)
-        .unwrap();
-    assert_eq!(price.source, ReferenceSource::CustomRate);
-    assert_eq!(price.fetched_at_unix_secs, None);
-    assert_eq!(price.note.as_deref(), Some("manual"));
-    near(Some(price.base_amount), 125.0);
-    near(
-        core.convert_live_price(&market, 1.0, "divine", "chaos"),
-        125.0,
     );
     assert_eq!(transport.requests.lock().unwrap().len(), 2);
 }
@@ -472,7 +451,7 @@ fn finds_japanese_unique_and_exact_gem_variant_and_reuses_currency_overview() {
 }
 
 #[test]
-fn values_extended_poe1_categories_and_bulk_items_with_custom_priority() {
+fn values_extended_poe1_categories() {
     let transport = Arc::new(MarketTransport::default());
     let mut core = CoreService::with_transport(Catalog::builtin_seed(), transport.clone(), None);
     let market = market();
@@ -490,37 +469,6 @@ fn values_extended_poe1_categories_and_bulk_items_with_custom_priority() {
     assert_eq!(
         transport.requests.lock().unwrap().len(),
         EXTRA_CATEGORIES.len()
-    );
-    core.set_custom_rate(CustomRateEntry {
-        game: market.game,
-        league: market.league.clone(),
-        currency_id: "divine".into(),
-        base_amount: 100.0,
-        note: String::new(),
-    })
-    .unwrap();
-    let request = BulkAssessRequest {
-        market,
-        items: parse_bulk_text("神のオーブ\nDeafening Essence of Fear x 2\nThe Doctor\nMageblood"),
-    };
-    let cached = core.assess_bulk_with_reference(&request, true).unwrap();
-    assert_eq!(cached.valued.len(), 2);
-    assert_eq!(cached.unvalued.len(), 2);
-    assert_eq!(
-        transport.requests.lock().unwrap().len(),
-        EXTRA_CATEGORIES.len()
-    );
-    let report = core.assess_bulk_with_reference(&request, false).unwrap();
-    assert!(report.unvalued.is_empty());
-    near(Some(report.total_base), 1440.0);
-    near(report.total_divine, 14.4);
-    near(report.valued[1].unit_divine_price, 0.1);
-    near(report.valued[1].subtotal_divine, 0.2);
-    assert_eq!(report.valued[0].source, Some(ReferenceSource::CustomRate));
-    assert!(
-        report.valued[1..]
-            .iter()
-            .all(|item| item.source == Some(ReferenceSource::PoeNinja))
     );
 }
 
@@ -589,22 +537,6 @@ fn poe2_reference_translates_names_and_reuses_rates_and_related_quotes() {
             .unwrap(),
         price
     );
-    let request = BulkAssessRequest {
-        market,
-        items: parse_bulk_text("テスト用断片 x 2\nGreater Desert Rune"),
-    };
-    let cold = core.assess_bulk_with_reference(&request, true).unwrap();
-    assert_eq!(cold.unvalued.len(), 1);
-    assert_eq!(transport.requests.lock().unwrap().len(), 2);
-    let warm = core.assess_bulk_with_reference(&request, false).unwrap();
-    assert!(warm.unvalued.is_empty());
-    near(Some(warm.total_base), 45.0);
-    near(warm.total_divine, 0.225);
-    assert_eq!(
-        core.assess_bulk_with_reference(&request, true).unwrap(),
-        warm
-    );
-    assert_eq!(transport.requests.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -642,61 +574,6 @@ fn resolves_invitation_group_and_uncut_gem_clipboard_with_one_request_each() {
     assert_eq!(price.name, "Uncut Skill Gem (Level 20)");
     near(Some(price.base_amount), 40.0);
     assert_eq!(transport.requests.lock().unwrap().len(), 2);
-}
-
-#[test]
-fn compares_weapon_dps_and_sums_resolved_mods_and_pseudos() {
-    let core = CoreService::default();
-    let baseline = parse(
-        &core,
-        "Item Class: Bows\nRarity: Rare\nBaseline\nSpine Bow\n--------\nPhysical Damage: 10-20\nAttacks per Second: 2\n--------\n+40 to maximum Life\n+10 to maximum Life\n+20% to Fire Resistance",
-    );
-    let candidate = parse(
-        &core,
-        "Item Class: Bows\nRarity: Rare\nCandidate\nSpine Bow\n--------\nQuality: +20%\nPhysical Damage: 20-30\nElemental Damage: 10-20\nAttacks per Second: 2\n--------\n+55 to maximum Life\n+12% to Cold Resistance",
-    );
-    let comparison = core.compare_items(&baseline, &candidate);
-    for (metric, from, to) in [
-        ("physical_dps", 30.0, 50.0),
-        ("total_dps", 30.0, 80.0),
-        ("physical_dps_at_q20", 36.0, 50.0),
-        ("total_dps_at_q20", 36.0, 80.0),
-    ] {
-        let row = comparison
-            .metrics
-            .iter()
-            .find(|row| row.metric == metric)
-            .unwrap();
-        near(row.baseline, from);
-        near(row.candidate, to);
-        near(row.delta, to - from);
-    }
-    for (label, from, to, delta) in [
-        ("+# to maximum Life", Some(50.0), Some(55.0), 5.0),
-        ("+# total maximum Life", Some(50.0), Some(55.0), 5.0),
-        ("+#% to Fire Resistance", Some(20.0), None, -20.0),
-        ("+#% to Cold Resistance", None, Some(12.0), 12.0),
-    ] {
-        let row = comparison
-            .stats
-            .iter()
-            .find(|row| row.label.en == label)
-            .unwrap();
-        from.map_or_else(
-            || assert!(row.baseline_value.is_none()),
-            |value| near(row.baseline_value, value),
-        );
-        to.map_or_else(
-            || assert!(row.candidate_value.is_none()),
-            |value| near(row.candidate_value, value),
-        );
-        near(Some(row.delta), delta);
-    }
-    let json = serde_json::to_string(&comparison).unwrap();
-    assert_eq!(
-        serde_json::from_str::<ItemComparison>(&json).unwrap(),
-        comparison
-    );
 }
 
 #[test]
@@ -812,35 +689,5 @@ fn watched_and_localized_exchange_quotes_request_only_the_matching_overview() {
             assert!(requests[0].contains("/exchange/current/overview?"));
             assert!(requests[0].ends_with(&format!("&type={overview}")));
         }
-    }
-}
-
-#[test]
-fn compares_all_defences_with_q20() {
-    let core = CoreService::default();
-    let baseline = parse(
-        &core,
-        "Item Class: Helmets\nRarity: Normal\nHelmet\n--------\nArmour: 100\nEvasion Rating: 100\nEnergy Shield: 100\nWard: 100",
-    );
-    let candidate = parse(
-        &core,
-        "Item Class: Helmets\nRarity: Normal\nHelmet\n--------\nQuality: +20%\nArmour: 130\nEvasion Rating: 120\nEnergy Shield: 110\nWard: 100",
-    );
-    let comparison = core.compare_items(&baseline, &candidate);
-    assert_eq!(comparison.metrics.len(), 8);
-    for (metric, expected) in [
-        ("armour", 10.0),
-        ("evasion", 0.0),
-        ("energy_shield", -10.0),
-        ("ward", -20.0),
-    ] {
-        let key = format!("{metric}_at_q20");
-        let row = comparison
-            .metrics
-            .iter()
-            .find(|row| row.metric == key)
-            .unwrap();
-        near(row.baseline, 120.0);
-        near(row.delta, expected);
     }
 }

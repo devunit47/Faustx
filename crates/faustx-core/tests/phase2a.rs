@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use faustx_core::exchange::{DIVINE_METADATA, ExchangeError, ExchangeSnapshot, base_metadata};
+use faustx_core::exchange::{DIVINE_METADATA, ExchangeSnapshot, base_metadata};
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
 use faustx_core::{
-    BookmarkFilter, BookmarkPatch, ConvertCurrencyRequest, CoreService, CustomRateEntry,
-    CustomRateError, GameVersion, HistoryFilter, MarketCurrency, MarketScope, SavedTradeBookmark,
-    SavedTradeError, SavedTradeFolder, SavedTradeStore, SearchHistoryEntry, SearchHistoryError,
-    SearchHistoryStore, SyncExchangeRequest, TradeQuery, TradeStatus, query_from_lookup_hit,
+    BookmarkFilter, BookmarkPatch, CoreService, GameVersion, HistoryFilter, MarketCurrency,
+    MarketScope, SavedTradeBookmark, SavedTradeError, SavedTradeFolder, SavedTradeStore,
+    SearchHistoryEntry, SearchHistoryError, SearchHistoryStore, SyncExchangeRequest, TradeQuery,
+    TradeStatus, query_from_lookup_hit,
 };
 use faustx_data::{Catalog, ItemEntry, ItemKind, LocalizedText, LookupKind, LookupRequest};
 use serde_json::{Value, json};
@@ -652,113 +652,8 @@ fn standard(game: GameVersion) -> MarketScope {
     }
 }
 
-fn custom(game: GameVersion, id: &str, amount: f64) -> CustomRateEntry {
-    CustomRateEntry {
-        game,
-        league: STANDARD.to_owned(),
-        currency_id: id.to_owned(),
-        base_amount: amount,
-        note: "Manual".to_owned(),
-    }
-}
-
 fn close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
-}
-
-#[test]
-fn custom_rates_override_market_on_both_sides_and_validate_updates() {
-    let base = base_metadata(POE1);
-    let rows = vec![
-        market(REGAL, base, 10, 4),
-        market(DIVINE_METADATA, base, 100, 2),
-    ];
-    let mut service = exchange_service(POE1, BTreeMap::from([(HOUR, rows)]));
-    service
-        .sync_exchange(&SyncExchangeRequest {
-            market: standard(POE1),
-            now_unix_secs: 2 * HOUR,
-            hours: 1,
-        })
-        .unwrap();
-    let request = ConvertCurrencyRequest {
-        market: standard(POE1),
-        from: "王者のオーブ".to_owned(),
-        to: "div".to_owned(),
-        amount: 10.0,
-    };
-    let before = service.convert_currency(&request).unwrap();
-    close(before.amount, 1.0);
-    assert!(!before.used_custom_rate);
-    service
-        .set_custom_rate(custom(POE1, "regal", 20.0))
-        .unwrap();
-    service
-        .set_custom_rate(custom(POE1, "regal", 30.0))
-        .unwrap();
-    for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(
-            service.set_custom_rate(custom(POE1, "regal", invalid)),
-            Err(CustomRateError::InvalidAmount),
-        );
-    }
-    let result = service.convert_currency(&request).unwrap();
-    close(result.amount, 3.0);
-    assert!(result.used_custom_rate);
-    service
-        .set_custom_rate(custom(POE1, DIVINE_METADATA, 50.0))
-        .unwrap();
-    let result = service.convert_currency(&request).unwrap();
-    close(result.amount, 6.0);
-    assert!(result.used_custom_rate);
-    assert_eq!(service.list_custom_rates(&standard(POE1)).len(), 2);
-    let key = MarketCurrency {
-        market: standard(POE1),
-        currency_id: "regal".to_owned(),
-    };
-    close(service.get_custom_rate(&key).unwrap().base_amount, 30.0);
-    assert_eq!(
-        service.remove_custom_rate(&key).unwrap().currency_id,
-        "regal"
-    );
-    close(service.convert_currency(&request).unwrap().amount, 2.0);
-}
-
-#[test]
-fn custom_rates_round_trip_and_allow_offline_poe2_conversion_by_market() {
-    let directory = TempDir::new().unwrap();
-    let path = directory.0.join("rates.json");
-    let mut service = CoreService::default();
-    service
-        .set_custom_rate(custom(POE2, DIVINE_METADATA, 150.0))
-        .unwrap();
-    service.save_custom_rates(&path).unwrap();
-    let mut restored = CoreService::default();
-    restored.load_custom_rates(&path).unwrap();
-    fs::write(&path, r#"{"schema_version":2,"entries":[]}"#).unwrap();
-    assert_eq!(
-        restored.load_custom_rates(&path),
-        Err(CustomRateError::UnsupportedVersion(2))
-    );
-    let mut request = ConvertCurrencyRequest {
-        market: standard(POE2),
-        from: "神のオーブ".to_owned(),
-        to: "exalted".to_owned(),
-        amount: 2.0,
-    };
-    let result = restored.convert_currency(&request).unwrap();
-    close(result.amount, 300.0);
-    assert!(result.used_custom_rate);
-    request.market.league = "Hardcore".to_owned();
-    assert!(matches!(
-        restored.convert_currency(&request),
-        Err(ExchangeError::NotSynchronized)
-    ));
-    request.market = standard(POE1);
-    assert!(matches!(
-        restored.convert_currency(&request),
-        Err(ExchangeError::NotSynchronized)
-    ));
 }
 
 #[test]

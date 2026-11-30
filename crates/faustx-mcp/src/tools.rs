@@ -2,19 +2,19 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use faustx_core::exchange::{base_metadata, latest_completed_hour};
+use faustx_core::exchange::{DIVINE_METADATA, base_metadata, latest_completed_hour};
 use faustx_core::{
-    AppraisalConditions, BookmarkFilter, BulkAssessRequest, BulkLineInput, ConvertCurrencyRequest,
-    GameVersion, HistoryFilter, Locale, MarketCurrency, MarketScope, ParseItemRequest,
-    QueryOptions, ReferenceTarget, SavedTradeBookmark, SavedTradeError, SavedTradeStore,
-    SyncExchangeRequest, TargetPrice, TradeQuery, parse_bulk_text,
+    AppraisalConditions, BookmarkFilter, ConvertCurrencyRequest, GameVersion, HistoryFilter,
+    Locale, MarketCurrency, MarketScope, ParseItemRequest, QueryOptions, ReferenceTarget,
+    SavedTradeBookmark, SavedTradeError, SavedTradeStore, SyncExchangeRequest, TargetPrice,
+    TradeQuery,
     trade_import::{IMPORTED_FOLDER_TITLE, parse_trade_import},
 };
 use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::{HISTORY_FILE, McpServer, RATES_FILE};
+use crate::{HISTORY_FILE, McpServer};
 
 #[derive(Debug)]
 pub(crate) enum ToolError {
@@ -67,16 +67,6 @@ struct RatesArgs {
 }
 
 #[derive(Deserialize)]
-struct BulkArgs {
-    #[serde(flatten)]
-    market: MarketScope,
-    text: Option<String>,
-    items: Option<Vec<BulkLineInput>>,
-    #[serde(default)]
-    offline: bool,
-}
-
-#[derive(Deserialize)]
 struct ReferenceArgs {
     #[serde(flatten)]
     market: MarketScope,
@@ -84,13 +74,6 @@ struct ReferenceArgs {
     text: Option<String>,
     #[serde(default)]
     offline: bool,
-}
-
-#[derive(Deserialize)]
-struct CompareArgs {
-    baseline: String,
-    candidate: String,
-    game_hint: Option<GameVersion>,
 }
 
 #[derive(Deserialize)]
@@ -156,9 +139,7 @@ impl McpServer {
             }
             "build_trade_query" => self.build_trade_query(decode(arguments)?),
             "get_currency_rates" => self.currency_rates(decode(arguments)?),
-            "assess_bulk_items" => self.assess_bulk(decode(arguments)?),
             "get_reference_price" => self.reference_price(decode(arguments)?),
-            "compare_items" => self.compare_items(decode(arguments)?),
             "list_saved_trades" => {
                 let filter = decode::<BookmarkFilter>(arguments)?;
                 self.reload_saved_trades()?;
@@ -216,20 +197,6 @@ impl McpServer {
                 .resolve_reference_price(&args.market, target, args.offline)
                 .map_err(ToolError::execution)?,
         )
-    }
-
-    fn compare_items(&self, args: CompareArgs) -> ToolResult {
-        let parse = |text| {
-            self.core
-                .parse_clipboard_item(&ParseItemRequest {
-                    text,
-                    game_hint: args.game_hint,
-                })
-                .map_err(ToolError::execution)
-        };
-        let baseline = parse(args.baseline)?;
-        let candidate = parse(args.candidate)?;
-        encode(self.core.compare_items(&baseline, &candidate))
     }
 
     fn build_trade_query(&self, args: BuildArgs) -> ToolResult {
@@ -296,12 +263,15 @@ impl McpServer {
         if let Some(from) = args.from {
             let conversion = self
                 .core
-                .convert_currency(&ConvertCurrencyRequest {
-                    market: args.market.clone(),
-                    from: from.clone(),
-                    to: args.to.unwrap_or_else(|| base.to_owned()),
-                    amount: args.amount.unwrap_or(1.0),
-                })
+                .convert_currency_with_reference(
+                    &ConvertCurrencyRequest {
+                        market: args.market.clone(),
+                        from: from.clone(),
+                        to: args.to.unwrap_or_else(|| base.to_owned()),
+                        amount: args.amount.unwrap_or(1.0),
+                    },
+                    args.offline,
+                )
                 .map_err(ToolError::execution)?;
             let trend = args
                 .include_trend
@@ -317,79 +287,66 @@ impl McpServer {
                 result["trend"] = encode(trend)?;
             }
         } else {
-            let queries: BTreeSet<_> = snapshot
-                .into_iter()
-                .flat_map(|snapshot| snapshot.quotes.keys().map(String::as_str))
-                .chain(
-                    self.core
-                        .list_custom_rates(&args.market)
-                        .into_iter()
-                        .map(|rate| rate.currency_id.as_str()),
-                )
-                .chain(std::iter::once(base))
-                .collect();
-            let report = self
-                .core
-                .assess_bulk(&BulkAssessRequest {
-                    market: args.market.clone(),
-                    items: queries
-                        .into_iter()
-                        .map(|query| BulkLineInput {
-                            query: query.to_owned(),
-                            quantity: 1.0,
-                        })
-                        .collect(),
-                })
-                .map_err(ToolError::execution)?;
-            let mut returned = BTreeSet::new();
-            let rates: Vec<_> = report
-                .valued
-                .into_iter()
-                .filter(|item| returned.insert(item.resolved_currency_id.clone()))
-                .collect();
-            if args.include_trend {
-                let trends: Vec<_> = rates
-                    .iter()
-                    .filter_map(|item| {
-                        self.core.price_trend(&MarketCurrency {
-                            market: args.market.clone(),
-                            currency_id: item.resolved_currency_id.clone(),
-                        })
-                    })
-                    .collect();
-                result["trends"] = encode(trends)?;
-            }
-            result["rates"] = encode(rates)?;
+            self.list_exchange_rates(&args, &mut result)?;
         }
         Ok(result)
     }
 
-    fn assess_bulk(&mut self, args: BulkArgs) -> ToolResult {
-        let items = match (args.text, args.items) {
-            (Some(text), None) => parse_bulk_text(&text),
-            (None, Some(items)) => items,
-            _ => return Err(ToolError::invalid("provide exactly one of text or items")),
-        };
-        require_league(&args.market.league)?;
-        if items.is_empty() {
-            return Err(ToolError::invalid("no items to assess"));
-        }
-        let warning = self.prepare_exchange(&args.market, 1, args.offline)?;
-        let report = self
+    fn list_exchange_rates(&self, args: &RatesArgs, result: &mut Value) -> Result<(), ToolError> {
+        let snapshot = self.core.exchange_snapshot(&args.market);
+        let base = base_metadata(args.market.game);
+        let queries: BTreeSet<_> = snapshot
+            .into_iter()
+            .flat_map(|snapshot| snapshot.quotes.keys().map(String::as_str))
+            .chain(std::iter::once(base))
+            .collect();
+        let divine_rate = self
             .core
-            .assess_bulk_with_reference(
-                &BulkAssessRequest {
-                    market: args.market,
-                    items,
-                },
-                args.offline,
-            )
-            .map_err(ToolError::execution)?;
-        let mut value = encode(report)?;
-        if let Some(warning) = warning {
-            value["refresh_error"] = Value::String(warning);
+            .exchange_rate(&args.market, DIVINE_METADATA)
+            .map(|(_, _, rate)| rate);
+        let mut returned = BTreeSet::new();
+        let mut trends = Vec::new();
+        let mut rows = Vec::new();
+        for query in queries {
+            let Some((id, name, rate)) = self.core.exchange_rate(&args.market, query) else {
+                continue;
+            };
+            if !returned.insert(id.clone()) {
+                continue;
+            }
+            let divine = divine_rate
+                .map(|divine| rate / divine)
+                .filter(|value| value.is_finite());
+            let mut row = json!({
+                "input": {"query": query, "quantity": 1.0},
+                "resolved_currency_id": id,
+                "localized_name": name,
+                "quantity": 1.0,
+                "unit_base_price": rate,
+                "subtotal_base_price": rate,
+                "subtotal_divine": divine,
+            });
+            if let Some(divine) = divine {
+                row["unit_divine_price"] = json!(divine);
+            }
+            if snapshot.is_some_and(|snapshot| snapshot.hours_available > 0) {
+                row["source"] = json!("official_exchange");
+            }
+            rows.push(row);
+            if args.include_trend
+                && let Some(trend) = self.core.price_trend(&MarketCurrency {
+                    market: args.market.clone(),
+                    currency_id: id,
+                })
+            {
+                trends.push(trend);
+            }
         }
-        Ok(value)
+        if args.include_trend {
+            result["trends"] = encode(trends)?;
+        }
+        result["rates"] = Value::Array(rows);
+        Ok(())
     }
 
     fn prepare_exchange(
@@ -398,7 +355,6 @@ impl McpServer {
         hours: u8,
         offline: bool,
     ) -> Result<Option<String>, ToolError> {
-        self.reload_if_present(RATES_FILE, |core, path| core.load_custom_rates(path))?;
         let now_unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -603,21 +559,10 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         tool(
             "get_currency_rates",
-            "Get base-unit rates, or convert from one currency to another. include_trend loads up to 24 completed hours. offline uses local data.",
+            "List official exchange rates, or convert using official exchange and poe.ninja fallback. include_trend loads up to 24 completed hours. offline uses local data.",
             json!({"game":game,"league":string,"from":string,"to":string,"amount":{"type":"number","minimum":0},
                 "include_trend":boolean,"offline":boolean}),
             &["game", "league"],
-        ),
-        alternatives(
-            tool(
-                "assess_bulk_items",
-                "Value currencies and items using custom rates, official exchange or poe.ninja. Offline uses cached data. Entries without prices remain unvalued.",
-                json!({"game":game,"league":string,"text":string,"offline":boolean, "items":{"type":"array","items":{"type":"object",
-                "required":["query","quantity"],"properties":{"query":string,"quantity":{"type":"number"}}}}}),
-                &["game", "league"],
-            ),
-            "text",
-            "items",
         ),
         tool(
             "list_saved_trades",
@@ -647,7 +592,7 @@ pub(super) fn definitions() -> Vec<Value> {
             &[],
         ),
     ];
-    tools.extend(item_tools(&game, &string, &boolean));
+    tools.push(reference_price_tool(&game, &string, &boolean));
     tools.push(import_trade_tool(&game, &string, &boolean));
     tools
 }
@@ -671,25 +616,17 @@ fn target_price_schema() -> Value {
     },"required":["max_amount","currency"],"additionalProperties":false})
 }
 
-fn item_tools(game: &Value, string: &Value, boolean: &Value) -> [Value; 2] {
-    [
+fn reference_price_tool(game: &Value, string: &Value, boolean: &Value) -> Value {
+    alternatives(
         tool(
-            "compare_items",
-            "Compare equipment metrics, matching modifiers, and pseudo stats from two item clipboard blocks.",
-            json!({"baseline":string,"candidate":string,"game_hint":game}),
-            &["baseline", "candidate"],
+            "get_reference_price",
+            "Get a one-unit reference price, its source, and available seven-day trend and related prices. Unidentified unique clipboard text returns up to four candidates with prices when available. Offline never makes HTTP requests.",
+            json!({"game":game,"league":string,"name":string,"text":string,"offline":boolean}),
+            &["game", "league"],
         ),
-        alternatives(
-            tool(
-                "get_reference_price",
-                "Get a one-unit reference price, its source, and available seven-day trend and related prices. Unidentified unique clipboard text returns up to four candidates with prices when available. Offline never makes HTTP requests.",
-                json!({"game":game,"league":string,"name":string,"text":string,"offline":boolean}),
-                &["game", "league"],
-            ),
-            "name",
-            "text",
-        ),
-    ]
+        "name",
+        "text",
+    )
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {

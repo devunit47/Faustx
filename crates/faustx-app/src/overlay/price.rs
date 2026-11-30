@@ -1209,7 +1209,6 @@ fn reference_error(error: &ReferenceError, model: &Model, cx: &Context<Overlay>)
 
 pub(super) fn reference_source_label(source: ReferenceSource, locale: Locale) -> &'static str {
     match source {
-        ReferenceSource::CustomRate => tr(locale, "カスタムレート", "Custom rate"),
         ReferenceSource::OfficialExchange => tr(locale, "公式 Exchange", "Official Exchange"),
         ReferenceSource::PoeNinja => "poe.ninja",
     }
@@ -3533,7 +3532,6 @@ mod tests {
                 change_7d_percent: None,
                 trend_currency: None,
                 listing_count: None,
-                note: None,
                 icon_url: None,
                 sparkline_7d: Vec::new(),
                 related: Vec::new(),
@@ -3655,7 +3653,6 @@ mod tests {
             change_7d_percent: None,
             trend_currency: None,
             listing_count: None,
-            note: None,
             icon_url: None,
             sparkline_7d: vec![],
             related: vec![],
@@ -3769,11 +3766,6 @@ mod tests {
                 ReferenceSource::OfficialExchange,
                 "出典: 公式 Exchange",
                 "Source: Official Exchange",
-            ),
-            (
-                ReferenceSource::CustomRate,
-                "出典: カスタムレート",
-                "Source: Custom rate",
             ),
         ] {
             assert_eq!(currency_source_label(source, Locale::Ja), ja);

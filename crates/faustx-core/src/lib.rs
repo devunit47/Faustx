@@ -1,8 +1,5 @@
 mod appraisal;
 pub mod atomic_file;
-pub mod bulk;
-pub mod compare;
-pub mod custom_rates;
 pub mod danger_mod;
 pub mod equipment;
 pub mod exchange;
@@ -32,11 +29,6 @@ pub use appraisal::{
     AppraisalConditions, AppraisalMinimum, AppraisalRows, SavedAppraisal, SavedAppraisalPreset,
     SavedAppraisalQueryShape, SavedAppraisalStatRow, SavedEquipmentFilter, SavedEquipmentMetric,
 };
-pub use bulk::{
-    BulkAssessRequest, BulkLineInput, BulkValuationItem, BulkValuationReport, parse_bulk_text,
-};
-pub use compare::{ItemComparison, MetricDelta, StatDelta, compare_items};
-pub use custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
 pub use equipment::EquipmentMetrics;
 pub use history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 pub use model::*;

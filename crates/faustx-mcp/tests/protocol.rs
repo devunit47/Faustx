@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_core::exchange::{DIVINE_METADATA, base_metadata, latest_completed_hour};
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
-use faustx_core::{CoreService, CustomRateEntry, CustomRateError, GameVersion, SearchHistoryEntry};
+use faustx_core::{CoreService, GameVersion, SearchHistoryEntry};
 use faustx_mcp::McpServer;
 use serde_json::{Value, json};
 
@@ -128,18 +128,6 @@ fn appraisal_query_matches_the_app_golden_cases() {
     assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
 }
 
-fn core_with_rate() -> Result<CoreService, CustomRateError> {
-    let mut core = CoreService::default();
-    core.set_custom_rate(CustomRateEntry {
-        game: GameVersion::Poe2,
-        league: "Standard".to_owned(),
-        currency_id: "divine".to_owned(),
-        base_amount: 125.0,
-        note: String::new(),
-    })?;
-    Ok(core)
-}
-
 #[test]
 fn reference_price_returns_names_for_unidentified_uniques_offline() {
     let dir = TestDirectory::new().unwrap();
@@ -227,7 +215,6 @@ fn reports_json_rpc_and_tool_errors() {
     for params in [
         json!({"name":"parse_item_text","arguments":{"text":"invalid"}}),
         json!({"name":"lookup_cross_locale","arguments":{"query":"x","game":"invalid"}}),
-        json!({"name":"assess_bulk_items","arguments":{"game":"poe1","league":"Standard","text":"x","items":[]}}),
         json!({"name":"get_currency_rates","arguments":{"game":"poe1","league":"Standard","from":"chaos","amount":-1}}),
     ] {
         let result = request(&mut server, "tools/call", params);
@@ -237,20 +224,18 @@ fn reports_json_rpc_and_tool_errors() {
 }
 
 #[test]
-fn discovers_all_twelve_tools_with_input_schemas() {
+fn discovers_all_ten_tools_with_input_schemas() {
     let dir = TestDirectory::new().unwrap();
     let mut server = McpServer::new(&dir.0).unwrap();
     let reply = request(&mut server, "tools/list", json!({}));
     let tools = reply["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 10);
     for name in [
         "lookup_cross_locale",
         "parse_item_text",
         "build_trade_query",
         "get_currency_rates",
-        "assess_bulk_items",
         "get_reference_price",
-        "compare_items",
         "list_saved_trades",
         "save_trade_bookmark",
         "import_trade_url",
@@ -267,11 +252,17 @@ fn discovers_all_twelve_tools_with_input_schemas() {
 #[test]
 fn reference_price_accepts_names_and_copy_text_without_network_in_offline_mode() {
     let dir = TestDirectory::new().unwrap();
-    core_with_rate()
-        .unwrap()
-        .save_custom_rates(dir.0.join("custom-rates.json"))
-        .unwrap();
     let transport = Arc::new(Official::default());
+    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let legacy = dir.0.join("custom-rates.json");
+    let legacy_contents = br#"{"schema_version":1,"entries":[{"game":"poe2","league":"Standard","currency_id":"divine","base_amount":125.0,"note":"manual"}]}"#;
+    fs::write(&legacy, legacy_contents).unwrap();
+    call(
+        &mut server,
+        "get_currency_rates",
+        json!({"game":"poe2","league":"Standard"}),
+    );
+    let requests = transport.requests.load(Ordering::Relaxed);
     let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
     for target in [
         json!({"name":"神のオーブ"}),
@@ -282,8 +273,9 @@ fn reference_price_accepts_names_and_copy_text_without_network_in_offline_mode()
         args["league"] = json!("Standard");
         args["offline"] = json!(true);
         let price = call(&mut server, "get_reference_price", args);
-        assert_eq!(price["source"], "custom_rate");
-        assert_eq!(price["base_amount"], json!(125.0));
+        assert_eq!(price["source"], "official_exchange");
+        assert_eq!(price["base_amount"], json!(200.0));
+        assert!(price.get("note").is_none());
     }
     let unavailable = request(
         &mut server,
@@ -294,11 +286,12 @@ fn reference_price_accepts_names_and_copy_text_without_network_in_offline_mode()
         }),
     );
     assert_eq!(unavailable["result"]["isError"], true);
-    assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
+    assert_eq!(transport.requests.load(Ordering::Relaxed), requests);
+    assert_eq!(fs::read(legacy).unwrap(), legacy_contents);
 }
 
 #[test]
-fn poe2_mcp_returns_related_prices_and_bulk_sources_from_the_shared_cache() {
+fn poe2_mcp_reuses_reference_prices_and_conversion_rates_from_disk() {
     #[derive(Default)]
     struct Prices(AtomicUsize);
 
@@ -321,6 +314,8 @@ fn poe2_mcp_returns_related_prices_and_bulk_sources_from_the_shared_cache() {
                         {"id":"weathered","primaryValue":25.0}
                     ]
                 })
+            } else if url.ends_with("&type=Currency") {
+                json!({"core":{"primary":"exalted","rates":{"divine":0.005}},"items":[],"lines":[]})
             } else {
                 return Err(HttpError::Transport(format!("unexpected URL {url}")));
             };
@@ -340,69 +335,30 @@ fn poe2_mcp_returns_related_prices_and_bulk_sources_from_the_shared_cache() {
     let dir = TestDirectory::new().unwrap();
     let transport = Arc::new(Prices::default());
     let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
-    let mut bulk_args = json!({
-        "game":"poe2","league":"Standard","text":"Ancient Crisis Fragment x 2\nWeathered Crisis Fragment",
-        "offline":true
-    });
-    let cold = call(&mut server, "assess_bulk_items", bulk_args.clone());
-    assert_eq!(cold["valued"], json!([]));
-    assert_eq!(cold["unvalued"].as_array().map(Vec::len), Some(2));
-    assert_eq!(transport.0.load(Ordering::Relaxed), 0);
-
-    bulk_args["offline"] = json!(false);
-    let online = call(&mut server, "assess_bulk_items", bulk_args.clone());
-    assert_eq!(online["unvalued"], json!([]));
-    assert_eq!(online["total_base"], json!(225.0));
-    assert_eq!(online["total_divine"], json!(1.125));
-    assert_eq!(online["valued"][0]["source"], "poe_ninja");
-    assert_eq!(online["valued"][0]["unit_divine_price"], json!(0.5));
-    let requests = transport.0.load(Ordering::Relaxed);
-    assert!(requests > 0);
-
-    let price = call(
-        &mut server,
-        "get_reference_price",
-        json!({
-            "game":"poe2","league":"Standard","name":"Ancient Crisis Fragment","offline":true
-        }),
-    );
+    let mut args = json!({"game":"poe2","league":"Standard","name":"Ancient Crisis Fragment"});
+    let price = call(&mut server, "get_reference_price", args.clone());
     assert_eq!(price["base_currency"], "Exalted Orb");
     assert_eq!(price["divine_amount"], json!(0.5));
     assert_eq!(price["sparkline_7d"], json!([0.0, null, 1.5]));
     assert_eq!(price["related"][0]["name"], "Weathered Crisis Fragment");
     assert_eq!(price["related"][0]["base_amount"], json!(25.0));
-    bulk_args["offline"] = json!(true);
-    let warm = call(&mut server, "assess_bulk_items", bulk_args.clone());
-    assert_eq!(warm["valued"], online["valued"]);
-    assert_eq!(transport.0.load(Ordering::Relaxed), requests);
 
+    let conversion_args = json!({"game":"poe2","league":"Standard","from":"神のオーブ","amount":2});
+    let converted = call(&mut server, "get_currency_rates", conversion_args.clone());
+    assert_eq!(converted["conversion"]["amount"], json!(400.0));
+    assert!(converted["conversion"].get("used_custom_rate").is_none());
+
+    let requests = transport.0.load(Ordering::Relaxed);
     drop(server);
     let mut reopened = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
-    let restored = call(&mut reopened, "assess_bulk_items", bulk_args);
-    assert_eq!(restored["valued"], online["valued"]);
+    args["offline"] = json!(true);
+    let restored = call(&mut reopened, "get_reference_price", args);
+    assert_eq!(restored, price);
+    let mut conversion_args = conversion_args;
+    conversion_args["offline"] = json!(true);
+    let cached = call(&mut reopened, "get_currency_rates", conversion_args);
+    assert_eq!(cached["conversion"], converted["conversion"]);
     assert_eq!(transport.0.load(Ordering::Relaxed), requests);
-}
-
-#[test]
-fn compares_two_item_texts_over_mcp() {
-    let dir = TestDirectory::new().unwrap();
-    let transport = Arc::new(Official::default());
-    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
-    let comparison = call(
-        &mut server,
-        "compare_items",
-        json!({
-            "game_hint":"poe1",
-            "baseline":"Item Class: Bows\nRarity: Normal\nBow\n--------\nPhysical Damage: 10-20\nAttacks per Second: 2",
-            "candidate":"Item Class: Bows\nRarity: Normal\nBow\n--------\nPhysical Damage: 20-30\nAttacks per Second: 2"
-        }),
-    );
-    let metric = &comparison["metrics"][0];
-    assert_eq!(metric["metric"], "physical_dps");
-    assert_eq!(metric["baseline"], json!(30.0));
-    assert_eq!(metric["candidate"], json!(50.0));
-    assert_eq!(metric["delta"], json!(20.0));
-    assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -544,50 +500,20 @@ fn returns_market_rates_conversion_and_cached_24_hour_trend() {
         "get_currency_rates",
         json!({"game":"poe2","league":"Standard","offline":true}),
     );
-    assert_eq!(result["rates"].as_array().unwrap().len(), 2);
-}
-
-#[test]
-fn assesses_bulk_inputs_and_uses_custom_rates_on_network_failure() {
-    let dir = TestDirectory::new().unwrap();
-    core_with_rate()
-        .unwrap()
-        .save_custom_rates(dir.0.join("custom-rates.json"))
+    let rates = result["rates"].as_array().unwrap();
+    assert_eq!(rates.len(), 2);
+    let divine = rates
+        .iter()
+        .find(|row| row["resolved_currency_id"] == DIVINE_METADATA)
         .unwrap();
-    let transport = Arc::new(Official {
-        offline: true,
-        ..Official::default()
-    });
-    let mut server = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
-    let result = call(
-        &mut server,
-        "get_currency_rates",
-        json!({
-            "game":"poe2","league":"Standard","from":"div","amount":2
-        }),
+    assert_eq!(
+        divine["input"],
+        json!({"query":DIVINE_METADATA,"quantity":1.0})
     );
-    assert_eq!(result["conversion"]["used_custom_rate"], true);
-    assert_eq!(result["conversion"]["amount"], json!(250.0));
-    assert!(result["refresh_error"].is_string());
-
-    let result = call(
-        &mut server,
-        "assess_bulk_items",
-        json!({
-            "game":"poe2","league":"Standard","text":"神のオーブ x 2\n3x 高貴なオーブ\nUnknown","offline":true
-        }),
-    );
-    assert_eq!(result["total_base"], json!(253.0));
-    assert_eq!(result["unvalued"].as_array().unwrap().len(), 1);
-    let result = call(
-        &mut server,
-        "assess_bulk_items",
-        json!({
-            "game":"poe2","league":"Standard","items":[{"query":"divine","quantity":2}],"offline":true
-        }),
-    );
-    assert_eq!(result["total_divine"], json!(2.0));
-    assert_eq!(transport.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(divine["unit_base_price"], json!(200.0));
+    assert_eq!(divine["unit_divine_price"], json!(1.0));
+    assert_eq!(divine["source"], "official_exchange");
+    assert!(divine.get("used_custom_rate").is_none());
 }
 
 #[test]

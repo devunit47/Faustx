@@ -10,7 +10,6 @@ use faustx_data::{CatalogView, CurrencyRef, LookupIndex, LookupKind, LookupReque
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
-use crate::custom_rates::CustomRateStore;
 use crate::http::{HttpError, HttpTransport};
 use crate::model::GameVersion;
 use crate::rate_limit::{GggHost, GggRateLimits, RateLimitHeaders};
@@ -107,8 +106,26 @@ pub struct CurrencyConversion {
     pub to_metadata_id: String,
     pub rate: f64,
     pub amount: f64,
-    #[serde(default)]
-    pub used_custom_rate: bool,
+}
+
+impl CurrencyConversion {
+    pub(crate) fn from_rate(
+        from: &str,
+        to: &str,
+        rate: f64,
+        amount: f64,
+    ) -> Result<Self, ExchangeError> {
+        let amount = rate * amount;
+        if !positive(rate) || !amount.is_finite() || amount < 0.0 {
+            return Err(ExchangeError::InvalidAmount);
+        }
+        Ok(Self {
+            from_metadata_id: from.to_owned(),
+            to_metadata_id: to.to_owned(),
+            rate,
+            amount,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -466,9 +483,7 @@ impl ExchangeSnapshot {
     ) -> Result<CurrencyConversion, ExchangeError> {
         ConversionRates {
             game: self.game,
-            league: &self.league,
             snapshot: Some(self),
-            custom: None,
         }
         .convert(catalog, index, from, to, amount)
     }
@@ -476,9 +491,7 @@ impl ExchangeSnapshot {
 
 pub(crate) struct ConversionRates<'a> {
     pub game: GameVersion,
-    pub league: &'a str,
     pub snapshot: Option<&'a ExchangeSnapshot>,
-    pub custom: Option<&'a CustomRateStore>,
 }
 
 impl ConversionRates<'_> {
@@ -487,14 +500,13 @@ impl ConversionRates<'_> {
         catalog: &'a dyn CatalogView,
         index: &dyn LookupIndex,
         query: &str,
-    ) -> Result<(&'a str, Option<CurrencyRef<'a>>, f64, bool), ExchangeError> {
+    ) -> Result<(&'a str, Option<CurrencyRef<'a>>, f64), ExchangeError> {
         let (id, entry) = self.resolve(catalog, index, query)?;
-        let custom = self.custom_rate_for(id, entry);
-        let rate = self.rate(id, custom)?;
+        let rate = self.rate(id)?;
         if !positive(rate) {
             return Err(ExchangeError::MissingQuote(id.to_owned()));
         }
-        Ok((id, entry, rate, custom.is_some()))
+        Ok((id, entry, rate))
     }
 
     pub(crate) fn convert(
@@ -505,67 +517,30 @@ impl ConversionRates<'_> {
         to: &str,
         amount: f64,
     ) -> Result<CurrencyConversion, ExchangeError> {
-        if self.snapshot.is_none()
-            && self
-                .custom
-                .is_none_or(|rates| rates.market_rates(self.game, self.league).next().is_none())
-        {
+        if self.snapshot.is_none() {
             return Err(ExchangeError::NotSynchronized);
         }
         if !amount.is_finite() || amount < 0.0 {
             return Err(ExchangeError::InvalidAmount);
         }
-        let (from, from_entry) = self.resolve(catalog, index, from)?;
-        let (to, to_entry) = self.resolve(catalog, index, to)?;
-        let from_custom = self.custom_rate_for(from, from_entry);
-        let to_custom = self.custom_rate_for(to, to_entry);
-        let used_custom_rate = from != to && (from_custom.is_some() || to_custom.is_some());
-        if self.snapshot.is_none() && !used_custom_rate {
-            return Err(ExchangeError::NotSynchronized);
-        }
+        let (from, _) = self.resolve(catalog, index, from)?;
+        let (to, _) = self.resolve(catalog, index, to)?;
         let rate = if from == to {
             1.0
         } else {
-            self.rate(from, from_custom)? / self.rate(to, to_custom)?
+            self.rate(from)? / self.rate(to)?
         };
-        let amount = rate * amount;
-        if !positive(rate) || !amount.is_finite() {
-            return Err(ExchangeError::InvalidAmount);
-        }
-        Ok(CurrencyConversion {
-            from_metadata_id: from.to_owned(),
-            to_metadata_id: to.to_owned(),
-            rate,
-            amount,
-            used_custom_rate,
-        })
+        CurrencyConversion::from_rate(from, to, rate, amount)
     }
 
-    fn rate(&self, id: &str, custom: Option<f64>) -> Result<f64, ExchangeError> {
+    pub(crate) fn rate(&self, id: &str) -> Result<f64, ExchangeError> {
         if self.snapshot.is_none() && id == base_metadata(self.game) {
             return Ok(1.0);
         }
-        custom
-            .or_else(|| {
-                self.snapshot
-                    .and_then(|snapshot| snapshot.quotes.get(id))
-                    .and_then(|quote| quote.rate_in_base)
-            })
+        self.snapshot
+            .and_then(|snapshot| snapshot.quotes.get(id))
+            .and_then(|quote| quote.rate_in_base)
             .ok_or_else(|| ExchangeError::MissingQuote(id.to_owned()))
-    }
-
-    fn custom_rate_for(&self, id: &str, entry: Option<CurrencyRef<'_>>) -> Option<f64> {
-        if id == base_metadata(self.game) {
-            return None;
-        }
-        self.custom_rate(id)
-            .or_else(|| entry.and_then(|entry| self.custom_rate(entry.id)))
-    }
-
-    fn custom_rate(&self, id: &str) -> Option<f64> {
-        self.custom?
-            .get_rate(self.game, self.league, id)
-            .map(|entry| entry.base_amount)
     }
 
     pub(crate) fn resolve<'a>(
@@ -612,13 +587,6 @@ impl ConversionRates<'_> {
         {
             return self.resolve_entry(catalog, entry);
         }
-        if let Some(rates) = self.custom
-            && let Some(entry) = rates
-                .market_rates(self.game, self.league)
-                .find(|entry| normalize(&entry.currency_id) == normalized)
-        {
-            return Ok((&entry.currency_id, None));
-        }
         if self.snapshot.is_none() && normalize(base_metadata(self.game)) == normalized {
             return Ok((base_metadata(self.game), None));
         }
@@ -631,7 +599,6 @@ impl ConversionRates<'_> {
         entry: CurrencyRef<'a>,
     ) -> Result<(&'a str, Option<CurrencyRef<'a>>), ExchangeError> {
         self.metadata_for(catalog, entry)
-            .or_else(|| self.custom_rate(entry.id).map(|_| entry.id))
             .map(|id| (id, Some(entry)))
             .ok_or_else(|| ExchangeError::MissingQuote(entry.id.to_owned()))
     }

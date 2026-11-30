@@ -13,8 +13,8 @@ use faustx_core::whisper::{
     format_chat_command, parse_client_log_line,
 };
 use faustx_core::{
-    BulkAssessRequest, BulkLineInput, CoreService, CustomRateEntry, GameVersion, Locale,
-    MarketScope, SyncExchangeRequest, TargetPrice, TradeQuery, TradeStatus, parse_bulk_text,
+    CoreService, GameVersion, Locale, MarketScope, SyncExchangeRequest, TargetPrice, TradeQuery,
+    TradeStatus,
 };
 use faustx_data::Catalog;
 use serde_json::{Value, json};
@@ -205,34 +205,12 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
     fs::remove_file(path).unwrap();
 }
 
-#[test]
-fn parses_bulk_quantities_and_multiple_clipboard_blocks() {
-    let items = parse_bulk_text(concat!(
-        "Divine Orb x 3\r\n3x カオスオーブ\nExalted Orb 15\nChaos Orb\n",
-        "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 2/10\n",
-        "アイテムクラス：スタック可能な通貨\nレアリティ：通貨\n高貴なオーブ\n--------\nスタック数：4/20\n"
-    ));
-    let expected = [
-        ("Divine Orb", 3.0),
-        ("カオスオーブ", 3.0),
-        ("Exalted Orb", 15.0),
-        ("Chaos Orb", 1.0),
-        ("Divine Orb", 2.0),
-        ("高貴なオーブ", 4.0),
-    ];
-    assert_eq!(items.len(), expected.len());
-    for (item, (name, quantity)) in items.iter().zip(expected) {
-        assert_eq!(item.query, name);
-        close(item.quantity, quantity);
-    }
-}
-
 struct Digest;
 
 impl HttpTransport for Digest {
     fn get(&self, _url: &str) -> Result<HttpResponse, HttpError> {
         let currency = DIVINE_METADATA;
-        let base = base_metadata(GameVersion::Poe1);
+        let base = base_metadata(GameVersion::Poe2);
         Ok(HttpResponse {
             status: 200,
             headers: BTreeMap::new(),
@@ -251,62 +229,6 @@ impl HttpTransport for Digest {
     fn post_json(&self, _url: &str, _body: &Value) -> Result<HttpResponse, HttpError> {
         Err(HttpError::Timeout)
     }
-}
-
-#[test]
-fn bulk_valuation_merges_rates_resolves_names_and_reports_missing_items() {
-    let mut core = CoreService::with_transport(Catalog::builtin_seed(), Arc::new(Digest), None);
-    let market = MarketScope {
-        game: GameVersion::Poe1,
-        league: "Standard".to_owned(),
-    };
-    core.sync_exchange(&SyncExchangeRequest {
-        market: market.clone(),
-        now_unix_secs: 7200,
-        hours: 1,
-    })
-    .unwrap();
-    core.set_custom_rate(CustomRateEntry {
-        game: market.game,
-        league: market.league.clone(),
-        currency_id: "exalted".to_owned(),
-        base_amount: 12.0,
-        note: String::new(),
-    })
-    .unwrap();
-    let request = BulkAssessRequest {
-        market,
-        items: parse_bulk_text(
-            "神のオーブ x 2\n3x Exalted Orb\nChaos Orb\nMissing item\nDivine Orb x -2",
-        ),
-    };
-    let report = core.assess_bulk(&request).unwrap();
-    assert_eq!(report.valued.len(), 3);
-    assert_eq!(report.unvalued.len(), 2);
-    close(report.divine_rate.unwrap(), 100.0);
-    close(report.total_base, 237.0);
-    close(report.total_divine.unwrap(), 2.37);
-    assert!(!report.valued[0].used_custom_rate);
-    assert!(report.valued[1].used_custom_rate);
-    assert_eq!(
-        report.valued[1].localized_name.as_ref().unwrap().ja,
-        "高貴なオーブ"
-    );
-
-    let offline = CoreService::default()
-        .assess_bulk(&BulkAssessRequest {
-            market: MarketScope {
-                game: GameVersion::Poe2,
-                league: "Offline".to_owned(),
-            },
-            items: vec![BulkLineInput {
-                query: "Exalted Orb".to_owned(),
-                quantity: 2.0,
-            }],
-        })
-        .unwrap();
-    close(offline.total_base, 2.0);
-    assert_eq!(offline.divine_rate, None);
 }
 
 fn entry() -> LiveSearchEntry {
@@ -473,17 +395,16 @@ fn live_target_matches_aliases_and_local_rates_and_keeps_suppressed_ids_seen() {
         game: entry.game,
         league: entry.league.clone(),
     };
-    let mut core = CoreService::default();
-    core.set_custom_rate(CustomRateEntry {
-        game: market.game,
-        league: market.league.clone(),
-        currency_id: "divine".into(),
-        base_amount: 100.0,
-        note: String::new(),
+    let mut core = CoreService::with_transport(Catalog::builtin_seed(), Arc::new(Digest), None);
+    core.sync_exchange(&SyncExchangeRequest {
+        market: market.clone(),
+        hours: 1,
+        now_unix_secs: 7_200,
     })
     .unwrap();
     let mut tracker = LiveSearchTracker::default();
-    let convert = |amount, from: &str, to: &str| core.convert_live_price(&market, amount, from, to);
+    let convert =
+        |amount, from: &str, to: &str| core.convert_live_price_at(&market, amount, from, to, 7_200);
     assert!(
         tracker
             .apply_result_with_rates(&entry, &result(&["baseline"]), 1, convert)

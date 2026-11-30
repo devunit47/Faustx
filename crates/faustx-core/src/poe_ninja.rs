@@ -302,7 +302,6 @@ pub enum ReferenceTarget<'a> {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceSource {
-    CustomRate,
     OfficialExchange,
     PoeNinja,
 }
@@ -320,7 +319,6 @@ pub struct ReferencePrice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend_currency: Option<String>,
     pub listing_count: Option<u64>,
-    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -922,7 +920,6 @@ impl PoeNinjaClient {
                         .filter(|change| change.is_finite()),
                     trend_currency: trend.and_then(|_| line.trend_currency(market.game)),
                     listing_count: line.listing_count(),
-                    note: None,
                     icon_url: overview.icon(line),
                     sparkline_7d: trend.map_or_else(Vec::new, |trend| {
                         trend

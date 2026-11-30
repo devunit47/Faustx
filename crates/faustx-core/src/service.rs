@@ -12,9 +12,6 @@ use faustx_data::{
 pub use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::bulk::{self, BulkAssessRequest, BulkValuationReport};
-use crate::compare::{ItemComparison, compare_items};
-use crate::custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
 use crate::exchange::{
     ConversionRates, CurrencyConversion, DIVINE_METADATA, ExchangeEngine, ExchangeError,
     ExchangeSnapshot, PriceTrend, base_metadata, latest_completed_hour,
@@ -359,7 +356,6 @@ pub struct CoreService {
     saved_trades: SavedTradeStore,
     game_saved_trades: GameSavedTrades,
     search_history: SearchHistoryStore,
-    custom_rates: CustomRateStore,
 }
 
 impl Default for CoreService {
@@ -413,7 +409,6 @@ impl CoreService {
             saved_trades: SavedTradeStore::default(),
             game_saved_trades: GameSavedTrades::default(),
             search_history: SearchHistoryStore::default(),
-            custom_rates: CustomRateStore::default(),
         }
     }
 
@@ -511,12 +506,7 @@ impl CoreService {
         self.snapshots.get(market)
     }
 
-    #[must_use]
-    pub fn compare_items(&self, baseline: &ParsedItem, candidate: &ParsedItem) -> ItemComparison {
-        compare_items(baseline, candidate)
-    }
-
-    /// Resolves a one-unit reference quote using custom, synchronized exchange and stash data.
+    /// Resolves a one-unit reference quote using synchronized exchange and poe.ninja data.
     /// Offline lookups can reuse a fresh in-memory overview and never issue HTTP requests.
     ///
     /// # Errors
@@ -570,17 +560,10 @@ impl CoreService {
         let mut offline = offline;
         price.related = related_items(market.game, &price.name)
             .filter_map(|(name, categories)| {
-                let quote = self
-                    .local_reference_price(market, name, false)
-                    .or_else(|| {
-                        self.poe_ninja.lookup_best_effort(
-                            market,
-                            name,
-                            categories,
-                            None,
-                            &mut offline,
-                        )
-                    })?;
+                let quote = self.local_reference_price(market, name).or_else(|| {
+                    self.poe_ninja
+                        .lookup_best_effort(market, name, categories, None, &mut offline)
+                })?;
                 Some(RelatedReferencePrice {
                     localized_name: Self::reference_labels(
                         self.catalog.as_ref(),
@@ -681,7 +664,7 @@ impl CoreService {
             .currencies()
             .find(|entry| entry.game == market.game && entry.id == currency_id)
             .ok_or(ReferenceError::Unavailable)?;
-        let mut price = if let Some(price) = self.local_reference_price(market, currency_id, true) {
+        let mut price = if let Some(price) = self.local_reference_price(market, currency_id) {
             price
         } else {
             self.poe_ninja.lookup(
@@ -695,7 +678,7 @@ impl CoreService {
         };
         if price.name != "Divine Orb" {
             let local_divine_amount = self
-                .local_reference_price(market, DIVINE_METADATA, false)
+                .local_reference_price(market, DIVINE_METADATA)
                 .map(|divine| price.base_amount / divine.base_amount)
                 .filter(|amount| positive(*amount));
             price.divine_amount = local_divine_amount.or(price.divine_amount);
@@ -787,7 +770,7 @@ impl CoreService {
             return Err(ReferenceError::Unavailable);
         }
         let currency_candidate = item.is_none_or(|item| item.rarity == ItemRarity::Currency);
-        if currency_candidate && let Some(price) = self.local_reference_price(market, name, false) {
+        if currency_candidate && let Some(price) = self.local_reference_price(market, name) {
             return Ok(price);
         }
         let (name, categories, base_type) = if let Some(item) = item {
@@ -840,35 +823,17 @@ impl CoreService {
             .lookup(market, name, categories, base_type, item, mode)
     }
 
-    fn local_reference_price(
-        &self,
-        market: &MarketScope,
-        name: &str,
-        allow_base_with_custom_divine: bool,
-    ) -> Option<ReferencePrice> {
+    fn local_reference_price(&self, market: &MarketScope, name: &str) -> Option<ReferencePrice> {
         let rates = ConversionRates {
             game: market.game,
-            league: &market.league,
             snapshot: self
                 .exchange_snapshot(market)
                 .filter(|snapshot| snapshot.hours_available > 0),
-            custom: Some(&self.custom_rates),
         };
-        let (id, entry, base_amount, custom) = rates
+        let snapshot = rates.snapshot?;
+        let (_, entry, base_amount) = rates
             .valuation_quote(self.catalog.as_ref(), self.catalog.as_ref(), name)
             .ok()?;
-        let note = custom
-            .then(|| {
-                self.custom_rates
-                    .get_rate(market.game, &market.league, id)
-                    .or_else(|| {
-                        self.custom_rates
-                            .get_rate(market.game, &market.league, entry?.id)
-                    })
-                    .map(|rate| rate.note.clone())
-                    .filter(|note| !note.is_empty())
-            })
-            .flatten();
         let divine_amount = rates
             .valuation_quote(
                 self.catalog.as_ref(),
@@ -876,32 +841,17 @@ impl CoreService {
                 DIVINE_METADATA,
             )
             .ok()
-            .map(|(_, _, divine, _)| base_amount / divine)
+            .map(|(_, _, divine)| base_amount / divine)
             .filter(|value| positive(*value));
-        let base_with_custom_divine = allow_base_with_custom_divine
-            && rates.snapshot.is_none()
-            && id == base_metadata(market.game)
-            && divine_amount.is_some();
-        if !custom && rates.snapshot.is_none() && !base_with_custom_divine {
-            return None;
-        }
         Some(ReferencePrice {
             name: entry.map_or(name, |entry| entry.name.en).to_owned(),
-            source: if custom || base_with_custom_divine {
-                ReferenceSource::CustomRate
-            } else {
-                ReferenceSource::OfficialExchange
-            },
-            fetched_at_unix_secs: rates
-                .snapshot
-                .filter(|_| !custom)
-                .map(|snapshot| snapshot.latest_hour),
+            source: ReferenceSource::OfficialExchange,
+            fetched_at_unix_secs: Some(snapshot.latest_hour),
             base_amount,
             base_currency: base_currency(market.game).into(),
             divine_amount,
             change_7d_percent: None,
             listing_count: None,
-            note,
             icon_url: entry.and_then(|entry| {
                 entry
                     .icon_path
@@ -1000,94 +950,12 @@ impl CoreService {
         Ok(())
     }
 
-    /// Values recognized currencies in the market's base unit. Missing rates remain unvalued.
-    ///
-    /// # Errors
-    /// Returns an error if the total or a divine equivalent cannot be represented.
-    pub fn assess_bulk(
-        &self,
-        request: &BulkAssessRequest,
-    ) -> Result<BulkValuationReport, ExchangeError> {
-        let rates = ConversionRates {
-            game: request.market.game,
-            league: &request.market.league,
-            snapshot: self.exchange_snapshot(&request.market),
-            custom: Some(&self.custom_rates),
-        };
-        bulk::assess(
-            request,
-            &rates,
-            self.catalog.as_ref(),
-            self.catalog.as_ref(),
-            |_, _| None,
-        )
-    }
-
-    /// Values a list using custom and official rates, then poe.ninja for missing rows.
-    /// Offline appraisal only reads the synchronized exchange and fresh overview caches.
-    ///
-    /// # Errors
-    /// Returns an error if the total or a divine equivalent cannot be represented.
-    pub fn assess_bulk_with_reference(
-        &mut self,
-        request: &BulkAssessRequest,
-        offline: bool,
-    ) -> Result<BulkValuationReport, ExchangeError> {
-        let market = &request.market;
-        let rates = ConversionRates {
-            game: market.game,
-            league: &market.league,
-            snapshot: self.snapshots.get(market),
-            custom: Some(&self.custom_rates),
-        };
-        let mut offline = offline;
-        let client = &mut self.poe_ninja;
-        bulk::assess(
-            request,
-            &rates,
-            self.catalog.as_ref(),
-            self.catalog.as_ref(),
-            |query, cache_only| {
-                let (name, categories) =
-                    Self::reference_name(self.catalog.as_ref(), market.game, query);
-                let quote = client
-                    .lookup(market, name, categories, None, None, LookupMode::Offline)
-                    .ok()
-                    .or_else(|| {
-                        if offline || cache_only {
-                            return None;
-                        }
-                        match client.lookup(
-                            market,
-                            name,
-                            categories,
-                            None,
-                            None,
-                            LookupMode::Online,
-                        ) {
-                            Ok(quote) => Some(quote),
-                            Err(ReferenceError::Unavailable) => None,
-                            Err(_) => {
-                                offline = true;
-                                None
-                            }
-                        }
-                    })?;
-                let labels =
-                    Self::reference_labels(self.catalog.as_ref(), market.game, &quote.name);
-                Some((quote, labels))
-            },
-        )
-    }
-
     #[must_use]
     pub fn price_trend(&self, request: &MarketCurrency) -> Option<PriceTrend> {
         let snapshot = self.exchange_snapshot(&request.market)?;
         let rates = ConversionRates {
             game: snapshot.game,
-            league: &snapshot.league,
             snapshot: Some(snapshot),
-            custom: None,
         };
         let (id, _) = rates
             .resolve(
@@ -1107,9 +975,7 @@ impl CoreService {
     ) -> Result<CurrencyConversion, ExchangeError> {
         ConversionRates {
             game: request.market.game,
-            league: &request.market.league,
             snapshot: self.exchange_snapshot(&request.market),
-            custom: Some(&self.custom_rates),
         }
         .convert(
             self.catalog.as_ref(),
@@ -1120,7 +986,87 @@ impl CoreService {
         )
     }
 
-    /// Converts a live listing using only local data. Custom and exchange quotes
+    /// Returns a synchronized base-unit quote, or the base currency's unit rate.
+    #[must_use]
+    pub fn exchange_rate(
+        &self,
+        market: &MarketScope,
+        currency: &str,
+    ) -> Option<(String, Option<crate::LocalizedText>, f64)> {
+        let rates = ConversionRates {
+            game: market.game,
+            snapshot: self.exchange_snapshot(market),
+        };
+        let (id, entry, rate) = rates
+            .valuation_quote(self.catalog.as_ref(), self.catalog.as_ref(), currency)
+            .ok()?;
+        Some((
+            id.to_owned(),
+            entry.map(|entry| entry.name.to_owned()),
+            rate,
+        ))
+    }
+
+    /// Converts using official exchange quotes first, with poe.ninja quotes for missing legs.
+    ///
+    /// # Errors
+    /// Returns an error if either currency cannot be resolved or valued, or the amount is invalid.
+    pub fn convert_currency_with_reference(
+        &mut self,
+        request: &ConvertCurrencyRequest,
+        offline: bool,
+    ) -> Result<CurrencyConversion, ExchangeError> {
+        if !request.amount.is_finite() || request.amount < 0.0 {
+            return Err(ExchangeError::InvalidAmount);
+        }
+        let official_error = match self.convert_currency(request) {
+            Ok(conversion) => return Ok(conversion),
+            Err(error @ ExchangeError::InvalidAmount) => return Err(error),
+            Err(error) => error,
+        };
+        let market = &request.market;
+        let rates = ConversionRates {
+            game: market.game,
+            snapshot: self.snapshots.get(market),
+        };
+        let mode = if offline {
+            LookupMode::Offline
+        } else {
+            LookupMode::Online
+        };
+        let mut quote = |text: &str| {
+            let (id, entry) = rates
+                .resolve(self.catalog.as_ref(), self.catalog.as_ref(), text)
+                .ok()?;
+            let rate = rates
+                .rate(id)
+                .ok()
+                .filter(|rate| positive(*rate))
+                .or_else(|| {
+                    let entry = entry?;
+                    self.poe_ninja
+                        .lookup(
+                            market,
+                            entry.name.en,
+                            reference_currency_types(entry),
+                            None,
+                            None,
+                            mode,
+                        )
+                        .ok()
+                        .map(|price| price.base_amount)
+                })?;
+            Some((id.to_owned(), rate))
+        };
+        let (Some((from, from_rate)), Some((to, to_rate))) =
+            (quote(&request.from), quote(&request.to))
+        else {
+            return Err(official_error);
+        };
+        CurrencyConversion::from_rate(&from, &to, from_rate / to_rate, request.amount)
+    }
+
+    /// Converts a live listing using only local data. Current official exchange quotes
     /// take precedence over existing poe.ninja currency quotes.
     #[must_use]
     pub fn convert_live_price(
@@ -1145,9 +1091,7 @@ impl CoreService {
     ) -> Option<f64> {
         let rates = ConversionRates {
             game: market.game,
-            league: &market.league,
             snapshot: self.exchange_snapshot(market),
-            custom: Some(&self.custom_rates),
         };
         let resolve = |text: &str| {
             let key = normalize(text);
@@ -1179,10 +1123,9 @@ impl CoreService {
         }
         let quote = |text, entry: Option<CurrencyRef<'_>>| {
             let id = entry.map_or(text, |entry| entry.id);
-            if let Ok((metadata, _, rate, custom)) =
+            if let Ok((metadata, _, rate)) =
                 rates.valuation_quote(self.catalog.as_ref(), self.catalog.as_ref(), id)
-                && (custom
-                    || metadata == base_metadata(market.game)
+                && (metadata == base_metadata(market.game)
                     || rates
                         .snapshot
                         .and_then(|snapshot| snapshot.hourly_prices.get(metadata))
@@ -1575,70 +1518,6 @@ impl CoreService {
     /// Returns an error if the current history cannot be written.
     pub fn save_search_history(&self, path: impl AsRef<Path>) -> Result<(), SearchHistoryError> {
         self.search_history.save_to_path(path)
-    }
-
-    /// # Errors
-    /// Returns an error for an invalid rate or key.
-    pub fn set_custom_rate(&mut self, entry: CustomRateEntry) -> Result<(), CustomRateError> {
-        self.custom_rates.set_rate(entry)
-    }
-
-    #[must_use]
-    pub fn custom_rates(&self) -> &CustomRateStore {
-        &self.custom_rates
-    }
-
-    /// Edits custom rates and publishes them after successful persistence.
-    ///
-    /// # Errors
-    /// Returns an error from the edit or the subsequent file write.
-    pub fn edit_custom_rates(
-        &mut self,
-        path: impl AsRef<Path>,
-        edit: impl FnOnce(&mut Self) -> Result<(), CustomRateError>,
-    ) -> Result<(), CustomRateError> {
-        let previous = self.custom_rates.clone();
-        let result = edit(self).and_then(|()| self.save_custom_rates(path));
-        if result.is_err() {
-            self.custom_rates = previous;
-        }
-        result
-    }
-
-    #[must_use]
-    pub fn get_custom_rate(&self, request: &MarketCurrency) -> Option<&CustomRateEntry> {
-        self.custom_rates.get_rate(
-            request.market.game,
-            &request.market.league,
-            &request.currency_id,
-        )
-    }
-
-    #[must_use]
-    pub fn list_custom_rates(&self, market: &MarketScope) -> Vec<&CustomRateEntry> {
-        self.custom_rates
-            .list_for_market(market.game, &market.league)
-    }
-
-    pub fn remove_custom_rate(&mut self, request: &MarketCurrency) -> Option<CustomRateEntry> {
-        self.custom_rates.remove_rate(
-            request.market.game,
-            &request.market.league,
-            &request.currency_id,
-        )
-    }
-
-    /// # Errors
-    /// Returns an error if the file cannot be loaded, retaining the current rates.
-    pub fn load_custom_rates(&mut self, path: impl AsRef<Path>) -> Result<(), CustomRateError> {
-        self.custom_rates = CustomRateStore::load_from_path(path)?;
-        Ok(())
-    }
-
-    /// # Errors
-    /// Returns an error if the current rates cannot be written.
-    pub fn save_custom_rates(&self, path: impl AsRef<Path>) -> Result<(), CustomRateError> {
-        self.custom_rates.save_to_path(path)
     }
 }
 

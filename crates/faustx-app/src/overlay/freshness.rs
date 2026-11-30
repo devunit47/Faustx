@@ -360,7 +360,6 @@ mod tests {
             change_7d_percent: None,
             trend_currency: None,
             listing_count: None,
-            note: None,
             icon_url: None,
             fetched_at_unix_secs: Some(fetched),
             sparkline_7d: Vec::new(),

@@ -34,7 +34,6 @@ type CatalogFetch =
     Box<dyn FnMut(&TradeClient, GameVersion) -> Result<OfficialTradeData, TradeClientError> + Send>;
 
 pub const HISTORY_FILE: &str = "search-history.json";
-pub const RATES_FILE: &str = "custom-rates.json";
 pub const TREND_HOURS: u8 = 24;
 
 #[derive(Clone)]
@@ -281,7 +280,7 @@ fn create_service(directory: Option<&Path>, warnings: &mut Vec<String>) -> CoreS
     });
     let transport = Arc::new(UreqTransport::default());
     let exchange_cache = directory.map(|path| path.join("exchange-cache"));
-    match catalog {
+    let mut service = match catalog {
         Some(catalog) => CoreService::with_compiled_catalog(catalog, transport, exchange_cache),
         None => CoreService::with_transport(
             faustx_data::Catalog::builtin_seed(),
@@ -290,7 +289,11 @@ fn create_service(directory: Option<&Path>, warnings: &mut Vec<String>) -> CoreS
         ),
     }
     .with_ggg_rate_limits(GggRateLimits::process())
-    .with_poe_ninja_cache_directory(directory.map(|path| path.join("poe-ninja-cache")))
+    .with_poe_ninja_cache_directory(directory.map(|path| path.join("poe-ninja-cache")));
+    if let Some(directory) = directory {
+        load_local_stores(&mut service, directory, warnings);
+    }
+    service
 }
 
 fn catalog_file_modified_at(directory: &Path) -> Option<u64> {
@@ -314,9 +317,6 @@ fn run(
 ) {
     let mut warnings = Vec::new();
     let mut service = create_service(directory, &mut warnings);
-    if let Some(directory) = directory {
-        load_local_stores(&mut service, directory, &mut warnings);
-    }
     let catalog_jobs = directory.and_then(|_| {
         start_catalog_fetcher(&service, initial_game, replies.clone(), fetch_catalog)
             .map_err(|error| warnings.push(format!("catalog.json · {error}")))
@@ -435,9 +435,6 @@ fn load_local_stores(service: &mut CoreService, directory: &Path, warnings: &mut
     }
     load_local(directory, HISTORY_FILE, warnings, |path| {
         service.load_search_history(path)
-    });
-    load_local(directory, RATES_FILE, warnings, |path| {
-        service.load_custom_rates(path)
     });
 }
 
@@ -1526,10 +1523,10 @@ mod tests {
     }
 
     #[test]
-    fn watched_rates_keep_custom_quotes_and_fall_back_for_currencies_missing_from_exchange()
+    fn watched_rates_ignore_legacy_rates_and_fall_back_for_currencies_missing_from_exchange()
     -> Result<(), JobError> {
-        use faustx_core::exchange::{DIVINE_METADATA, latest_completed_hour};
-        use faustx_core::{CustomRateEntry, ReferenceSource};
+        use faustx_core::ReferenceSource;
+        use faustx_core::exchange::latest_completed_hour;
         use faustx_data::{CurrencyEntry, LocalizedText};
 
         struct FallbackFixture;
@@ -1573,19 +1570,9 @@ mod tests {
             name: LocalizedText::new("強欲のエッセンス", "Screaming Essence of Greed"),
             aliases: Vec::new(),
         });
-        let mut stored = CoreService::new(catalog.clone());
-        stored
-            .set_custom_rate(CustomRateEntry {
-                game: market.game,
-                league: market.league.clone(),
-                currency_id: DIVINE_METADATA.into(),
-                base_amount: 120.0,
-                note: String::new(),
-            })
-            .map_err(|error| detail(&error))?;
-        stored
-            .save_custom_rates(directory.0.join(RATES_FILE))
-            .map_err(|error| detail(&error))?;
+        let legacy = directory.0.join("custom-rates.json");
+        let contents = b"{ invalid JSON";
+        fs::write(&legacy, contents).map_err(|error| detail(&error))?;
         let cache = directory.0.join("exchange-cache");
         // A cached, empty digest also verifies that an unlisted currency still falls back.
         fs::create_dir(&cache).map_err(|error| detail(&error))?;
@@ -1604,21 +1591,22 @@ mod tests {
             true,
         )?;
         let divine = &rates.prices["divine"];
-        assert_eq!(divine.source, ReferenceSource::CustomRate);
-        assert!((divine.base_amount - 120.0).abs() < 1e-9);
+        assert_eq!(divine.source, ReferenceSource::PoeNinja);
+        assert!((divine.base_amount - 150.0).abs() < 1e-9);
         let essence = &rates.prices["seed-essence"];
         assert_eq!(essence.source, ReferenceSource::PoeNinja);
         assert!((essence.base_amount - 3.0).abs() < 1e-9);
         assert!(
             essence
                 .divine_amount
-                .is_some_and(|rate| (rate - 0.025).abs() < 1e-9)
+                .is_some_and(|rate| (rate - 0.02).abs() < 1e-9)
         );
         assert!(
             essence
                 .change_7d_percent
                 .is_some_and(|change| (change - 5.0).abs() < 1e-9)
         );
+        assert_eq!(fs::read(legacy).map_err(|error| detail(&error))?, contents);
         Ok(())
     }
 
