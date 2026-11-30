@@ -10,8 +10,9 @@ use faustx_core::{
     whisper::{TradeWhisper, WhisperAction},
 };
 use faustx_win32::Command;
+use futures::channel::oneshot::Canceled;
 use gpui_kit::{
-    Bounds, Context, Div, ParentElement, SharedString, Styled,
+    Bounds, Context, Div, ParentElement, PathPromptOptions, SharedString, Styled,
     base::{Disableable, StyledExt},
     canvas,
     component::{
@@ -30,7 +31,7 @@ use super::{
     vertical_divider,
 };
 use crate::{
-    model::{Model, PurchaseRow, WhisperRow},
+    model::{Message, Model, PurchaseRow, WhisperRow},
     settings::ChatMode,
     theme::{Palette, category_text, readable_text, tint},
 };
@@ -253,24 +254,7 @@ impl Overlay {
                         palette.categories().whisper,
                         palette,
                     ))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .text_xs()
-                            .text_color(rgb(readable_text(palette.secondary, palette.surface)))
-                            .child(match model.settings.chat_mode {
-                                ChatMode::Direct => tr(
-                                    locale,
-                                    "ゲーム内チャットに直接送信",
-                                    "Send directly to game chat",
-                                ),
-                                ChatMode::CopyOnly => tr(
-                                    locale,
-                                    "コピー後にゲーム内チャットへ貼り付け",
-                                    "Paste copied commands into game chat",
-                                ),
-                            }),
-                    ),
+                    .child(Self::whisper_header_actions(model, sent, count, cx)),
             )
             .when(count == 0, |list| {
                 list.child(section_body().child(hint(
@@ -315,6 +299,9 @@ impl Overlay {
         let palette = active_palette(model);
         let path = Field::ClientLogPath;
         let label = tr(locale, "Client.txt ファイルパス", "Client.txt file path");
+        let unset = client_log_unset(active, self.value(path));
+        let (status, color) = client_log_status(active, unset, locale, palette);
+        let status_badge = pill_badge(status, color, palette);
         let toggle = Button::new("toggle-log-path")
             .small()
             .ghost()
@@ -334,11 +321,7 @@ impl Overlay {
         let body = if active && !self.collapsible.whisper_path_expanded {
             section_body().child(
                 action_row()
-                    .child(pill_badge(
-                        tr(locale, "● 監視中", "● Monitoring"),
-                        palette.categories().live_search,
-                        palette,
-                    ))
+                    .child(status_badge)
                     .child(
                         div()
                             .flex_1()
@@ -355,6 +338,7 @@ impl Overlay {
                     .child(actions),
             )
         } else {
+            let chips = self.client_log_chips(active, locale, cx);
             card = card.child(
                 section_header(palette)
                     .child(heading(tr(
@@ -362,6 +346,7 @@ impl Overlay {
                         "Client.txt 監視",
                         "Client.txt monitoring",
                     )))
+                    .child(status_badge)
                     .children(active.then(|| div().ml_auto().child(toggle))),
             );
             section_body()
@@ -376,9 +361,11 @@ impl Overlay {
                                     .disabled(active),
                             ),
                         )
+                        .child(self.browse_client_log_button(model, cx))
                         .child(actions),
                 )
-                .children(self.client_log_chips(active, locale, cx))
+                .children(unset.then(|| hint(cx, client_log_setup_hint(locale, chips.is_some()))))
+                .children(chips)
         };
         card.child(
             body.children(
@@ -391,39 +378,81 @@ impl Overlay {
         )
     }
 
-    fn whisper_monitor_actions(&self, model: &Model, cx: &Context<Self>) -> Div {
-        let locale = model.locale;
-        let active = model.workflow.monitoring_log;
-        let path = Field::ClientLogPath;
-        let sent = self.show_sent_whispers;
-        action_row()
-            .child(
-                Button::new("monitor-client-log")
-                    .small()
-                    .label(if active {
-                        tr(locale, "監視停止", "Stop monitoring")
-                    } else {
-                        tr(locale, "監視開始", "Start monitoring")
-                    })
-                    .highlight_selected(active)
-                    .disabled(
-                        !model.can_submit()
-                            || (!active
-                                && (self.value(path).trim().is_empty() || self.is_composing(path))),
-                    )
-                    .on_click(cx.listener(|overlay, _, _, cx| {
-                        if !overlay.model.read(cx).workflow.monitoring_log {
-                            overlay.collapsible.whisper_path_expanded = false;
+    fn browse_client_log_button(&self, model: &Model, cx: &Context<Self>) -> Button {
+        Button::new("browse-client-log")
+            .small()
+            .label(tr(model.locale, "参照", "Browse"))
+            .disabled(model.workflow.monitoring_log || self.browsing_client_log)
+            .on_click(cx.listener(|overlay, _, window, cx| {
+                if overlay.browsing_client_log || overlay.model.read(cx).workflow.monitoring_log {
+                    return;
+                }
+                overlay.focus_overlay(window, cx);
+                overlay.browsing_client_log = true;
+                cx.notify();
+                let locale = overlay.model.read(cx).locale;
+                let selection = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some(tr(locale, "選択", "Select").into()),
+                });
+                cx.spawn_in(window, async move |overlay, cx| {
+                    let result = selection.await;
+                    drop(overlay.update_in(cx, |overlay, window, cx| {
+                        overlay.browsing_client_log = false;
+                        let monitoring = overlay.model.read(cx).workflow.monitoring_log;
+                        match client_log_selection(result, monitoring) {
+                            Ok(Some(path)) => {
+                                let value = SharedString::from(path.to_string_lossy().into_owned());
+                                overlay.input(Field::ClientLogPath).update(cx, |state, cx| {
+                                    state.set_value(value, window, cx);
+                                });
+                                overlay.update_model(cx, |model| model.workflow.log_error = None);
+                            }
+                            Err(message) => overlay.update_model(cx, |model| {
+                                model.workflow.log_error = Some(message);
+                            }),
+                            Ok(None) => {}
                         }
-                        let path = overlay.value(Field::ClientLogPath);
-                        overlay.update_model(cx, |model| model.monitor_log(path));
-                    })),
+                        cx.notify();
+                    }));
+                })
+                .detach();
+            }))
+    }
+
+    fn whisper_header_actions(model: &Model, sent: bool, count: usize, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let palette = active_palette(model);
+        div()
+            .ml_auto()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(readable_text(palette.secondary, palette.surface)))
+                    .child(match model.settings.chat_mode {
+                        ChatMode::Direct => tr(
+                            locale,
+                            "ゲーム内チャットに直接送信",
+                            "Send directly to game chat",
+                        ),
+                        ChatMode::CopyOnly => tr(
+                            locale,
+                            "コピー後にゲーム内チャットへ貼り付け",
+                            "Paste copied commands into game chat",
+                        ),
+                    }),
             )
             .child(
                 Self::model_button(
                     cx,
                     "clear-whispers",
-                    tr(locale, "クリア", "Clear"),
+                    tr(locale, "一覧クリア", "Clear list"),
                     move |model| {
                         if sent {
                             model.workflow.purchases.clear();
@@ -432,13 +461,46 @@ impl Overlay {
                         }
                     },
                 )
-                .tooltip(tr(locale, "一覧クリア", "Clear whispers"))
-                .disabled(if sent {
-                    model.workflow.purchases.is_empty()
+                .ghost()
+                .tooltip(if sent {
+                    tr(locale, "送信一覧をクリア", "Clear sent requests")
                 } else {
-                    model.workflow.whispers.is_empty()
-                }),
+                    tr(locale, "受信一覧をクリア", "Clear received whispers")
+                })
+                .disabled(count == 0),
             )
+    }
+
+    fn whisper_monitor_actions(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let active = model.workflow.monitoring_log;
+        let path = Field::ClientLogPath;
+        let unset = client_log_unset(active, self.value(path));
+        action_row().child(
+            Button::new("monitor-client-log")
+                .small()
+                .label(if active {
+                    tr(locale, "監視停止", "Stop monitoring")
+                } else {
+                    tr(locale, "監視開始", "Start monitoring")
+                })
+                .highlight_selected(active)
+                .disabled(!model.can_submit() || unset || (!active && self.is_composing(path)))
+                .when(unset, |button| {
+                    button.tooltip(tr(
+                        locale,
+                        "監視を開始するには Client.txt を指定してください。",
+                        "Specify Client.txt to start monitoring.",
+                    ))
+                })
+                .on_click(cx.listener(|overlay, _, _, cx| {
+                    if !overlay.model.read(cx).workflow.monitoring_log {
+                        overlay.collapsible.whisper_path_expanded = false;
+                    }
+                    let path = overlay.value(Field::ClientLogPath);
+                    overlay.update_model(cx, |model| model.monitor_log(path));
+                })),
+        )
     }
 
     fn client_log_summary(&self, path: &str, locale: Locale) -> String {
@@ -947,6 +1009,58 @@ fn column() -> Div {
     div().flex().flex_col().gap_2()
 }
 
+fn client_log_unset(active: bool, path: &str) -> bool {
+    !active && path.trim().is_empty()
+}
+
+fn client_log_status(
+    active: bool,
+    unset: bool,
+    locale: Locale,
+    palette: Palette,
+) -> (&'static str, u32) {
+    if active {
+        (
+            tr(locale, "● 監視中", "● Monitoring"),
+            palette.categories().live_search,
+        )
+    } else if unset {
+        (tr(locale, "未設定", "Not set"), palette.warning)
+    } else {
+        (tr(locale, "停止中", "Stopped"), palette.muted)
+    }
+}
+
+fn client_log_setup_hint(locale: Locale, has_candidates: bool) -> &'static str {
+    if has_candidates {
+        tr(
+            locale,
+            "未設定です。「参照」または下の候補から Client.txt を選択してください。",
+            "Client.txt is not set. Choose it using Browse or select a suggestion below.",
+        )
+    } else {
+        tr(
+            locale,
+            r"未設定です。「参照」から Path of Exile の logs\Client.txt を選択するか、パスを入力してください。",
+            r"Client.txt is not set. Use Browse to select Path of Exile's logs\Client.txt or enter its path.",
+        )
+    }
+}
+
+fn client_log_selection(
+    result: Result<gpui_kit::Result<Option<Vec<PathBuf>>>, Canceled>,
+    monitoring: bool,
+) -> Result<Option<PathBuf>, Message> {
+    match result {
+        Ok(Ok(Some(paths))) if !monitoring => Ok(paths.into_iter().next()),
+        Ok(Err(error)) => Err(Message::new(
+            format!("ファイル選択ダイアログを開けませんでした · {error}"),
+            format!("Could not open the file picker. · {error}"),
+        )),
+        _ => Ok(None),
+    }
+}
+
 fn action_row() -> Div {
     div().flex().flex_wrap().items_center().gap_2()
 }
@@ -957,6 +1071,71 @@ mod tests {
 
     use super::*;
     use crate::settings::tests::TestDirectory;
+
+    #[test]
+    fn client_log_status_reflects_monitoring_and_path_in_both_locales() {
+        let palette = crate::theme::Themes::load(None).palette(crate::theme::DEFAULT_ID);
+        for (active, path, ja, en, color) in [
+            (
+                true,
+                "",
+                "● 監視中",
+                "● Monitoring",
+                palette.categories().live_search,
+            ),
+            (false, "", "未設定", "Not set", palette.warning),
+            (false, " \t", "未設定", "Not set", palette.warning),
+            (false, "Client.txt", "停止中", "Stopped", palette.muted),
+        ] {
+            let unset = client_log_unset(active, path);
+            assert_eq!(
+                client_log_status(active, unset, Locale::Ja, palette),
+                (ja, color)
+            );
+            assert_eq!(
+                client_log_status(active, unset, Locale::En, palette),
+                (en, color)
+            );
+        }
+    }
+
+    #[test]
+    fn client_log_setup_hint_reflects_available_suggestions() {
+        assert!(client_log_setup_hint(Locale::Ja, true).contains("下の候補"));
+        assert!(client_log_setup_hint(Locale::En, true).contains("suggestion below"));
+        assert!(client_log_setup_hint(Locale::Ja, false).contains("パスを入力"));
+        assert!(client_log_setup_hint(Locale::En, false).contains("enter its path"));
+    }
+
+    #[test]
+    fn client_log_selection_uses_first_path_only_when_stopped() {
+        let path = PathBuf::from(r"C:\Path of Exile\logs\Client.txt");
+        let result = client_log_selection(
+            Ok(Ok(Some(vec![path.clone(), PathBuf::from("another.txt")]))),
+            false,
+        );
+        assert!(matches!(result, Ok(Some(selected)) if selected == path));
+        assert!(matches!(
+            client_log_selection(Ok(Ok(Some(vec![path]))), true),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn client_log_selection_preserves_input_on_cancellation() {
+        for result in [Ok(Ok(None)), Ok(Ok(Some(Vec::new()))), Err(Canceled)] {
+            assert!(matches!(client_log_selection(result, false), Ok(None)));
+        }
+    }
+
+    #[test]
+    fn client_log_selection_reports_dialog_errors_in_both_locales() {
+        let result = client_log_selection(Ok(Err(io::Error::other("test error").into())), false);
+        assert!(matches!(result, Err(message)
+            if message.text(Locale::Ja).contains("ファイル選択ダイアログ")
+            && message.text(Locale::En).contains("file picker")
+            && message.text(Locale::En).contains("test error")));
+    }
 
     #[test]
     fn suggests_existing_log_files_once_without_reading_or_writing_them() -> io::Result<()> {
