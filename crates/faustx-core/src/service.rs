@@ -300,6 +300,13 @@ impl CoreService {
         }
     }
 
+    /// Configures disk storage for poe.ninja overviews.
+    #[must_use]
+    pub fn with_poe_ninja_cache_directory(mut self, directory: Option<PathBuf>) -> Self {
+        self.poe_ninja.set_cache_directory(directory);
+        self
+    }
+
     #[must_use]
     pub fn catalog(&self) -> &CompiledCatalog {
         self.catalog.as_ref()

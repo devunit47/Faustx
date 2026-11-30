@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use faustx_data::normalize;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,9 @@ use crate::{GameVersion, LocalizedText, MarketScope, ParsedItem};
 
 const TTL: Duration = Duration::from_secs(600);
 const MAX_ENTRIES: usize = 64;
+const DISK_SCHEMA_VERSION: u32 = 1;
+const DISK_RETENTION: Duration = Duration::from_hours(24);
+const DISK_MAX_ENTRIES: usize = 128;
 const POE1_CURRENCY_TYPES: &[&str] = &[
     "Currency",
     "Fragment",
@@ -648,14 +653,101 @@ impl OverviewRow {
 }
 
 struct CachedOverview {
-    fetched_at: Instant,
+    expires_at: Instant,
     etag: Option<String>,
     overview: Overview,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DiskOverview {
+    schema_version: u32,
+    url: String,
+    fetched_at_unix_secs: u64,
+    etag: Option<String>,
+    body: String,
+}
+
+struct PoeNinjaDiskCache {
+    directory: PathBuf,
+}
+
+impl PoeNinjaDiskCache {
+    fn path(&self, url: &str) -> PathBuf {
+        let hash = url.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        self.directory.join(format!("{hash:016x}.json"))
+    }
+
+    fn load(&self, url: &str) -> Option<(DiskOverview, Duration)> {
+        let bytes = fs::read(self.path(url)).ok()?;
+        let entry: DiskOverview = serde_json::from_slice(&bytes).ok()?;
+        if entry.schema_version != DISK_SCHEMA_VERSION || entry.url != url {
+            return None;
+        }
+        let age = unix_secs()?.checked_sub(entry.fetched_at_unix_secs)?;
+        Some((entry, Duration::from_secs(age)))
+    }
+
+    fn save(&self, entry: &DiskOverview) -> Option<()> {
+        let bytes = serde_json::to_vec(entry).ok()?;
+        let path = self.path(&entry.url);
+        fs::create_dir_all(&self.directory).ok()?;
+        crate::atomic_file::write(&path, &bytes).ok()?;
+        self.prune(&path);
+        Some(())
+    }
+
+    fn files(&self) -> impl Iterator<Item = fs::DirEntry> {
+        fs::read_dir(&self.directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.file_name().to_str().is_some_and(|name| {
+                        name.strip_suffix(".json").is_some_and(|stem| {
+                            stem.len() == 16 && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                    })
+            })
+    }
+
+    fn prune(&self, saved_path: &Path) {
+        let now = SystemTime::now();
+        let mut retained = Vec::new();
+        for entry in self.files() {
+            let path = entry.path();
+            if path == saved_path {
+                continue;
+            }
+            let modified = entry.metadata().and_then(|meta| meta.modified());
+            let modified = modified.unwrap_or(UNIX_EPOCH);
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age > DISK_RETENTION)
+            {
+                drop(fs::remove_file(path));
+            } else {
+                retained.push((modified, path));
+            }
+        }
+        retained.sort_unstable();
+        let excess = retained.len().saturating_sub(DISK_MAX_ENTRIES - 1);
+        for (_, path) in retained.into_iter().take(excess) {
+            drop(fs::remove_file(path));
+        }
+    }
+}
+
+fn unix_secs() -> Option<u64> {
+    Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 pub struct PoeNinjaClient {
     transport: Arc<dyn HttpTransport>,
     cache: HashMap<String, CachedOverview>,
+    disk: Option<PoeNinjaDiskCache>,
     retry_at: Option<Instant>,
 }
 
@@ -668,10 +760,33 @@ impl fmt::Debug for PoeNinjaClient {
 impl PoeNinjaClient {
     #[must_use]
     pub fn new(transport: Arc<dyn HttpTransport>) -> Self {
+        Self::with_cache_directory(transport, None)
+    }
+
+    #[must_use]
+    pub fn with_cache_directory(
+        transport: Arc<dyn HttpTransport>,
+        directory: Option<PathBuf>,
+    ) -> Self {
         Self {
             transport,
             cache: HashMap::new(),
+            disk: directory.map(|directory| PoeNinjaDiskCache { directory }),
             retry_at: None,
+        }
+    }
+
+    pub(crate) fn set_cache_directory(&mut self, directory: Option<PathBuf>) {
+        self.disk = directory.map(|directory| PoeNinjaDiskCache { directory });
+    }
+
+    /// Clears in-memory overviews and removes disk entries on a best-effort basis.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        if let Some(disk) = &self.disk {
+            for entry in disk.files() {
+                drop(fs::remove_file(entry.path()));
+            }
         }
     }
 
@@ -810,15 +925,21 @@ impl PoeNinjaClient {
             GameVersion::Poe2 => &["Currency", "Fragments"][..],
         };
         categories.iter().find_map(|category| {
-            let (url, _) = overview_url(market, category);
-            self.cache
-                .get(&url)
-                .filter(|entry| now.saturating_duration_since(entry.fetched_at) < TTL)?
-                .overview
-                .lines
-                .iter()
-                .find(|row| normalize(&row.name) == name && positive(row.base_value))
-                .map(|row| row.base_value)
+            let rate = |overview: &Overview| {
+                overview.lines.iter().find_map(|row| {
+                    (normalize(&row.name) == name && positive(row.base_value))
+                        .then_some(row.base_value)
+                })
+            };
+            let (url, exchange) = overview_url(market, category);
+            if let Some(entry) = self.fresh_overview(&url, now) {
+                return rate(entry);
+            }
+            let (entry, age) = self.disk.as_ref()?.load(&url)?;
+            if age >= TTL {
+                return None;
+            }
+            rate(&decode_overview(&entry.body, market.game, category, exchange).ok()?)
         })
     }
 
@@ -838,25 +959,60 @@ impl PoeNinjaClient {
         now: Instant,
     ) -> Result<Option<&Overview>, ReferenceError> {
         let (url, exchange) = overview_url(market, category);
-        let cached = self.cache.get(&url);
-        if cached.is_some_and(|entry| now.saturating_duration_since(entry.fetched_at) < TTL) {
-            return Ok(self.cache.get(&url).map(|entry| &entry.overview));
+        if self.fresh_overview(&url, now).is_some() {
+            return Ok(self.fresh_overview(&url, now));
         }
+        let disk_entry = self.disk.as_ref().and_then(|disk| disk.load(&url));
+        let decode = |body: &str| decode_overview(body, market.game, category, exchange);
+        let stale = if let Some((entry, age)) = disk_entry
+            && (!offline || age < TTL)
+            && let Ok(overview) = decode(&entry.body)
+        {
+            if age < TTL {
+                self.insert_overview(
+                    url.clone(),
+                    overview,
+                    entry.etag,
+                    now,
+                    TTL.saturating_sub(age),
+                );
+                return Ok(self.fresh_overview(&url, now));
+            }
+            Some((entry, overview))
+        } else {
+            None
+        };
         if offline {
             return Ok(None);
         }
         if self.retry_at.is_some_and(|retry_at| now < retry_at) {
             return Err(ReferenceError::Status(429));
         }
-        let response = match cached.and_then(|entry| entry.etag.as_deref()) {
+        let etag = if self.disk.is_some() {
+            stale.as_ref().and_then(|(entry, _)| entry.etag.as_deref())
+        } else {
+            self.cache.get(&url).and_then(|entry| entry.etag.as_deref())
+        };
+        let response = match etag {
             Some(etag) => self.transport.get_if_changed(&url, etag),
             None => self.transport.get(&url),
         }
         .map_err(ReferenceError::Http)?;
-        if response.status == 304
-            && let Some(entry) = self.cache.get_mut(&url)
-        {
-            entry.fetched_at = now;
+        if response.status == 304 && etag.is_some() {
+            if let Some((mut entry, overview)) = stale {
+                if let Some(etag) = response.headers.get("etag") {
+                    entry.etag = Some(etag.clone());
+                }
+                if let Some(disk) = &self.disk
+                    && let Some(timestamp) = unix_secs()
+                {
+                    entry.fetched_at_unix_secs = timestamp;
+                    let _ = disk.save(&entry);
+                }
+                self.insert_overview(url.clone(), overview, entry.etag, now, TTL);
+            } else if let Some(entry) = self.cache.get_mut(&url) {
+                entry.expires_at = now + TTL;
+            }
         } else {
             if !response.is_success() {
                 if response.status == 429 {
@@ -872,40 +1028,73 @@ impl PoeNinjaClient {
                 }
                 return Err(ReferenceError::Status(response.status));
             }
-            let decode = |error: serde_json::Error| {
-                ReferenceError::Http(HttpError::Decode(error.to_string()))
-            };
-            let overview = if exchange {
-                serde_json::from_str::<ExchangeOverview>(&response.body)
-                    .map_err(decode)?
-                    .into_overview(market.game, category)
-            } else {
-                serde_json::from_str(&response.body).map_err(decode)?
-            };
-            // Keep the requested entry through revalidation so its ETag is usable.
-            self.cache.retain(|key, entry| {
-                key == &url || now.saturating_duration_since(entry.fetched_at) < TTL
-            });
-            if self.cache.len() >= MAX_ENTRIES
-                && !self.cache.contains_key(&url)
-                && let Some(oldest) = self
-                    .cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.fetched_at)
-                    .map(|(key, _)| key.clone())
+            let overview = decode(&response.body)
+                .map_err(|error| ReferenceError::Http(HttpError::Decode(error.to_string())))?;
+            let etag = response.headers.get("etag").cloned();
+            if let Some(disk) = &self.disk
+                && let Some(fetched_at_unix_secs) = unix_secs()
             {
-                self.cache.remove(&oldest);
+                let _ = disk.save(&DiskOverview {
+                    schema_version: DISK_SCHEMA_VERSION,
+                    url: url.clone(),
+                    fetched_at_unix_secs,
+                    etag: etag.clone(),
+                    body: response.body,
+                });
             }
-            self.cache.insert(
-                url.clone(),
-                CachedOverview {
-                    fetched_at: now,
-                    etag: response.headers.get("etag").cloned(),
-                    overview,
-                },
-            );
+            self.insert_overview(url.clone(), overview, etag, now, TTL);
         }
-        Ok(self.cache.get(&url).map(|entry| &entry.overview))
+        Ok(self.fresh_overview(&url, now))
+    }
+
+    fn fresh_overview(&self, url: &str, now: Instant) -> Option<&Overview> {
+        self.cache
+            .get(url)
+            .filter(|entry| now < entry.expires_at)
+            .map(|entry| &entry.overview)
+    }
+
+    fn insert_overview(
+        &mut self,
+        url: String,
+        overview: Overview,
+        etag: Option<String>,
+        now: Instant,
+        remaining: Duration,
+    ) {
+        self.cache.retain(|_, entry| now < entry.expires_at);
+        if self.cache.len() >= MAX_ENTRIES
+            && !self.cache.contains_key(&url)
+            && let Some(oldest) = self
+                .cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, _)| key.clone())
+        {
+            self.cache.remove(&oldest);
+        }
+        self.cache.insert(
+            url,
+            CachedOverview {
+                expires_at: now + remaining,
+                etag,
+                overview,
+            },
+        );
+    }
+}
+
+fn decode_overview(
+    body: &str,
+    game: GameVersion,
+    category: &str,
+    exchange: bool,
+) -> serde_json::Result<Overview> {
+    if exchange {
+        serde_json::from_str::<ExchangeOverview>(body)
+            .map(|overview| overview.into_overview(game, category))
+    } else {
+        serde_json::from_str(body)
     }
 }
 
@@ -1057,6 +1246,170 @@ mod tests {
         fn post_json(&self, _url: &str, _body: &Value) -> Result<HttpResponse, HttpError> {
             Err(HttpError::Transport("unexpected POST".into()))
         }
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> std::io::Result<Self> {
+            static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH);
+            let path = std::env::temp_dir().join(format!(
+                "faustx-poe-ninja-{}-{}-{}",
+                std::process::id(),
+                stamp.unwrap_or_default().as_nanos(),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+
+        fn client(&self, transport: &Arc<Transport>) -> PoeNinjaClient {
+            PoeNinjaClient::with_cache_directory(transport.clone(), Some(self.0.clone()))
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn disk_market() -> MarketScope {
+        MarketScope {
+            game: GameVersion::Poe1,
+            league: "League: Example / 東京".into(),
+        }
+    }
+
+    fn disk_quote(
+        client: &mut PoeNinjaClient,
+        offline: bool,
+    ) -> Result<Option<&Overview>, ReferenceError> {
+        client.overview(&disk_market(), "Currency", offline, Instant::now())
+    }
+
+    #[test]
+    fn fresh_disk_cache_survives_restart_and_can_be_cleared()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let transport = Arc::new(Transport::default());
+        assert!(disk_quote(&mut directory.client(&transport), false)?.is_some());
+        for offline in [true, false] {
+            let mut client = directory.client(&transport);
+            assert_eq!(
+                client.cached_currency_rate(&disk_market(), "sample"),
+                Some(1.0)
+            );
+            assert!(disk_quote(&mut client, offline)?.is_some());
+            assert_eq!(client.cache.len(), 1);
+        }
+        assert_eq!(transport.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 0);
+
+        let mut client = directory.client(&transport);
+        assert!(disk_quote(&mut client, true)?.is_some());
+        client.clear_cache();
+        assert!(disk_quote(&mut client, true)?.is_none());
+        assert!(disk_quote(&mut directory.client(&transport), true)?.is_none());
+        assert!(disk_quote(&mut client, false)?.is_some());
+        assert_eq!(transport.gets.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_disk_cache_revalidates_and_refreshes_timestamp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let transport = Arc::new(Transport::default());
+        assert!(disk_quote(&mut directory.client(&transport), false)?.is_some());
+        let disk = PoeNinjaDiskCache {
+            directory: directory.0.clone(),
+        };
+        let url = overview_url(&disk_market(), "Currency").0;
+        let path = disk.path(&url);
+        let mut saved: DiskOverview = serde_json::from_slice(&fs::read(&path)?)?;
+        saved.fetched_at_unix_secs -= TTL.as_secs() + 1;
+        fs::write(&path, serde_json::to_vec(&saved)?)?;
+
+        let mut client = directory.client(&transport);
+        assert!(disk_quote(&mut client, true)?.is_none());
+        assert_eq!(client.cached_currency_rate(&disk_market(), "sample"), None);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 0);
+        let restored = disk_quote(&mut client, false)?.and_then(|overview| overview.lines.first());
+        assert_eq!(restored.map(|row| row.name.as_str()), Some("Sample"));
+        assert_eq!(transport.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 1);
+        let refreshed: DiskOverview = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!(refreshed.fetched_at_unix_secs > saved.fetched_at_unix_secs);
+        assert_eq!(refreshed.body, saved.body);
+        assert_eq!(refreshed.etag, saved.etag);
+        assert!(disk_quote(&mut directory.client(&transport), true)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_disk_entries_are_cache_misses() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let transport = Arc::new(Transport::default());
+        assert!(disk_quote(&mut directory.client(&transport), false)?.is_some());
+        let disk = PoeNinjaDiskCache {
+            directory: directory.0.clone(),
+        };
+        let url = overview_url(&disk_market(), "Currency").0;
+        let path = disk.path(&url);
+        let valid: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for (key, invalid) in [
+            ("schema_version", Value::from(DISK_SCHEMA_VERSION + 1)),
+            ("url", Value::from("https://poe.ninja/other")),
+            ("body", Value::from("invalid JSON")),
+            ("fetched_at_unix_secs", Value::from(u64::MAX)),
+            ("", Value::Null),
+        ] {
+            let mut corrupted = valid.clone();
+            corrupted[key] = invalid;
+            let bytes = if key.is_empty() {
+                b"invalid JSON".to_vec()
+            } else {
+                serde_json::to_vec(&corrupted)?
+            };
+            fs::write(&path, bytes)?;
+            let mut client = directory.client(&transport);
+            assert!(disk_quote(&mut client, true)?.is_none(), "{key}");
+            assert!(disk_quote(&mut client, false)?.is_some(), "{key}");
+        }
+        assert_eq!(transport.gets.load(Ordering::Relaxed), 6);
+        assert_eq!(transport.conditional_gets.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn writes_prune_old_and_excess_cache_files() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let transport = Arc::new(Transport::default());
+        let disk = PoeNinjaDiskCache {
+            directory: directory.0.clone(),
+        };
+        let old = disk.path("old");
+        let excess = disk.path("excess");
+        let unrelated = directory.0.join("unrelated.json");
+        let now = SystemTime::now();
+        for (path, age) in [
+            (&old, DISK_RETENTION + Duration::from_secs(1)),
+            (&excess, Duration::from_hours(1)),
+            (&unrelated, DISK_RETENTION + Duration::from_secs(1)),
+        ] {
+            fs::File::create(path)?.set_modified(now - age)?;
+        }
+        for index in 0..DISK_MAX_ENTRIES - 1 {
+            fs::File::create(disk.path(&index.to_string()))?;
+        }
+        assert!(disk_quote(&mut directory.client(&transport), false)?.is_some());
+        assert!(!old.exists());
+        assert!(!excess.exists());
+        assert!(unrelated.exists());
+        assert_eq!(disk.files().count(), DISK_MAX_ENTRIES);
+        Ok(())
     }
 
     #[test]

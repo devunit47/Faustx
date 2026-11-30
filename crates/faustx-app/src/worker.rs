@@ -224,6 +224,25 @@ fn start_with_fetchers(
     Ok((sender, events))
 }
 
+fn create_service(directory: Option<&Path>, warnings: &mut Vec<String>) -> CoreService {
+    let catalog = directory.and_then(|directory| {
+        CompiledCatalog::load_or_build(directory)
+            .map_err(|error| warnings.push(format!("catalog.bin · {error}")))
+            .ok()
+    });
+    let transport = Arc::new(UreqTransport::default());
+    let exchange_cache = directory.map(|path| path.join("exchange-cache"));
+    match catalog {
+        Some(catalog) => CoreService::with_compiled_catalog(catalog, transport, exchange_cache),
+        None => CoreService::with_transport(
+            faustx_data::Catalog::builtin_seed(),
+            transport,
+            exchange_cache,
+        ),
+    }
+    .with_poe_ninja_cache_directory(directory.map(|path| path.join("poe-ninja-cache")))
+}
+
 fn run(
     directory: Option<&Path>,
     initial_game: GameVersion,
@@ -235,21 +254,7 @@ fn run(
     (replies, fetch_catalog): (Weak<mpsc::Sender<Job>>, CatalogFetch),
 ) {
     let mut warnings = Vec::new();
-    let catalog = directory.and_then(|directory| {
-        CompiledCatalog::load_or_build(directory)
-            .map_err(|error| warnings.push(format!("catalog.bin · {error}")))
-            .ok()
-    });
-    let transport = Arc::new(UreqTransport::default());
-    let exchange_cache = directory.map(|path| path.join("exchange-cache"));
-    let mut service = match catalog {
-        Some(catalog) => CoreService::with_compiled_catalog(catalog, transport, exchange_cache),
-        None => CoreService::with_transport(
-            faustx_data::Catalog::builtin_seed(),
-            transport,
-            exchange_cache,
-        ),
-    };
+    let mut service = create_service(directory, &mut warnings);
     if let Some(directory) = directory {
         load_local_stores(&mut service, directory, &mut warnings);
     }

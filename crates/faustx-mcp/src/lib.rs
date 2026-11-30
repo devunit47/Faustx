@@ -45,7 +45,8 @@ impl McpServer {
             catalog,
             transport,
             Some(data_dir.join("exchange-cache")),
-        );
+        )
+        .with_poe_ninja_cache_directory(Some(data_dir.join("poe-ninja-cache")));
         Ok(Self { core, data_dir })
     }
 

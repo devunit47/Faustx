@@ -350,8 +350,14 @@ fn poe2_mcp_returns_related_prices_and_bulk_sources_from_the_shared_cache() {
     assert_eq!(price["related"][0]["name"], "Weathered Crisis Fragment");
     assert_eq!(price["related"][0]["base_amount"], json!(25.0));
     bulk_args["offline"] = json!(true);
-    let warm = call(&mut server, "assess_bulk_items", bulk_args);
+    let warm = call(&mut server, "assess_bulk_items", bulk_args.clone());
     assert_eq!(warm["valued"], online["valued"]);
+    assert_eq!(transport.0.load(Ordering::Relaxed), requests);
+
+    drop(server);
+    let mut reopened = McpServer::with_transport(&dir.0, transport.clone()).unwrap();
+    let restored = call(&mut reopened, "assess_bulk_items", bulk_args);
+    assert_eq!(restored["valued"], online["valued"]);
     assert_eq!(transport.0.load(Ordering::Relaxed), requests);
 }
 
