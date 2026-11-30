@@ -854,16 +854,24 @@ impl ItemSelection {
         }
     }
 
+    fn has_auto_search_filters(&self) -> bool {
+        self.rows().any(|row| self.row_selected(row))
+            || (self.scope_base
+                && (self.item.item_identity.is_some()
+                    || (matches!(self.item.rarity, ItemRarity::Normal | ItemRarity::Rare)
+                        && self.item.source_locale == Locale::En
+                        && !self.item.base_type.is_empty())))
+    }
+
     fn can_auto_search(&self, rare_enabled: bool) -> bool {
         is_confirmed_item(&self.item)
-            || (rare_enabled
-                && matches!(self.item.rarity, ItemRarity::Rare | ItemRarity::Magic)
-                && (self.rows().any(|row| self.row_selected(row))
-                    || (self.scope_base
-                        && (self.item.item_identity.is_some()
-                            || (self.item.rarity == ItemRarity::Rare
-                                && self.item.source_locale == Locale::En
-                                && !self.item.base_type.is_empty())))))
+            || match self.item.rarity {
+                ItemRarity::Normal => self.has_auto_search_filters(),
+                ItemRarity::Rare | ItemRarity::Magic => {
+                    rare_enabled && self.has_auto_search_filters()
+                }
+                _ => false,
+            }
     }
 
     pub fn query(&self) -> TradeQuery {
@@ -3873,6 +3881,80 @@ mod tests {
             assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _))
                 if search.title == "カオスオーブ / Chaos Orb"));
         }
+    }
+
+    #[test]
+    fn normal_hotkey_searches_only_with_usable_filters() {
+        use faustx_data::{ItemEntry, ItemKind, LocalizedText, StatEntry};
+        let mut catalog = Catalog::builtin_seed();
+        catalog.items.push(ItemEntry {
+            game: GameVersion::Poe1,
+            id: "Medium Cluster Jewel".into(),
+            kind: ItemKind::BaseType,
+            category: "jewel".into(),
+            name: LocalizedText::new("ミディアムクラスタージュエル", "Medium Cluster Jewel"),
+            base_type: None,
+            aliases: vec![],
+            discriminator: None,
+            trade_type: None,
+        });
+        catalog.stats.push(StatEntry {
+            game: GameVersion::Poe1,
+            stat_id: "enchant.stat_3086156145".into(),
+            template: LocalizedText::new("パッシブスキルを#個追加する", "Adds # Passive Skills"),
+            kind: StatKind::Enchant,
+            local_categories: vec![],
+        });
+        let dictionary = CoreService::new(catalog).dictionary();
+        let text = "アイテムクラス: ジュエル\nレアリティ: ノーマル\nミディアムクラスタージュエル\n\n--------\nアイテムレベル: 72\n\n--------\nパッシブスキルを4個追加する (enchant)\n(追加されたパッシブスキルは他のジュエルの範囲内にあるとみなされることはない) (enchant)\n(追加されたパッシブスキルは別途明記されない限り通常パッシブである) (enchant)\nジュエルソケット1個がパッシブスキルに追加される (enchant)\n追加される通常パッシブスキルは付与: フラスコによるライフ回復量が10%増加する (enchant)\n追加される通常パッシブスキルは付与: フラスコによるマナ回復量が10%増加する (enchant)\n(特殊パッシブ、マスタリー、キーストーン、ジュエルソケット以外のパッシブスキルを通常パッシブという) (enchant)\n\n--------\nパッシブツリーで割り当てられたラージ、ミディアムジュエルソケットにはめる。追加されたパッシブは他の半径を持つジュエルと相互作用しない。右クリックしてソケットから取り外すことができる。";
+
+        let (mut model, jobs) = ready_model();
+        model.dictionary = Some(dictionary.clone());
+        model.settings.auto_search_rare_on_hotkey = false;
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some(text.into())), Some(GameVersion::Poe1)),
+            ClipboardLoad::New
+        );
+        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected prices");
+        };
+        assert_eq!(search.query.rarity, Some(ItemRarity::Normal));
+        assert_eq!(
+            search.query.item_identity.as_deref(),
+            Some("Medium Cluster Jewel")
+        );
+
+        let (mut model, jobs) = ready_model();
+        model.dictionary = Some(dictionary);
+        model.settings.auto_search_on_hotkey = false;
+        assert_eq!(
+            model.apply_hotkey_copy(Ok(Some(text.into())), Some(GameVersion::Poe1)),
+            ClipboardLoad::New
+        );
+        assert!(jobs.try_recv().is_err());
+
+        let (mut model, jobs) = ready_model();
+        assert_eq!(
+            model.apply_hotkey_copy(
+                Ok(Some("Rarity: Normal\nUncatalogued Ring".into())),
+                Some(GameVersion::Poe1),
+            ),
+            ClipboardLoad::New
+        );
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Prices(search, _)) if search.query.base_type.as_deref() == Some("Uncatalogued Ring")
+        ));
+
+        let (mut model, jobs) = ready_model();
+        assert_eq!(
+            model.apply_hotkey_copy(
+                Ok(Some("レアリティ: ノーマル\n未知の指輪".into())),
+                Some(GameVersion::Poe1),
+            ),
+            ClipboardLoad::New
+        );
+        assert!(jobs.try_recv().is_err());
     }
 
     #[test]
