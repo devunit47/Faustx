@@ -223,26 +223,26 @@ const PURPLE_GUY: Palette = Palette {
     danger: 0xff_7a_a8,
 };
 
-// Dark-fantasy look: soot-black stone, aged bronze frames, parchment text and gilded accents.
+// PoE2-inspired slate shadows, weathered brass, parchment text, and crimson actions.
 const POE_STYLE: Palette = Palette {
-    canvas: 0x0f_0d_0b,
-    panel: 0x16_13_10,
-    surface: 0x1f_1a_15,
-    selected: 0x2a_22_1a,
-    border: 0x2e_26_1d,
-    border_strong: 0x4a_3d_2c,
-    window_border: 0x6b_57_3a,
-    text: 0xe8_dc_c2,
-    text_soft: 0xd2_c4_a6,
-    secondary: 0xa8_98_7a,
-    muted: 0x6f_63_50,
-    accent: 0xc8_a2_5a,
-    accent_hover: 0xd9_b6_6e,
-    accent_text: 0x14_10_0b,
-    highlight: 0xf0_b8_5a,
-    success: 0x8f_c0_6a,
+    canvas: 0x0b_0f_14,
+    panel: 0x15_17_1b,
+    surface: 0x1b_1e_23,
+    selected: 0x25_2c_35,
+    border: 0x3f_38_2e,
+    border_strong: 0x5a_4c_38,
+    window_border: 0x75_62_46,
+    text: 0xf1_e4_c2,
+    text_soft: 0xd2_c7_af,
+    secondary: 0xb6_b6_b6,
+    muted: 0x69_69_69,
+    accent: 0xb5_39_44,
+    accent_hover: 0xc1_3e_49,
+    accent_text: 0xff_f1_d6,
+    highlight: 0xda_c1_8e,
+    success: 0x8d_b7_72,
     warning: 0xe0_a0_4a,
-    danger: 0xd8_5a_4a,
+    danger: 0xf4_81_76,
 };
 
 pub const DEFAULT_FONT_FAMILY: &str = "Yu Gothic UI";
