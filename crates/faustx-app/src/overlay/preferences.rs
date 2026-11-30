@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use super::{
     Field, Overlay, SelectionButton, active_palette, game_label, hint, localized_memory,
-    pill_badge, sub_card, titled_card, tr,
+    pill_badge, section_body, section_card, sub_card, titled_card, tr,
 };
 use crate::{
     desktop::resize_overlay,
@@ -171,6 +171,20 @@ impl Overlay {
                 "System information",
                 self.system_info(model, cx),
             ))
+            .child(Self::quit_control(palette, locale, cx))
+    }
+
+    fn quit_control(palette: theme::Palette, locale: Locale, cx: &Context<Self>) -> Div {
+        section_card(palette).child(
+            section_body().items_start().child(
+                Button::new("quit-faustx")
+                    .small()
+                    .label(tr(locale, "Faustx を終了", "Quit Faustx"))
+                    .on_click(cx.listener(|overlay, _, _, _| {
+                        drop(overlay.commands.unbounded_send(Command::Quit));
+                    })),
+            ),
+        )
     }
 
     fn update_card_content(model: &Model, cx: &Context<Self>) -> Div {
