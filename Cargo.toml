@@ -65,6 +65,9 @@ cast_sign_loss = "warn"
 cast_possible_wrap = "warn"
 let_underscore_must_use = "deny"
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
