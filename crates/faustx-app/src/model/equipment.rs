@@ -60,8 +60,8 @@ pub(super) fn equipment_rows_with(
         .unwrap_or_default();
     let mut rows = Vec::new();
     let mut include = include;
-    let mut add = |metric, weapon, label, value: Option<f64>, key_mod_score| {
-        let value = value.filter(|value| value.is_finite() && *value > 0.0);
+    let mut add = |metric: Metric, weapon, label, key_mod_score| {
+        let value = metric.roll(&metrics);
         if value.is_some() || include(metric) {
             rows.push(EquipmentRow::new(
                 metric,
@@ -77,76 +77,51 @@ pub(super) fn equipment_rows_with(
         metrics.total_dps.is_none() || !no_damage(metrics.chaos_dps) || !no_damage(other_dps)
     };
     let manual = Some(0);
-    add(
-        Metric::Dps,
-        true,
-        ("合計 DPS", "Total DPS"),
-        metrics.total_dps,
-        Some(140),
-    );
+    add(Metric::Dps, true, ("合計 DPS", "Total DPS"), Some(140));
     add(
         Metric::Pdps,
         true,
         ("物理 DPS", "Physical DPS"),
-        metrics.physical_dps,
         show_split_dps(metrics.elemental_dps).then_some(139),
     );
     add(
         Metric::Edps,
         true,
         ("元素 DPS", "Elemental DPS"),
-        metrics.elemental_dps,
         show_split_dps(metrics.physical_dps).then_some(0),
     );
     add(
         Metric::Aps,
         true,
         ("秒間アタック回数", "Attacks per Second"),
-        metrics.attacks_per_second,
         manual,
     );
     add(
         Metric::Crit,
         true,
         ("クリティカル率", "Critical Chance"),
-        metrics.critical_chance,
         manual,
     );
     add(
         Metric::Armour,
         false,
         ("アーマー", "Armour"),
-        metrics.armour,
         Some(defence_score(metrics.armour, 350.0)),
     );
     add(
         Metric::Evasion,
         false,
         ("回避力", "Evasion"),
-        metrics.evasion,
         Some(defence_score(metrics.evasion, 350.0)),
     );
     add(
         Metric::EnergyShield,
         false,
         ("エナジーシールド", "Energy Shield"),
-        metrics.energy_shield,
         Some(defence_score(metrics.energy_shield, 120.0)),
     );
-    add(
-        Metric::Ward,
-        false,
-        ("ウォード", "Ward"),
-        metrics.ward,
-        manual,
-    );
-    add(
-        Metric::Block,
-        false,
-        ("ブロック率", "Block"),
-        metrics.block_chance,
-        manual,
-    );
+    add(Metric::Ward, false, ("ウォード", "Ward"), manual);
+    add(Metric::Block, false, ("ブロック率", "Block"), manual);
     rows
 }
 

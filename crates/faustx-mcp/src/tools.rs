@@ -4,10 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_core::exchange::{base_metadata, latest_completed_hour};
 use faustx_core::{
-    BookmarkFilter, BulkAssessRequest, BulkLineInput, ConvertCurrencyRequest, GameVersion,
-    HistoryFilter, Locale, MarketCurrency, MarketScope, ParseItemRequest, QueryOptions,
-    ReferenceTarget, SavedTradeBookmark, SavedTradeError, SavedTradeStore, SyncExchangeRequest,
-    TargetPrice, TradeQuery, parse_bulk_text,
+    AppraisalConditions, BookmarkFilter, BulkAssessRequest, BulkLineInput, ConvertCurrencyRequest,
+    GameVersion, HistoryFilter, Locale, MarketCurrency, MarketScope, ParseItemRequest,
+    QueryOptions, ReferenceTarget, SavedTradeBookmark, SavedTradeError, SavedTradeStore,
+    SyncExchangeRequest, TargetPrice, TradeQuery, parse_bulk_text,
     trade_import::{IMPORTED_FOLDER_TITLE, parse_trade_import},
 };
 use faustx_data::{LookupHit, LookupRequest};
@@ -244,7 +244,7 @@ impl McpServer {
                     .core
                     .parse_clipboard_item(&request)
                     .map_err(ToolError::execution)?;
-                self.core.build_query(&item, &args.options)
+                AppraisalConditions::from(args.options).build_query(&item)
             }
             (None, Some(hit)) => {
                 let mut query = self

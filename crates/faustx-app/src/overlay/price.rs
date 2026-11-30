@@ -251,7 +251,7 @@ impl Overlay {
                 selection.row_selected(row).then(|| {
                     let minimum = selection.bounds(row).effective_min(
                         modifier.trade_value(),
-                        selection.margin,
+                        selection.margin_fraction(),
                         modifier.negated,
                         modifier.auto_bound_mode(),
                     );

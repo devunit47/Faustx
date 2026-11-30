@@ -23,11 +23,10 @@ use equipment::{EquipmentRow, equipment_rows};
 use faustx_core::{
     AutoBoundMode, BookmarkPatch, FracturedFilter, GameSavedTrades, GameVersion, ItemRarity,
     LEGACY_SAVED_TRADES_FILE, Locale, MarketScope, ParsedItem, QueryOptions, RangeFilter,
-    ReferenceError, ReferencePriceResult, SavedAppraisalQueryShape, SavedTradeBookmark, StatKind,
-    TradeQuery, TradeStatus, build_trade_query,
+    ReferenceError, ReferencePriceResult, SavedAppraisal, SavedAppraisalQueryShape,
+    SavedTradeBookmark, StatKind, TradeQuery, TradeStatus,
     live_search::BookmarkKey,
     official_trade_url, parse_item_text,
-    query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
     trade_conditions::{ConditionEdits, ConditionField, apply_edits},
@@ -50,7 +49,10 @@ use clipboard_trade::ClipboardTrade;
 pub(crate) use clipboard_trade::ClipboardTradeNotice;
 use currency_rates::CurrencyRates;
 pub use currency_rates::WatchPairError;
-pub use faustx_core::SavedAppraisalPreset as AppraisalPreset;
+pub use faustx_core::{
+    AppraisalMinimum as MinimumFilter, RangeFilter as ModBounds,
+    SavedAppraisalPreset as AppraisalPreset,
+};
 use workflow::WorkflowModel;
 pub use workflow::{LiveNotice, PurchaseReply, PurchaseRow, WhisperRow};
 pub(crate) use workflow::{chat_error_message, valid_chat_template};
@@ -169,88 +171,6 @@ pub enum ModRow {
     Equipment(usize),
 }
 
-#[derive(Clone, Copy)]
-pub enum MinimumFilter {
-    ItemLevel,
-    GemLevel,
-    Quality,
-    Sockets,
-    Links,
-    RuneSockets,
-    MemoryStrands,
-    EmptyPrefixes,
-    EmptySuffixes,
-}
-
-impl MinimumFilter {
-    pub const ALL: [Self; 9] = [
-        Self::ItemLevel,
-        Self::GemLevel,
-        Self::Quality,
-        Self::Sockets,
-        Self::Links,
-        Self::RuneSockets,
-        Self::MemoryStrands,
-        Self::EmptyPrefixes,
-        Self::EmptySuffixes,
-    ];
-
-    fn initial_text(self, item: &ParsedItem) -> Option<String> {
-        let count = match (self, item.game) {
-            (Self::ItemLevel, _) => {
-                return Some(item.item_level.map_or_else(String::new, |n| n.to_string()));
-            }
-            (Self::GemLevel, _) if item.rarity == ItemRarity::Gem => {
-                return Some(item.gem_level().map_or_else(String::new, |n| n.to_string()));
-            }
-            (Self::Quality, _)
-                if item.rarity == ItemRarity::Gem || item.quality.is_some_and(|q| q > 0) =>
-            {
-                return Some(item.quality.map_or_else(String::new, |n| n.to_string()));
-            }
-            (Self::Sockets, GameVersion::Poe1) => item.socket_count().filter(|&n| n > 0),
-            (Self::Links, GameVersion::Poe1) => item.max_links().filter(|&n| n >= 2),
-            (Self::RuneSockets, GameVersion::Poe2) => item.rune_socket_count().filter(|&n| n > 0),
-            (Self::MemoryStrands, GameVersion::Poe1) => item.memory_strands,
-            (Self::EmptyPrefixes | Self::EmptySuffixes, _)
-                if matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare) =>
-            {
-                Some(1)
-            }
-            _ => None,
-        };
-        count.map(|n| n.to_string())
-    }
-
-    pub fn minimum(self, options: &QueryOptions) -> Option<u32> {
-        match self {
-            Self::ItemLevel => options.min_item_level,
-            Self::GemLevel => options.min_gem_level,
-            Self::Quality => options.min_quality,
-            Self::Sockets => options.equipment.min_sockets,
-            Self::Links => options.equipment.min_links,
-            Self::RuneSockets => options.equipment.min_rune_sockets,
-            Self::MemoryStrands => options.min_memory_strands,
-            Self::EmptyPrefixes => options.min_empty_prefixes,
-            Self::EmptySuffixes => options.min_empty_suffixes,
-        }
-    }
-
-    fn set_minimum(self, options: &mut QueryOptions, value: Option<u32>) {
-        match self {
-            Self::ItemLevel => options.min_item_level = value,
-            Self::GemLevel => options.min_gem_level = value,
-            Self::Quality => options.min_quality = value,
-            Self::Sockets => options.equipment.min_sockets = value,
-            Self::Links => options.equipment.min_links = value,
-            Self::RuneSockets => options.equipment.min_rune_sockets = value,
-            Self::MemoryStrands => options.min_memory_strands = value,
-            Self::EmptyPrefixes => options.min_empty_prefixes = value,
-            Self::EmptySuffixes => options.min_empty_suffixes = value,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HiddenModReason {
     UniqueFixed,
@@ -362,12 +282,6 @@ fn hide_aggregated_modifiers(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ModBounds {
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-}
-
 fn parse_minimum(text: &str) -> Result<Option<u32>, ()> {
     match text.trim() {
         "" => Ok(None),
@@ -409,31 +323,6 @@ fn edit_search_price(query: &mut TradeQuery, edits: &ConditionEdits) -> Result<(
         query.price_currency.clone_from(currency);
     }
     Ok(())
-}
-
-impl ModBounds {
-    pub fn effective_min(
-        self,
-        roll: Option<f64>,
-        margin: u8,
-        negated: bool,
-        mode: AutoBoundMode,
-    ) -> Option<f64> {
-        if mode.uses_max() || (negated && self.max.is_some()) {
-            return self.min;
-        }
-        self.min.or_else(|| {
-            roll.and_then(|value| mode.automatic_min(value, f64::from(margin) / 100.0))
-                .map(|auto| self.max.map_or(auto, |max| auto.min(max)))
-        })
-    }
-
-    pub fn effective_max(self, roll: Option<f64>, margin: u8, mode: AutoBoundMode) -> Option<f64> {
-        self.max.or_else(|| {
-            roll.and_then(|value| mode.automatic_max(value, f64::from(margin) / 100.0))
-                .map(|auto| self.min.map_or(auto, |min| auto.max(min)))
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -635,6 +524,10 @@ impl ItemSelection {
             })
     }
 
+    pub fn margin_fraction(&self) -> f64 {
+        f64::from(self.margin) / 100.0
+    }
+
     pub fn row_auto_bound_mode(&self, row: ModRow) -> AutoBoundMode {
         match row {
             ModRow::Modifier(index) => self.item.modifiers[index].auto_bound_mode(),
@@ -647,7 +540,7 @@ impl ItemSelection {
         self.bounds(row)
             .effective_min(
                 Some(range.current),
-                self.margin,
+                self.margin_fraction(),
                 negated,
                 self.row_auto_bound_mode(row),
             )
@@ -658,7 +551,7 @@ impl ItemSelection {
         self.bounds(row)
             .effective_max(
                 Some(range.current),
-                self.margin,
+                self.margin_fraction(),
                 self.row_auto_bound_mode(row),
             )
             .unwrap_or(range.max)
@@ -937,171 +830,7 @@ impl ItemSelection {
     }
 
     pub fn query(&self) -> TradeQuery {
-        let options = QueryOptions {
-            match_base_type: self.scope_base,
-            price_currency: self.price_currency.clone(),
-            influences: self
-                .item
-                .flags
-                .influences
-                .iter()
-                .zip(&self.influences)
-                .filter_map(|(&influence, &enabled)| enabled.then_some(influence))
-                .collect(),
-            min_margin: f64::from(self.margin) / 100.0,
-            ..self.options.clone()
-        };
-        if self.preset == AppraisalPreset::BaseItem || self.query_shape.is_some() {
-            let mut query = build_trade_query(
-                &self.item,
-                &QueryOptions {
-                    selected_stat_ids: Some(Vec::new()),
-                    ..options
-                },
-            );
-            if self.preset == AppraisalPreset::BaseItem {
-                query.rarity = None;
-                if self.item.rarity == ItemRarity::Unique {
-                    query.item_identity = None;
-                    query.name = None;
-                    query.base_type = self.scope_base.then(|| self.english_base_type()).flatten();
-                }
-            } else {
-                self.apply_equipment_bounds(&mut query);
-            }
-            self.apply_query_shape(&mut query);
-            return query;
-        }
-        let mut item = self.item.clone();
-        item.modifiers = item
-            .modifiers
-            .into_iter()
-            .zip(&self.mods)
-            .filter_map(|(modifier, enabled)| enabled.then_some(modifier))
-            .collect();
-        let selected_stat_ids = item
-            .modifiers
-            .iter()
-            .filter_map(|modifier| {
-                modifier
-                    .stat_id
-                    .as_ref()
-                    .or(modifier.ambiguous_stat_ids.first())
-                    .cloned()
-            })
-            .chain(
-                item.pseudos
-                    .iter()
-                    .zip(&self.pseudos)
-                    .filter(|(_, enabled)| **enabled)
-                    .map(|(pseudo, _)| pseudo.stat_id.clone()),
-            )
-            .collect();
-        let mut query = build_trade_query(
-            &item,
-            &QueryOptions {
-                selected_stat_ids: Some(selected_stat_ids),
-                ..options
-            },
-        );
-        self.apply_bounds(&mut query);
-        self.apply_equipment_bounds(&mut query);
-        query
-    }
-
-    fn apply_equipment_bounds(&self, query: &mut TradeQuery) {
-        for row in self.equipment.iter().filter(|row| row.enabled) {
-            *row.metric.bounds(&mut query.equipment) = RangeFilter {
-                min: row.bounds.effective_min(
-                    row.value,
-                    self.margin,
-                    false,
-                    AutoBoundMode::MinWithMargin,
-                ),
-                max: row.bounds.max,
-            };
-        }
-    }
-
-    fn english_base_type(&self) -> Option<String> {
-        self.item
-            .localized_base_type
-            .as_ref()
-            .map(|name| name.en.as_str())
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                (self.item.source_locale == Locale::En && self.item.base_type != self.item.name)
-                    .then_some(self.item.base_type.as_str())
-            })
-            .map(str::to_owned)
-    }
-
-    fn apply_bounds(&self, query: &mut TradeQuery) {
-        if self
-            .mod_bounds
-            .iter()
-            .chain(&self.pseudo_bounds)
-            .all(|bounds| *bounds == ModBounds::default())
-        {
-            return;
-        }
-        let rows = self
-            .item
-            .modifiers
-            .iter()
-            .zip(&self.mods)
-            .zip(&self.mod_bounds)
-            .filter(|((modifier, selected), _)| **selected && modifier.is_matched())
-            .map(|((modifier, _), bounds)| {
-                (
-                    modifier.matched_stat_ids(),
-                    modifier.trade_value(),
-                    *bounds,
-                    modifier.negated,
-                    modifier.auto_bound_mode(),
-                )
-            })
-            .chain(
-                self.item
-                    .pseudos
-                    .iter()
-                    .zip(&self.pseudos)
-                    .zip(&self.pseudo_bounds)
-                    .filter(|((_, selected), _)| **selected)
-                    .map(|((pseudo, _), bounds)| {
-                        (
-                            vec![pseudo.stat_id.as_str()],
-                            Some(pseudo.value),
-                            *bounds,
-                            false,
-                            AutoBoundMode::MinWithMargin,
-                        )
-                    }),
-            )
-            .collect::<Vec<_>>();
-        for filter in &mut query.stats {
-            let ids = std::iter::once(filter.stat_id.as_str())
-                .chain(filter.alternate_stat_ids.iter().map(String::as_str));
-            let mut total = StatBounds::default();
-            let mut edited = false;
-            for (_, roll, bounds, negated, mode) in rows
-                .iter()
-                .filter(|(row_ids, _, _, _, _)| row_ids.iter().copied().eq(ids.clone()))
-            {
-                edited |= *bounds != ModBounds::default();
-                total.add(
-                    bounds.effective_min(*roll, self.margin, *negated, *mode),
-                    bounds.effective_max(*roll, self.margin, *mode),
-                    *roll,
-                    *negated,
-                );
-            }
-            if edited {
-                let bounds = total.range();
-                filter.min = bounds.min;
-                filter.max = bounds.max;
-            }
-        }
+        self.snapshot().build_query()
     }
 }
 
@@ -1993,11 +1722,12 @@ impl Model {
         self.item.as_ref().map_or_else(
             || self.external_search.clone(),
             |item| {
+                let appraisal = item.snapshot();
                 Some(Search {
-                    query: item.query(),
+                    query: appraisal.build_query(),
                     league: self.market.league.clone(),
                     title: display_item_name(&item.item, self.locale),
-                    appraisal: Some(item.snapshot()),
+                    appraisal: Some(appraisal),
                 })
             },
         )
@@ -2055,13 +1785,13 @@ impl Model {
             .dictionary
             .as_ref()
             .map(|catalog| catalog.as_ref() as &dyn CatalogView);
-        self.item = if search.query.raw_official_payload.is_some() {
-            None
-        } else if let Some(snapshot) = search.appraisal.take() {
-            Some(ItemSelection::from_snapshot(snapshot, catalog))
-        } else {
-            catalog.map(|catalog| ItemSelection::from_query(&search.query, &search.title, catalog))
-        };
+        self.item = SavedAppraisal::restore(
+            &search.query,
+            &search.title,
+            search.appraisal.take(),
+            catalog,
+        )
+        .map(|snapshot| ItemSelection::from_snapshot(snapshot, catalog));
         self.item_revision = self.item_revision.wrapping_add(1);
         self.price_filters_dirty = false;
         if let Some(item) = &self.item {
@@ -5657,7 +5387,7 @@ mod tests {
 
     fn assert_appraisal_price_edit(
         bookmark: &SavedTradeBookmark,
-        original: Option<&faustx_core::SavedAppraisal>,
+        original: Option<&SavedAppraisal>,
         bound_texts: [&str; 2],
     ) {
         let expected = original.cloned().map(|mut appraisal| {
