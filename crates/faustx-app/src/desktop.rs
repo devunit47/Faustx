@@ -194,6 +194,7 @@ pub fn run(
             if !self_test {
                 configure_startup_hotkeys(&mut state, &mut resident);
             }
+            resident.set_tray_locale(state.locale);
             report_resident(&resident);
             state.active_hotkey.clone_from(&resident.hotkey);
             state.unpinned_hotkey.clone_from(&resident.unpinned_hotkey);
@@ -212,7 +213,13 @@ pub fn run(
             if !self_test {
                 observe_trade_clipboard(&model, cx);
                 let commands = commands.clone();
-                cx.observe(&model, move |_, _| {
+                let mut tray_locale = model.read(cx).locale;
+                cx.observe(&model, move |model, cx| {
+                    let locale = model.read(cx).locale;
+                    if tray_locale != locale {
+                        tray_locale = locale;
+                        drop(commands.unbounded_send(Command::SetTrayLocale(locale)));
+                    }
                     drop(commands.unbounded_send(Command::SyncToast));
                 })
                 .detach();
@@ -571,20 +578,17 @@ impl Desktop {
                 sync_chat_shortcuts(model, &self.resident);
                 cx.notify();
             }),
-            Command::ShowOverlay => self.show_main(cx),
+            Command::ShowOverlay => self.show_main(ForegroundWindow::capture(), cx),
+            Command::ShowFromTray { previous, settings } => {
+                self.show_from_tray(*previous, *settings, cx);
+            }
+            Command::SetTrayLocale(locale) => self.resident.set_tray_locale(*locale),
             Command::ShowPriceCheck => self.show_price_check(ForegroundWindow::capture(), None, cx),
-            Command::Toggle(previous) => match self.open(Surface::Main) {
-                Some(open) if open.native.is_minimized() => {
-                    let _activated = open.native.restore_and_activate();
-                }
-                Some(_) => self.hide(Surface::Main, true, cx),
-                None => self.show(Surface::Main, *previous, true, None, cx),
-            },
             Command::MinimizeMain => {
                 if let Some(open) = self.open(Surface::Main) {
                     let behavior = cx.update(|cx| self.model.read(cx).settings.minimize_behavior);
                     if behavior == MinimizeBehavior::Tray && self.resident.tray_ready {
-                        self.hide(Surface::Main, true, cx);
+                        self.hide_main_to_tray(cx);
                     } else {
                         open.native.minimize();
                     }
@@ -605,11 +609,12 @@ impl Desktop {
                     self.sync_outside_click_watch(cx);
                 }
             }
-            Command::HideWindow(native) => {
-                if let Some(surface) = self.surface_for(*native) {
-                    self.hide(surface, true, cx);
-                }
-            }
+            Command::HideWindow(native) => match self.surface_for(*native) {
+                Some(Surface::Main) if self.resident.tray_ready => self.hide_main_to_tray(cx),
+                Some(Surface::Main) => return self.quit(cx),
+                Some(Surface::Price) => self.hide(Surface::Price, true, cx),
+                None => {}
+            },
             Command::OverlayBlurred(native) => {
                 // Focus can move to a native popup without leaving Price Check.
                 if self.outside_click_target(cx) == Some(*native)
@@ -1066,7 +1071,22 @@ impl Desktop {
         });
     }
 
-    fn show_main(&mut self, cx: &mut AsyncApp) {
+    fn show_from_tray(
+        &mut self,
+        previous: Option<ForegroundWindow>,
+        settings: bool,
+        cx: &mut AsyncApp,
+    ) {
+        self.show_main(previous, cx);
+        if settings && let Some(open) = self.open(Surface::Main) {
+            drop(open.window.update(cx, |_, window, cx| {
+                open.view
+                    .update(cx, |view, cx| view.open_settings(window, cx));
+            }));
+        }
+    }
+
+    fn show_main(&mut self, previous: Option<ForegroundWindow>, cx: &mut AsyncApp) {
         if let Some(open) = self.open(Surface::Main) {
             if !open.native.is_visible() {
                 let _activated = open.native.restore_and_activate();
@@ -1074,7 +1094,7 @@ impl Desktop {
                 let _activated = open.native.activate();
             }
         } else {
-            self.show(Surface::Main, ForegroundWindow::capture(), true, None, cx);
+            self.show(Surface::Main, previous, true, None, cx);
         }
     }
 
@@ -1301,6 +1321,34 @@ impl Desktop {
         })
     }
 
+    fn hide_main_to_tray(&mut self, cx: &mut AsyncApp) {
+        self.hide(Surface::Main, true, cx);
+        if !self
+            .model
+            .update(cx, |model, _| model.begin_tray_guidance())
+        {
+            return;
+        }
+        self.sync_toast(cx);
+        if self.toast.is_none() {
+            self.model.update(cx, |model, _| model.tray_guidance = None);
+            return;
+        }
+        self.model.update(cx, |model, cx| {
+            model.mark_tray_guidance_shown();
+            cx.notify();
+        });
+        let model = self.model.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            model.update(cx, |model, cx| {
+                model.tray_guidance = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn hide(&mut self, surface: Surface, restore_previous: bool, cx: &mut AsyncApp) {
         let Some(open) = self.windows[surface as usize].take() else {
             return;
@@ -1462,14 +1510,23 @@ fn toast_height(model: &Model) -> Option<u16> {
         model.workflow.toast_whispers().count() + model.workflow.toast_purchase_replies().count();
     let live = model.workflow.toast_live_notices().count();
     let copied_trade = model.clipboard_trade.notice.is_some();
-    (model.crash_notice.is_some()
+    (model.tray_guidance.is_some()
+        || model.crash_notice.is_some()
         || (model.settings.toast_notifications
             && (whispers > 0
                 || live > 0
                 || copied_trade
                 || model.clipboard_trade.feedback().is_some()
                 || model.workflow.chat_feedback.is_some())))
-    .then(|| toast::height(whispers, live, copied_trade, model.resolved_font_size()))
+    .then(|| {
+        let font_size = model.resolved_font_size();
+        toast::height(whispers, live, copied_trade, font_size)
+            + if model.tray_guidance.is_some() {
+                toast::tray_guidance_height(font_size)
+            } else {
+                0
+            }
+    })
 }
 
 fn chat_hotkey_specs(settings: &Settings) -> impl Iterator<Item = &str> {
@@ -1821,7 +1878,11 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
 
     desktop.handle(&Command::MinimizeMain, cx);
     let taskbar_ok = native.is_minimized() && native.is_visible_borderless_app_window();
-    desktop.handle(&Command::Toggle(None), cx);
+    let tray_show = Command::ShowFromTray {
+        previous: None,
+        settings: false,
+    };
+    desktop.handle(&tray_show, cx);
     let tray_restores = same_main(desktop) && !native.is_minimized();
 
     let set_behavior = |behavior, cx: &mut AsyncApp| {
@@ -1835,7 +1896,9 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     desktop.resident.tray_ready = false;
     desktop.handle(&Command::MinimizeMain, cx);
     desktop.resident.tray_ready = tray_ready;
-    let fallback_ok = same_main(desktop) && native.is_minimized();
+    let fallback_ok = same_main(desktop)
+        && native.is_minimized()
+        && cx.update(|cx| !desktop.model.read(cx).settings.tray_guidance_shown);
     desktop.handle(&Command::ShowOverlay, cx);
     let show_restores = same_main(desktop) && !native.is_minimized();
 
@@ -1859,20 +1922,27 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     });
     desktop.handle(&Command::MinimizeMain, cx);
     let tray_hides = !same_main(desktop);
+    let guidance_visible = desktop
+        .toast
+        .as_ref()
+        .is_some_and(|toast| toast.native.is_visible())
+        && cx.update(|cx| desktop.model.read(cx).settings.tray_guidance_shown);
     let bounds_preserved =
         minimized && cx.update(|cx| desktop.model.read(cx).settings.window_bounds == saved);
-    desktop.handle(&Command::ShowOverlay, cx);
+    desktop.model.update(cx, |model, _| model.dismiss_toasts());
+    desktop.sync_toast(cx);
+    desktop.handle(&tray_show, cx);
     let reopened = desktop.open(Surface::Main).map(|open| open.native);
-    desktop.handle(&Command::ShowOverlay, cx);
+    desktop.handle(&tray_show, cx);
     let show_reopens = reopened.is_some_and(|reopened| {
         reopened.is_visible()
             && desktop
                 .open(Surface::Main)
                 .is_some_and(|open| open.native == reopened)
     });
-    desktop.hide(Surface::Main, false, cx);
+    let settings_and_close = verify_tray_settings_and_close(desktop, cx);
     println!(
-        "main blur keeps window: {blur_keeps_main}, pin toggle: {pin_ok}, taskbar minimize: {taskbar_ok}, tray menu toggle restores: {tray_restores}, no-tray fallback: {fallback_ok}, show restores: {show_restores}, tray minimizes: {tray_hides}, saved bounds preserved: {bounds_preserved}, show reopens without toggling: {show_reopens}"
+        "main blur keeps window: {blur_keeps_main}, pin toggle: {pin_ok}, taskbar minimize: {taskbar_ok}, tray show restores: {tray_restores}, no-tray fallback: {fallback_ok}, show restores: {show_restores}, tray minimizes: {tray_hides}, saved bounds preserved: {bounds_preserved}, tray show is idempotent: {show_reopens}, tray guidance appears: {guidance_visible}"
     );
     blur_keeps_main
         && pin_ok
@@ -1883,6 +1953,31 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && tray_hides
         && bounds_preserved
         && show_reopens
+        && guidance_visible
+        && settings_and_close
+}
+
+fn verify_tray_settings_and_close(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
+    let Some(native) = desktop.open(Surface::Main).map(|open| open.native) else {
+        return false;
+    };
+    desktop.handle(&Command::HideWindow(native), cx);
+    let guidance_once = desktop.open(Surface::Main).is_none() && desktop.toast.is_none();
+    desktop.handle(
+        &Command::ShowFromTray {
+            previous: None,
+            settings: true,
+        },
+        cx,
+    );
+    let settings_open = desktop.open(Surface::Main).is_some_and(|open| {
+        open.native.is_visible() && cx.update(|cx| open.view.read(cx).showing_settings())
+    });
+    desktop.hide(Surface::Main, false, cx);
+    println!(
+        "tray settings opens settings: {settings_open}, close does not repeat tray guidance: {guidance_once}"
+    );
+    settings_open && guidance_once
 }
 
 async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
@@ -2309,6 +2404,20 @@ mod tests {
         );
         assert!(toast::height(30, 30, false, theme::DEFAULT_FONT_SIZE) <= 320);
         assert_eq!(toast::width(24), 540);
+    }
+
+    #[test]
+    fn tray_guidance_shows_once_even_with_trade_toasts_disabled() {
+        let mut model = Model::new(None, None);
+        model.settings.toast_notifications = false;
+        assert!(model.begin_tray_guidance());
+        assert!(!model.begin_tray_guidance());
+        assert!(toast_height(&model).is_some());
+
+        model.mark_tray_guidance_shown();
+        model.dismiss_toasts();
+        assert_eq!(toast_height(&model), None);
+        assert!(!model.begin_tray_guidance());
     }
 
     #[test]

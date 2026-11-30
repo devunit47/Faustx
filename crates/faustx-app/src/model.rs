@@ -887,6 +887,7 @@ pub struct Model {
     pub status: Message,
     pub diagnostic_status: Option<Message>,
     pub crash_notice: Option<Message>,
+    pub tray_guidance: Option<Message>,
     pub active_hotkey: Option<String>,
     pub unpinned_hotkey: Option<String>,
     pub main_window_hotkey: Option<String>,
@@ -971,6 +972,7 @@ impl Model {
             status,
             diagnostic_status: None,
             crash_notice: None,
+            tray_guidance: None,
             active_hotkey: None,
             unpinned_hotkey: None,
             main_window_hotkey: None,
@@ -1099,6 +1101,22 @@ impl Model {
             (!self.workflow.log_path.is_empty()).then(|| self.workflow.log_path.clone());
         self.save_settings();
         self.run_pending_watched_rates();
+    }
+
+    pub fn begin_tray_guidance(&mut self) -> bool {
+        if self.settings.tray_guidance_shown || self.tray_guidance.is_some() {
+            return false;
+        }
+        self.tray_guidance = Some(Message::new(
+            "Faustx はトレイで動作中です。終了はトレイアイコンの右クリックメニューから行えます",
+            "Faustx is still running in the tray. Quit from the tray icon's right-click menu.",
+        ));
+        true
+    }
+
+    pub fn mark_tray_guidance_shown(&mut self) {
+        self.settings.tray_guidance_shown = true;
+        self.persist_settings();
     }
 
     pub fn set_grouped_listings(&mut self, grouped: bool) {

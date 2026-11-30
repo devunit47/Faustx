@@ -53,6 +53,10 @@ pub fn width(font_size: u8) -> u16 {
     (WIDTH * u16::from(font_size.max(DEFAULT_FONT_SIZE))).div_ceil(u16::from(DEFAULT_FONT_SIZE))
 }
 
+pub fn tray_guidance_height(font_size: u8) -> u16 {
+    (56 * u16::from(font_size)).div_ceil(u16::from(DEFAULT_FONT_SIZE))
+}
+
 pub struct Toast {
     model: Entity<Model>,
     commands: UnboundedSender<Command>,
@@ -491,7 +495,8 @@ impl Render for Toast {
         let copied_trade = model.clipboard_trade.notice.as_ref();
         let count = notices.len()
             + workflow.toast_live_notices().count()
-            + usize::from(copied_trade.is_some());
+            + usize::from(copied_trade.is_some())
+            + usize::from(model.tray_guidance.is_some());
         div()
             .size_full()
             .flex()
@@ -514,6 +519,11 @@ impl Render for Toast {
                     .flex()
                     .flex_col()
                     .gap(rems(f32::from(CARD_GAP) / 16.))
+                    .children(model.tray_guidance.as_ref().map(|message| {
+                        super::section_card(palette).child(
+                            super::section_body().child(message.text(model.locale).to_owned()),
+                        )
+                    }))
                     .children(
                         copied_trade.map(|(id, notice)| {
                             Self::copied_trade(*id, notice, model, palette, cx)

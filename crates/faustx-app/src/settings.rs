@@ -61,6 +61,7 @@ pub struct Settings {
     pub auto_hide_on_blur: bool,
     #[serde(default)]
     pub minimize_behavior: MinimizeBehavior,
+    pub tray_guidance_shown: bool,
     pub position_mode: OverlayPositionMode,
     pub toast_notifications: bool,
     #[serde(default)]
@@ -449,6 +450,7 @@ impl Default for Settings {
             auto_search_rare_on_hotkey: true,
             auto_hide_on_blur: true,
             minimize_behavior: MinimizeBehavior::default(),
+            tray_guidance_shown: false,
             position_mode: OverlayPositionMode::default(),
             toast_notifications: true,
             offer_copied_trade_urls: false,
@@ -716,6 +718,17 @@ impl SavedWindowBounds {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn tray_guidance_defaults_to_unseen_and_round_trips() -> serde_json::Result<()> {
+        let mut settings: Settings = serde_json::from_str(r#"{"schema_version":1}"#)?;
+        assert!(!settings.tray_guidance_shown);
+        settings.tray_guidance_shown = true;
+        let reloaded: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert!(reloaded.tray_guidance_shown);
+        assert_eq!(reloaded.schema_version, 1);
+        Ok(())
+    }
+
     #[test]
     fn notification_audio_preserves_schema_one_and_normalizes_paths_and_volume() -> io::Result<()> {
         let directory = TestDirectory::new()?;

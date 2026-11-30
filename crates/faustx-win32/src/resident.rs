@@ -3,6 +3,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use faustx_data::Locale;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use global_hotkey::{
     GlobalHotKeyManager,
@@ -10,7 +11,7 @@ use global_hotkey::{
 };
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem},
+    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 
 use crate::{
@@ -42,8 +43,12 @@ pub enum Command {
     OverlayBlurred(OverlayWindow),
     OverlayVisibilityChanged(OverlayWindow),
     OutsideClick(OverlayWindow),
-    Toggle(Option<ForegroundWindow>),
     ShowOverlay,
+    ShowFromTray {
+        previous: Option<ForegroundWindow>,
+        settings: bool,
+    },
+    SetTrayLocale(Locale),
     ShowPriceCheck,
     SyncToast,
     ResetOverlayPosition,
@@ -69,7 +74,7 @@ pub enum ChatShortcutIssue {
 
 /// Owns the tray on the GUI thread and the hooks on their input thread.
 pub struct Resident {
-    tray: Option<TrayIcon>,
+    tray: Option<ResidentTray>,
     hook: Option<KeyboardHook>,
     _self_test_hotkeys: Option<GlobalHotKeyManager>,
     shortcuts: Option<[Shortcut; 2]>,
@@ -94,6 +99,18 @@ impl fmt::Debug for Resident {
 }
 
 impl Resident {
+    pub fn set_tray_locale(&self, locale: Locale) {
+        if let Some(tray) = &self.tray {
+            let labels = match locale {
+                Locale::Ja => ["Faustx を表示", "設定", "終了"],
+                Locale::En => ["Show Faustx", "Settings", "Quit"],
+            };
+            for (item, label) in tray.items.iter().zip(labels) {
+                item.set_text(label);
+            }
+        }
+    }
+
     /// Applies chat shortcuts and returns the index and reason for each skipped entry.
     /// Appraisal and main-window shortcuts take precedence over chat shortcuts.
     pub fn set_chat_shortcuts<'a>(
@@ -291,7 +308,7 @@ impl Resident {
         self.hotkey = Some(hotkey_label(pinned.key));
         self.unpinned_hotkey = Some(hotkey_label(unpinned.key));
         if let Some(tray) = &self.tray
-            && let Err(error) = tray.set_tooltip(Some(tray_tooltip(
+            && let Err(error) = tray.icon.set_tooltip(Some(tray_tooltip(
                 self.hotkey.as_deref(),
                 self.unpinned_hotkey.as_deref(),
             )))
@@ -475,14 +492,20 @@ fn tray_tooltip(hotkey: Option<&str>, unpinned_hotkey: Option<&str>) -> String {
     format!("Faustx\nピン留め起動: {hotkey}\nピン留めなし起動: {unpinned}")
 }
 
+struct ResidentTray {
+    icon: TrayIcon,
+    items: [MenuItem; 3],
+}
+
 fn create_tray(
     sender: &UnboundedSender<Command>,
     tooltip: String,
-) -> Result<TrayIcon, Box<dyn std::error::Error>> {
+) -> Result<ResidentTray, Box<dyn std::error::Error>> {
     let menu = Menu::new();
-    let toggle = MenuItem::new("表示／非表示切替", true, None);
+    let show = MenuItem::new("Faustx を表示", true, None);
+    let settings = MenuItem::new("設定", true, None);
     let quit = MenuItem::new("終了", true, None);
-    menu.append_items(&[&toggle, &quit])?;
+    menu.append_items(&[&show, &settings, &PredefinedMenuItem::separator(), &quit])?;
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -521,17 +544,20 @@ fn create_tray(
         }
     }));
     let sender = sender.clone();
-    let toggle = toggle.id().clone();
-    let quit = quit.id().clone();
+    let show_id = show.id().clone();
+    let settings_id = settings.id().clone();
+    let quit_id = quit.id().clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        let command = if event.id == toggle {
-            Command::Toggle(
-                menu_foreground
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take(),
-            )
-        } else if event.id == quit {
+        let previous = menu_foreground
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let command = if event.id == show_id || event.id == settings_id {
+            Command::ShowFromTray {
+                previous,
+                settings: event.id == settings_id,
+            }
+        } else if event.id == quit_id {
             Command::Quit
         } else {
             return;
@@ -540,7 +566,10 @@ fn create_tray(
         drop(sender.unbounded_send(command));
     })));
 
-    Ok(tray)
+    Ok(ResidentTray {
+        icon: tray,
+        items: [show, settings, quit],
+    })
 }
 
 fn make_icon() -> Result<Icon, Box<dyn std::error::Error>> {

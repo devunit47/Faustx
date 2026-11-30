@@ -57,6 +57,7 @@ impl Model {
 
     pub fn dismiss_toasts(&mut self) {
         self.crash_notice = None;
+        self.tray_guidance = None;
         self.workflow.dismiss_toasts();
         self.clipboard_trade.notice = None;
         self.clipboard_trade.feedback = None;

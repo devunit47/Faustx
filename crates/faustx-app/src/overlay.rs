@@ -601,6 +601,14 @@ impl Overlay {
         cx.notify();
     }
 
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_tab(Tab::Settings, window, cx);
+    }
+
+    pub(crate) fn showing_settings(&self) -> bool {
+        self.tab == Tab::Settings
+    }
+
     pub(crate) fn show_appraisal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.info.surface == Surface::Price {
             self.price_view = PriceView::Appraisal;
@@ -827,18 +835,6 @@ impl Overlay {
                                 Tab::Settings
                             };
                             overlay.change_tab(tab, window, cx);
-                        })),
-                )
-            })
-            // Keep Quit away from the corner so it is not mistaken for Close.
-            .when(is_main, |bar| {
-                bar.child(
-                    Button::new("quit")
-                        .small()
-                        .label(tr(locale, "終了", "Quit"))
-                        .tooltip(tr(locale, "Faustx を終了する", "Quit Faustx"))
-                        .on_click(cx.listener(|overlay, _, _, _| {
-                            drop(overlay.commands.unbounded_send(Command::Quit));
                         })),
                 )
             })
