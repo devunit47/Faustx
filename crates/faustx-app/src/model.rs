@@ -11,31 +11,34 @@ mod update_check;
 mod workflow;
 
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use equipment::{EquipmentRow, equipment_rows};
-#[cfg(test)]
-use faustx_core::SavedTradeFolder;
 use faustx_core::{
-    AutoBoundMode, BookmarkPatch, FracturedFilter, GameVersion, ImportSummary, ItemComparison,
-    ItemRarity, Locale, MarketScope, ParsedItem, QueryOptions, RangeFilter, ReferenceError,
-    ReferencePriceResult, SavedAppraisalQueryShape, SavedTradeBookmark, SavedTradeStore, StatKind,
-    TradeQuery, TradeStatus, build_trade_query, compare_items, official_trade_url, parse_item_text,
+    AutoBoundMode, BookmarkPatch, FracturedFilter, GameSavedTrades, GameVersion, ItemComparison,
+    ItemRarity, LEGACY_SAVED_TRADES_FILE, Locale, MarketScope, ParsedItem, QueryOptions,
+    RangeFilter, ReferenceError, ReferencePriceResult, SavedAppraisalQueryShape,
+    SavedTradeBookmark, StatKind, TradeQuery, TradeStatus, build_trade_query, compare_items,
+    live_search::BookmarkKey,
+    official_trade_url, parse_item_text,
     query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
     trade_conditions::{ConditionEdits, ConditionField, apply_edits},
 };
-use faustx_data::CatalogView;
+#[cfg(test)]
+use faustx_core::{SavedTradeFolder, SavedTradeStore};
+use faustx_data::{CatalogView, normalize};
 use faustx_win32::open_url_in_browser;
 use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
 use crate::worker::{
     Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, OfficialImport, Output,
-    PricesOutput, SAVED_FILE, SavedAction, Search, catalog_needs_sync, now,
+    PricesOutput, SavedAction, SavedImportSummary, Search, catalog_needs_sync, now,
 };
 use crate::{
     settings::{SECONDS_PER_DAY, Settings, game_key, trade_leagues},
@@ -89,7 +92,7 @@ pub fn unknown_base_type(item: &ParsedItem) -> bool {
         && item.base_type == item.name
 }
 
-fn bilingual_name(
+pub(crate) fn bilingual_name(
     name: Option<&faustx_data::LocalizedText>,
     fallback: &str,
     locale: Locale,
@@ -1120,10 +1123,14 @@ struct AppraisalRequests {
     reference: bool,
 }
 
+type SavedItemNames =
+    HashMap<GameVersion, HashMap<String, (faustx_data::LocalizedText, [String; 2])>>;
+
 pub struct Model {
     pub market: MarketScope,
     pub locale: Locale,
     pub dictionary: Option<Dictionary>,
+    saved_item_names: OnceCell<SavedItemNames>,
     catalog_file_modified_at: Option<u64>,
     pub item: Option<ItemSelection>,
     pub item_revision: u64,
@@ -1135,10 +1142,10 @@ pub struct Model {
     pub comparison: Option<ItemComparison>,
     pub workflow: WorkflowModel,
     pub local: LocalData,
-    pub saved_folder: Option<String>,
-    pub editing_bookmark: Option<String>,
+    saved_folders: [Option<String>; 2],
+    pub editing_bookmark: Option<BookmarkKey>,
     pub external_search: Option<Search>,
-    external_bookmark_id: Option<String>,
+    external_bookmark_id: Option<BookmarkKey>,
     pub price_search_status: TradeStatus,
     pub pinned_only: bool,
     pub warnings: Vec<String>,
@@ -1201,6 +1208,7 @@ impl Model {
             },
             locale: settings.locale,
             dictionary: None,
+            saved_item_names: OnceCell::new(),
             catalog_file_modified_at: None,
             item: None,
             item_revision: 0,
@@ -1212,7 +1220,7 @@ impl Model {
             comparison: None,
             workflow,
             local: LocalData::default(),
-            saved_folder: None,
+            saved_folders: [None, None],
             editing_bookmark: None,
             external_search: None,
             external_bookmark_id: None,
@@ -1251,6 +1259,7 @@ impl Model {
                 game,
                 league: self.settings.resolved_league(game).into(),
             };
+            self.editing_bookmark = None;
             self.set_item(None);
             self.clear_comparison();
             self.clipboard_pending = None;
@@ -2049,7 +2058,9 @@ impl Model {
         self.replay_search_from(search, None);
     }
 
-    pub fn replay_bookmark(&mut self, search: Search, id: String) {
+    pub fn replay_bookmark(&mut self, mut search: Search, id: String) {
+        self.active_league(search.query.game)
+            .clone_into(&mut search.league);
         self.replay_search_from(search, Some(id));
     }
 
@@ -2058,6 +2069,7 @@ impl Model {
             return;
         }
         if self.market.game != search.query.game {
+            self.editing_bookmark = None;
             self.clear_comparison();
         }
         self.market = MarketScope {
@@ -2084,7 +2096,7 @@ impl Model {
             search.appraisal = Some(item.snapshot());
         } else {
             if search.query.raw_official_payload.is_some() {
-                self.external_bookmark_id = bookmark_id;
+                self.external_bookmark_id = bookmark_id.map(|id| (search.query.game, id));
             }
             self.external_search = Some(search.clone());
         }
@@ -2100,13 +2112,10 @@ impl Model {
     }
 
     pub fn save_lookup(&mut self, hit: LookupHit) {
+        let league = self.active_league(hit.game).to_owned();
+        let folder = self.saved_folder(hit.game).map(str::to_owned);
         self.submit(
-            Job::LookupSave(
-                hit,
-                self.market.league.clone(),
-                self.locale,
-                self.saved_folder.clone(),
-            ),
+            Job::LookupSave(hit, league, self.locale, folder),
             Message::new("条件を保存中…", "Saving search conditions…"),
         );
     }
@@ -2161,7 +2170,8 @@ impl Model {
 
     pub fn save_prices(&mut self) {
         if let Some(search) = self.current_search() {
-            self.save_action(SavedAction::Add(search, self.saved_folder.clone()));
+            let folder = self.saved_folder(search.query.game).map(str::to_owned);
+            self.save_action(SavedAction::Add(search, folder));
         }
     }
 
@@ -2174,15 +2184,39 @@ impl Model {
     }
 
     pub fn import_official_clipboard(&mut self, result: Result<Option<String>, String>) {
-        let Some(catalog) = &self.dictionary else {
+        if !self.can_submit() {
             return;
-        };
+        }
         let text = match result {
-            Ok(Some(text)) if !text.trim().is_empty() => text,
-            empty_or_error => {
-                self.import_clipboard(empty_or_error);
+            Ok(Some(text))
+                if !text
+                    .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                    .is_empty() =>
+            {
+                text
+            }
+            Ok(_) => {
+                self.status = Message::new(
+                    "クリップボードに公式 Trade URL または JSON がありません",
+                    "The clipboard contains no official Trade URL or JSON",
+                );
                 return;
             }
+            Err(error) => {
+                self.status = error.split_once(" / ").map_or_else(
+                    || {
+                        Message::new(
+                            format!("クリップボード読込に失敗しました · {error}"),
+                            format!("Could not read the clipboard · {error}"),
+                        )
+                    },
+                    |(ja, en)| Message::new(ja, en),
+                );
+                return;
+            }
+        };
+        let Some(catalog) = &self.dictionary else {
+            return;
         };
         match faustx_core::trade_import::parse_trade_import(
             &text,
@@ -2191,13 +2225,72 @@ impl Model {
             catalog,
         ) {
             Ok(imported) => {
+                let folder = self.saved_folder(imported.query.game).map(str::to_owned);
                 self.save_action(SavedAction::ImportOfficial(
                     self.imported_search(imported),
-                    OfficialImport::Manual(self.saved_folder.clone()),
+                    OfficialImport::Manual(folder),
                 ));
             }
-            Err(error) => self.status = Message::new(error, error),
+            Err(error) => {
+                let (ja, en) = error.split_once(" / ").unwrap_or((error, error));
+                self.status = Message::new(ja, en);
+            }
         }
+    }
+
+    pub fn saved_folder(&self, game: GameVersion) -> Option<&str> {
+        self.saved_folders[usize::from(game == GameVersion::Poe2)].as_deref()
+    }
+
+    pub fn set_saved_folder(&mut self, game: GameVersion, folder: Option<String>) {
+        self.saved_folders[usize::from(game == GameVersion::Poe2)] = folder;
+    }
+
+    fn saved_item_name(
+        &self,
+        query: &TradeQuery,
+    ) -> Option<&(faustx_data::LocalizedText, [String; 2])> {
+        let (Some(id), Some(catalog)) = (query.item_identity.as_deref(), &self.dictionary) else {
+            return None;
+        };
+        let names = self.saved_item_names.get_or_init(|| {
+            let mut names = HashMap::<_, HashMap<_, _>>::new();
+            let items = catalog
+                .items()
+                .map(|entry| (entry.game, entry.id, entry.name));
+            let currencies = catalog
+                .currencies()
+                .map(|entry| (entry.game, entry.id, entry.name));
+            for (game, id, name) in items.chain(currencies) {
+                names
+                    .entry(game)
+                    .or_default()
+                    .entry(id.to_owned())
+                    .or_insert_with(|| (name.to_owned(), [normalize(name.ja), normalize(name.en)]));
+            }
+            names
+        });
+        names.get(&query.game).and_then(|entries| entries.get(id))
+    }
+
+    pub fn saved_item_name_matches(&self, query: &TradeQuery, normalized_text: &str) -> bool {
+        self.saved_item_name(query)
+            .is_some_and(|(_, names)| names.iter().any(|name| name.contains(normalized_text)))
+    }
+
+    pub fn saved_bookmark_title(&self, bookmark: &SavedTradeBookmark) -> String {
+        if let Some((name, _)) = self.saved_item_name(&bookmark.query) {
+            let title = bookmark.title.trim();
+            if title == name.ja || title == name.en {
+                return bilingual_name(Some(name), &bookmark.title, self.locale);
+            }
+        }
+        bookmark.title.clone()
+    }
+
+    fn replace_dictionary(&mut self, dictionary: Dictionary) {
+        self.dictionary = Some(dictionary);
+        self.saved_item_names.take();
     }
 
     #[cfg(test)]
@@ -2207,9 +2300,13 @@ impl Model {
     ) -> impl Iterator<Item = (&SavedTradeFolder, &SavedTradeBookmark)> {
         self.local
             .saved
-            .filter_bookmarks(None, None, query)
+            .get(self.market.game)
+            .filter_bookmarks(None, query)
             .into_iter()
-            .filter(|(folder, _)| self.saved_folder.as_ref().is_none_or(|id| &folder.id == id))
+            .filter(|(folder, _)| {
+                self.saved_folder(self.market.game)
+                    .is_none_or(|id| folder.id == id)
+            })
     }
 
     pub fn save_action(&mut self, action: SavedAction) {
@@ -2220,24 +2317,28 @@ impl Model {
     }
 
     pub fn external_bookmark_id(&self) -> Option<&str> {
-        self.external_bookmark_id.as_deref()
+        self.external_bookmark_id
+            .as_ref()
+            .map(|(_, id)| id.as_str())
     }
 
     pub fn can_save_external_bookmark(&self) -> bool {
         self.can_submit()
             && self.official_external_search().is_some()
             && self
-                .external_bookmark_id()
-                .is_some_and(|id| self.saved_bookmark(id).is_some())
+                .external_bookmark_id
+                .as_ref()
+                .is_some_and(|(game, id)| self.saved_bookmark(*game, id).is_some())
     }
 
     pub fn save_external_bookmark(&mut self, edits: &ConditionEdits) -> Result<(), &'static str> {
         // The active query still identifies the displayed search results.
         if self.can_save_external_bookmark()
-            && let Some(id) = self.external_bookmark_id.clone()
+            && let Some((game, id)) = self.external_bookmark_id.clone()
             && let Some(search) = self.edited_external_search(edits)?
         {
             self.save_action(SavedAction::Edit(
+                game,
                 id,
                 BookmarkPatch {
                     query: Some(search.query),
@@ -2248,23 +2349,22 @@ impl Model {
         Ok(())
     }
 
-    fn saved_bookmark(&self, id: &str) -> Option<&SavedTradeBookmark> {
-        self.local
-            .saved
-            .folders
-            .iter()
-            .flat_map(|folder| &folder.bookmarks)
-            .find(|bookmark| bookmark.id == id)
+    fn saved_bookmark(&self, game: GameVersion, id: &str) -> Option<&SavedTradeBookmark> {
+        self.local.saved.find_bookmark(game, id)
     }
 
     pub fn save_bookmark_edit(
         &mut self,
+        game: GameVersion,
         id: &str,
         mut patch: BookmarkPatch,
         edits: &ConditionEdits,
     ) -> Result<(), &'static str> {
         if !edits.is_empty() {
-            let Some(query) = self.saved_bookmark(id).map(|bookmark| &bookmark.query) else {
+            let Some(query) = self
+                .saved_bookmark(game, id)
+                .map(|bookmark| &bookmark.query)
+            else {
                 return Err("保存トレードが見つかりません / The saved trade was not found.");
             };
             let mut updated = query.clone();
@@ -2277,7 +2377,7 @@ impl Model {
                 patch.query = Some(updated);
             }
         }
-        self.save_action(SavedAction::Edit(id.to_owned(), patch));
+        self.save_action(SavedAction::Edit(game, id.to_owned(), patch));
         Ok(())
     }
 
@@ -2285,7 +2385,7 @@ impl Model {
         if self.can_submit() {
             match result {
                 Ok(Some(text)) if !text.trim().is_empty() => {
-                    self.save_action(SavedAction::Import(text));
+                    self.save_action(SavedAction::Import(self.market.game, text));
                 }
                 Ok(_) => {
                     self.status = Message::new(
@@ -2323,7 +2423,7 @@ impl Model {
                 local,
                 warnings,
             } => {
-                self.dictionary = Some(dictionary);
+                self.replace_dictionary(dictionary);
                 self.catalog_file_modified_at = catalog_file_modified_at;
                 self.catalog_syncing.extend(catalog_syncing);
                 self.local = local;
@@ -2336,7 +2436,7 @@ impl Model {
             Event::Complete(result) => {
                 self.busy = false;
                 let copied_trade_result = match &result {
-                    Ok(Output::Saved { imported, .. }) => *imported,
+                    Ok(Output::Saved { saved_game, .. }) => Some(saved_game.is_some()),
                     _ => None,
                 };
                 if result.is_err() && self.pending_result == Some(PendingResult::WatchedRates) {
@@ -2368,7 +2468,7 @@ impl Model {
             }
             Event::CatalogSynced(game, dictionary, report, warning) => {
                 self.catalog_syncing.remove(&game);
-                self.dictionary = Some(dictionary);
+                self.replace_dictionary(dictionary);
                 self.record_catalog_sync(game);
                 self.refresh_item_from_dictionary(game);
                 self.warnings
@@ -2448,10 +2548,11 @@ impl Model {
             Output::ReferencePrice(result) => self.apply_reference_price(result),
             Output::WatchedRates(output) => self.apply_watched_rates(output),
             Output::Saved {
-                store,
+                saved,
                 imported,
-                edited_id,
-            } => self.apply_saved(store, imported, edited_id.as_deref()),
+                edited,
+                saved_game,
+            } => self.apply_saved(saved, imported, edited.as_ref(), saved_game),
             Output::Export(result) => match result {
                 Ok(()) => Message::new("JSON をコピーしました", "Copied JSON"),
                 Err(error) => Message::new(
@@ -2523,45 +2624,55 @@ impl Model {
 
     fn apply_saved(
         &mut self,
-        store: SavedTradeStore,
-        imported: Option<ImportSummary>,
-        edited_id: Option<&str>,
+        store: GameSavedTrades,
+        imported: Option<SavedImportSummary>,
+        edited: Option<&BookmarkKey>,
+        saved_game: Option<GameVersion>,
     ) -> Message {
-        if self
-            .saved_folder
-            .as_ref()
-            .is_some_and(|id| !store.folders.iter().any(|folder| &folder.id == id))
-        {
-            self.saved_folder = None;
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            if self
+                .saved_folder(game)
+                .is_some_and(|id| !store.get(game).folders.iter().any(|folder| folder.id == id))
+            {
+                self.set_saved_folder(game, None);
+            }
         }
-        if self.editing_bookmark.as_ref().is_some_and(|id| {
-            edited_id == Some(id.as_str())
-                || !store
-                    .folders
-                    .iter()
-                    .flat_map(|folder| &folder.bookmarks)
-                    .any(|bookmark| &bookmark.id == id)
-        }) {
+        if self
+            .editing_bookmark
+            .as_ref()
+            .is_some_and(|key| edited == Some(key) || store.find_bookmark(key.0, &key.1).is_none())
+        {
             self.editing_bookmark = None;
         }
-        self.workflow.reconcile(&store, edited_id);
+        self.workflow.reconcile(&store, edited);
         self.local.saved = store;
-        self.clear_warning(SAVED_FILE);
-        imported.map_or_else(
-            || Message::new("保存トレードを更新しました", "Saved trades updated"),
-            |summary| {
-                Message::new(
-                    format!(
-                        "{} フォルダ・{} 件を追加しました",
-                        summary.added_folders, summary.added_bookmarks
-                    ),
-                    format!(
-                        "Added {} folders and {} bookmarks",
-                        summary.added_folders, summary.added_bookmarks
-                    ),
-                )
-            },
-        )
+        self.clear_warning(LEGACY_SAVED_TRADES_FILE);
+        if let Some(game) = saved_game.filter(|&game| game != self.market.game) {
+            let game = crate::overlay::game_label(game);
+            return Message::new(
+                format!("{game} の保存トレードに追加しました（上部の切替で確認できます）"),
+                format!("Added to {game} saved trades (switch game above to view)"),
+            );
+        }
+        if let Some(SavedImportSummary { poe1, poe2 }) = imported {
+            return Message::new(
+                format!(
+                    "PoE 1 に {} フォルダ・{} 件、PoE 2 に {} フォルダ・{} 件を追加しました",
+                    poe1.added_folders,
+                    poe1.added_bookmarks,
+                    poe2.added_folders,
+                    poe2.added_bookmarks,
+                ),
+                format!(
+                    "PoE 1 (folders +{}, saved +{}) · PoE 2 (folders +{}, saved +{})",
+                    poe1.added_folders,
+                    poe1.added_bookmarks,
+                    poe2.added_folders,
+                    poe2.added_bookmarks,
+                ),
+            );
+        }
+        Message::new("保存トレードを更新しました", "Saved trades updated")
     }
 
     fn clear_warning(&mut self, file: &str) {
@@ -2810,12 +2921,19 @@ mod tests {
         model.settings.toast_notifications = true;
         model.set_offer_copied_trade_urls(true);
 
-        let url = "https://jp.pathofexile.com/trade/search/Covens/H4sIAAAAAAAC_6uuBQBDv6ajAgAAAA";
+        let url = "https://jp.pathofexile.com/trade/search/Covens/H4sIAAAAAAAC_6tWKqksSFWyUnLJLMvMS1XwL0pSqgUA3oIeOxUAAAA";
         assert!(model.notice_copied_trade_url(1, url));
         assert!(matches!(
             &model.clipboard_trade.notice,
             Some((1, ClipboardTradeNotice::Offer(search)))
                 if search.league == "Covens" && search.query.game == GameVersion::Poe1
+        ));
+        let empty_url =
+            "https://jp.pathofexile.com/trade/search/Covens/H4sIAAAAAAAC_6uuBQBDv6ajAgAAAA";
+        assert!(model.notice_copied_trade_url(2, empty_url));
+        assert!(matches!(
+            model.clipboard_trade.notice,
+            Some((2, ClipboardTradeNotice::InvalidQuery))
         ));
     }
 
@@ -5155,7 +5273,7 @@ mod tests {
         let mut search = model.current_search().unwrap();
         search.appraisal = None;
         search.query.raw_official_payload = Some(serde_json::json!({
-            "query": { "stats": [{ "type": "weighted", "value": { "min": 12 } }] },
+            "query": { "type": "Divine Orb", "stats": [{ "type": "weighted", "value": { "min": 12 } }] },
             "sort": { "price": "asc" }
         }));
         let query = search.query.clone();
@@ -5189,7 +5307,7 @@ mod tests {
                     id: String::new(),
                     title: imported.title,
                     game: GameVersion::Poe1,
-                    league: "Standard".into(),
+                    league: "Covens".into(),
                     query: imported.query,
                     appraisal: None,
                     tags: vec![],
@@ -5204,9 +5322,74 @@ mod tests {
         (store, id)
     }
 
+    fn receive_poe1_saved(model: &mut Model, store: SavedTradeStore, edited: Option<BookmarkKey>) {
+        model.receive(Event::Complete(Ok(Output::Saved {
+            saved: GameSavedTrades {
+                poe1: store,
+                ..GameSavedTrades::default()
+            },
+            imported: None,
+            edited,
+            saved_game: None,
+        })));
+    }
+
+    #[test]
+    fn official_clipboard_import_rejects_empty_or_invalid_searches_before_submission() {
+        let (mut model, jobs) = ready_model();
+        for input in [None, Some(""), Some(" \t\n"), Some(" \u{feff} \n")] {
+            model.import_official_clipboard(Ok(input.map(str::to_owned)));
+            assert_eq!(
+                model.status.text(Locale::En),
+                "The clipboard contains no official Trade URL or JSON"
+            );
+            assert!(jobs.try_recv().is_err());
+        }
+        for (input, error) in [
+            ("ordinary text", "Invalid official search JSON"),
+            (
+                "https://example.com/trade/search/Standard?q=%7B%7D",
+                "Paste an official Trade URL",
+            ),
+            (
+                "https://www.pathofexile.com/trade/search/Standard/abc",
+                "A search ID alone",
+            ),
+            ("{}", "Cannot import an empty search"),
+            (r#"{"query":{}}"#, "Cannot import an empty search"),
+            (
+                r#"{"query":{"status":{"option":"online"},"stats":[]}}"#,
+                "Cannot import an empty search",
+            ),
+            (
+                r#"{"query":{"status":{"option":"online"},"stats":[{"type":"and","filters":[]}]}}"#,
+                "Cannot import an empty search",
+            ),
+            (
+                r#"{"query":{"filters":{}}}"#,
+                "Cannot import an empty search",
+            ),
+            (r#"{"foo":"bar"}"#, "Invalid official search JSON"),
+            (
+                r#"{"schema_version":1,"folders":[{"id":"x","title":"X","bookmarks":[]}]}"#,
+                "This is a saved trades JSON",
+            ),
+            (
+                "https://www.pathofexile.com/trade/search/Standard?q=%7B%7D",
+                "Cannot import an empty search",
+            ),
+        ] {
+            model.import_official_clipboard(Ok(Some(input.into())));
+            assert!(model.status.text(Locale::En).starts_with(error), "{input}");
+            assert!(jobs.try_recv().is_err(), "{input}");
+        }
+        assert!(model.local.saved.all_bookmarks().next().is_none());
+    }
+
     fn external_bookmark_fixture(model: &Model) -> (SavedTradeStore, String, Search) {
         let payload = serde_json::json!({
             "query": {
+                "type": "Divine Orb",
                 "status": { "option": "online" },
                 "stats": [
                     { "type": "count", "value": { "min": 1 }, "filters": [] },
@@ -5246,7 +5429,7 @@ mod tests {
 
         let (mut model, jobs) = ready_model();
         let (store, _, search) = external_bookmark_fixture(&model);
-        model.local.saved = store;
+        model.local.saved.poe1 = store;
         model.replay_search(search.clone());
         assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
         model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
@@ -5331,7 +5514,7 @@ mod tests {
     fn invalid_external_edits_dispatch_neither_search_nor_overwrite() {
         let (mut model, jobs) = ready_model();
         let (store, id, search) = external_bookmark_fixture(&model);
-        model.local.saved = store;
+        model.local.saved.poe1 = store;
         model.replay_bookmark(search.clone(), id);
         assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
         model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
@@ -5353,18 +5536,23 @@ mod tests {
     fn external_bookmark_overwrite_includes_pending_edits_without_changing_active_search() {
         let (mut model, jobs) = ready_model();
         let (mut store, id, search) = external_bookmark_fixture(&model);
-        model.local.saved = store.clone();
+        model.local.saved.poe1 = store.clone();
         model.replay_bookmark(search.clone(), id.clone());
         assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
         model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
         assert_eq!(model.external_bookmark_id(), Some(id.as_str()));
         assert!(model.can_save_external_bookmark());
-        model.workflow.watched.insert(id.clone());
+        model
+            .workflow
+            .watched
+            .insert((GameVersion::Poe1, id.clone()));
 
         model
             .save_external_bookmark(&external_price_edits("4"))
             .unwrap();
-        let Job::Saved(SavedAction::Edit(edited_id, patch)) = jobs.try_recv().unwrap() else {
+        let Job::Saved(SavedAction::Edit(GameVersion::Poe1, edited_id, patch)) =
+            jobs.try_recv().unwrap()
+        else {
             unreachable!("expected bookmark overwrite");
         };
         assert_eq!(edited_id, id);
@@ -5378,26 +5566,27 @@ mod tests {
             Some(&serde_json::json!({ "option": "divine", "max": 4 }))
         );
         store.update_bookmark(&id, patch).unwrap();
-        model.receive(Event::Complete(Ok(Output::Saved {
-            store: store.clone(),
-            imported: None,
-            edited_id: Some(edited_id),
-        })));
-        let bookmark = model.saved_bookmark(&id).unwrap();
+        receive_poe1_saved(
+            &mut model,
+            store.clone(),
+            Some((GameVersion::Poe1, edited_id)),
+        );
+        let bookmark = model.saved_bookmark(GameVersion::Poe1, &id).unwrap();
         assert_eq!(bookmark.query, stored_query);
         assert_eq!(bookmark.target_price_note, "unchanged");
-        assert!(model.workflow.watched.contains(&id));
+        assert!(
+            model
+                .workflow
+                .watched
+                .contains(&(GameVersion::Poe1, id.clone()))
+        );
         assert_eq!(
             model.official_external_search().unwrap().query,
             search.query
         );
 
         store.delete_bookmark(&id).unwrap();
-        model.receive(Event::Complete(Ok(Output::Saved {
-            store,
-            imported: None,
-            edited_id: None,
-        })));
+        receive_poe1_saved(&mut model, store, None);
         assert_eq!(model.external_bookmark_id(), Some(id.as_str()));
         assert!(!model.can_save_external_bookmark());
         model
@@ -5413,7 +5602,9 @@ mod tests {
 
         let (mut model, jobs) = ready_model();
         let directory = crate::settings::tests::TestDirectory::new().unwrap();
-        let saved_path = directory.0.join(SAVED_FILE);
+        let saved_path = directory
+            .0
+            .join(faustx_core::saved_trades_file_name(GameVersion::Poe1));
         let catalog = Catalog::builtin_seed();
         let payload = json!({
             "query": {
@@ -5426,9 +5617,10 @@ mod tests {
             "sort": {"price": "desc"}
         });
         let (mut store, id) = imported_bookmark_store(&payload, &catalog);
-        model.local.saved = store.clone();
-        model.editing_bookmark = Some(id.clone());
-        model.workflow.watched.insert(id.clone());
+        model.local.saved.poe1 = store.clone();
+        let key = (GameVersion::Poe1, id.clone());
+        model.editing_bookmark = Some(key.clone());
+        model.workflow.watched.insert(key.clone());
         let edits = ConditionEdits {
             status: [(ConditionField::Option, Some("any".into()))].into(),
             groups: [(
@@ -5457,12 +5649,13 @@ mod tests {
         };
         assert!(
             model
-                .save_bookmark_edit(&id, BookmarkPatch::default(), &invalid)
+                .save_bookmark_edit(GameVersion::Poe1, &id, BookmarkPatch::default(), &invalid)
                 .is_err()
         );
         assert!(jobs.try_recv().is_err());
         model
             .save_bookmark_edit(
+                GameVersion::Poe1,
                 &id,
                 BookmarkPatch {
                     title: Some("Updated title".into()),
@@ -5471,7 +5664,9 @@ mod tests {
                 &edits,
             )
             .unwrap();
-        let Job::Saved(SavedAction::Edit(edited, patch)) = jobs.try_recv().unwrap() else {
+        let Job::Saved(SavedAction::Edit(GameVersion::Poe1, edited, patch)) =
+            jobs.try_recv().unwrap()
+        else {
             unreachable!("expected bookmark edit job");
         };
         assert_eq!(id, edited);
@@ -5479,23 +5674,20 @@ mod tests {
         store.save_to_path(&saved_path).unwrap();
         let store = SavedTradeStore::load_from_path(&saved_path).unwrap();
         assert_eq!(store.schema_version, 1);
-        model.receive(Event::Complete(Ok(Output::Saved {
-            store,
-            imported: None,
-            edited_id: Some(edited),
-        })));
+        receive_poe1_saved(&mut model, store, Some((GameVersion::Poe1, edited)));
         assert!(model.editing_bookmark.is_none());
-        assert!(model.workflow.watched.contains(&id));
+        assert!(model.workflow.watched.contains(&key));
         let bookmark = model.saved_bookmarks("").next().unwrap().1;
         assert_eq!(bookmark.target_price_note, "unchanged");
-        model.replay_search(Search {
-            league: bookmark
-                .effective_league(model.active_league(bookmark.game))
-                .to_owned(),
+        let search = Search {
+            league: bookmark.league.clone(),
             title: bookmark.title.clone(),
             query: bookmark.query.clone(),
             appraisal: bookmark.appraisal.clone(),
-        });
+        };
+        assert_eq!(search.league, "Covens");
+        assert!(!bookmark.follow_active_league);
+        model.replay_bookmark(search, bookmark.id.clone());
         let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected replay search job");
         };
@@ -5541,7 +5733,7 @@ mod tests {
             item.price_currency = Some("chaos".into());
             assert!(item.edit_price_range("", "10"));
             let search = model.current_search().unwrap();
-            let store = &mut model.local.saved;
+            let store = &mut model.local.saved.poe1;
             let folder = store.create_folder("Appraisals").unwrap();
             let original_snapshot = search.appraisal.filter(|_| with_snapshot);
             let id = store
@@ -5569,7 +5761,7 @@ mod tests {
                     ..ConditionEdits::default()
                 };
                 let error = model
-                    .save_bookmark_edit(&id, BookmarkPatch::default(), &edits)
+                    .save_bookmark_edit(GameVersion::Poe1, &id, BookmarkPatch::default(), &edits)
                     .unwrap_err();
                 assert!(error.contains("検索価格") && error.contains(" / Enter "));
                 assert!(jobs.try_recv().is_err());
@@ -5590,6 +5782,7 @@ mod tests {
             ] {
                 model
                     .save_bookmark_edit(
+                        GameVersion::Poe1,
                         &id,
                         BookmarkPatch::default(),
                         &ConditionEdits {
@@ -5598,19 +5791,17 @@ mod tests {
                         },
                     )
                     .unwrap();
-                let Job::Saved(SavedAction::Edit(edited, patch)) = jobs.try_recv().unwrap() else {
+                let Job::Saved(SavedAction::Edit(GameVersion::Poe1, edited, patch)) =
+                    jobs.try_recv().unwrap()
+                else {
                     unreachable!("expected bookmark edit job");
                 };
                 assert_eq!(id, edited);
-                let mut store = model.local.saved.clone();
+                let mut store = model.local.saved.poe1.clone();
                 store.update_bookmark(&edited, patch).unwrap();
                 let store = SavedTradeStore::import_json(&store.export_json().unwrap()).unwrap();
                 assert_eq!(store.schema_version, 1);
-                model.receive(Event::Complete(Ok(Output::Saved {
-                    store,
-                    imported: None,
-                    edited_id: Some(edited),
-                })));
+                receive_poe1_saved(&mut model, store, Some((GameVersion::Poe1, edited)));
                 let bookmark = model.saved_bookmarks("").next().unwrap().1;
                 assert_appraisal_price_edit(bookmark, original_snapshot.as_ref(), bound_texts);
                 model.replay_search(Search {
@@ -5637,24 +5828,31 @@ mod tests {
     #[test]
     fn deleting_a_folder_clears_filter_and_editor_after_persistence() {
         let (mut model, jobs) = ready_model();
-        model.saved_folder = Some("folder".into());
-        model.editing_bookmark = Some("bookmark".into());
-        model.save_action(SavedAction::DeleteFolder("folder".into()));
+        model.set_saved_folder(GameVersion::Poe1, Some("folder".into()));
+        model.editing_bookmark = Some((GameVersion::Poe1, "bookmark".into()));
+        model.save_action(SavedAction::DeleteFolder(
+            GameVersion::Poe1,
+            "folder".into(),
+        ));
         assert!(matches!(
             jobs.try_recv(),
-            Ok(Job::Saved(SavedAction::DeleteFolder(_)))
+            Ok(Job::Saved(SavedAction::DeleteFolder(..)))
         ));
         model.receive(Event::Complete(Err(JobError::Detail(
             "write failed".into(),
         ))));
-        assert_eq!(model.saved_folder.as_deref(), Some("folder"));
-        assert_eq!(model.editing_bookmark.as_deref(), Some("bookmark"));
+        assert_eq!(model.saved_folder(GameVersion::Poe1), Some("folder"));
+        assert_eq!(
+            model.editing_bookmark,
+            Some((GameVersion::Poe1, "bookmark".into()))
+        );
         model.receive(Event::Complete(Ok(Output::Saved {
-            store: SavedTradeStore::default(),
+            saved: GameSavedTrades::default(),
             imported: None,
-            edited_id: None,
+            edited: None,
+            saved_game: None,
         })));
-        assert!(model.saved_folder.is_none());
+        assert!(model.saved_folder(GameVersion::Poe1).is_none());
         assert!(model.editing_bookmark.is_none());
     }
 
@@ -5763,6 +5961,7 @@ mod tests {
     fn live_toasts_require_periodic_monitoring_and_can_be_dismissed_by_id() {
         let mut model = Model::new(None, None);
         let notice = LiveSearchNotification {
+            game: GameVersion::Poe1,
             bookmark_id: "watch".into(),
             title: "Watch".into(),
             league: "Standard".into(),
@@ -5808,13 +6007,13 @@ mod tests {
     fn rate_limit_stops_periodic_checks_and_keeps_delivered_notifications() {
         let (mut model, jobs) = ready_model();
         assert!(!model.workflow.periodic);
-        model.watch_bookmark("watch".into());
+        model.watch_bookmark((GameVersion::Poe1, "watch".into()));
         assert!(matches!(
             jobs.try_recv(),
             Ok(Job::Workflow(WorkflowJob::WatchBookmark(_, true)))
         ));
         model.receive(Event::Complete(Ok(Output::Workflow(
-            WorkflowUpdate::WatchingBookmark("watch".into(), true),
+            WorkflowUpdate::WatchingBookmark((GameVersion::Poe1, "watch".into()), true),
         ))));
         model.toggle_periodic_live();
         assert!(matches!(
@@ -5826,6 +6025,7 @@ mod tests {
         ))));
         model.receive(Event::Workflow(WorkflowUpdate::LiveChecked {
             notifications: vec![LiveSearchNotification {
+                game: GameVersion::Poe1,
                 bookmark_id: "watch".into(),
                 title: "Watch".into(),
                 league: "Standard".into(),
@@ -5839,7 +6039,12 @@ mod tests {
             error: Some(JobError::RateLimit(19)),
         }));
         assert!(!model.workflow.periodic);
-        assert!(model.workflow.watched.contains("watch"));
+        assert!(
+            model
+                .workflow
+                .watched
+                .contains(&(GameVersion::Poe1, "watch".into()))
+        );
         assert_eq!(model.workflow.notifications.len(), 1);
         assert!(
             model
@@ -5851,9 +6056,10 @@ mod tests {
                 .contains("19 s")
         );
         model.receive(Event::Complete(Ok(Output::Saved {
-            store: SavedTradeStore::default(),
+            saved: GameSavedTrades::default(),
             imported: None,
-            edited_id: None,
+            edited: None,
+            saved_game: None,
         })));
         assert!(model.workflow.watched.is_empty());
         assert!(model.workflow.notifications.is_empty());
@@ -5920,15 +6126,15 @@ mod tests {
                 alert_only_under_target: false,
             },
         )?;
-        model.local.saved = store.clone();
-        model.saved_folder = Some(source);
+        model.local.saved.poe1 = store.clone();
+        model.set_saved_folder(GameVersion::Poe1, Some(source));
         let bookmark = model.saved_bookmarks("fixture").next().unwrap().1;
-        model.watch_bookmark(bookmark.id.clone());
+        model.watch_bookmark((bookmark.game, bookmark.id.clone()));
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::Workflow(WorkflowJob::WatchBookmark(watched, true))) if watched == id)
+            matches!(jobs.try_recv(), Ok(Job::Workflow(WorkflowJob::WatchBookmark(watched, true))) if watched == (GameVersion::Poe1, id.clone()))
         );
         model.receive(Event::Complete(Ok(Output::Workflow(
-            WorkflowUpdate::WatchingBookmark(id.clone(), true),
+            WorkflowUpdate::WatchingBookmark((GameVersion::Poe1, id.clone()), true),
         ))));
         store.update_bookmark(
             &id,
@@ -5937,17 +6143,18 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        model.receive(Event::Complete(Ok(Output::Saved {
-            store,
-            imported: None,
-            edited_id: Some(id.clone()),
-        })));
+        receive_poe1_saved(&mut model, store, Some((GameVersion::Poe1, id.clone())));
         assert_eq!(model.saved_bookmarks("fixture").count(), 0);
-        model.saved_folder = Some(target);
+        model.set_saved_folder(GameVersion::Poe1, Some(target));
         let bookmark = model.saved_bookmarks("fixture").next().unwrap().1;
         assert_eq!(bookmark.id, id);
         assert_eq!(bookmark.target_price_note, "3 chaos");
-        assert!(model.workflow.watched.contains(&bookmark.id));
+        assert!(
+            model
+                .workflow
+                .watched
+                .contains(&(bookmark.game, bookmark.id.clone()))
+        );
         Ok(())
     }
 

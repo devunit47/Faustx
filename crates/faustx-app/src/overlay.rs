@@ -130,8 +130,8 @@ pub struct Overlay {
     purchase_expiry: Option<(Instant, gpui_kit::Task<()>)>,
     bookmark_edit: saved::BookmarkEdit,
     external_conditions: price::ExternalConditions,
-    confirming_folder: Option<String>,
-    collapsed_folders: HashSet<String>,
+    confirming_folder: Option<(GameVersion, String)>,
+    collapsed_folders: HashSet<(GameVersion, String)>,
     collapsible: CollapsibleControls,
     currency_registration: exchange::CurrencyRegistration,
     model: Entity<Model>,
@@ -1195,9 +1195,16 @@ impl Overlay {
                                     )),
                             ),
                         )
-                        .children(results.as_ref().map(|(_, _, count)| {
+                        .children(results.as_ref().map(|(_, hits, count)| {
+                            let shown = hits.len();
                             pill_badge(
                                 match locale {
+                                    Locale::Ja if shown < *count => {
+                                        format!("表示 {shown} / 一致 {count}件")
+                                    }
+                                    Locale::En if shown < *count => {
+                                        format!("Showing {shown} of {count} matches")
+                                    }
                                     Locale::Ja => format!("一致 {count}件"),
                                     Locale::En => format!("{count} matches"),
                                 },
@@ -1218,7 +1225,8 @@ impl Overlay {
                 .child(self.lookup_filters(locale, palette, cx)),
         );
         div().flex().flex_col().gap_2().child(controls).children(
-            results.map(|(catalog, hits, _)| self.lookup_results(catalog, hits, model, cx)),
+            results
+                .map(|(catalog, hits, count)| self.lookup_results(catalog, hits, count, model, cx)),
         )
     }
 
@@ -1226,10 +1234,12 @@ impl Overlay {
         &self,
         catalog: &dyn CatalogView,
         hits: Vec<LookupHit>,
+        count: usize,
         model: &Model,
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
+        let remaining = count.saturating_sub(hits.len());
         let palette = active_palette(model);
         let card = section_card(palette);
         if hits.is_empty() {
@@ -1304,6 +1314,17 @@ impl Overlay {
                     .disabled(save_disabled),
                 );
             lookup_row(catalog, &hit, locale, palette, actions)
+        }))
+        .children((remaining > 0).then(|| {
+            let message = match locale {
+                Locale::Ja => format!(
+                    "ほか {remaining} 件は表示していません。さらに詳しく入力するか種別で絞り込んでください。"
+                ),
+                Locale::En => format!(
+                    "{remaining} more matches are not shown. Type more or filter by type to narrow results."
+                ),
+            };
+            section_body().child(hint(cx, message).text_xs())
         }))
     }
 }
@@ -1628,7 +1649,19 @@ fn tr(locale: Locale, ja: &'static str, en: &'static str) -> &'static str {
     }
 }
 
-fn game_label(game: GameVersion) -> &'static str {
+fn game_color(game: GameVersion, palette: theme::Palette) -> u32 {
+    let colors = palette.categories();
+    match game {
+        GameVersion::Poe1 => colors.poe1,
+        GameVersion::Poe2 => colors.poe2,
+    }
+}
+
+fn game_tag(game: GameVersion, palette: theme::Palette) -> Div {
+    kind_tag(game_label(game), game_color(game, palette), palette).font_semibold()
+}
+
+pub(crate) fn game_label(game: GameVersion) -> &'static str {
     match game {
         GameVersion::Poe1 => "PoE 1",
         GameVersion::Poe2 => "PoE 2",

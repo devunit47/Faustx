@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::trade_client::{PriceCheckResult, PriceListing};
+pub type BookmarkKey = (GameVersion, String);
+
 use crate::{GameVersion, TargetPrice, TradeQuery};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -21,6 +23,7 @@ pub struct LiveSearchEntry {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct LiveSearchNotification {
+    pub game: GameVersion,
     pub bookmark_id: String,
     pub title: String,
     pub league: String,
@@ -37,7 +40,6 @@ const SEEN_LIMIT: usize = 500;
 
 #[derive(Debug)]
 struct Seen {
-    game: GameVersion,
     league: String,
     query: TradeQuery,
     ids: VecDeque<String>,
@@ -46,13 +48,13 @@ struct Seen {
 /// Tracks listings independently for each monitored bookmark.
 #[derive(Debug, Default)]
 pub struct LiveSearchTracker {
-    seen: HashMap<String, Seen>,
+    seen: HashMap<BookmarkKey, Seen>,
 }
 
 impl LiveSearchTracker {
     /// Forgets the baseline when a monitor is removed or disabled.
-    pub fn reset(&mut self, bookmark_id: &str) {
-        self.seen.remove(bookmark_id);
+    pub fn reset(&mut self, key: &BookmarkKey) {
+        self.seen.remove(key);
     }
 
     /// The first successful result establishes a baseline. Changing game, league or
@@ -74,13 +76,15 @@ impl LiveSearchTracker {
         now_unix_secs: u64,
         convert: impl Fn(f64, &str, &str) -> Option<f64>,
     ) -> Option<LiveSearchNotification> {
+        let key = (entry.game, entry.bookmark_id.clone());
         if !entry.enabled || entry.game != entry.query.game {
-            self.reset(&entry.bookmark_id);
+            self.reset(&key);
             return None;
         }
-        let previous = self.seen.remove(&entry.bookmark_id).filter(|seen| {
-            seen.game == entry.game && seen.league == entry.league && seen.query == entry.query
-        });
+        let previous = self
+            .seen
+            .remove(&key)
+            .filter(|seen| seen.league == entry.league && seen.query == entry.query);
         let mut current = HashSet::new();
         let mut new_listings = Vec::new();
         let mut observed = Vec::new();
@@ -98,9 +102,8 @@ impl LiveSearchTracker {
         ids.extend(observed.into_iter().rev());
         ids.drain(..ids.len().saturating_sub(SEEN_LIMIT));
         self.seen.insert(
-            entry.bookmark_id.clone(),
+            key,
             Seen {
-                game: entry.game,
                 league: entry.league.clone(),
                 query: entry.query.clone(),
                 ids,
@@ -136,6 +139,7 @@ impl LiveSearchTracker {
             return None;
         }
         Some(LiveSearchNotification {
+            game: entry.game,
             bookmark_id: entry.bookmark_id.clone(),
             title: entry.title.clone(),
             league: entry.league.clone(),

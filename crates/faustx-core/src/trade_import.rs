@@ -25,6 +25,12 @@ pub struct ImportedTrade {
 const INVALID_URL: &str = "公式 Trade URL を貼り付けてください / Paste an official Trade URL.";
 const MISSING_QUERY: &str = "検索 ID だけでは条件を取得できません。公式サイトで検索条件を開き、表示された URL をそのままコピーするか、検索 JSON を貼り付けてください / A search ID alone has no criteria. Open the search filters on the official site and copy the URL as shown, or paste search JSON.";
 const INVALID_JSON: &str = "公式検索 JSON が無効です / Invalid official search JSON.";
+const EMPTY_INPUT: &str = "入力が空です / The input is empty.";
+const SAVED_TRADES_JSON: &str = "保存トレードの JSON です。「バックアップを取込」を使用してください / This is a saved trades JSON. Use Merge Backup instead.";
+const EMPTY_QUERY: &str = "検索条件が空のため取り込めません。公式サイトで条件を設定した URL または検索 JSON をコピーしてください / Cannot import an empty search. Copy a URL or search JSON with at least one filter.";
+const QUERY_KEYS: [&str; 7] = [
+    "name", "type", "term", "status", "stats", "filters", "category",
+];
 const MAX_COMPRESSED_SEGMENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INFLATED_QUERY_BYTES: usize = 1024 * 1024;
 const QUERY_BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -48,7 +54,12 @@ pub fn parse_trade_import(
     locale: Locale,
     catalog: &dyn CatalogView,
 ) -> Result<ImportedTrade, &'static str> {
-    let input = input.trim().trim_start_matches('\u{feff}').trim_start();
+    let input = input
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+        .trim_end();
+    if input.is_empty() {
+        return Err(EMPTY_INPUT);
+    }
     let (game, league, text) = if input.contains("://") && !input.starts_with(['{', '[']) {
         let (game, league, text) = parse_url(input)?;
         (Some(game), Some(league), text)
@@ -56,15 +67,30 @@ pub fn parse_trade_import(
         (None, None, input.to_owned())
     };
     let mut payload: Value = serde_json::from_str(&text).map_err(|_| INVALID_JSON)?;
-    if !payload.is_object() {
+    let Some(root) = payload.as_object() else {
+        return Err(INVALID_JSON);
+    };
+    if root.get("sort").is_some_and(|sort| !sort.is_object()) {
         return Err(INVALID_JSON);
     }
+    if root.contains_key("schema_version") && root.contains_key("folders") {
+        return Err(SAVED_TRADES_JSON);
+    }
     if payload.get("query").is_none() {
+        if root.is_empty() {
+            return Err(EMPTY_QUERY);
+        }
+        if !QUERY_KEYS.iter().any(|key| root.contains_key(*key)) {
+            return Err(INVALID_JSON);
+        }
         payload = json!({"query": payload, "sort": {"price": "asc"}});
     }
     let query = &payload["query"];
-    if !query.is_object() {
+    if !valid_query_shape(query) {
         return Err(INVALID_JSON);
+    }
+    if !has_meaningful_criteria(query) {
+        return Err(EMPTY_QUERY);
     }
     let game = game
         .or_else(|| {
@@ -120,6 +146,61 @@ pub fn parse_trade_import(
             name: None,
         },
     })
+}
+
+fn valid_query_shape(query: &Value) -> bool {
+    query.is_object()
+        && ["status", "filters"]
+            .into_iter()
+            .all(|key| query.get(key).is_none_or(Value::is_object))
+        && ["name", "type"].into_iter().all(|key| {
+            query
+                .get(key)
+                .is_none_or(|value| value.is_string() || value.is_object())
+        })
+        && query.get("term").is_none_or(Value::is_string)
+        && query.get("stats").is_none_or(|stats| {
+            stats
+                .as_array()
+                .is_some_and(|groups| groups.iter().all(Value::is_object))
+        })
+}
+
+fn has_meaningful_criteria(query: &Value) -> bool {
+    ["name", "type", "term", "category"]
+        .into_iter()
+        .any(|key| selector(&query[key]).is_some())
+        || query["stats"].as_array().is_some_and(|groups| {
+            groups.iter().any(|group| {
+                !disabled(group)
+                    && group["filters"].as_array().is_some_and(|filters| {
+                        filters.iter().any(|filter| {
+                            !disabled(filter)
+                                && filter["id"]
+                                    .as_str()
+                                    .is_some_and(|id| !id.trim().is_empty())
+                        })
+                    })
+            })
+        })
+        || has_filter_value(&query["filters"])
+}
+
+fn disabled(value: &Value) -> bool {
+    value["disabled"].as_bool() == Some(true)
+}
+
+fn has_filter_value(value: &Value) -> bool {
+    !disabled(value)
+        && value.as_object().is_some_and(|fields| {
+            fields.iter().any(|(key, value)| match key.as_str() {
+                "min" | "max" => value.is_number(),
+                "option" | "input" => {
+                    value.is_number() || value.is_boolean() || selector(value).is_some()
+                }
+                _ => has_filter_value(value),
+            })
+        })
 }
 
 /// Recognizes a standalone official search URL and reports whether it includes search criteria.
@@ -319,9 +400,9 @@ mod tests {
         let catalog = Catalog::builtin_seed();
         for realm in ["", "poe2/"] {
             for segment in [
-                "H4sIAAAAAAAC_6uuBQBDv6ajAgAAAA",
-                "H4sIAAAAAAAC/6uuBQBDv6ajAgAAAA==",
-                "H4sIAAAAAAAC%2F6uuBQBDv6ajAgAAAA%3D%3D",
+                "H4sIAAAAAAAC_6tWKqksSFWyUnLJLMvMS1XwL0pSqgUA3oIeOxUAAAA",
+                "H4sIAAAAAAAC/6tWKqksSFWyUnLJLMvMS1XwL0pSqgUA3oIeOxUAAAA=",
+                "H4sIAAAAAAAC%2F6tWKqksSFWyUnLJLMvMS1XwL0pSqgUA3oIeOxUAAAA%3D",
             ] {
                 let url = format!(
                     "https://www.pathofexile.com/trade2/search/{realm}League%20%2B/{segment}"
@@ -333,7 +414,7 @@ mod tests {
                 assert_eq!(imported.league.as_deref(), Some("League +"));
                 assert_eq!(
                     imported.query.to_official_payload(&catalog),
-                    json!({"query": {}, "sort": {"price": "asc"}})
+                    json!({"query": {"type": "Divine Orb"}, "sort": {"price": "asc"}})
                 );
             }
         }
@@ -360,7 +441,8 @@ mod tests {
             Err(INVALID_JSON)
         );
         let mut body = vec![b' '; MAX_INFLATED_QUERY_BYTES];
-        body[..2].copy_from_slice(b"{}");
+        let query = br#"{"type":"Divine Orb"}"#;
+        body[..query.len()].copy_from_slice(query);
         assert!(parse(&compress(&body)).is_ok());
         body.push(b' ');
         assert_eq!(parse(&compress(&body)), Err(INVALID_JSON));
@@ -452,11 +534,12 @@ mod tests {
             json!({"query":body,"sort":{"price":"asc"}})
         );
 
-        let parse = |input| parse_trade_import(input, GameVersion::Poe2, Locale::En, &catalog);
-        let empty = parse("{}").unwrap();
-        assert_eq!(empty.query.game, GameVersion::Poe2);
-        assert_eq!(empty.title, "Imported trade");
-        assert_eq!(empty.league, None);
+        let parse =
+            |input: &str| parse_trade_import(input, GameVersion::Poe2, Locale::En, &catalog);
+        let bare = parse(r#"{"term":"ring"}"#).unwrap();
+        assert_eq!(bare.query.game, GameVersion::Poe2);
+        assert_eq!(bare.title, "Imported trade");
+        assert_eq!(bare.league, None);
         assert_eq!(
             parse("https://jp.pathofexile.com/trade2/search/poe2/Standard/abc"),
             Err(MISSING_QUERY)
@@ -473,5 +556,79 @@ mod tests {
         let mut invalid = imported.query;
         invalid.raw_official_payload = Some(json!({"query":false}));
         assert!(!invalid.has_valid_stat_filters());
+    }
+
+    #[test]
+    fn rejects_empty_and_unrelated_searches() {
+        let catalog = Catalog::builtin_seed();
+        for (input, error) in [
+            ("", EMPTY_INPUT),
+            (" \t\u{feff} \n", EMPTY_INPUT),
+            ("{}", EMPTY_QUERY),
+            (r#"{"query":{}}"#, EMPTY_QUERY),
+            (r#"{"query":{"foo":"bar"}}"#, EMPTY_QUERY),
+            (r#"{"query":{"status":{"option":"online"}}}"#, EMPTY_QUERY),
+            (
+                r#"{"query":{"status":{"option":"online"},"stats":[{"type":"and","filters":[],"disabled":false}]}}"#,
+                EMPTY_QUERY,
+            ),
+            (
+                r#"{"query":{"filters":{"type_filters":{"filters":{}}}}}"#,
+                EMPTY_QUERY,
+            ),
+            (
+                r#"{"filters":{"type_filters":{"disabled":true,"filters":{"category":{"option":"accessory.ring"}}}}}"#,
+                EMPTY_QUERY,
+            ),
+            (
+                r#"{"name":" ","type":{"option":""},"filters":{"price":{"min":null}}}"#,
+                EMPTY_QUERY,
+            ),
+            (r#"{"foo":"bar"}"#, INVALID_JSON),
+            (r#"{"schema_version":1,"folders":[]}"#, SAVED_TRADES_JSON),
+            (
+                "https://www.pathofexile.com/trade/search/Standard?q=%7B%7D",
+                EMPTY_QUERY,
+            ),
+        ] {
+            assert_eq!(
+                parse_trade_import(input, GameVersion::Poe2, Locale::En, &catalog),
+                Err(error),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_known_field_types_without_dropping_extensions() {
+        let catalog = Catalog::builtin_seed();
+        let parse =
+            |input: &str| parse_trade_import(input, GameVersion::Poe2, Locale::En, &catalog);
+        for input in [
+            "[]",
+            r#"{"query":{"term":"ring"},"sort":[]}"#,
+            r#"{"term":"ring","status":"online"}"#,
+            r#"{"term":"ring","stats":{}}"#,
+            r#"{"term":"ring","stats":[false]}"#,
+            r#"{"term":"ring","filters":[]}"#,
+            r#"{"term":"ring","name":null}"#,
+            r#"{"term":"ring","type":42}"#,
+            r#"{"term":{"option":"ring"}}"#,
+        ] {
+            assert_eq!(parse(input), Err(INVALID_JSON), "{input}");
+        }
+        for query in [
+            json!({"category":"accessory.ring"}),
+            json!({"stats":[{"type":"count","value":{"min":1},"filters":[{"id":"explicit.fixture"}]}]}),
+            json!({"stats":[{"type":"future","filters":[{"id":"explicit.fixture","extension":true}]}]}),
+            json!({"filters":{"price":{"min":0}}}),
+        ] {
+            let payload = json!({"query": query, "sort":{"price":"desc"}, "extension":42});
+            let input = format!(" \u{feff} {payload} ");
+            assert_eq!(
+                parse(&input).unwrap().query.to_official_payload(&catalog),
+                payload
+            );
+        }
     }
 }

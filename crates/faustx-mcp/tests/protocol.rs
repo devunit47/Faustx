@@ -588,7 +588,7 @@ fn saves_lists_exports_and_reopens_bookmarks_without_lost_updates() {
     let list = call(
         &mut server,
         "list_saved_trades",
-        json!({"query":"Build","game":"poe1","league":"Standard"}),
+        json!({"query":"Build","game":"poe1","league":"Covens"}),
     );
     assert_eq!(list["folders"][0]["title"], "装備");
     assert_eq!(list["bookmarks"].as_array().unwrap().len(), 2);
@@ -630,7 +630,7 @@ fn imports_official_search_to_selected_folder_and_preserves_advanced_query() -> 
         &mut server,
         "import_trade_url",
         json!({
-            "input":"{}","folder_id":saved["folder_id"],"game":"poe1","league":"Standard","title":"Manual title"
+            "input":r#"{"type":"Divine Orb"}"#,"folder_id":saved["folder_id"],"game":"poe2","league":"Standard","title":"Manual title"
         }),
     );
     assert_eq!(saved["folder_id"], second["folder_id"]);
@@ -671,18 +671,80 @@ fn imports_official_search_to_selected_folder_and_preserves_advanced_query() -> 
 #[test]
 fn preserves_corrupted_saved_trade_file_on_failed_write() {
     let dir = TestDirectory::new().unwrap();
-    let path = dir.0.join("saved-trades.json");
-    fs::write(&path, "corrupted").unwrap();
+    for name in ["saved-trades.json", "saved-trades-poe1.json"] {
+        let path = dir.0.join(name);
+        fs::write(&path, "corrupted").unwrap();
+        let mut server = McpServer::new(&dir.0).unwrap();
+        let result = request(
+            &mut server,
+            "tools/call",
+            json!({
+                "name":"save_trade_bookmark","arguments":{"title":"test","league":"Standard","query":query()}
+            }),
+        );
+        assert_eq!(result["result"]["isError"], true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "corrupted");
+        assert!(!dir.0.join("saved-trades-poe2.json").exists());
+        if name == "saved-trades.json" {
+            assert!(!dir.0.join("saved-trades-poe1.json").exists());
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn migrates_legacy_records_and_exports_game_scoped_or_combined_data() {
+    use faustx_core::SavedTradeStore;
+
+    let dir = TestDirectory::new().unwrap();
+    let legacy_path = dir.0.join("saved-trades.json");
+    let mut poe2_query = query();
+    poe2_query["game"] = json!("poe2");
+    let legacy = json!({"schema_version":1,"folders":[{"id":"shared","title":"Builds","bookmarks":[
+        {"id":"one","title":"First","game":"poe1","league":"Standard","query":query()},
+        {"id":"two","title":"Second","game":"poe2","league":"Standard","query":poe2_query}
+    ]}]})
+    .to_string();
+    fs::write(&legacy_path, &legacy).unwrap();
     let mut server = McpServer::new(&dir.0).unwrap();
-    let result = request(
+    let list = call(&mut server, "list_saved_trades", json!({}));
+    assert_eq!(list["folders"].as_array().unwrap().len(), 2);
+    assert_eq!(list["bookmarks"].as_array().unwrap().len(), 2);
+    for (game, id) in [("poe1", "one"), ("poe2", "two")] {
+        let list = call(&mut server, "list_saved_trades", json!({"game":game}));
+        assert_eq!(list["folders"][0]["game"], game);
+        assert_eq!(list["bookmarks"].as_array().unwrap().len(), 1);
+        let exported = call(
+            &mut server,
+            "export_saved_trades",
+            json!({"game":game,"folder_id":"shared"}),
+        );
+        assert_eq!(exported["folders"][0]["bookmarks"][0]["id"], id);
+        assert!(dir.0.join(format!("saved-trades-{game}.json")).exists());
+    }
+
+    let first_before = fs::read(dir.0.join("saved-trades-poe1.json")).unwrap();
+    let result = call(
         &mut server,
-        "tools/call",
+        "save_trade_bookmark",
         json!({
-            "name":"save_trade_bookmark","arguments":{"title":"test","league":"Standard","query":query()}
+            "folder_id":"shared", "title":"New", "league":"Standard","query":poe2_query,
         }),
     );
-    assert_eq!(result["result"]["isError"], true);
-    assert_eq!(fs::read_to_string(path).unwrap(), "corrupted");
+    assert_eq!(result["game"], "poe2");
+    assert_eq!(
+        fs::read(dir.0.join("saved-trades-poe1.json")).unwrap(),
+        first_before
+    );
+    let poe2 = SavedTradeStore::load_from_path(dir.0.join("saved-trades-poe2.json")).unwrap();
+    assert_eq!(poe2.folders[0].bookmarks.len(), 2);
+    for args in [json!({}), json!({"folder_id":"shared"})] {
+        let exported = call(&mut server, "export_saved_trades", args);
+        let store = SavedTradeStore::import_json(&exported.to_string()).unwrap();
+        assert_eq!(store.folders.len(), 2);
+        assert_eq!(store.filter_bookmarks(None, "").len(), 3);
+    }
+    assert_eq!(fs::read_to_string(legacy_path).unwrap(), legacy);
 }
 
 #[test]

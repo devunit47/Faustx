@@ -7,6 +7,53 @@ use serde::{Deserialize, Serialize};
 use crate::model::{GameVersion, TradeQuery};
 use crate::{SavedAppraisal, record_id};
 
+pub const LEGACY_SAVED_TRADES_FILE: &str = "saved-trades.json";
+
+#[must_use]
+pub const fn saved_trades_file_name(game: GameVersion) -> &'static str {
+    match game {
+        GameVersion::Poe1 => "saved-trades-poe1.json",
+        GameVersion::Poe2 => "saved-trades-poe2.json",
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameSavedTrades {
+    pub poe1: SavedTradeStore,
+    pub poe2: SavedTradeStore,
+}
+
+impl GameSavedTrades {
+    #[must_use]
+    pub const fn get(&self, game: GameVersion) -> &SavedTradeStore {
+        match game {
+            GameVersion::Poe1 => &self.poe1,
+            GameVersion::Poe2 => &self.poe2,
+        }
+    }
+
+    pub const fn get_mut(&mut self, game: GameVersion) -> &mut SavedTradeStore {
+        match game {
+            GameVersion::Poe1 => &mut self.poe1,
+            GameVersion::Poe2 => &mut self.poe2,
+        }
+    }
+
+    #[must_use]
+    pub fn find_bookmark(&self, game: GameVersion, id: &str) -> Option<&SavedTradeBookmark> {
+        let store = self.get(game);
+        let (folder, bookmark) = store.bookmark_position(id)?;
+        Some(&store.folders[folder].bookmarks[bookmark])
+    }
+
+    pub fn all_bookmarks(&self) -> impl Iterator<Item = &SavedTradeBookmark> {
+        [&self.poe1, &self.poe2]
+            .into_iter()
+            .flat_map(|store| &store.folders)
+            .flat_map(|folder| &folder.bookmarks)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SavedTradeStore {
     pub schema_version: u32,
@@ -38,6 +85,7 @@ pub struct SavedTradeBookmark {
     pub id: String,
     pub title: String,
     pub game: GameVersion,
+    /// League recorded at save time for export compatibility.
     pub league: String,
     pub query: TradeQuery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +96,7 @@ pub struct SavedTradeBookmark {
     pub note: String,
     #[serde(default)]
     pub target_price_note: String,
+    /// Legacy flag preserved when importing and exporting saved trades.
     #[serde(default)]
     pub follow_active_league: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,7 +111,6 @@ pub struct BookmarkPatch {
     pub tags: Option<Vec<String>>,
     pub note: Option<String>,
     pub target_price_note: Option<String>,
-    pub follow_active_league: Option<bool>,
     // An omitted field leaves the target unchanged; explicit null clears it.
     #[serde(default, skip_serializing_if = "TargetPricePatch::is_unchanged")]
     pub target_price: TargetPricePatch,
@@ -88,7 +136,7 @@ impl TargetPricePatch {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ImportSummary {
     pub added_folders: usize,
     pub added_bookmarks: usize,
@@ -131,10 +179,7 @@ impl fmt::Display for SavedTradeError {
             Self::BookmarkNotFound(id) => write!(formatter, "bookmark {id:?} was not found"),
             Self::DuplicateFolderId(id) => write!(formatter, "duplicate folder ID {id:?}"),
             Self::DuplicateBookmarkId(id) => write!(formatter, "duplicate bookmark ID {id:?}"),
-            Self::GameMismatch(id) => write!(
-                formatter,
-                "query game differs from bookmark game for bookmark {id:?}"
-            ),
+            Self::GameMismatch(id) => write!(formatter, "game mismatch for bookmark {id:?}"),
             Self::InvalidTargetPrice(id) => {
                 write!(
                     formatter,
@@ -149,6 +194,12 @@ impl fmt::Display for SavedTradeError {
 }
 
 impl std::error::Error for SavedTradeError {}
+
+impl From<std::io::Error> for SavedTradeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
 
 impl Default for SavedTradeStore {
     fn default() -> Self {
@@ -285,9 +336,7 @@ impl SavedTradeStore {
             target_price_note: patch
                 .target_price_note
                 .unwrap_or_else(|| original.target_price_note.clone()),
-            follow_active_league: patch
-                .follow_active_league
-                .unwrap_or(original.follow_active_league),
+            follow_active_league: original.follow_active_league,
             target_price: match patch.target_price {
                 TargetPricePatch::Set(price) => Some(price),
                 TargetPricePatch::Clear => None,
@@ -324,19 +373,14 @@ impl SavedTradeStore {
     pub fn filter_bookmarks(
         &self,
         game: Option<GameVersion>,
-        league: Option<&str>,
         query: &str,
     ) -> Vec<(&SavedTradeFolder, &SavedTradeBookmark)> {
         let query = normalize(query);
-        let league = league.map(normalize);
         let mut matches = Vec::new();
         for folder in &self.folders {
             let folder_matches = normalize(&folder.title).contains(&query);
             for bookmark in &folder.bookmarks {
                 if game.is_none_or(|game| bookmark.game == game)
-                    && league
-                        .as_ref()
-                        .is_none_or(|league| normalize(&bookmark.league) == *league)
                     && (folder_matches
                         || [&bookmark.title, &bookmark.note]
                             .into_iter()
@@ -374,7 +418,23 @@ impl SavedTradeStore {
     /// Returns an error if either store is invalid, leaving the current store intact.
     pub fn import_json_merge(&mut self, json: &str) -> Result<ImportSummary, SavedTradeError> {
         self.validate()?;
-        let mut incoming = Self::import_json(json)?;
+        Ok(self.merge_validated(Self::import_json(json)?))
+    }
+
+    /// Appends a decoded store and regenerates conflicting IDs.
+    ///
+    /// # Errors
+    /// Returns an error if either store fails validation.
+    pub fn merge_store(&mut self, incoming: Self) -> Result<ImportSummary, SavedTradeError> {
+        if incoming.folders.is_empty() {
+            return Ok(ImportSummary::default());
+        }
+        self.validate()?;
+        incoming.validate()?;
+        Ok(self.merge_validated(incoming))
+    }
+
+    fn merge_validated(&mut self, mut incoming: Self) -> ImportSummary {
         let current_folders: HashSet<_> = self.folders.iter().map(|f| f.id.as_str()).collect();
         let current_bookmarks: HashSet<_> = self
             .folders
@@ -410,7 +470,61 @@ impl SavedTradeStore {
             }
         }
         self.folders.append(&mut incoming.folders);
-        Ok(summary)
+        summary
+    }
+
+    /// Splits a legacy store, carrying empty folders into both games.
+    #[must_use]
+    pub fn split_by_game(&self) -> (Self, Self) {
+        self.split_games(None)
+    }
+
+    /// Splits a portable import, assigning empty folders to the selected game.
+    #[must_use]
+    pub fn split_for_import(&self, empty_folder_game: GameVersion) -> (Self, Self) {
+        self.split_games(Some(empty_folder_game))
+    }
+
+    fn split_games(&self, empty_folder_game: Option<GameVersion>) -> (Self, Self) {
+        let split = |game| Self {
+            schema_version: self.schema_version,
+            folders: self
+                .folders
+                .iter()
+                .filter_map(|folder| {
+                    let bookmarks: Vec<_> = folder
+                        .bookmarks
+                        .iter()
+                        .filter(|bookmark| bookmark.game == game)
+                        .cloned()
+                        .collect();
+                    (!bookmarks.is_empty()
+                        || (folder.bookmarks.is_empty()
+                            && empty_folder_game.is_none_or(|empty| empty == game)))
+                    .then(|| SavedTradeFolder {
+                        id: folder.id.clone(),
+                        title: folder.title.clone(),
+                        bookmarks,
+                    })
+                })
+                .collect(),
+        };
+        (split(GameVersion::Poe1), split(GameVersion::Poe2))
+    }
+
+    /// # Errors
+    /// Returns a validation error or a bookmark belonging to a different game.
+    pub fn validate_for_game(&self, game: GameVersion) -> Result<(), SavedTradeError> {
+        self.validate()?;
+        if let Some(bookmark) = self
+            .folders
+            .iter()
+            .flat_map(|folder| &folder.bookmarks)
+            .find(|bookmark| bookmark.game != game)
+        {
+            return Err(SavedTradeError::GameMismatch(bookmark.id.clone()));
+        }
+        Ok(())
     }
 
     fn folder_index(&self, id: &str) -> Result<usize, SavedTradeError> {
@@ -509,15 +623,6 @@ impl SavedTradeFolder {
 }
 
 impl SavedTradeBookmark {
-    #[must_use]
-    pub fn effective_league<'a>(&'a self, active_league: &'a str) -> &'a str {
-        if self.follow_active_league {
-            active_league
-        } else {
-            &self.league
-        }
-    }
-
     fn appraisal_after_query_edit(&self, query: Option<&TradeQuery>) -> Option<SavedAppraisal> {
         let appraisal = self.appraisal.as_ref()?;
         let Some(query) = query else {

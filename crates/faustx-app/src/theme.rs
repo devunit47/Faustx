@@ -14,6 +14,8 @@ use serde::Deserialize;
 
 pub const DEFAULT_ID: &str = "vs-dark-plus-2026";
 const TOKYO_ID: &str = "tokyo-night";
+const PURPLE_GUY_ID: &str = "purple-guy";
+const POE_STYLE_ID: &str = "poe-style";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -54,6 +56,8 @@ pub struct CategoryColors {
     pub rune: u32,
     pub pseudo: u32,
     pub equipment: u32,
+    pub poe1: u32,
+    pub poe2: u32,
     pub whisper: u32,
     pub live_search: u32,
     pub dict_item: u32,
@@ -81,6 +85,8 @@ impl Palette {
             rune: color(0x5b_cf_be),
             pseudo: color(0xd9_b4_f5),
             equipment: color(0xb2_bd_cf),
+            poe1: color(0xf0_a0_58),
+            poe2: color(0x63_c2_f2),
             whisper: color(0x83_b4_ff),
             live_search: color(0x91_d5_90),
             dict_item: color(0xfc_a3_62),
@@ -195,6 +201,50 @@ const TOKYO: Palette = Palette {
     danger: 0xf7_76_8e,
 };
 
+// Lavender hair, magenta-pink ear accents and a deep violet-navy outfit.
+const PURPLE_GUY: Palette = Palette {
+    canvas: 0x16_12_1f,
+    panel: 0x1c_17_28,
+    surface: 0x26_1f_36,
+    selected: 0x2f_26_44,
+    border: 0x33_2a_48,
+    border_strong: 0x45_39_63,
+    window_border: 0x5c_4b_85,
+    text: 0xe9_e0_ff,
+    text_soft: 0xd4_c8_f0,
+    secondary: 0xa8_9b_cc,
+    muted: 0x6e_62_91,
+    accent: 0xb3_7c_ff,
+    accent_hover: 0xc6_9a_ff,
+    accent_text: 0x16_12_1f,
+    highlight: 0xf0_8c_ff,
+    success: 0x7f_e0_c2,
+    warning: 0xf2_c4_7a,
+    danger: 0xff_7a_a8,
+};
+
+// Dark-fantasy look: soot-black stone, aged bronze frames, parchment text and gilded accents.
+const POE_STYLE: Palette = Palette {
+    canvas: 0x0f_0d_0b,
+    panel: 0x16_13_10,
+    surface: 0x1f_1a_15,
+    selected: 0x2a_22_1a,
+    border: 0x2e_26_1d,
+    border_strong: 0x4a_3d_2c,
+    window_border: 0x6b_57_3a,
+    text: 0xe8_dc_c2,
+    text_soft: 0xd2_c4_a6,
+    secondary: 0xa8_98_7a,
+    muted: 0x6f_63_50,
+    accent: 0xc8_a2_5a,
+    accent_hover: 0xd9_b6_6e,
+    accent_text: 0x14_10_0b,
+    highlight: 0xf0_b8_5a,
+    success: 0x8f_c0_6a,
+    warning: 0xe0_a0_4a,
+    danger: 0xd8_5a_4a,
+};
+
 pub const DEFAULT_FONT_FAMILY: &str = "Yu Gothic UI";
 pub const DEFAULT_FONT_SIZE: u8 = 16;
 pub const MIN_FONT_SIZE: u8 = 12;
@@ -238,6 +288,8 @@ impl Themes {
             choices: [
                 (DEFAULT_ID, "VS Dark+ 2026", VS_DARK),
                 (TOKYO_ID, "Tokyo Night", TOKYO),
+                (PURPLE_GUY_ID, "Purple Guy", PURPLE_GUY),
+                (POE_STYLE_ID, "PoE Style", POE_STYLE),
             ]
             .map(|(id, name, palette)| ThemeChoice {
                 id: id.into(),
@@ -336,6 +388,8 @@ fn parse(json: &str) -> Result<ThemeChoice, String> {
     let mut palette = match file.base.as_deref().unwrap_or(DEFAULT_ID) {
         DEFAULT_ID => VS_DARK,
         TOKYO_ID => TOKYO,
+        PURPLE_GUY_ID => PURPLE_GUY,
+        POE_STYLE_ID => POE_STYLE,
         other => return Err(format!("unknown base theme · {other}")),
     };
     let mut window_border = None;
@@ -536,11 +590,12 @@ mod tests {
     use crate::settings::tests::TestDirectory;
 
     #[test]
-    fn category_colors_remain_distinct_and_readable_in_both_builtin_themes() {
-        for palette in [VS_DARK, TOKYO] {
+    fn category_colors_remain_distinct_and_readable_in_all_builtin_themes() {
+        for palette in [VS_DARK, TOKYO, PURPLE_GUY, POE_STYLE] {
             let c = palette.categories();
             for group in [
                 &[c.rare, c.unique, c.magic, c.currency, c.gem, c.divination][..],
+                &[c.poe1, c.poe2],
                 &[
                     c.prefix,
                     c.suffix,
@@ -589,7 +644,7 @@ mod tests {
 
     #[test]
     fn selection_colors_keep_builtin_accents_and_correct_low_contrast_custom_colors() {
-        for palette in [VS_DARK, TOKYO] {
+        for palette in [VS_DARK, TOKYO, PURPLE_GUY, POE_STYLE] {
             assert_eq!(palette.selection_accent(), palette.accent);
             assert_eq!(
                 readable_text(palette.accent_text, palette.accent),
@@ -657,7 +712,7 @@ mod tests {
             TEMPLATE.replace("custom-example", DEFAULT_ID),
         )?;
         let themes = Themes::load(Some(&directory.0));
-        assert_eq!(themes.choices.len(), 3);
+        assert_eq!(themes.choices.len(), 5);
         assert_eq!(themes.warnings.len(), 2);
         assert_eq!(
             themes

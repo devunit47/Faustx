@@ -413,6 +413,35 @@ fn live_search_evicts_old_ids_and_keeps_bookmarks_independent() {
 }
 
 #[test]
+fn live_search_isolates_equal_bookmark_ids_between_games() {
+    let mut tracker = LiveSearchTracker::default();
+    let poe2 = entry();
+    let mut poe1 = poe2.clone();
+    poe1.game = GameVersion::Poe1;
+    poe1.query.game = GameVersion::Poe1;
+    for (watch, id) in [(&poe1, "first"), (&poe2, "second")] {
+        assert!(tracker.apply_result(watch, &result(&[id]), 0).is_none());
+    }
+    let notice = tracker
+        .apply_result(&poe1, &result(&["first", "new"]), 1)
+        .unwrap();
+    assert_eq!(notice.game, GameVersion::Poe1);
+    assert_eq!(notice.bookmark_id, poe2.bookmark_id);
+    assert_eq!(notice.new_listings[0].id, "new");
+    tracker.reset(&(poe1.game, poe1.bookmark_id.clone()));
+    assert!(
+        tracker
+            .apply_result(&poe1, &result(&["after reset"]), 2)
+            .is_none()
+    );
+    let notice = tracker
+        .apply_result(&poe2, &result(&["second", "new"]), 2)
+        .unwrap();
+    assert_eq!(notice.game, GameVersion::Poe2);
+    assert_eq!(notice.new_listings[0].id, "new");
+}
+
+#[test]
 fn live_target_matches_aliases_and_local_rates_and_keeps_suppressed_ids_seen() {
     let mut entry = entry();
     entry.target_price = Some(TargetPrice {

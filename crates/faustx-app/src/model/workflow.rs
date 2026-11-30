@@ -5,8 +5,8 @@ use std::{
 };
 
 use faustx_core::{
-    GameVersion, Locale, SavedTradeStore,
-    live_search::LiveSearchNotification,
+    GameSavedTrades, GameVersion, Locale,
+    live_search::{BookmarkKey, LiveSearchNotification},
     whisper::{ClientLogEvent, TradeWhisper, WhisperAction, WhisperDirection, format_chat_command},
 };
 
@@ -91,7 +91,7 @@ pub struct WorkflowModel {
     pub whispers: VecDeque<WhisperRow>,
     pub purchases: VecDeque<PurchaseRow>,
     pub log_game: Option<GameVersion>,
-    pub watched: HashSet<String>,
+    pub watched: HashSet<BookmarkKey>,
     pub periodic: bool,
     pub notifications: VecDeque<LiveNotice>,
     pub live_status: Option<Message>,
@@ -204,17 +204,17 @@ impl WorkflowModel {
         })
     }
 
-    pub(super) fn reconcile(&mut self, store: &SavedTradeStore, edited: Option<&str>) {
+    pub(super) fn reconcile(&mut self, store: &GameSavedTrades, edited: Option<&BookmarkKey>) {
         let ids: HashSet<_> = store
-            .folders
-            .iter()
-            .flat_map(|folder| &folder.bookmarks)
-            .map(|bookmark| bookmark.id.as_str())
+            .all_bookmarks()
+            .map(|bookmark| (bookmark.game, bookmark.id.as_str()))
             .collect();
-        self.watched.retain(|id| ids.contains(id.as_str()));
+        self.watched
+            .retain(|(game, id)| ids.contains(&(*game, id.as_str())));
+        let edited = edited.map(|(game, id)| (*game, id.as_str()));
         self.notifications.retain(|row| {
-            let id = row.notice.bookmark_id.as_str();
-            ids.contains(id) && edited != Some(id)
+            let key = (row.notice.game, row.notice.bookmark_id.as_str());
+            ids.contains(&key) && edited != Some(key)
         });
         if self.watched.is_empty() {
             self.periodic = false;
@@ -424,7 +424,7 @@ impl Model {
         })
     }
 
-    pub fn watch_bookmark(&mut self, id: String) {
+    pub fn watch_bookmark(&mut self, id: BookmarkKey) {
         let enabled = !self.workflow.watched.contains(&id);
         self.submit(
             Job::Workflow(WorkflowJob::WatchBookmark(id, enabled)),

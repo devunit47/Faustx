@@ -10,8 +10,8 @@ use gpui_kit::{
 };
 
 use super::{
-    Overlay, SelectionButton, active_palette, game_label, heading, hint, section_body,
-    section_card, section_header, segment, striped_row, table_header_row, tr,
+    Overlay, SelectionButton, active_palette, game_tag, heading, hint, section_body, section_card,
+    section_header, segment, striped_row, table_header_row, tr,
 };
 use crate::{
     model::{Message, Model},
@@ -136,9 +136,17 @@ fn history_row(
     let item = div()
         .child(div().font_semibold().truncate().child(title.clone()))
         .child(
-            hint(cx, format!("{} · {}", game_label(entry.game), entry.league))
-                .text_xs()
-                .truncate(),
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(game_tag(entry.game, palette).flex_shrink_0())
+                .child(
+                    hint(cx, entry.league.clone())
+                        .text_xs()
+                        .min_w_0()
+                        .truncate(),
+                ),
         );
     let price = div()
         .child(

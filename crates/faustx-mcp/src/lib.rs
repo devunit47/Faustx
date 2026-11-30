@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 mod tools;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
-const SAVED_FILE: &str = "saved-trades.json";
 const HISTORY_FILE: &str = "search-history.json";
 const RATES_FILE: &str = "custom-rates.json";
 
