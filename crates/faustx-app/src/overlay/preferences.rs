@@ -1,7 +1,7 @@
 use faustx_data::Locale;
 use faustx_win32::{ChatShortcutIssue, Command, CopyMode, validate_chat_hotkey_spec};
 use gpui_kit::{
-    Context, Div, ParentElement, SharedString, Styled, Window,
+    Context, Div, IntoElement, ParentElement, SharedString, Styled, Window,
     base::{Disableable, StyledExt},
     component::{
         Sizable,
@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use super::{
     Field, Overlay, SelectionButton, active_palette, game_label, hint, localized_memory,
-    titled_card, tr,
+    pill_badge, sub_card, titled_card, tr,
 };
 use crate::{
     desktop::resize_overlay,
@@ -32,6 +32,45 @@ use crate::{
 mod sound;
 pub(super) use sound::SoundControls;
 
+fn setting_row(
+    label: impl Into<SharedString>,
+    detail: Option<Div>,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y_1()
+        .child(
+            div()
+                .flex_1()
+                .min_w_32()
+                .text_sm()
+                .child(label.into())
+                .children(detail),
+        )
+        .child(div().ml_auto().min_w_0().max_w_full().child(control))
+}
+
+fn setting_hint(cx: &Context<Overlay>, text: impl Into<SharedString>) -> Div {
+    hint(cx, text).text_xs()
+}
+
+fn setting_group(title: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap_1p5()
+        .child(div().text_sm().font_semibold().child(title.into()))
+}
+
+fn setting_toggle(label: &'static str, detail: Option<Div>, switch: Switch) -> Div {
+    setting_row(label, detail, switch.accessibility_label(label))
+}
+
 impl Overlay {
     pub(super) fn settings_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
@@ -41,7 +80,19 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_2()
-            .child(card("言語", "Language", Self::language_controls(model, cx)))
+            .child(card(
+                "一般",
+                "General",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(Self::language_controls(model, cx))
+                    .child(self.window_size_controls(model, cx))
+                    .child(Self::minimize_behavior_controls(model, cx))
+                    .child(Self::window_position_controls(model, cx))
+                    .child(Self::reset_position_control(locale, cx)),
+            ))
             .child(card(
                 "ホットキー",
                 "Hotkeys",
@@ -53,9 +104,9 @@ impl Overlay {
                 self.chat_controls(model, cx),
             ))
             .child(card(
-                "査定と表示",
-                "Appraisal and display",
-                self.appraisal_controls(model, cx),
+                "査定",
+                "Price Check",
+                Self::appraisal_controls(model, cx),
             ))
             .child(card(
                 "通知と音声",
@@ -63,22 +114,36 @@ impl Overlay {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(Self::toast_controls(model, cx))
-                    .child(Self::sound_switches(model, cx))
-                    .children(
-                        self.sound_controls
-                            .as_ref()
-                            .map(|controls| controls.render(model, self.native.is_some(), cx)),
+                    .child(
+                        setting_group(tr(locale, "通知音", "Alert sounds"))
+                            .child(Self::sound_switches(model, cx))
+                            .children(
+                                self.sound_controls.as_ref().map(|controls| {
+                                    controls.render(model, self.native.is_some(), cx)
+                                }),
+                            ),
                     ),
             ))
             .child(card(
                 "外観・テーマ",
                 "Appearance & themes",
-                Self::theme_controls(model, cx)
-                    .child(Self::font_size_controls(model, cx))
-                    .child(self.font_family_controls(model, cx))
-                    .child(div().text_base().child("日本語 English 123,456")),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(Self::theme_controls(model, cx))
+                    .child(
+                        setting_group(tr(locale, "文字", "Text"))
+                            .child(Self::font_size_controls(model, cx))
+                            .child(self.font_family_controls(model, cx))
+                            .child(sub_card(palette).child(setting_row(
+                                tr(locale, "文字プレビュー", "Text preview"),
+                                None,
+                                div().text_base().child("日本語 English 123,456"),
+                            ))),
+                    ),
             ))
             .child(card(
                 "データ・辞書",
@@ -86,8 +151,8 @@ impl Overlay {
                 Self::data_settings(model, cx),
             ))
             .child(card(
-                "危険 Mod",
-                "Dangerous mods",
+                "危険 Mod の登録",
+                "Registered dangerous mods",
                 Self::danger_mod_controls(model, cx),
             ))
             .children(Self::update_controls(model, cx).map(|body| card("更新", "Updates", body)))
@@ -106,21 +171,18 @@ impl Overlay {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(
+                .child(setting_toggle(
+                    tr(locale, "起動時に更新を確認", "Check for updates at startup"),
+                    None,
                     Switch::new("updates-on-startup")
                         .small()
-                        .label(tr(
-                            locale,
-                            "起動時に更新を確認",
-                            "Check for updates at startup",
-                        ))
                         .checked(model.settings.updates.check_on_startup)
                         .on_change(cx.listener(|overlay, checked, _, cx| {
                             overlay.update_model(cx, |model| {
                                 model.settings.updates.check_on_startup = *checked;
                             });
                         })),
-                )
+                ))
                 .child(
                     div()
                         .flex()
@@ -152,7 +214,7 @@ impl Overlay {
                         .update_check
                         .status
                         .as_ref()
-                        .map(|status| hint(cx, status.text(locale).to_owned())),
+                        .map(|status| setting_hint(cx, status.text(locale).to_owned())),
                 ),
         )
     }
@@ -185,31 +247,56 @@ impl Overlay {
         use faustx_data::GameVersion::{Poe1, Poe2};
 
         let locale = model.locale;
+        let palette = active_palette(model);
         div()
             .flex()
             .flex_col()
             .gap_2()
+            .child(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "登録した Mod は、対応するアイテムの査定画面で警告として表示します。",
+                    "Registered mods appear as warnings on supported items in Price Check.",
+                ),
+            ))
             .children([Poe1, Poe2].map(|game| {
                 let entries = model.settings.danger_mods.for_game(game);
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().child(game_label(game)))
-                    .when(entries.is_empty(), |group| {
-                        group.child(hint(cx, tr(locale, "登録なし", "No entries")))
-                    })
+                    .child(setting_row(
+                        game_label(game),
+                        None,
+                        pill_badge(
+                            if entries.is_empty() {
+                                tr(locale, "登録なし", "No entries").to_owned()
+                            } else {
+                                entries.len().to_string()
+                            },
+                            palette.text_soft,
+                            palette,
+                        ),
+                    ))
                     .children(entries.iter().enumerate().map(|(index, entry)| {
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(entry.label.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(entry.label.clone()),
+                            )
                             .child(
                                 Button::new((game_label(game), index))
                                     .small()
-                                    .secondary()
-                                    .label(tr(locale, "削除", "Remove"))
+                                    .danger()
+                                    .outline()
+                                    .label(tr(locale, "警告登録を解除", "Remove warning"))
                                     .on_click(cx.listener(move |overlay, _, _, cx| {
                                         overlay.update_model(cx, |model| {
                                             let entries =
@@ -230,22 +317,49 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().flex().gap_2().children([
-                (ChatMode::Direct, tr(locale, "直接送信", "Send directly")),
-                (ChatMode::CopyOnly, tr(locale, "コピーのみ", "Copy only")),
-            ].into_iter().enumerate().map(|(index, (mode, label))| {
-                Self::model_button(cx, ("chat-mode", index), label, move |model| {
-                    model.settings.chat_mode = mode;
-                }).highlight_selected(model.settings.chat_mode == mode)
-            })))
-            .child(div().font_semibold().child(tr(locale, "チャットコマンドのホットキー", "Chat command hotkeys")))
-            .child(hint(cx, tr(locale,
-                "PoE が前面のときだけ反応します。{last_whisper} は直近の取引ウィスパー、{last_incoming} は直近の全ウィスパーの受信相手です。",
-                "Active only while PoE is focused. {last_whisper} is the last incoming trade whisper sender. {last_incoming} is the last incoming whisper sender.")))
-            .children(model.settings.chat_shortcuts.iter().enumerate().map(|(index, shortcut)| {
-                Self::chat_shortcut_row(index, shortcut, model, cx)
-            }))
-            .child(self.chat_shortcut_editor(locale, cx))
+            .child(setting_row(
+                tr(locale, "チャットの送信方法", "Chat delivery"),
+                Some(setting_hint(
+                    cx,
+                    tr(
+                        locale,
+                        "コピーした文はゲーム内で手動で貼り付けます。",
+                        "Paste copied messages in the game chat.",
+                    ),
+                )),
+                div().flex().flex_wrap().gap_2().children(
+                    [
+                        (ChatMode::Direct, tr(locale, "直接送信", "Send directly")),
+                        (ChatMode::CopyOnly, tr(locale, "コピーのみ", "Copy only")),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (mode, label))| {
+                        Self::model_button(cx, ("chat-mode", index), label, move |model| {
+                            model.settings.chat_mode = mode;
+                        })
+                        .highlight_selected(model.settings.chat_mode == mode)
+                    }),
+                ),
+            ))
+            .child(
+                setting_group(tr(locale, "チャットコマンド", "Chat commands"))
+                    .child(setting_hint(
+                        cx,
+                        tr(
+                            locale,
+                            "ホットキーは PoE が前面のときだけ使えます。",
+                            "Command hotkeys work while PoE is focused.",
+                        ),
+                    ))
+                    .children(model.settings.chat_shortcuts.iter().enumerate().map(
+                        |(index, shortcut)| Self::chat_shortcut_row(index, shortcut, model, cx),
+                    ))
+                    .child(
+                        sub_card(active_palette(model))
+                            .child(self.chat_shortcut_editor(locale, cx)),
+                    ),
+            )
     }
 
     fn chat_shortcut_row(
@@ -288,16 +402,20 @@ impl Overlay {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{} · {} · {}",
-                        shortcut.name,
-                        shortcut.command,
-                        shortcut.hotkey.as_deref().unwrap_or(tr(
-                            locale,
-                            "未割り当て",
-                            "Unassigned"
-                        ))
-                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .child(div().truncate().child(shortcut.name.clone()))
+                            .child(setting_hint(cx, shortcut.command.clone()).truncate()),
+                    )
+                    .child(setting_hint(
+                        cx,
+                        shortcut.hotkey.clone().unwrap_or_else(|| {
+                            tr(locale, "キー未割り当て", "No hotkey").to_owned()
+                        }),
+                    ))
                     .child(
                         Button::new(("edit-chat-shortcut", index))
                             .small()
@@ -309,6 +427,8 @@ impl Overlay {
                     .child(
                         Button::new(("delete-chat-shortcut", index))
                             .small()
+                            .danger()
+                            .outline()
                             .label(tr(locale, "削除", "Delete"))
                             .on_click(cx.listener(move |overlay, _, window, cx| {
                                 overlay.update_model(cx, |model| {
@@ -327,7 +447,7 @@ impl Overlay {
                             })),
                     ),
             )
-            .children(warning.map(|warning| hint(cx, warning)))
+            .children(warning.map(|warning| setting_hint(cx, warning)))
     }
 
     fn chat_shortcut_editor(&self, locale: Locale, cx: &Context<Self>) -> Div {
@@ -346,10 +466,11 @@ impl Overlay {
             && valid_command
             && key.is_ok()
             && fields.iter().all(|&field| !self.is_composing(field));
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
+        setting_group(if editing {
+            tr(locale, "コマンドを編集", "Edit command")
+        } else {
+            tr(locale, "コマンドを追加", "Add a command")
+        })
             .child(
                 div().flex().flex_wrap().gap_2().children(
                     [
@@ -364,13 +485,18 @@ impl Overlay {
                     .map(|(field, label, width)| {
                         div()
                             .w(px(width))
-                            .child(hint(cx, label))
+                            .max_w_full()
+                            .child(div().text_sm().child(label))
                             .child(Input::new(self.input(field)).small().aria_label(label))
                     }),
                 ),
             )
+            .child(setting_hint(cx, tr(locale,
+                    "宛先に {last_whisper}（直近の取引ウィスパーの送信者）や {last_incoming}（直近の受信ウィスパーの送信者）を使えます。",
+                    "Use {last_whisper} for the latest incoming trade whisper sender or {last_incoming} for the latest incoming whisper sender.",
+            )))
             .children(key.as_ref().err().map(|error| {
-                hint(
+                setting_hint(
                     cx,
                     format!(
                         "{} · {error}",
@@ -379,7 +505,7 @@ impl Overlay {
                 )
             }))
             .when(!command.is_empty() && !valid_command, |editor| {
-                editor.child(hint(
+                editor.child(setting_hint(
                     cx,
                     tr(
                         locale,
@@ -482,29 +608,26 @@ impl Overlay {
 
     fn toast_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
+        setting_group(tr(locale, "ミニ通知バー", "Mini notification bar"))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .gap_2()
                     .items_center()
-                    .gap_3()
                     .child(
-                        Switch::new("toast-notifications")
-                            .small()
-                            .label(tr(locale, "ミニ通知バー", "Mini notification bar"))
-                            .checked(model.settings.toast_notifications)
-                            .on_change(cx.listener(|overlay, enabled, _, cx| {
-                                overlay.update_model(cx, |model| {
-                                    model.set_toast_notifications(*enabled);
-                                });
-                            })),
+                        div().flex_1().min_w_32().child(setting_toggle(
+                            tr(locale, "通知バーを表示", "Show the notification bar"),
+                            None,
+                            Switch::new("toast-notifications")
+                                .small()
+                                .checked(model.settings.toast_notifications)
+                                .on_change(cx.listener(|overlay, enabled, _, cx| {
+                                    overlay.update_model(cx, |model| {
+                                        model.set_toast_notifications(*enabled);
+                                    });
+                                })),
+                        )),
                     )
                     .child(
                         Self::model_button(
@@ -516,89 +639,102 @@ impl Overlay {
                         .disabled(!model.settings.toast_notifications),
                     ),
             )
-            .child(
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "コピーした公式 Trade URL の保存を提案",
+                    "Offer to save copied official Trade URLs",
+                ),
+                Some(setting_hint(
+                    cx,
+                    tr(
+                        locale,
+                        "ミニ通知バーに保存の提案を表示します。",
+                        "Shows a save prompt in the mini notification bar.",
+                    ),
+                )),
                 Switch::new("offer-copied-trade-urls")
                     .small()
-                    .label(tr(
-                        locale,
-                        "公式 Trade URL をコピーしたら保存を提案する",
-                        "Offer to save copied official Trade URLs",
-                    ))
                     .checked(model.settings.offer_copied_trade_urls)
                     .disabled(!model.settings.toast_notifications)
                     .on_change(cx.listener(|overlay, enabled, _, cx| {
                         overlay
                             .update_model(cx, |model| model.set_offer_copied_trade_urls(*enabled));
                     })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(hint(cx, tr(locale, "表示位置", "Position")))
-                    .children(
-                        [
-                            (
-                                ToastCorner::BottomRight,
-                                "toast-br",
-                                tr(locale, "右下", "Bottom right"),
-                            ),
-                            (
-                                ToastCorner::TopRight,
-                                "toast-tr",
-                                tr(locale, "右上", "Top right"),
-                            ),
-                            (
-                                ToastCorner::BottomLeft,
-                                "toast-bl",
-                                tr(locale, "左下", "Bottom left"),
-                            ),
-                            (
-                                ToastCorner::TopLeft,
-                                "toast-tl",
-                                tr(locale, "左上", "Top left"),
-                            ),
-                        ]
-                        .map(|(corner, id, label)| {
-                            Self::model_button(cx, id, label, move |model| {
-                                model.settings.toast_corner = corner;
-                            })
-                            .highlight_selected(model.settings.toast_corner == corner)
-                        }),
-                    ),
-            )
+            ))
+            .child(setting_row(
+                tr(locale, "通知バーの位置", "Notification bar position"),
+                None,
+                div().flex().flex_wrap().gap_2().children(
+                    [
+                        (
+                            ToastCorner::BottomRight,
+                            "toast-br",
+                            tr(locale, "右下", "Bottom right"),
+                        ),
+                        (
+                            ToastCorner::TopRight,
+                            "toast-tr",
+                            tr(locale, "右上", "Top right"),
+                        ),
+                        (
+                            ToastCorner::BottomLeft,
+                            "toast-bl",
+                            tr(locale, "左下", "Bottom left"),
+                        ),
+                        (
+                            ToastCorner::TopLeft,
+                            "toast-tl",
+                            tr(locale, "左上", "Top left"),
+                        ),
+                    ]
+                    .map(|(corner, id, label)| {
+                        Self::model_button(cx, id, label, move |model| {
+                            model.settings.toast_corner = corner;
+                        })
+                        .highlight_selected(model.settings.toast_corner == corner)
+                    }),
+                ),
+            ))
     }
 
     fn sound_switches(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         div()
             .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
+            .flex_col()
+            .gap_1p5()
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "ライブサーチで通知音を鳴らす",
+                    "Play sounds for live search",
+                ),
+                None,
                 Switch::new("live-alert-sound")
                     .small()
-                    .label(tr(locale, "ライブサーチ通知音", "Live search sound"))
                     .checked(model.settings.live_alert_sound)
                     .on_change(cx.listener(|overlay, enabled, _, cx| {
                         overlay
                             .update_model(cx, |model| model.settings.live_alert_sound = *enabled);
                     })),
-            )
-            .child(
+            ))
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "ウィスパー受信時に通知音を鳴らす",
+                    "Play sounds for incoming whispers",
+                ),
+                None,
                 Switch::new("whisper-alert-sound")
                     .small()
-                    .label(tr(locale, "ウィスパー通知音", "Whisper sound"))
                     .checked(model.settings.whisper_alert_sound)
                     .on_change(cx.listener(|overlay, enabled, _, cx| {
                         overlay.update_model(cx, |model| {
                             model.settings.whisper_alert_sound = *enabled;
                         });
                     })),
-            )
+            ))
     }
 
     fn hotkey_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -611,11 +747,30 @@ impl Overlay {
             .gap_2()
             .child(self.hotkey_field(Field::Hotkey, pinned, locale, cx))
             .child(self.hotkey_field(Field::UnpinnedHotkey, unpinned, locale, cx))
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "PoE が前面のときだけ査定キーを有効にする",
+                    "Enable appraisal hotkeys only while PoE is focused",
+                ),
+                None,
+                Switch::new("poe-only")
+                    .small()
+                    .checked(model.settings.poe_only_hotkey)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| model.settings.poe_only_hotkey = *enabled);
+                        drop(
+                            overlay
+                                .commands
+                                .unbounded_send(Command::SetPoeOnly(*enabled)),
+                        );
+                    })),
+            ))
             .children(
                 model
                     .hotkey_status
                     .as_ref()
-                    .map(|message| hint(cx, message.text(locale).to_owned())),
+                    .map(|message| setting_hint(cx, message.text(locale).to_owned())),
             )
     }
 
@@ -629,12 +784,16 @@ impl Overlay {
         let (label, command): (_, fn(Option<String>) -> Command) = if matches!(field, Field::Hotkey)
         {
             (
-                tr(locale, "ピン留め起動キー", "Pinned launch hotkey"),
+                tr(locale, "査定をピン留めで開く", "Open Price Check pinned"),
                 Command::SetHotkey,
             )
         } else {
             (
-                tr(locale, "ピン留めなし起動キー", "Unpinned launch hotkey"),
+                tr(
+                    locale,
+                    "査定をピン留めなしで開く",
+                    "Open Price Check unpinned",
+                ),
                 Command::SetUnpinnedHotkey,
             )
         };
@@ -644,14 +803,16 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_1()
-            .child(hint(
-                cx,
-                format!(
-                    "{label} · {}",
-                    active.unwrap_or(tr(locale, "未登録", "Unregistered"))
-                ),
-            ))
-            .child(
+            .child(setting_row(
+                label,
+                Some(setting_hint(
+                    cx,
+                    format!(
+                        "{} {}",
+                        tr(locale, "現在", "Current"),
+                        active.unwrap_or(tr(locale, "未登録", "Unassigned")),
+                    ),
+                )),
                 div()
                     .flex()
                     .flex_wrap()
@@ -659,7 +820,7 @@ impl Overlay {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(200.))
+                            .w(px(160.))
                             .max_w_full()
                             .child(Input::new(self.input(field)).small().aria_label(label)),
                     )
@@ -681,8 +842,8 @@ impl Overlay {
                                 drop(overlay.commands.unbounded_send(command(None)));
                             })),
                     ),
-            )
-            .child(div().flex().flex_wrap().gap_1().children(
+            ))
+            .child(div().flex().flex_wrap().justify_end().gap_1().children(
                 ["Alt+D", "Ctrl+Alt+D", "Ctrl+D", "Ctrl+Alt+Space"].map(|spec| {
                     Button::new((spec, field as usize))
                         .small()
@@ -695,85 +856,79 @@ impl Overlay {
             ))
     }
 
-    fn appraisal_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+    fn appraisal_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let settings = &model.settings;
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(Self::appraisal_switches(model, cx))
+            .gap_3()
+            .child(Self::appraisal_search_controls(model, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(hint(cx, tr(locale, "コピー方式", "Copy mode")))
-                    .children(
-                        [
-                            (
-                                CopyMode::AdvancedWithFallback,
-                                "copy-advanced",
-                                tr(locale, "Ctrl+Alt+C 優先", "Prefer Ctrl+Alt+C"),
-                            ),
-                            (CopyMode::Normal, "copy-normal", "Ctrl+C"),
-                            (
-                                CopyMode::ManualOnly,
-                                "copy-manual",
-                                tr(locale, "手動のみ", "Manual only"),
-                            ),
-                        ]
-                        .map(|(mode, id, label)| {
-                            Self::model_button(cx, id, label, move |model| {
-                                model.settings.copy_mode = mode;
-                            })
-                            .highlight_selected(settings.copy_mode == mode)
-                        }),
-                    ),
+                setting_group(tr(locale, "査定画面と結果", "Window and results"))
+                    .child(Self::price_window_size_controls(model, cx))
+                    .child(Self::seller_name_control(model, cx))
+                    .child(Self::initial_pin_control(model, cx)),
             )
-            .child(self.window_size_controls(model, cx))
-            .child(Self::price_window_size_controls(model, cx))
-            .child(Self::minimize_behavior_controls(model, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(hint(cx, tr(locale, "表示位置", "Position")))
-                    .children(
-                        [
-                            (
-                                OverlayPositionMode::Remembered,
-                                "position-remembered",
-                                tr(locale, "位置記憶", "Remember position"),
-                            ),
-                            (
-                                OverlayPositionMode::NearCursor,
-                                "position-cursor",
-                                tr(locale, "カーソル付近", "Near cursor"),
-                            ),
-                        ]
-                        .map(|(mode, id, label)| {
-                            Self::model_button(cx, id, label, move |model| {
-                                model.settings.position_mode = mode;
-                            })
-                            .highlight_selected(settings.position_mode == mode)
-                        }),
+    }
+
+    fn window_position_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_row(
+            tr(locale, "ウィンドウを開く位置", "Window placement"),
+            Some(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "メイン画面と査定画面に適用",
+                    "Applies to the main and Price Check windows",
+                ),
+            )),
+            div().flex().flex_wrap().gap_2().children(
+                [
+                    (
+                        OverlayPositionMode::Remembered,
+                        "position-remembered",
+                        tr(locale, "前回の位置", "Last position"),
                     ),
-            )
+                    (
+                        OverlayPositionMode::NearCursor,
+                        "position-cursor",
+                        tr(locale, "カーソル付近", "Near cursor"),
+                    ),
+                ]
+                .map(|(mode, id, label)| {
+                    Self::model_button(cx, id, label, move |model| {
+                        model.settings.position_mode = mode;
+                    })
+                    .highlight_selected(model.settings.position_mode == mode)
+                }),
+            ),
+        )
+    }
+
+    fn reset_position_control(locale: Locale, cx: &Context<Self>) -> Div {
+        setting_row(
+            tr(locale, "メイン画面の位置", "Main window position"),
+            None,
+            Button::new("reset-position")
+                .label(tr(locale, "中央に戻す", "Center on primary monitor"))
+                .small()
+                .on_click(cx.listener(|overlay, _, _, _| {
+                    drop(
+                        overlay
+                            .commands
+                            .unbounded_send(Command::ResetOverlayPosition),
+                    );
+                })),
+        )
     }
 
     fn minimize_behavior_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(hint(cx, tr(locale, "最小化時の動作", "Minimize behavior")))
-            .children(
+        setting_row(
+            tr(locale, "最小化したとき", "When minimized"),
+            None,
+            div().flex().flex_wrap().items_center().gap_2().children(
                 [
                     (
                         MinimizeBehavior::Taskbar,
@@ -792,22 +947,17 @@ impl Overlay {
                     })
                     .highlight_selected(model.settings.minimize_behavior == behavior)
                 }),
-            )
+            ),
+        )
     }
 
     fn window_size_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let settings = &model.settings;
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(hint(
-                cx,
-                tr(locale, "メイン画面のサイズ", "Main window size"),
-            ))
-            .children(
+        setting_row(
+            tr(locale, "メイン画面のサイズ", "Main window size"),
+            None,
+            div().flex().flex_wrap().items_center().gap_2().children(
                 [
                     (
                         WindowSizePreset::Compact,
@@ -843,21 +993,16 @@ impl Overlay {
                             .detach();
                         }))
                 }),
-            )
+            ),
+        )
     }
 
     fn price_window_size_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(hint(
-                cx,
-                tr(locale, "査定画面のサイズ", "Price Check window size"),
-            ))
-            .children(
+        setting_row(
+            tr(locale, "査定画面のサイズ", "Price Check window size"),
+            None,
+            div().flex().flex_wrap().items_center().gap_2().children(
                 [
                     (
                         PriceWindowSizePreset::Compact,
@@ -882,121 +1027,172 @@ impl Overlay {
                     })
                     .highlight_selected(model.price_window_size() == preset)
                 }),
-            )
+            ),
+        )
     }
 
-    fn appraisal_switches(model: &Model, cx: &Context<Self>) -> Div {
+    fn appraisal_search_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                Switch::new("hide-seller-names")
-                    .small()
-                    .label(tr(
+        setting_group(tr(locale, "取り込みと検索条件", "Item capture and search"))
+            .child(setting_row(
+                tr(locale, "アイテム情報のコピー方法", "Item copy method"),
+                Some(setting_hint(
+                    cx,
+                    tr(
                         locale,
-                        "価格一覧で出品者名を隠す（****#1234）",
-                        "Hide seller names in price listings (****#1234)",
-                    ))
-                    .checked(model.settings.hide_seller_names)
-                    .on_change(cx.listener(|overlay, enabled, _, cx| {
-                        overlay
-                            .update_model(cx, |model| model.settings.hide_seller_names = *enabled);
-                    })),
-            )
-            .child(
-                Switch::new("poe-only")
-                    .small()
-                    .label(tr(locale, "PoE アクティブ時のみ", "Only in PoE"))
-                    .checked(model.settings.poe_only_hotkey)
-                    .on_change(cx.listener(|overlay, enabled, _, cx| {
-                        overlay.update_model(cx, |model| model.settings.poe_only_hotkey = *enabled);
-                        drop(
-                            overlay
-                                .commands
-                                .unbounded_send(Command::SetPoeOnly(*enabled)),
-                        );
-                    })),
-            )
-            .child(
-                Switch::new("auto-search")
-                    .small()
-                    .label(tr(locale, "ホットキーで自動検索", "Search on hotkey"))
-                    .checked(model.settings.auto_search_on_hotkey)
-                    .on_change(cx.listener(|overlay, enabled, _, cx| {
-                        overlay.update_model(cx, |model| {
-                            model.settings.auto_search_on_hotkey = *enabled;
-                        });
-                    })),
-            )
-            .child(
+                        "査定キーを押したときのコピー操作です。",
+                        "Controls how the appraisal hotkeys copy item details.",
+                    ),
+                )),
+                div().flex().flex_wrap().gap_2().children(
+                    [
+                        (
+                            CopyMode::AdvancedWithFallback,
+                            "copy-advanced",
+                            tr(locale, "Ctrl+Alt+C 優先", "Prefer Ctrl+Alt+C"),
+                        ),
+                        (CopyMode::Normal, "copy-normal", "Ctrl+C"),
+                        (
+                            CopyMode::ManualOnly,
+                            "copy-manual",
+                            tr(locale, "手動コピー", "Copy manually"),
+                        ),
+                    ]
+                    .map(|(mode, id, label)| {
+                        Self::model_button(cx, id, label, move |model| {
+                            model.settings.copy_mode = mode;
+                        })
+                        .highlight_selected(model.settings.copy_mode == mode)
+                    }),
+                ),
+            ))
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "レア・マジックの主要 Mod を条件に追加",
+                    "Preselect key mods for rare and magic items",
+                ),
+                None,
                 Switch::new("auto-select-key-mods")
                     .small()
-                    .label(tr(
-                        locale,
-                        "レア・マジックの主要 Mod を自動選択",
-                        "Auto-select key mods for rare & magic",
-                    ))
                     .checked(model.settings.auto_select_key_mods)
                     .on_change(cx.listener(|overlay, enabled, _, cx| {
                         overlay.update_model(cx, |model| {
                             model.settings.auto_select_key_mods = *enabled;
                         });
                     })),
-            )
-            .child(
-                Switch::new("auto-search-rare")
-                    .small()
-                    .label(tr(
+            ))
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "査定キーで自動検索",
+                    "Search automatically on appraisal hotkey",
+                ),
+                Some(setting_hint(
+                    cx,
+                    tr(
                         locale,
-                        "レア・マジックも自動検索",
-                        "Auto-search rare & magic on hotkey",
-                    ))
-                    .checked(model.settings.auto_search_rare_on_hotkey)
-                    .disabled(!model.settings.auto_search_on_hotkey)
+                        "オフにすると条件を確認してから検索できます。",
+                        "Turn off to review the filters before searching.",
+                    ),
+                )),
+                Switch::new("auto-search")
+                    .small()
+                    .checked(model.settings.auto_search_on_hotkey)
                     .on_change(cx.listener(|overlay, enabled, _, cx| {
                         overlay.update_model(cx, |model| {
-                            model.settings.auto_search_rare_on_hotkey = *enabled;
+                            model.settings.auto_search_on_hotkey = *enabled;
                         });
                     })),
-            )
+            ))
             .child(
-                Switch::new("auto-hide")
-                    .small()
-                    .label(tr(
+                div().pl_3().child(setting_toggle(
+                    tr(
                         locale,
-                        "ホットキー以外ではピン留めなしで査定を開く",
-                        "Open Price Check unpinned from menus or startup",
-                    ))
-                    .checked(model.settings.auto_hide_on_blur)
-                    .on_change(cx.listener(|overlay, enabled, _, cx| {
-                        overlay
-                            .update_model(cx, |model| model.settings.auto_hide_on_blur = *enabled);
-                    })),
+                        "レア・マジックも自動検索",
+                        "Include rare and magic items in automatic searches",
+                    ),
+                    None,
+                    Switch::new("auto-search-rare")
+                        .small()
+                        .checked(model.settings.auto_search_rare_on_hotkey)
+                        .disabled(!model.settings.auto_search_on_hotkey)
+                        .on_change(cx.listener(|overlay, enabled, _, cx| {
+                            overlay.update_model(cx, |model| {
+                                model.settings.auto_search_rare_on_hotkey = *enabled;
+                            });
+                        })),
+                )),
             )
+    }
+
+    fn seller_name_control(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_toggle(
+            tr(locale, "出品者名を伏せる", "Mask seller names"),
+            Some(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "価格一覧で ****#1234 の形式で表示します。",
+                    "Shows names as ****#1234 in price listings.",
+                ),
+            )),
+            Switch::new("hide-seller-names")
+                .small()
+                .checked(model.settings.hide_seller_names)
+                .on_change(cx.listener(|overlay, enabled, _, cx| {
+                    overlay.update_model(cx, |model| model.settings.hide_seller_names = *enabled);
+                })),
+        )
+    }
+
+    fn initial_pin_control(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_toggle(
+            tr(
+                locale,
+                "メニューや起動オプションから開く査定をピン留めしない",
+                "Open Price Check unpinned from menus or startup",
+            ),
+            Some(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "別のウィンドウに切り替えると査定画面を閉じます。",
+                    "Price Check closes when you switch to another window.",
+                ),
+            )),
+            Switch::new("auto-hide")
+                .small()
+                .checked(model.settings.auto_hide_on_blur)
+                .on_change(cx.listener(|overlay, enabled, _, cx| {
+                    overlay.update_model(cx, |model| model.settings.auto_hide_on_blur = *enabled);
+                })),
+        )
     }
 
     fn language_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        div().flex().flex_col().items_start().gap_2().child(
+        setting_row(
+            tr(locale, "表示言語", "Display language"),
+            None,
             div().flex().flex_wrap().gap_2().children(
-                [(Locale::Ja, "JA"), (Locale::En, "EN")].map(|(choice, label)| {
-                    Self::model_button(cx, label, label, move |model| {
-                        model.select_locale(choice);
-                    })
-                    .highlight_selected(locale == choice)
-                }),
+                [(Locale::Ja, "JA", "日本語"), (Locale::En, "EN", "English")].map(
+                    |(choice, id, label)| {
+                        Self::model_button(cx, id, label, move |model| {
+                            model.select_locale(choice);
+                        })
+                        .highlight_selected(locale == choice)
+                    },
+                ),
             ),
         )
     }
 
     fn theme_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
+        setting_group(tr(locale, "配色テーマ", "Color theme"))
             .child(Self::theme_cards(model, cx))
             .child(
                 div()
@@ -1020,7 +1216,11 @@ impl Overlay {
                         Self::model_button(
                             cx,
                             "write-theme",
-                            tr(locale, "テンプレート書き出し", "Write template"),
+                            tr(
+                                locale,
+                                "カスタムテーマのひな形を作成",
+                                "Create custom theme template",
+                            ),
                             |model| {
                                 if let Some(directory) = &model.data_dir {
                                     model.status = match theme::write_template(directory) {
@@ -1059,49 +1259,43 @@ impl Overlay {
         let size_button = |id, label, value| {
             Self::model_button(cx, id, label, move |model| model.select_font_size(value))
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(format!(
-                "{} · {size}px",
-                tr(locale, "文字サイズ", "Font size")
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(
-                        [
-                            ("font-small", "小", "Small", 14),
-                            ("font-normal", "標準", "Normal", 16),
-                            ("font-large", "大", "Large", 18),
-                            ("font-extra-large", "特大", "Extra large", 20),
-                        ]
-                        .into_iter()
-                        .map(|(id, ja, en, value)| {
-                            size_button(id, tr(locale, ja, en), Some(value))
-                                .highlight_selected(size == value)
-                        }),
+        setting_row(
+            tr(locale, "文字サイズ", "Font size"),
+            Some(setting_hint(cx, format!("{size}px"))),
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(
+                    [
+                        ("font-small", "小", "Small", 14),
+                        ("font-normal", "標準", "Normal", 16),
+                        ("font-large", "大", "Large", 18),
+                        ("font-extra-large", "特大", "Extra large", 20),
+                    ]
+                    .into_iter()
+                    .map(|(id, ja, en, value)| {
+                        size_button(id, tr(locale, ja, en), Some(value))
+                            .highlight_selected(size == value)
+                    }),
+                )
+                .child(
+                    size_button("font-decrease", "−", Some(size - 1))
+                        .disabled(size == theme::MIN_FONT_SIZE),
+                )
+                .child(
+                    size_button("font-increase", "+", Some(size + 1))
+                        .disabled(size == theme::MAX_FONT_SIZE),
+                )
+                .child(
+                    size_button(
+                        "font-size-reset",
+                        tr(locale, "既定に戻す", "Restore default"),
+                        None,
                     )
-                    .child(
-                        size_button("font-decrease", "−", Some(size - 1))
-                            .disabled(size == theme::MIN_FONT_SIZE),
-                    )
-                    .child(
-                        size_button("font-increase", "+", Some(size + 1))
-                            .disabled(size == theme::MAX_FONT_SIZE),
-                    )
-                    .child(
-                        size_button(
-                            "font-size-reset",
-                            tr(locale, "既定に戻す", "Restore default"),
-                            None,
-                        )
-                        .disabled(model.settings.font_size.is_none()),
-                    ),
-            )
+                    .disabled(model.settings.font_size.is_none()),
+                ),
+        )
     }
 
     fn font_family_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -1129,78 +1323,77 @@ impl Overlay {
         };
         let reset =
             |id, label| Self::model_button(cx, id, label, |model| model.select_font_family(None));
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(format!("{} · {resolved}", tr(locale, "フォント", "Font")))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        reset("font-default", tr(locale, "既定", "Default"))
-                            .highlight_selected(model.settings.font_family.is_none()),
-                    )
-                    .children(QUICK_FONTS.into_iter().filter_map(|family| {
-                        let family = if model.available_fonts().is_empty() {
-                            family
-                        } else {
-                            model.installed_font_family(family)?
-                        };
-                        Some(choose("font-quick", family))
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div().flex_1().min_w_32().child(
-                            Input::new(self.input(Field::FontFamily))
-                                .small()
-                                .aria_label(tr(locale, "フォント名", "Font family")),
-                        ),
-                    )
-                    .child(
-                        Button::new("font-apply")
-                            .label(tr(locale, "適用", "Apply"))
+        setting_group(format!(
+            "{} · {resolved}",
+            tr(locale, "フォント", "Font family")
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(
+                    reset("font-default", tr(locale, "既定", "Default"))
+                        .highlight_selected(model.settings.font_family.is_none()),
+                )
+                .children(QUICK_FONTS.into_iter().filter_map(|family| {
+                    let family = if model.available_fonts().is_empty() {
+                        family
+                    } else {
+                        model.installed_font_family(family)?
+                    };
+                    Some(choose("font-quick", family))
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(
+                    div().flex_1().min_w_32().child(
+                        Input::new(self.input(Field::FontFamily))
                             .small()
-                            .disabled(query.is_empty() || composing)
-                            .on_click(cx.listener(|overlay, _, _, cx| {
-                                if !overlay.is_composing(Field::FontFamily) {
-                                    let family = overlay.value(Field::FontFamily).trim();
-                                    if !family.is_empty() {
-                                        overlay.update_model(cx, |model| {
-                                            model.select_font_family(Some(family.to_owned()));
-                                        });
-                                    }
-                                }
-                            })),
-                    )
-                    .child(
-                        reset(
-                            "font-family-reset",
-                            tr(locale, "既定に戻す", "Restore default"),
-                        )
-                        .disabled(model.settings.font_family.is_none()),
-                    ),
-            )
-            .when(!query.is_empty() && !composing, |panel| {
-                panel.child(
-                    div().flex().flex_wrap().gap_1().children(
-                        model
-                            .available_fonts()
-                            .iter()
-                            .filter(|family| family.to_lowercase().contains(&query))
-                            .take(12)
-                            .map(|family| choose("font-match", family)),
+                            .aria_label(tr(locale, "フォント名", "Font family")),
                     ),
                 )
-            })
+                .child(
+                    Button::new("font-apply")
+                        .label(tr(locale, "適用", "Apply"))
+                        .small()
+                        .disabled(query.is_empty() || composing)
+                        .on_click(cx.listener(|overlay, _, _, cx| {
+                            if !overlay.is_composing(Field::FontFamily) {
+                                let family = overlay.value(Field::FontFamily).trim();
+                                if !family.is_empty() {
+                                    overlay.update_model(cx, |model| {
+                                        model.select_font_family(Some(family.to_owned()));
+                                    });
+                                }
+                            }
+                        })),
+                )
+                .child(
+                    reset(
+                        "font-family-reset",
+                        tr(locale, "既定に戻す", "Restore default"),
+                    )
+                    .disabled(model.settings.font_family.is_none()),
+                ),
+        )
+        .when(!query.is_empty() && !composing, |panel| {
+            panel.child(
+                div().flex().flex_wrap().gap_1().children(
+                    model
+                        .available_fonts()
+                        .iter()
+                        .filter(|family| family.to_lowercase().contains(&query))
+                        .take(12)
+                        .map(|family| choose("font-match", family)),
+                ),
+            )
+        })
     }
 
     fn theme_cards(model: &Model, cx: &Context<Self>) -> Div {
@@ -1290,33 +1483,38 @@ impl Overlay {
         div()
             .flex()
             .flex_col()
-            .items_start()
             .gap_2()
-            .child(
+            .child(setting_row(
+                tr(locale, "公式日英辞書", "Official bilingual dictionary"),
+                Some(setting_hint(
+                    cx,
+                    format!("{} · {sync_status}", game_label(model.market.game)),
+                )),
                 Self::model_button(
                     cx,
                     "sync-catalog",
-                    tr(locale, "公式日英辞書を同期", "Sync official dictionary"),
+                    tr(locale, "辞書を同期", "Sync dictionary"),
                     |model| model.sync_catalog(model.market.game),
                 )
                 .disabled(!model.can_sync_catalog(model.market.game)),
-            )
-            .child(hint(cx, sync_status))
+            ))
             .when(model.catalog_syncing(model.market.game), |panel| {
-                panel.child(hint(
+                panel.child(setting_hint(
                     cx,
                     tr(locale, "公式辞書を同期中…", "Syncing official dictionary…"),
                 ))
             })
             .children(model.data_dir.as_ref().map(|path| {
-                hint(
-                    cx,
-                    format!(
-                        "{}  {}",
-                        tr(locale, "データ保存先", "Data directory"),
-                        path.display()
-                    ),
-                )
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(tr(locale, "データ保存先", "Data directory")),
+                    )
+                    .child(setting_hint(cx, path.display().to_string()))
             }))
             .when(selected != model.settings.theme_id, |panel| {
                 panel.child(div().text_color(palette.warning).child(format!(
@@ -1345,52 +1543,36 @@ impl Overlay {
             .iter()
             .map(|folder| folder.bookmarks.len())
             .sum();
-        div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_1()
-            .children(
-                [
-                    (
-                        tr(locale, "直前検出ゲーム", "Last detected game"),
-                        self.info
-                            .game
-                            .map_or(tr(locale, "未検出", "None detected"), game_label)
-                            .to_owned(),
-                    ),
-                    (
-                        tr(locale, "保存トレード", "Saved trades"),
-                        count.to_string(),
-                    ),
-                    (
-                        tr(locale, "待機時", "Idle"),
-                        localized_memory(self.info.idle_memory, locale),
-                    ),
-                    (
-                        tr(locale, "表示時", "Visible"),
-                        localized_memory(self.visible_memory, locale),
-                    ),
-                ]
-                .map(|(label, value)| {
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(hint(cx, label).w(px(134.)).flex_shrink_0())
-                        .child(value)
-                }),
-            )
-            .child(
-                Button::new("reset-position")
-                    .label(tr(locale, "位置をリセット", "Reset window position"))
-                    .small()
-                    .on_click(cx.listener(|overlay, _, _, _| {
-                        drop(
-                            overlay
-                                .commands
-                                .unbounded_send(Command::ResetOverlayPosition),
-                        );
-                    })),
-            )
+        div().flex().flex_col().items_start().gap_1().children(
+            [
+                (
+                    tr(locale, "直前検出ゲーム", "Last detected game"),
+                    self.info
+                        .game
+                        .map_or(tr(locale, "未検出", "None detected"), game_label)
+                        .to_owned(),
+                ),
+                (
+                    tr(locale, "保存トレード", "Saved trades"),
+                    count.to_string(),
+                ),
+                (
+                    tr(locale, "待機時メモリ", "Idle memory"),
+                    localized_memory(self.info.idle_memory, locale),
+                ),
+                (
+                    tr(locale, "表示時メモリ", "Visible memory"),
+                    localized_memory(self.visible_memory, locale),
+                ),
+            ]
+            .map(|(label, value)| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().w(px(148.)).flex_shrink_0().child(label))
+                    .child(setting_hint(cx, value))
+            }),
+        )
     }
 }
