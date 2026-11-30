@@ -229,8 +229,8 @@ impl DangerMods {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatMode {
-    #[default]
     Direct,
+    #[default]
     CopyOnly,
 }
 
@@ -481,7 +481,12 @@ impl Settings {
         match result {
             Ok(settings) => (settings, None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), None),
-            Err(error) => (Self::default(), Some(format!("{FILE} · {error}"))),
+            Err(error) => (
+                Self::default(),
+                Some(format!(
+                    "{FILE} · {error}. Saving is paused. Restore the settings file and restart Faustx."
+                )),
+            ),
         }
     }
 
@@ -756,9 +761,9 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn legacy_settings_enable_direct_chat_without_default_hotkeys() -> serde_json::Result<()> {
+    fn settings_default_to_copy_only_and_respect_explicit_chat_mode() -> serde_json::Result<()> {
         let settings: Settings = serde_json::from_str(r#"{"schema_version":1}"#)?;
-        assert_eq!(settings.chat_mode, ChatMode::Direct);
+        assert_eq!(settings.chat_mode, ChatMode::CopyOnly);
         assert_eq!(
             settings
                 .chat_shortcuts
@@ -772,6 +777,9 @@ pub(crate) mod tests {
         )?;
         assert_eq!(settings.chat_mode, ChatMode::CopyOnly);
         assert!(settings.chat_shortcuts.is_empty());
+        let settings: Settings =
+            serde_json::from_str(r#"{"schema_version":1,"chat_mode":"direct"}"#)?;
+        assert_eq!(settings.chat_mode, ChatMode::Direct);
         Ok(())
     }
 

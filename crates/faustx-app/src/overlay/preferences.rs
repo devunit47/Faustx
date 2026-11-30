@@ -323,8 +323,8 @@ impl Overlay {
                     cx,
                     tr(
                         locale,
-                        "コピーした文はゲーム内で手動で貼り付けます。",
-                        "Paste copied messages in the game chat.",
+                        "直接送信はチャット欄が空のときに使ってください。コピーした文は手動で貼り付けます。",
+                        "Use direct send with an empty chat box. Paste copied messages manually.",
                     ),
                 )),
                 div().flex().flex_wrap().gap_2().children(

@@ -1363,12 +1363,12 @@ impl Model {
 
     fn save_settings(&mut self) {
         if let Some(directory) = &self.data_dir
+            && self.settings_warning.is_none()
             && self.settings != self.saved_settings
         {
             match self.settings.save(directory) {
                 Ok(()) => {
                     self.saved_settings = self.settings.clone();
-                    self.settings_warning = None;
                     self.settings_save_warning = None;
                 }
                 Err(error) => {
@@ -4910,6 +4910,25 @@ mod tests {
                 .contains_key(game_key(game))
         );
         assert!(restored.settings.leagues_synced_at.contains_key("poe2"));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_league_sync_preserves_unreadable_settings() -> std::io::Result<()> {
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let path = directory.0.join("settings.json");
+        for original in ["{", r#"{"schema_version":2,"theme_id":"tokyo-night"}"#] {
+            std::fs::write(&path, original)?;
+            let mut model = Model::new(None, Some(directory.0.clone()));
+            let warning = model.settings_warning.clone().unwrap();
+            model.receive(Event::LeaguesSynced(
+                model.market.game,
+                vec!["Current".into()],
+            ));
+            assert_eq!(model.available_leagues(), ["Current"]);
+            assert_eq!(std::fs::read_to_string(&path)?, original);
+            assert_eq!(model.settings_warning.as_deref(), Some(warning.as_str()));
+        }
         Ok(())
     }
 

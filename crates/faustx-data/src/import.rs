@@ -116,7 +116,8 @@ impl Catalog {
     /// Merges a pair of same-revision official Trade data snapshots into this catalog.
     ///
     /// English entries define the canonical IDs. Stats and static entries join by ID.
-    /// Items use shared IDs, static translations and structurally aligned runs.
+    /// Unique items use shared IDs, names, static translations and unambiguous
+    /// discriminator groups. Base items also use structurally aligned runs.
     /// Unpaired entries retain English names and any existing translations.
     ///
     /// # Errors
@@ -290,27 +291,7 @@ fn pair_group<'a>(
     let ja_unique = indices(ja, true);
     let en_base = indices(en, false);
     let ja_base = indices(ja, false);
-    // Existing positional imports require the same complete layout. A shifted base
-    // section can still leave an intact unique sequence with repeated-name landmarks.
-    let same_layout = en.len() == ja.len() && en.iter().zip(ja).all(|(en, ja)| en.same_shape(ja));
-    let repeated_names = |indices: &[usize], entries: &[TradeItem]| {
-        let mut first = HashMap::new();
-        indices
-            .iter()
-            .enumerate()
-            .map(|(i, &index)| *first.entry(entries[index].name()).or_insert(i))
-            .collect::<Vec<_>>()
-    };
-    let unique_shape = repeated_names(&en_unique, en);
-    if (same_layout
-        || unique_shape
-            .iter()
-            .enumerate()
-            .any(|(i, &first)| i != first))
-        && unique_shape == repeated_names(&ja_unique, ja)
-    {
-        align_run(en, ja, &en_unique, &ja_unique, &mut pairs);
-    }
+    pair_uniques(en, ja, &en_unique, &ja_unique, static_names, &mut pairs);
     let known_bases = bijective_names(en.iter().zip(&pairs).filter_map(|(en, ja_index)| {
         let translated = &ja[(*ja_index)?];
         en.is_unique()
@@ -333,6 +314,66 @@ fn pair_group<'a>(
 
 fn item_id_index((index, entry): (usize, &TradeItem)) -> Option<(&str, usize)> {
     Some((entry.id.as_deref().filter(|id| !id.is_empty())?, index))
+}
+
+fn pair_uniques(
+    en: &[TradeItem],
+    ja: &[TradeItem],
+    left: &[usize],
+    right: &[usize],
+    static_names: &NameMap<'_>,
+    pairs: &mut [Option<usize>],
+) {
+    let en_names = unique_values(unique_name_keys(en, left));
+    let ja_names = unique_values(unique_name_keys(ja, right));
+    let candidates: Vec<_> = en_names
+        .iter()
+        .filter_map(|(&(name, disc), &i)| {
+            let target = static_names.get(name).copied().unwrap_or(Some(name))?;
+            Some((i?, ja_names.get(&(target, disc)).copied().flatten()?))
+        })
+        .collect();
+    let targets = unique_values(candidates.iter().map(|&(i, j)| (j, i)));
+    let mut used = HashSet::new();
+    for (i, j) in candidates {
+        if targets.get(&j) == Some(&Some(i)) {
+            pairs[i] = Some(j);
+            used.insert(j);
+        }
+    }
+    let en_remaining = unique_values(
+        left.iter()
+            .copied()
+            .filter(|&i| pairs[i].is_none())
+            .map(|i| (en[i].disc.as_deref(), i)),
+    );
+    let ja_remaining = unique_values(
+        right
+            .iter()
+            .copied()
+            .filter(|j| !used.contains(j))
+            .map(|j| (ja[j].disc.as_deref(), j)),
+    );
+    // Only a single remaining row on each side of a discriminator can match
+    // without a name anchor. Identical sequences of discriminators give no order evidence.
+    for (disc, i) in en_remaining {
+        if let (Some(i), Some(j)) = (i, ja_remaining.get(&disc).copied().flatten())
+            && !static_names.contains_key(en[i].name())
+            && !ja_names.contains_key(&(en[i].name(), disc))
+            && !en_names.contains_key(&(ja[j].name(), disc))
+        {
+            pairs[i] = Some(j);
+        }
+    }
+}
+
+fn unique_name_keys<'a>(
+    entries: &'a [TradeItem],
+    indices: &'a [usize],
+) -> impl Iterator<Item = ((&'a str, Option<&'a str>), usize)> {
+    indices
+        .iter()
+        .map(|&i| ((entries[i].name(), entries[i].disc.as_deref()), i))
 }
 
 fn align_run(
@@ -960,7 +1001,9 @@ mod tests {
     fn recovers_unique_variants_and_aligned_base_runs_across_a_gap() {
         let en = r#"{"result":[{"id":"armour","entries":[{"type":"Head"},{"type":"Gloves"},{"type":"Body"},{"type":"Extra"},{"type":"Shield"},{"type":"Head","name":"A"},{"type":"Body","name":"A","disc":"legacy"},{"type":"Shield","name":"B"}]}]}"#;
         let ja = r#"{"result":[{"id":"armour","entries":[{"type":"兜"},{"type":"手袋"},{"type":"鎧"},{"type":"盾"},{"type":"兜","name":"甲"},{"type":"鎧","name":"甲","disc":"legacy"},{"type":"盾","name":"乙"}]}]}"#;
-        let (catalog, missed) = join_items(en, ja, EMPTY, EMPTY);
+        let en_static = r#"{"result":[{"id":"Uniques","entries":[{"id":"a","text":"A"}]}]}"#;
+        let ja_static = r#"{"result":[{"id":"Uniques","entries":[{"id":"a","text":"甲"}]}]}"#;
+        let (catalog, missed) = join_items(en, ja, en_static, ja_static);
         assert_eq!(missed, 1);
         assert_eq!(
             catalog
@@ -983,6 +1026,22 @@ mod tests {
         let (catalog, missed) = join_items(en, ja, en_static, ja_static);
         assert_eq!(missed, 4);
         assert!(catalog.items.iter().all(|row| row.name.ja.is_empty()));
+    }
+
+    #[test]
+    fn reordered_uniques_with_same_discriminator_require_pairing_evidence() {
+        let en = r#"{"result":[{"id":"armour","entries":[{"type":"Helmet","name":"A","disc":"legacy"},{"type":"Gloves","name":"B","disc":"legacy"}]}]}"#;
+        let ja = r#"{"result":[{"id":"armour","entries":[{"type":"手袋","name":"乙","disc":"legacy"},{"type":"兜","name":"甲","disc":"legacy"}]}]}"#;
+        let (catalog, missed) = join_items(en, ja, EMPTY, EMPTY);
+        assert_eq!(missed, 2);
+        assert!(catalog.items.iter().all(|row| row.name.ja.is_empty()));
+
+        let en_static = r#"{"result":[{"id":"Uniques","entries":[{"id":"a","text":"A"}]}]}"#;
+        let ja_static = r#"{"result":[{"id":"Uniques","entries":[{"id":"a","text":"甲"}]}]}"#;
+        let (catalog, missed) = join_items(en, ja, en_static, ja_static);
+        assert_eq!(missed, 0);
+        assert_eq!(catalog.items[0].name.ja, "甲");
+        assert_eq!(catalog.items[1].name.ja, "乙");
     }
 
     #[test]
