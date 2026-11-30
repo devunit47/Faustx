@@ -1,0 +1,69 @@
+name: Windows Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Validate tag format
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z') {
+            throw 'Specify a v-prefixed version tag.'
+          }
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check the workspace version
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo metadata.' }
+          $version = ($metadata.packages | Where-Object name -eq 'faustx-app').version
+          if ($env:RELEASE_TAG -cne "v$version") { throw "Expected tag v$version." }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Package release and symbols
+        env:
+          FAUSTX_UPDATE_REPOSITORY: ${{ github.repository }}
+        run: |
+          $env:FAUSTX_BUILD_COMMIT = git rev-parse --short=12 HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the build commit.' }
+          ./scripts/package-release.ps1 -Version $env:RELEASE_TAG.Substring(1) -Commit $env:FAUSTX_BUILD_COMMIT
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The releases API lists both drafts and published releases for this token.
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check existing releases.' }
+          if ($tags -ccontains $env:RELEASE_TAG) {
+            throw "A release already exists for $env:RELEASE_TAG."
+          }
+          $base = "target/dist/Faustx-$env:RELEASE_TAG-windows-x64"
+          gh release create $env:RELEASE_TAG "$base.zip" "$base-symbols.zip" target/dist/SHA256SUMS.txt --verify-tag --draft --generate-notes

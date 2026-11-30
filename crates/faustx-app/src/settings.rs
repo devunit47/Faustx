@@ -155,12 +155,13 @@ impl AlertSoundPaths {
     }
 }
 
-const UPDATE_REPOSITORY: Option<&str> = None;
+const UPDATE_REPOSITORY: Option<&str> = option_env!("FAUSTX_UPDATE_REPOSITORY");
 const UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct UpdateSettings {
+    // Missing fields inherit the build default, while JSON null clears it.
     pub repository: Option<String>,
     pub check_on_startup: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,7 +171,7 @@ pub struct UpdateSettings {
 impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
-            repository: None,
+            repository: valid_update_repository(UPDATE_REPOSITORY).map(str::to_owned),
             check_on_startup: true,
             previous: None,
         }
@@ -186,12 +187,7 @@ pub struct CheckedRelease {
 
 impl UpdateSettings {
     pub fn release_repository(&self) -> Option<&str> {
-        self.repository
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .or(UPDATE_REPOSITORY)
-            .filter(|name| faustx_core::releases::valid_repository(name))
+        valid_update_repository(self.repository.as_deref())
     }
 
     pub fn previous_check(&self) -> Option<&CheckedRelease> {
@@ -208,6 +204,12 @@ impl UpdateSettings {
                 now < previous.checked_at || now - previous.checked_at >= UPDATE_INTERVAL_SECS
             })
     }
+}
+
+fn valid_update_repository(repository: Option<&str>) -> Option<&str> {
+    repository
+        .map(str::trim)
+        .filter(|name| faustx_core::releases::valid_repository(name))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1135,6 +1137,36 @@ pub(crate) mod tests {
 
         fs::write(&path, serde_json::to_vec(&settings)?)?;
         assert_eq!(Settings::load(Some(&directory.0)), (saved, None));
+        Ok(())
+    }
+
+    #[test]
+    fn update_repository_uses_valid_build_default_and_honors_explicit_settings()
+    -> serde_json::Result<()> {
+        assert_eq!(valid_update_repository(None), None);
+        assert_eq!(
+            valid_update_repository(Some("  owner/repo  ")),
+            Some("owner/repo")
+        );
+        assert_eq!(
+            valid_update_repository(Some("https://github.com/owner/repo")),
+            None
+        );
+
+        let missing: Settings = serde_json::from_str("{}")?;
+        let omitted: Settings = serde_json::from_str(r#"{"updates":{}}"#)?;
+        let expected = valid_update_repository(UPDATE_REPOSITORY);
+        assert_eq!(missing.updates.release_repository(), expected);
+        assert_eq!(omitted.updates.release_repository(), expected);
+
+        for (json, expected) in [
+            (r#"{"repository":"other/project"}"#, Some("other/project")),
+            (r#"{"repository":"invalid"}"#, None),
+            (r#"{"repository":null}"#, None),
+        ] {
+            let settings: UpdateSettings = serde_json::from_str(json)?;
+            assert_eq!(settings.release_repository(), expected);
+        }
         Ok(())
     }
 
