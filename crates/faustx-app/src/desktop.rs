@@ -9,8 +9,9 @@ use std::{
 use faustx_data::GameVersion;
 use faustx_win32::{
     ChatError, ChatTarget, Command, CopyMode, ForegroundWindow, HotkeyPress, MemoryUsage,
-    OverlayWindow, Resident, app_data_directory, cursor_monitor, cursor_position, process_cpu_time,
-    process_memory, send_chat_command, trim_process_working_set, validate_hotkey_spec, write_clipboard_text,
+    OverlayWindow, Resident, app_data_directory, clipboard_sequence_number, cursor_monitor,
+    cursor_position, process_cpu_time, process_memory, read_changed_external_clipboard_text,
+    send_chat_command, trim_process_working_set, validate_hotkey_spec, write_clipboard_text,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
@@ -188,6 +189,7 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
                 observe_worker(&model, updates, cx);
             }
             if !self_test {
+                observe_trade_clipboard(&model, cx);
                 let commands = commands.clone();
                 cx.observe(&model, move |_, _| {
                     drop(commands.unbounded_send(Command::SyncToast));
@@ -356,6 +358,62 @@ fn observe_worker(
         }));
     })
     .detach();
+}
+
+fn observe_trade_clipboard(model: &Entity<Model>, cx: &mut App) {
+    let mut watcher = model
+        .read(cx)
+        .watches_copied_trade_urls()
+        .then(|| watch_trade_clipboard(model, cx));
+    cx.observe(model, move |model, cx| {
+        match (
+            model.read(cx).watches_copied_trade_urls(),
+            watcher.is_some(),
+        ) {
+            (true, false) => watcher = Some(watch_trade_clipboard(&model, cx)),
+            (false, true) => watcher = None,
+            _ => {}
+        }
+    })
+    .detach();
+}
+
+fn watch_trade_clipboard(model: &Entity<Model>, cx: &mut App) -> Task<()> {
+    let model = model.downgrade();
+    let mut previous = clipboard_sequence_number();
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        loop {
+            executor.timer(Duration::from_millis(500)).await;
+            let sequence = clipboard_sequence_number();
+            let mut copied = None;
+            if sequence != 0 && sequence != previous {
+                let ready = model.update(cx, |model, _| model.dictionary.is_some());
+                if matches!(ready, Ok(true))
+                    && let Some((current, text)) = executor
+                        .spawn(async move { read_changed_external_clipboard_text(previous) })
+                        .await
+                {
+                    previous = current;
+                    copied = text;
+                }
+            }
+            if model
+                .update(cx, |model, cx| {
+                    let expires = model.clipboard_trade.expire_feedback(Instant::now());
+                    let updated = copied
+                        .as_deref()
+                        .is_some_and(|text| model.notice_copied_trade_url(previous, text));
+                    if expires || updated {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -648,7 +706,7 @@ impl Desktop {
                     let close_model = model.clone();
                     window.on_window_should_close(cx, move |_, cx| {
                         close_model.update(cx, |model, cx| {
-                            model.workflow.dismiss_toasts();
+                            model.dismiss_toasts();
                             cx.notify();
                         });
                         false
@@ -1170,9 +1228,14 @@ fn toast_height(model: &Model) -> Option<u16> {
     let whispers =
         model.workflow.toast_whispers().count() + model.workflow.toast_purchase_replies().count();
     let live = model.workflow.toast_live_notices().count();
+    let copied_trade = model.clipboard_trade.notice.is_some();
     (model.settings.toast_notifications
-        && (whispers > 0 || live > 0 || model.workflow.chat_feedback.is_some()))
-    .then(|| toast::height(whispers, live, model.resolved_font_size()))
+        && (whispers > 0
+            || live > 0
+            || copied_trade
+            || model.clipboard_trade.feedback().is_some()
+            || model.workflow.chat_feedback.is_some()))
+    .then(|| toast::height(whispers, live, copied_trade, model.resolved_font_size()))
 }
 
 fn sync_chat_shortcuts(model: &mut Model, resident: &Resident) {
@@ -1815,7 +1878,12 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
             .update(cx, |_, window, _| {
                 let actual = window.viewport_size();
                 let width = px(f32::from(toast::width(theme::DEFAULT_FONT_SIZE)));
-                let height = px(f32::from(toast::height(count, 0, theme::DEFAULT_FONT_SIZE)));
+                let height = px(f32::from(toast::height(
+                    count,
+                    0,
+                    false,
+                    theme::DEFAULT_FONT_SIZE,
+                )));
                 (width - px(1.)..=width + px(1.)).contains(&actual.width)
                     && (height - px(1.)..=height + px(1.)).contains(&actual.height)
             })
@@ -1913,7 +1981,7 @@ mod tests {
     #[test]
     fn anchors_to_each_work_area_corner_and_scales_on_high_dpi() {
         let area = [-1280, -100, 0, 860];
-        let height = toast::height(1, 1, theme::DEFAULT_FONT_SIZE);
+        let height = toast::height(1, 1, false, theme::DEFAULT_FONT_SIZE);
         let width = toast::width(theme::DEFAULT_FONT_SIZE);
         assert_eq!(height, 156);
         for (corner, x, y) in [
@@ -1941,7 +2009,7 @@ mod tests {
             ),
             [26, 36, 168, 68]
         );
-        assert!(toast::height(30, 30, theme::DEFAULT_FONT_SIZE) <= 320);
+        assert!(toast::height(30, 30, false, theme::DEFAULT_FONT_SIZE) <= 320);
         assert_eq!(toast::width(24), 540);
     }
 

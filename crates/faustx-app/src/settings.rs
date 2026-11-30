@@ -51,6 +51,8 @@ pub struct Settings {
     pub minimize_behavior: MinimizeBehavior,
     pub position_mode: OverlayPositionMode,
     pub toast_notifications: bool,
+    #[serde(default)]
+    pub offer_copied_trade_urls: bool,
     pub live_alert_sound: bool,
     pub whisper_alert_sound: bool,
     pub toast_corner: ToastCorner,
@@ -317,6 +319,7 @@ impl Default for Settings {
             minimize_behavior: MinimizeBehavior::default(),
             position_mode: OverlayPositionMode::default(),
             toast_notifications: true,
+            offer_copied_trade_urls: false,
             live_alert_sound: true,
             whisper_alert_sound: true,
             toast_corner: ToastCorner::default(),
@@ -646,6 +649,17 @@ pub(crate) mod tests {
             assert!(settings.initial_price_pin(Some(true)));
             assert!(!settings.initial_price_pin(Some(false)));
         }
+    }
+
+    #[test]
+    fn copied_trade_url_offers_are_opt_in_for_schema_one() -> serde_json::Result<()> {
+        let mut settings: Settings = serde_json::from_str(r#"{"schema_version":1}"#)?;
+        assert!(!settings.offer_copied_trade_urls);
+        settings.offer_copied_trade_urls = true;
+        let json = serde_json::to_value(&settings)?;
+        assert_eq!(json["schema_version"], 1);
+        assert!(serde_json::from_value::<Settings>(json)?.offer_copied_trade_urls);
+        Ok(())
     }
 
     #[test]

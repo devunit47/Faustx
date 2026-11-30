@@ -509,6 +509,21 @@ impl Overlay {
                     ),
             )
             .child(
+                Switch::new("offer-copied-trade-urls")
+                    .small()
+                    .label(tr(
+                        locale,
+                        "公式 Trade URL をコピーしたら保存を提案する",
+                        "Offer to save copied official Trade URLs",
+                    ))
+                    .checked(model.settings.offer_copied_trade_urls)
+                    .disabled(!model.settings.toast_notifications)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay
+                            .update_model(cx, |model| model.set_offer_copied_trade_urls(*enabled));
+                    })),
+            )
+            .child(
                 div()
                     .flex()
                     .flex_wrap()

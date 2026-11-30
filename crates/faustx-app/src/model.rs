@@ -1,6 +1,7 @@
 #[cfg(test)]
 use faustx_data::Catalog;
 mod appraisal;
+mod clipboard_trade;
 mod currency_rates;
 mod equipment;
 #[cfg(test)]
@@ -33,13 +34,15 @@ use faustx_win32::open_url_in_browser;
 use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
 use crate::worker::{
-    Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, Output, PricesOutput,
-    SAVED_FILE, SavedAction, Search, catalog_needs_sync,
+    Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, OfficialImport, Output,
+    PricesOutput, SAVED_FILE, SavedAction, Search, catalog_needs_sync,
 };
 use crate::{
     settings::{Settings, game_key, trade_leagues},
     theme::{self, Themes},
 };
+use clipboard_trade::ClipboardTrade;
+pub(crate) use clipboard_trade::ClipboardTradeNotice;
 use currency_rates::CurrencyRates;
 pub use currency_rates::WatchPairError;
 pub use faustx_core::SavedAppraisalPreset as AppraisalPreset;
@@ -1084,6 +1087,7 @@ pub struct Model {
     jobs: Option<Jobs>,
     catalog_syncing: HashSet<GameVersion>,
     clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
+    pub clipboard_trade: ClipboardTrade,
     appraisal_requests: AppraisalRequests,
     trade_retry_at: Option<Instant>,
     pending_result: Option<PendingResult>,
@@ -1158,6 +1162,7 @@ impl Model {
             jobs,
             catalog_syncing: HashSet::new(),
             clipboard_pending: None,
+            clipboard_trade: ClipboardTrade::default(),
             appraisal_requests: AppraisalRequests::default(),
             trade_retry_at: None,
             pending_result: None,
@@ -2017,17 +2022,9 @@ impl Model {
             catalog,
         ) {
             Ok(imported) => {
-                let league = imported
-                    .league
-                    .unwrap_or_else(|| self.active_league(imported.query.game).to_owned());
                 self.save_action(SavedAction::ImportOfficial(
-                    Search {
-                        query: imported.query,
-                        league,
-                        title: imported.title,
-                        appraisal: None,
-                    },
-                    self.saved_folder.clone(),
+                    self.imported_search(imported),
+                    OfficialImport::Manual(self.saved_folder.clone()),
                 ));
             }
             Err(error) => self.status = Message::new(error, error),
@@ -2116,6 +2113,7 @@ impl Model {
         self.appraisal_requests.reference = false;
         self.workflow.stop_monitors();
         self.status = Message::new("ワーカーの接続が終了しました", "Worker disconnected");
+        self.finish_copied_trade_save(None);
     }
 
     pub fn receive(&mut self, event: Event) {
@@ -2137,6 +2135,10 @@ impl Model {
             }
             Event::Complete(result) => {
                 self.busy = false;
+                let copied_trade_result = match &result {
+                    Ok(Output::Saved { imported, .. }) => *imported,
+                    _ => None,
+                };
                 if result.is_err() && self.pending_result == Some(PendingResult::WatchedRates) {
                     self.pending_result = None;
                 }
@@ -2156,6 +2158,7 @@ impl Model {
                         format!("Operation failed · {detail}"),
                     ),
                 };
+                self.finish_copied_trade_save(copied_trade_result);
                 self.run_pending_appraisal();
             }
             Event::LeaguesSynced(game, leagues) => {
@@ -2592,6 +2595,21 @@ mod tests {
             warnings: Vec::new(),
         });
         (model, jobs)
+    }
+
+    #[test]
+    fn copied_compressed_trade_url_offers_to_save_the_search() {
+        let (mut model, _) = ready_model();
+        model.settings.toast_notifications = true;
+        model.set_offer_copied_trade_urls(true);
+
+        let url = "https://jp.pathofexile.com/trade/search/Covens/H4sIAAAAAAAC_6uuBQBDv6ajAgAAAA";
+        assert!(model.notice_copied_trade_url(1, url));
+        assert!(matches!(
+            &model.clipboard_trade.notice,
+            Some((1, ClipboardTradeNotice::Offer(search)))
+                if search.league == "Covens" && search.query.game == GameVersion::Poe1
+        ));
     }
 
     #[test]
