@@ -621,6 +621,7 @@ impl Overlay {
             appraisal: bookmark.appraisal.clone(),
         };
         let watch_id = (game, bookmark.id.clone());
+        let trade_query = bookmark.query.clone();
         let edit = bookmark.clone();
         let folder_id = folder.id.clone();
         div()
@@ -654,6 +655,31 @@ impl Overlay {
                 .primary()
                 .outline(),
             )
+            .children(model.dictionary.is_some().then(|| {
+                Self::trade_button(
+                    cx,
+                    "open-bookmark-trade",
+                    tr(locale, "公式", "Official"),
+                    move |model| {
+                        model
+                            .dictionary
+                            .as_ref()
+                            .map_or_else(String::new, |catalog| {
+                                trade_query.official_browser_url(
+                                    catalog,
+                                    model.locale,
+                                    model.active_league(game),
+                                    None,
+                                )
+                            })
+                    },
+                )
+                .tooltip(tr(
+                    locale,
+                    "選択中のリーグで公式トレードをブラウザで開く",
+                    "Open Official Trade in the browser for the selected league",
+                ))
+            }))
             .child(
                 Button::new("edit-bookmark")
                     .small()
