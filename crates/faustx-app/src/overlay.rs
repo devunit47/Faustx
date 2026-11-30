@@ -151,6 +151,7 @@ pub struct Overlay {
     roll_layout_check: Option<Rc<price::roll::LayoutCheck>>,
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
+    sound_controls: Option<preferences::SoundControls>,
     lookup_kind: Option<LookupKind>,
     return_tab: Tab,
     visible_memory: Option<MemoryUsage>,
@@ -185,26 +186,7 @@ impl Overlay {
             && let Some(native) = native
         {
             subscriptions.push(Self::observe_price_size(&model, native, cx));
-            let mut was_active = window.is_window_active();
-            subscriptions.push(
-                cx.observe_window_activation(window, move |overlay, window, _| {
-                    let active = window.is_window_active();
-                    if should_hide_on_blur(
-                        was_active,
-                        active,
-                        overlay.pinned,
-                        &mut overlay.ignore_blur_until,
-                        Instant::now(),
-                    ) {
-                        drop(
-                            overlay
-                                .commands
-                                .unbounded_send(Command::OverlayBlurred(native)),
-                        );
-                    }
-                    was_active = active;
-                }),
-            );
+            subscriptions.push(Self::observe_price_activation(native, window, cx));
         }
         for (index, input) in inputs.iter().enumerate() {
             subscriptions.push(
@@ -224,6 +206,13 @@ impl Overlay {
             .themes
             .palette(state.selected_theme_id())
             .window_border;
+        let volume = state.settings.alert_sound_volume;
+        let game = state.market.game;
+        let sound_controls = (info.surface == Surface::Main).then(|| {
+            let (controls, subscription) = preferences::SoundControls::new(volume, cx);
+            subscriptions.push(subscription);
+            controls
+        });
         let mut overlay = Self {
             inputs,
             values,
@@ -237,7 +226,7 @@ impl Overlay {
             confirming_folder: None,
             collapsed_folders: HashSet::new(),
             collapsible: CollapsibleControls::default(),
-            currency_registration: exchange::CurrencyRegistration::new(state.market.game),
+            currency_registration: exchange::CurrencyRegistration::new(game),
             model,
             native,
             frame_border: Some(frame_border),
@@ -256,6 +245,7 @@ impl Overlay {
             roll_layout_check: None,
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
+            sound_controls,
             lookup_kind: None,
             return_tab: initial_tab,
             visible_memory: None,
@@ -264,6 +254,31 @@ impl Overlay {
         let model = overlay.model.clone();
         overlay.model_changed(&model, window, cx);
         overlay
+    }
+
+    fn observe_price_activation(
+        native: OverlayWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let mut was_active = window.is_window_active();
+        cx.observe_window_activation(window, move |overlay, window, _| {
+            let active = window.is_window_active();
+            if should_hide_on_blur(
+                was_active,
+                active,
+                overlay.pinned,
+                &mut overlay.ignore_blur_until,
+                Instant::now(),
+            ) {
+                drop(
+                    overlay
+                        .commands
+                        .unbounded_send(Command::OverlayBlurred(native)),
+                );
+            }
+            was_active = active;
+        })
     }
 
     fn observe_price_size(

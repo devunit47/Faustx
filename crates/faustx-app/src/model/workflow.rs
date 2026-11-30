@@ -11,7 +11,8 @@ use faustx_core::{
 };
 
 use faustx_win32::{
-    AlertSound, ChatError, ChatShortcutIssue, Command, is_single_chat_command, play_alert_sound,
+    AlertSound, AlertSoundError, ChatError, ChatShortcutIssue, Command, is_single_chat_command,
+    mute_alert_sound,
 };
 
 use super::{Message, Model};
@@ -291,8 +292,35 @@ impl WorkflowModel {
 impl Model {
     pub fn play_notification_sound(&self, sound: AlertSound) {
         if !cfg!(test) && self.data_dir.is_some() {
-            play_alert_sound(sound);
+            sound.play(
+                self.settings.alert_sounds.get(sound),
+                self.settings.alert_sound_volume,
+            );
         }
+    }
+
+    pub fn set_alert_sound_volume(&mut self, volume: u8) {
+        let volume = volume.min(100);
+        if !cfg!(test) && volume == 0 && self.settings.alert_sound_volume != 0 {
+            mute_alert_sound();
+        }
+        self.settings.alert_sound_volume = volume;
+    }
+
+    pub fn set_alert_sound(&mut self, sound: AlertSound, path: Option<&str>) {
+        self.settings.alert_sounds.set(sound, path);
+    }
+
+    pub fn preview_alert_sound(
+        &self,
+        sound: AlertSound,
+    ) -> futures::channel::oneshot::Receiver<Result<(), AlertSoundError>> {
+        let volume = if cfg!(test) || self.data_dir.is_none() {
+            0
+        } else {
+            self.settings.alert_sound_volume
+        };
+        sound.preview(self.settings.alert_sounds.get(sound), volume)
     }
 
     pub fn set_toast_notifications(&mut self, enabled: bool) {
@@ -623,6 +651,57 @@ pub(crate) fn valid_chat_template(template: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_sound_choices_round_trip_and_preview_reports_file_errors() -> std::io::Result<()> {
+        use crate::settings::tests::TestDirectory;
+
+        let directory = TestDirectory::new()?;
+        let mut model = Model::new(None, Some(directory.0.clone()));
+        model.set_alert_sound_volume(200);
+        assert_eq!(model.settings.alert_sound_volume, 100);
+        model.set_alert_sound_volume(42);
+        for (sound, path) in
+            AlertSound::ALL
+                .into_iter()
+                .zip(["  \"listing.wav\"  ", "target.mp3", "whisper.flac"])
+        {
+            model.set_alert_sound(sound, Some(path));
+        }
+        assert_eq!(
+            model.settings.alert_sounds.get(AlertSound::LiveListing),
+            Some("listing.wav")
+        );
+        assert_eq!(
+            model.settings.alert_sounds.get(AlertSound::LiveTargetHit),
+            Some("target.mp3")
+        );
+        assert_eq!(
+            model.settings.alert_sounds.get(AlertSound::Whisper),
+            Some("whisper.flac")
+        );
+        let path = directory.0.join("preview.wav");
+        model.set_alert_sound(AlertSound::Whisper, Some(path.to_string_lossy().as_ref()));
+        let preview = |model: &Model| {
+            futures::executor::block_on(model.preview_alert_sound(AlertSound::Whisper))
+        };
+        assert_eq!(preview(&model), Ok(Err(AlertSoundError::MissingFile)));
+        std::fs::write(&path, b"invalid WAV")?;
+        assert_eq!(preview(&model), Ok(Err(AlertSoundError::Decode)));
+        model.play_notification_sound(AlertSound::Whisper);
+        assert_eq!(
+            model.settings.alert_sounds.get(AlertSound::Whisper),
+            path.to_str()
+        );
+
+        model.set_alert_sound(AlertSound::Whisper, None);
+        assert_eq!(preview(&model), Ok(Ok(())));
+        model.persist_settings();
+        let restored = Model::new(None, Some(directory.0.clone()));
+        assert_eq!(restored.settings.alert_sound_volume, 42);
+        assert_eq!(restored.settings.alert_sounds, model.settings.alert_sounds);
+        Ok(())
+    }
 
     #[test]
     fn resolves_distinct_whisper_contacts_without_using_outgoing_or_test_rows() {
