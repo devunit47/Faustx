@@ -1,3 +1,5 @@
+use std::io::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 use faustx_core::exchange::{DIVINE_METADATA, base_metadata};
@@ -481,13 +483,42 @@ impl Settings {
         match result {
             Ok(settings) => (settings, None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), None),
-            Err(error) => (
-                Self::default(),
-                Some(format!(
-                    "{FILE} · {error}. Saving is paused. Restore the settings file and restart Faustx."
-                )),
-            ),
+            Err(error) => (Self::default(), Some(format!("{FILE} · {error}"))),
         }
+    }
+
+    pub fn resume_saving(&self, directory: &Path) -> io::Result<()> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let original = fs::read(directory.join(FILE))?;
+        let stem = format!("{FILE}.broken-{timestamp}");
+        for index in 0_u64.. {
+            let name = if index == 0 {
+                stem.clone()
+            } else {
+                format!("{stem}-{index}")
+            };
+            let path = directory.join(name);
+            let mut backup = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(backup) => backup,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let result = backup.write_all(&original).and_then(|()| backup.sync_all());
+            drop(backup);
+            if let Err(error) = result {
+                drop(fs::remove_file(path));
+                return Err(error);
+            }
+            break;
+        }
+        self.save(directory)
     }
 
     pub fn save(&self, directory: &Path) -> io::Result<()> {

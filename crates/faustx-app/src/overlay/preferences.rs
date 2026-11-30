@@ -1511,9 +1511,8 @@ impl Overlay {
         let selected = model.selected_theme_id();
         let palette = cx.theme();
         let warnings = model
-            .settings_warning
+            .settings_save_warning
             .iter()
-            .chain(&model.settings_save_warning)
             .chain(&model.themes.warnings)
             .chain(&model.warnings);
         div()
@@ -1566,8 +1565,42 @@ impl Overlay {
                 ))
             }))
             .children(
+                model
+                    .settings_warning
+                    .as_ref()
+                    .map(|detail| Self::settings_recovery(locale, detail, cx)),
+            )
+            .children(
                 warnings.map(|warning| div().text_color(palette.warning).child(warning.clone())),
             )
+    }
+
+    fn settings_recovery(locale: Locale, detail: &str, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .child(div().text_color(cx.theme().warning).child(tr(
+                locale,
+                "設定を読み込めなかったため、保存を一時停止しています。",
+                "Saving is paused because settings could not be loaded.",
+            )))
+            .child(setting_hint(cx, detail.to_owned()))
+            .child(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "設定ファイルを復元して再起動するか、下のボタンで元のファイルを退避して保存を再開できます。",
+                    "Restore the settings file and restart Faustx, or back up the original and resume saving below.",
+                ),
+            ))
+            .child(Self::model_button(
+                cx,
+                "resume-settings-saving",
+                tr(locale, "既定値で保存を再開", "Resume saving with defaults"),
+                Model::resume_settings_saving,
+            ))
     }
 
     fn system_info(&self, model: &Model, cx: &Context<Self>) -> Div {

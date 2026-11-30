@@ -1361,6 +1361,27 @@ impl Model {
         self.save_settings();
     }
 
+    pub fn resume_settings_saving(&mut self) {
+        let Some(directory) = self.data_dir.as_deref() else {
+            return;
+        };
+        if self.settings_warning.is_none() {
+            return;
+        }
+        match self.settings.resume_saving(directory) {
+            Ok(()) => {
+                self.saved_settings = self.settings.clone();
+                self.settings_warning = None;
+                self.settings_save_warning = None;
+            }
+            Err(error) => {
+                let warning = format!("settings.json · {error}");
+                eprintln!("{warning}");
+                self.settings_save_warning = Some(warning);
+            }
+        }
+    }
+
     fn save_settings(&mut self) {
         if let Some(directory) = &self.data_dir
             && self.settings_warning.is_none()
@@ -4935,6 +4956,33 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path)?, original);
             assert_eq!(model.settings_warning.as_deref(), Some(warning.as_str()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn settings_recovery_preserves_original_and_saves_current_settings() -> std::io::Result<()> {
+        let directory = crate::settings::tests::TestDirectory::new()?;
+        let original = b"{ broken JSON";
+        std::fs::write(directory.0.join("settings.json"), original)?;
+        let mut model = Model::new(None, Some(directory.0.clone()));
+        model.resume_settings_saving();
+        assert!(model.settings_warning.is_none());
+        assert_eq!(
+            Settings::load(Some(&directory.0)),
+            (Settings::default(), None)
+        );
+        let backup = std::fs::read_dir(&directory.0)?
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.broken-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path())?, original);
+        model.set_grouped_listings(!model.settings.grouped_listings);
+        assert_eq!(Settings::load(Some(&directory.0)), (model.settings, None));
         Ok(())
     }
 

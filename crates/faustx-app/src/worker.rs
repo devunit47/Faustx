@@ -325,6 +325,7 @@ fn run(
         start_league_fetcher(events.clone(), &settings, fetch, replies);
     }
     let mut workflow = WorkflowWorker::new(settings.active_leagues());
+    set_selected_exchange_leagues(&mut service, &workflow.active_leagues);
     loop {
         let job = match workflow.next_timeout() {
             Some(timeout) => jobs.recv_timeout(timeout),
@@ -365,6 +366,7 @@ fn run(
                 .unbounded_send(Event::Workflow(workflow.stop_for_rate_limit(seconds)))
                 .is_ok(),
             Ok(Job::ActiveLeagues(leagues)) => {
+                set_selected_exchange_leagues(&mut service, &leagues);
                 workflow.active_leagues = leagues;
                 continue;
             }
@@ -414,6 +416,12 @@ fn load_local_stores(service: &mut CoreService, directory: &Path, warnings: &mut
     load_local(directory, RATES_FILE, warnings, |path| {
         service.load_custom_rates(path)
     });
+}
+
+fn set_selected_exchange_leagues(service: &mut CoreService, leagues: &ActiveLeagues) {
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        service.set_selected_exchange_league(game, leagues.get(game));
+    }
 }
 
 pub fn catalog_needs_sync(catalog: &dyn CatalogView, game: GameVersion) -> bool {
@@ -1014,7 +1022,6 @@ fn watched_rates(
 mod tests {
     use faustx_data::Catalog;
     use std::collections::BTreeMap;
-    use std::fs::File;
     use std::time::Duration;
 
     use super::*;
@@ -1719,6 +1726,8 @@ mod tests {
     #[test]
     fn startup_catalog_merges_both_games_without_blocking_foreground_jobs() -> io::Result<()> {
         let directory = crate::settings::tests::TestDirectory::new()?;
+        let json = directory.0.join("catalog.json");
+        fs::write(json, r#"{"schema_version":1}"#)?;
         let (started, fetching) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let (release_leagues, wait_leagues) = mpsc::channel();
@@ -1759,7 +1768,9 @@ mod tests {
         });
         assert!(matches!(
             updates.recv_timeout(timeout),
-            Ok(Event::Ready { catalog_syncing, .. }) if catalog_syncing == [GameVersion::Poe2, GameVersion::Poe1]
+            Ok(Event::Ready { dictionary, catalog_syncing, .. })
+                if catalog_syncing == [GameVersion::Poe2, GameVersion::Poe1]
+                    && dictionary.to_catalog() == Catalog::builtin_seed()
         ));
         assert_eq!(
             fetching.recv_timeout(timeout).map_err(io::Error::other)?,
@@ -1800,12 +1811,8 @@ mod tests {
                     .any(|item| item.game == game && item.name.en == name)
             );
         }
-        assert_eq!(
-            catalog.to_catalog(),
-            Catalog::read_json(io::BufReader::new(File::open(
-                directory.0.join("catalog.json")
-            )?))?
-        );
+        let reloaded = CompiledCatalog::load_or_build(&directory.0)?;
+        assert_eq!(catalog.to_catalog(), reloaded.to_catalog());
         release_leagues.send(()).map_err(io::Error::other)?;
         assert!(matches!(
             updates.recv_timeout(timeout),
