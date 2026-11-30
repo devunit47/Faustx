@@ -277,8 +277,8 @@ impl Overlay {
                 cx,
                 tr(
                     locale,
-                    "登録した Mod は、対応するアイテムの査定画面で警告として表示します。",
-                    "Registered mods appear as warnings on supported items in Price Check.",
+                    "登録済みの Mod です。登録機能は今後別の画面で提供予定です。",
+                    "These mods are registered. Registration will be available on another screen in the future.",
                 ),
             ))
             .children([Poe1, Poe2].map(|game| {

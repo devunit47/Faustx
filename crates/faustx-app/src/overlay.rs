@@ -820,6 +820,18 @@ impl Overlay {
                         })),
                 )
             })
+            // Keep Quit away from the corner so it is not mistaken for Close.
+            .when(is_main, |bar| {
+                bar.child(
+                    Button::new("quit")
+                        .small()
+                        .label(tr(locale, "終了", "Quit"))
+                        .tooltip(tr(locale, "Faustx を終了する", "Quit Faustx"))
+                        .on_click(cx.listener(|overlay, _, _, _| {
+                            drop(overlay.commands.unbounded_send(Command::Quit));
+                        })),
+                )
+            })
             .child(self.pin_button(locale, cx))
             .when(is_main, |bar| bar.child(self.minimize_button(model, cx)))
             .child(
@@ -830,20 +842,6 @@ impl Overlay {
                     .label("×")
                     .tooltip(close_label)
                     .on_click(cx.listener(|overlay, _, _, _| overlay.close())),
-            )
-            .when(
-                !self.info.tray_ready && self.info.surface == Surface::Main,
-                |bar| {
-                    bar.child(
-                        Button::new("quit")
-                            .small()
-                            .label(tr(locale, "終了", "Quit"))
-                            .tooltip(tr(locale, "Faustx を終了する", "Quit Faustx"))
-                            .on_click(cx.listener(|overlay, _, _, _| {
-                                drop(overlay.commands.unbounded_send(Command::Quit));
-                            })),
-                    )
-                },
             )
     }
 
