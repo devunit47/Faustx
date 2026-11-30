@@ -27,8 +27,8 @@ use crate::{
         toast::{self, Toast},
     },
     settings::{
-        ChatMode, MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset, SavedWindowBounds,
-        Settings, ToastCorner, WindowSizePreset,
+        ChatMode, MinimizeBehavior, OverlayPositionMode, PriceWindowHeight, PriceWindowSizePreset,
+        SavedWindowBounds, Settings, ToastCorner, WindowSizePreset,
     },
     theme, worker,
 };
@@ -1029,8 +1029,8 @@ impl Desktop {
                 if surface == Surface::Price {
                     // GPUI's initial HWND includes a non-client frame in its
                     // outer size. Apply the requested size after stripping it.
-                    let preset = cx.update(|cx| self.model.read(cx).price_window_size());
-                    resize_price_overlay(native, preset);
+                    let dimensions = cx.update(|cx| self.model.read(cx).price_window_dimensions());
+                    resize_price_overlay(native, dimensions);
                 }
                 let palette = cx.update(|cx| {
                     let model = self.model.read(cx);
@@ -1062,7 +1062,10 @@ impl Desktop {
         let settings = &self.model.read(cx).settings;
         let preferred = match surface {
             Surface::Main => settings.window_size.unwrap_or_default().size(),
-            Surface::Price => settings.price_window_size.unwrap_or_default().size(),
+            Surface::Price => settings
+                .price_window_size
+                .unwrap_or_default()
+                .size(settings.price_window_height),
         };
         let remembered = match surface {
             Surface::Main => settings.window_bounds,
@@ -1205,9 +1208,8 @@ impl Desktop {
     }
 }
 
-pub fn resize_price_overlay(native: OverlayWindow, preset: PriceWindowSizePreset) {
+pub fn resize_price_overlay(native: OverlayWindow, (width, height): (u16, u16)) {
     // SetWindowPos delivers WM_SIZE synchronously. Call outside GPUI's AppCell borrow.
-    let (width, height) = preset.dimensions();
     if let Err(error) = native.resize_in_work_area(width, height) {
         eprintln!("査定ウィンドウのサイズを設定できませんでした ({error})");
     }
@@ -1615,7 +1617,11 @@ async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         return false;
     };
     let native = open.native;
-    let size_ok = viewport_matches(open, PriceWindowSizePreset::default().size(), cx);
+    let size_ok = viewport_matches(
+        open,
+        PriceWindowSizePreset::default().size(PriceWindowHeight::Standard),
+        cx,
+    );
     let style_ok = native.is_visible_borderless_topmost();
     let inputs_ok = loaded
         && open
@@ -1644,10 +1650,7 @@ async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
             })
         });
     let roll_ok = verify_roll_slider(desktop, cx).await;
-    let Some(open) = desktop.open(Surface::Price) else {
-        return false;
-    };
-    let listing_hover_ok = Overlay::verify_listing_hover(&open.view, open.window, cx).await;
+    let listing_hover_ok = verify_listing_hover_presets(desktop, cx).await;
     let pin_ok = verify_price_watch(desktop, native, cx).await;
     cx.background_executor()
         .timer(Duration::from_millis(100))
@@ -1697,28 +1700,49 @@ async fn verify_roll_slider(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
         return false;
     };
     let mut layouts_ok = true;
-    for preset in [
-        PriceWindowSizePreset::Compact,
-        PriceWindowSizePreset::Wide,
-        PriceWindowSizePreset::Standard,
-    ] {
-        open.view
-            .update(cx, |view, cx| view.start_roll_layout_check(index, cx));
-        desktop.model.update(cx, |model, cx| {
-            model.settings.price_window_size = Some(preset);
-            cx.notify();
-        });
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
-        layouts_ok &= viewport_matches(open, preset.size(), cx)
-            && cx.update(|cx| open.view.read(cx).checked_roll_layout().is_some());
+    for preset in PriceWindowSizePreset::ALL {
+        for height in PriceWindowHeight::ALL {
+            open.view
+                .update(cx, |view, cx| view.start_roll_layout_check(index, cx));
+            desktop.model.update(cx, |model, cx| {
+                model.settings.price_window_size = Some(preset);
+                model.settings.price_window_height = height;
+                cx.notify();
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let size_ok = viewport_matches(open, preset.size(height), cx);
+            let unclipped = cx.update(|cx| open.view.read(cx).checked_roll_layout().is_some());
+            println!("price {preset:?}/{height:?}: viewport {size_ok}, roll layout {unclipped}");
+            layouts_ok &= size_ok && unclipped;
+        }
     }
     let interactions_ok = verify_roll_interaction(open, ModRow::Modifier(index), cx).await;
     println!(
         "Highwayman roll slider and unclipped heading/checkbox at all presets: {layouts_ok}, pointer and min input sync: {interactions_ok}"
     );
     layouts_ok && interactions_ok
+}
+
+async fn verify_listing_hover_presets(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let mut passed = true;
+    for preset in PriceWindowSizePreset::ALL {
+        desktop.model.update(cx, |model, cx| {
+            model.settings.price_window_size = Some(preset);
+            model.settings.price_window_height = PriceWindowHeight::Standard;
+            cx.notify();
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        passed &= viewport_matches(open, preset.size(PriceWindowHeight::Standard), cx);
+        passed &= Overlay::verify_listing_hover(&open.view, open.window, preset, cx).await;
+    }
+    passed
 }
 
 async fn verify_roll_interaction(open: &OpenOverlay, row: ModRow, cx: &mut AsyncApp) -> bool {
@@ -2087,7 +2111,7 @@ mod tests {
         assert_eq!(
             near_cursor_bounds(
                 point(px(1290.), px(940.)),
-                PriceWindowSizePreset::Standard.size(),
+                PriceWindowSizePreset::Standard.size(PriceWindowHeight::Standard),
                 area,
             ),
             rect(698., 150., 580., 900.)
@@ -2098,7 +2122,7 @@ mod tests {
             PriceWindowSizePreset::Standard,
             PriceWindowSizePreset::Wide,
         ] {
-            let preferred = preset.size();
+            let preferred = preset.size(PriceWindowHeight::Taller);
             assert_eq!(
                 near_cursor_bounds(point(px(-4.), px(700.)), preferred, small),
                 small

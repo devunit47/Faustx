@@ -289,19 +289,19 @@ impl Overlay {
         native: OverlayWindow,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        let mut current = model.read(cx).price_window_size();
+        let mut current = model.read(cx).price_window_dimensions();
         cx.observe(model, move |_, model, cx| {
-            let preset = model.read(cx).price_window_size();
-            if preset != current {
-                current = preset;
+            let dimensions = model.read(cx).price_window_dimensions();
+            if dimensions != current {
+                current = dimensions;
                 cx.spawn(async move |overlay, cx| {
                     let still_selected = overlay
                         .read_with(cx, |overlay, cx| {
-                            overlay.model.read(cx).price_window_size() == preset
+                            overlay.model.read(cx).price_window_dimensions() == dimensions
                         })
                         .unwrap_or(false);
                     if still_selected {
-                        resize_price_overlay(native, preset);
+                        resize_price_overlay(native, dimensions);
                     }
                 })
                 .detach();

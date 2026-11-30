@@ -30,8 +30,8 @@ use faustx_data::{CatalogView, builtin_currency_icon};
 use faustx_win32::{Command, CopyMode};
 use gpui_kit::{
     Anchor, AnyElement, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, anchored,
+    ParentElement, Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, anchored,
     assets::IconName,
     base::{Disableable, StyledExt},
     component::theme::ActiveTheme,
@@ -59,7 +59,10 @@ use crate::model::{
     display_base_type, display_item_name, unknown_base_type,
 };
 use crate::theme::{Palette, category_text, readable_text, tint};
-use crate::{settings::SECONDS_PER_DAY, worker::now};
+use crate::{
+    settings::{ListingCardSize, SECONDS_PER_DAY},
+    worker::now,
+};
 use bounds::{Bound, BoundInputs, FilterInput};
 use item_card::ListingItemCard;
 use listings::{ListingRow, listing_rows};
@@ -2843,7 +2846,7 @@ impl Overlay {
         }
         let offset = point(px(16.), px(16.));
         let pointer_area = Bounds::new(hover.position - offset, size(px(32.), px(32.)));
-        // The card has no interactive children or occluding hitbox, including when clamped.
+        // Keep price rows interactive even when the card overlaps them.
         Some(
             deferred(
                 anchored()
@@ -2902,7 +2905,12 @@ impl Overlay {
         }) else {
             return;
         };
-        let card = ListingItemCard::new(item, details, model.locale);
+        let card = ListingItemCard::new(
+            item,
+            details,
+            model.locale,
+            model.settings.listing_card_size,
+        );
         let visible = self
             .listing_hover
             .current
@@ -2936,6 +2944,34 @@ impl Overlay {
             }));
         })
         .detach();
+    }
+
+    fn scroll_listing_card(
+        &self,
+        id: &SharedString,
+        event: &ScrollEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !event.modifiers.control {
+            return;
+        }
+        let Some(hover) = self.listing_hover.current.as_ref().filter(|hover| {
+            hover.visible
+                && hover.id == *id
+                && self.can_hover_listing(self.model.read(cx), hover.revision)
+        }) else {
+            return;
+        };
+        let scroll = &hover.card.read(cx).scroll;
+        let max = scroll.max_offset().y;
+        if max > px(0.) {
+            let delta = event.delta.pixel_delta(window.line_height()).y;
+            let offset = (scroll.offset().y + delta).clamp(-max, px(0.));
+            scroll.set_offset(point(px(0.), offset));
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn price_results(
@@ -3093,6 +3129,9 @@ impl Overlay {
                             });
                         })),
                 )
+                .when(!grouped, |row| {
+                    row.child(Self::listing_card_size_controls(model, cx))
+                })
                 .when(excluded > 0, |row| {
                     row.child(
                         hint(
@@ -3106,6 +3145,31 @@ impl Overlay {
                     )
                 })
             })
+    }
+
+    fn listing_card_size_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        segment(cx)
+            .child(hint(cx, tr(locale, "カード", "Card")).pl_1().text_xs())
+            .children(
+                [
+                    (ListingCardSize::Small, "listing-card-small", tr(locale, "小", "S")),
+                    (ListingCardSize::Medium, "listing-card-medium", tr(locale, "中", "M")),
+                    (ListingCardSize::Large, "listing-card-large", tr(locale, "大", "L")),
+                ]
+                .map(|(size, id, label)| {
+                    Self::model_button(cx, id, label, move |model| {
+                        model.settings.listing_card_size = size;
+                    })
+                    .ghost()
+                    .highlight_selected(model.settings.listing_card_size == size)
+                    .tooltip(tr(
+                        locale,
+                        "価格行のカードが長いときは、行にカーソルを置いて Ctrl＋ホイールでスクロール",
+                        "For long cards, hover the price row and scroll with Ctrl + mouse wheel",
+                    ))
+                }),
+            )
     }
 
     fn set_listing_grouping(&mut self, grouped: bool, cx: &mut Context<Self>) {
@@ -3220,8 +3284,12 @@ fn attach_listing_actions(
                 }))
         })
         .when(listing.first_detailed_item().is_some(), |row| {
+            let scroll_id = listing_id.clone();
             row.on_hover(cx.listener(move |overlay, hovered, window, cx| {
                 overlay.listing_hover_changed(&listing_id, revision, *hovered, window, cx);
+            }))
+            .on_scroll(cx.listener(move |overlay, event, window, cx| {
+                overlay.scroll_listing_card(&scroll_id, event, window, cx);
             }))
         });
     div().id(("listing-results", revision)).child(row)
