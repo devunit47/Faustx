@@ -119,6 +119,7 @@ struct CollapsibleControls {
     whisper_path_expanded: bool,
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent UI states that can be active together.
 pub struct Overlay {
     inputs: [Entity<InputState>; FIELDS],
     values: [SharedString; FIELDS],
@@ -151,6 +152,7 @@ pub struct Overlay {
     roll_layout_check: Option<Rc<price::roll::LayoutCheck>>,
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
+    browsing_client_log: bool,
     lookup_kind: Option<LookupKind>,
     return_tab: Tab,
     visible_memory: Option<MemoryUsage>,
@@ -256,6 +258,7 @@ impl Overlay {
             roll_layout_check: None,
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
+            browsing_client_log: false,
             lookup_kind: None,
             return_tab: initial_tab,
             visible_memory: None,
@@ -308,7 +311,7 @@ impl Overlay {
             "",
             "1.5",
             "Divine Orb / 神のオーブ",
-            r"C:\…\logs\Client.txt",
+            "",
             faustx_win32::DEFAULT_PINNED_HOTKEY,
             faustx_win32::DEFAULT_UNPINNED_HOTKEY,
             theme::DEFAULT_FONT_FAMILY,
