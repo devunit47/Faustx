@@ -198,10 +198,8 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
         price_range: options.price_range,
         influences: options.influences.clone(),
         stats,
-        base_type: (english
-            && !item.base_type.is_empty()
-            && !matches!(item.rarity, ItemRarity::Unique | ItemRarity::Magic))
-        .then(|| item.base_type.clone()),
+        base_type: (english && !item.base_type.is_empty() && item.rarity != ItemRarity::Magic)
+            .then(|| item.base_type.clone()),
         name: (english && item.rarity == ItemRarity::Unique).then(|| item.name.clone()),
     }
 }
@@ -302,23 +300,29 @@ impl TradeQuery {
             "stats": self.stat_groups()
         });
         if let Some(item) = item {
-            let option = item.trade_type.unwrap_or(item.name.en);
-            let selector = item.discriminator.as_ref().map_or_else(
-                || json!(option),
-                |disc| json!({ "option": option, "discriminator": disc }),
-            );
-            let key = if item.kind == ItemKind::Unique {
-                "name"
-            } else {
-                "type"
+            let selector = |option: &str| {
+                item.discriminator.map_or_else(
+                    || json!(option),
+                    |disc| json!({ "option": option, "discriminator": disc }),
+                )
             };
-            query[key] = selector;
+            let primary = selector(item.trade_type.unwrap_or(item.name.en));
+            if item.kind == ItemKind::Unique {
+                query["name"] = primary;
+                if let Some(base) = item.base_type.filter(|base| !base.en.trim().is_empty()) {
+                    query["type"] = selector(base.en);
+                }
+            } else {
+                query["type"] = primary;
+            }
         } else if let Some(currency) = self.catalog_currency(catalog) {
             query["type"] = json!(currency.name.en);
-        } else if let Some(name) = &self.name {
-            query["name"] = json!(name);
-        } else if let Some(base) = &self.base_type {
-            query["type"] = json!(base);
+        } else {
+            for (key, value) in [("name", &self.name), ("type", &self.base_type)] {
+                if let Some(value) = value.as_deref().filter(|value| !value.trim().is_empty()) {
+                    query[key] = json!(value);
+                }
+            }
         }
         if let Some(category) = self
             .category
@@ -433,26 +437,48 @@ impl TradeQuery {
     }
 
     fn localize_selector(&self, catalog: &dyn CatalogView, query: &mut Value) -> bool {
-        let is_name = query.get("name").is_some();
-        let Some(selector) = query.get_mut(if is_name { "name" } else { "type" }) else {
+        let keys = ["name", "type"];
+        if keys.iter().all(|key| query.get(*key).is_none()) {
             return true;
-        };
-        let japanese = if let Some(entry) = self.catalog_item(catalog) {
-            Some(entry.trade_type.unwrap_or(entry.name.ja))
-        } else if let Some(entry) = self.catalog_currency(catalog) {
-            Some(entry.name.ja)
+        }
+        let item = self.catalog_item(catalog);
+        let currency = if item.is_none() {
+            self.catalog_currency(catalog)
         } else {
-            selector
-                .as_str()
-                .and_then(|english| self.translate_raw_selector(catalog, english, is_name))
+            None
         };
-        let Some(japanese) = japanese.filter(|name| !name.trim().is_empty()) else {
-            return false;
-        };
-        if let Some(option) = selector.get_mut("option") {
-            *option = json!(japanese);
-        } else {
-            *selector = json!(japanese);
+        let mut translations = [None; 2];
+        for (key, translation) in keys.into_iter().zip(&mut translations) {
+            let Some(selector) = query.get(key) else {
+                continue;
+            };
+            let japanese = if let Some(entry) = item {
+                if entry.kind == ItemKind::Unique && key == "type" {
+                    entry.base_type.map(|base| base.ja)
+                } else {
+                    Some(entry.trade_type.unwrap_or(entry.name.ja))
+                }
+            } else if let Some(entry) = currency {
+                Some(entry.name.ja)
+            } else {
+                crate::trade_import::selector(selector).and_then(|english| {
+                    self.translate_raw_selector(catalog, english, key == "name")
+                })
+            };
+            let Some(japanese) = japanese.filter(|name| !name.trim().is_empty()) else {
+                return false;
+            };
+            *translation = Some(japanese);
+        }
+        for (key, japanese) in keys.into_iter().zip(translations) {
+            if let Some(japanese) = japanese {
+                let selector = &mut query[key];
+                if let Some(option) = selector.get_mut("option") {
+                    *option = json!(japanese);
+                } else {
+                    *selector = json!(japanese);
+                }
+            }
         }
         true
     }
@@ -946,13 +972,37 @@ mod tests {
                 GameVersion::Poe1 => "二つ石の指輪",
                 GameVersion::Poe2 => "ツーストーンリング",
             };
-            for (english, key, selector) in [
-                ("Two-Stone Ring", "type", json!(ring)),
-                ("Mageblood", "name", json!("メイジブラッド")),
+            let (mageblood_base, headhunter_base) = match game {
+                GameVersion::Poe1 => (
+                    ("Heavy Belt", "ヘビーベルト"),
+                    ("Leather Belt", "革のベルト"),
+                ),
+                GameVersion::Poe2 => (
+                    ("Utility Belt", "実用的なベルト"),
+                    ("Heavy Belt", "ヘビーベルト"),
+                ),
+            };
+            for (english, selectors_en, selectors_ja) in [
+                (
+                    "Two-Stone Ring",
+                    json!({"type": "Two-Stone Ring"}),
+                    json!({"type": ring}),
+                ),
+                (
+                    "Mageblood",
+                    json!({"name": "Mageblood", "type": mageblood_base.0}),
+                    json!({"name": "メイジブラッド", "type": mageblood_base.1}),
+                ),
                 (
                     "Headhunter",
-                    "name",
-                    json!({"option": "ヘッドハンター", "discriminator": "variant"}),
+                    json!({
+                        "name": {"option": "Headhunter", "discriminator": "variant"},
+                        "type": {"option": headhunter_base.0, "discriminator": "variant"},
+                    }),
+                    json!({
+                        "name": {"option": "ヘッドハンター", "discriminator": "variant"},
+                        "type": {"option": headhunter_base.1, "discriminator": "variant"},
+                    }),
                 ),
             ] {
                 let item = catalog
@@ -962,7 +1012,17 @@ mod tests {
                     .unwrap();
                 query.item_identity = Some(item.id.clone());
                 let mut expected = query.to_official_payload(&catalog);
-                expected["query"][key] = selector;
+                for key in ["name", "type"] {
+                    assert_eq!(expected["query"].get(key), selectors_en.get(key));
+                }
+                assert_eq!(
+                    query.official_browser_url(&catalog, Locale::En, "A/B League", None),
+                    official_trade_query_url(game, Locale::En, "A/B League", &expected),
+                );
+                expected["query"]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(selectors_ja.as_object().unwrap().clone());
                 assert_eq!(
                     query.official_browser_url(&catalog, Locale::Ja, "A/B League", Some("www-id")),
                     official_trade_query_url(game, Locale::Ja, "A/B League", &expected),
@@ -1024,6 +1084,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn browser_links_keep_both_english_selectors_if_a_unique_translation_is_missing() {
+        let mut catalog = Catalog::builtin_seed();
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            let item = catalog
+                .items
+                .iter_mut()
+                .find(|entry| entry.game == game && entry.name.en == "Headhunter")
+                .unwrap();
+            item.discriminator = Some("variant".into());
+            let original = item.clone();
+            let mut query: TradeQuery = serde_json::from_str(OLD_QUERY).unwrap();
+            query.game = game;
+            query.item_identity = Some(original.id.clone());
+            let expected = query.to_official_payload(&catalog);
+
+            for missing_name in [true, false] {
+                let item = catalog
+                    .items
+                    .iter_mut()
+                    .find(|item| item.id == original.id && item.game == game)
+                    .unwrap();
+                *item = original.clone();
+                if missing_name {
+                    item.name.ja.clear();
+                } else {
+                    item.base_type.as_mut().unwrap().ja.clear();
+                }
+                assert_eq!(
+                    query.official_browser_url(&catalog, Locale::Ja, "Standard", None),
+                    official_trade_query_url(game, Locale::En, "Standard", &expected),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uncatalogued_english_unique_keeps_both_selectors_and_localizes_them_together() {
+        let item = crate::parse_item_text(
+            "Item Class: Belts\nRarity: Unique\nHeadhunter\nLeather Belt",
+            &Catalog::default(),
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        let mut query = build_trade_query(&item, &QueryOptions::default());
+        assert!(query.item_identity.is_none());
+        assert_eq!(query.name.as_deref(), Some("Headhunter"));
+        assert_eq!(query.base_type.as_deref(), Some("Leather Belt"));
+
+        let catalog = Catalog::builtin_seed();
+        let mut expected = query.to_official_payload(&catalog);
+        assert_eq!(expected["query"]["name"], "Headhunter");
+        assert_eq!(expected["query"]["type"], "Leather Belt");
+        expected["query"]["name"] = json!("ヘッドハンター");
+        expected["query"]["type"] = json!("革のベルト");
+        assert_eq!(
+            query.official_browser_url(&catalog, Locale::Ja, "Standard", None),
+            official_trade_query_url(query.game, Locale::Ja, "Standard", &expected),
+        );
+
+        query.base_type = Some("An Uncatalogued Belt".into());
+        assert_eq!(
+            query.official_browser_url(&catalog, Locale::Ja, "Standard", None),
+            official_trade_query_url(
+                query.game,
+                Locale::En,
+                "Standard",
+                &query.to_official_payload(&catalog),
+            ),
+        );
     }
 
     #[test]

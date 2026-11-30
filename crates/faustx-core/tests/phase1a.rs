@@ -178,7 +178,7 @@ fn parses_poe2_bilingual_unique_and_rune_copies() {
             .build_query(&item, &QueryOptions::default())
             .to_official_payload(&catalog);
         assert_eq!(payload["query"]["name"], "Ingenuity");
-        assert!(payload["query"].get("type").is_none());
+        assert_eq!(payload["query"]["type"], "Utility Belt");
         assert_eq!(payload["query"]["stats"][0]["filters"], json!([]));
     }
 }

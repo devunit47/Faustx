@@ -1867,7 +1867,7 @@ impl Model {
         if !self.can_submit() {
             return;
         }
-        let prices = matches!(job, Job::Prices(..) | Job::LookupSearch(..));
+        let prices = matches!(job, Job::Prices(..));
         if self
             .jobs
             .as_ref()
@@ -2090,14 +2090,10 @@ impl Model {
         self.submit(Job::Prices(search, self.locale), searching());
     }
 
-    pub fn search_lookup(&mut self, hit: LookupHit) {
-        if self.can_submit() {
-            self.set_item(None);
-            self.submit(
-                Job::LookupSearch(hit, self.market.league.clone(), self.locale),
-                searching(),
-            );
-        }
+    pub fn lookup_browser_url(&self, hit: &LookupHit) -> Option<String> {
+        let catalog = self.dictionary.as_ref()?;
+        let query = faustx_core::query_from_lookup_hit(hit, catalog)?;
+        Some(query.official_browser_url(catalog, self.locale, self.active_league(hit.game), None))
     }
 
     pub fn save_lookup(&mut self, hit: LookupHit) {
@@ -2977,6 +2973,99 @@ mod tests {
             ClipboardLoad::Ignored
         );
         assert!(model.status.text(Locale::En).contains("missing item name"));
+    }
+
+    #[test]
+    fn lookup_browser_url_uses_hit_game_league_and_localized_filters() {
+        use faustx_core::trade_import::parse_trade_import;
+        use faustx_data::{LookupKind, LookupRequest};
+
+        let (mut model, _) = ready_model();
+        model.market = MarketScope {
+            game: GameVersion::Poe1,
+            league: "Current League".into(),
+        };
+        model
+            .settings
+            .leagues
+            .insert(game_key(GameVersion::Poe2).into(), "Other League".into());
+        model.settings.saved_trade_status = TradeStatus::Any;
+        let service = CoreService::default();
+
+        for (game, path, league) in [
+            (GameVersion::Poe1, "trade/search", "Current League"),
+            (GameVersion::Poe2, "trade2/search/poe2", "Other League"),
+        ] {
+            for (kind, name, japanese) in [
+                (LookupKind::Item, "Headhunter", "ヘッドハンター"),
+                (LookupKind::Currency, "Divine Orb", "神のオーブ"),
+                (LookupKind::Stat, "maximum Life", ""),
+            ] {
+                let hit = service
+                    .lookup_cross_locale(&LookupRequest {
+                        query: name.into(),
+                        game: Some(game),
+                        kind: Some(kind),
+                        limit: Some(1),
+                    })
+                    .remove(0);
+                for (locale, host, selector) in
+                    [(Locale::Ja, "jp", japanese), (Locale::En, "www", name)]
+                {
+                    model.locale = locale;
+                    let url = model.lookup_browser_url(&hit).unwrap();
+                    let page = format!(
+                        "https://{host}.pathofexile.com/{path}/{}?q=",
+                        league.replace(' ', "%20")
+                    );
+                    assert!(url.starts_with(&page), "{url}");
+                    let parsed =
+                        parse_trade_import(&url, model.market.game, locale, service.catalog())
+                            .unwrap();
+                    assert_eq!(parsed.league.as_deref(), Some(league));
+                    assert_eq!(parsed.query.game, game);
+                    let payload = parsed.query.raw_official_payload.unwrap();
+                    let query = &payload["query"];
+                    assert_eq!(query["status"]["option"], "available");
+                    match kind {
+                        LookupKind::Item => {
+                            assert_eq!(query["name"], selector);
+                            let base = match (game, locale) {
+                                (GameVersion::Poe1, Locale::Ja) => "革のベルト",
+                                (GameVersion::Poe1, Locale::En) => "Leather Belt",
+                                (GameVersion::Poe2, Locale::Ja) => "ヘビーベルト",
+                                (GameVersion::Poe2, Locale::En) => "Heavy Belt",
+                            };
+                            assert_eq!(query["type"], base);
+                        }
+                        LookupKind::Currency => assert_eq!(query["type"], selector),
+                        LookupKind::Stat => {
+                            assert_eq!(query["stats"][0]["filters"][0]["id"], hit.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_browser_url_requires_dictionary_and_trade_selector() {
+        use faustx_data::{LookupKind, LookupRequest};
+
+        let service = CoreService::default();
+        let mut hit = service
+            .lookup_cross_locale(&LookupRequest {
+                query: "Headhunter".into(),
+                game: Some(GameVersion::Poe1),
+                kind: Some(LookupKind::Item),
+                limit: Some(1),
+            })
+            .remove(0);
+        assert_eq!(Model::new(None, None).lookup_browser_url(&hit), None);
+
+        let (model, _) = ready_model();
+        hit.id = "stale-id".into();
+        assert_eq!(model.lookup_browser_url(&hit), None);
     }
 
     #[test]

@@ -83,7 +83,6 @@ pub enum Job {
         currency_ids: BTreeSet<String>,
         force_sync: bool,
     },
-    LookupSearch(LookupHit, String, Locale),
     LookupSave(LookupHit, String, Locale, Option<String>),
     Saved(SavedAction),
     History(HistoryAction),
@@ -584,10 +583,6 @@ fn execute(
                 (false, false) => service.resolve_reference_price(&market, target, false),
             };
             Ok(Output::ReferencePrice(price))
-        }
-        Job::LookupSearch(hit, league, locale) => {
-            let search = lookup_search(service, &hit, league, locale)?;
-            prices(service, directory, search, locale)
         }
         Job::LookupSave(hit, league, locale, folder) => {
             let search = lookup_search(service, &hit, league, locale)?;

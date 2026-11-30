@@ -25,7 +25,7 @@ use gpui_kit::{
     assets::IconName,
     base::{Disableable, InteractiveElementExt, Selectable, StyledExt},
     component::{
-        Sizable,
+        Icon, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
         scroll::ScrollableElement,
@@ -1226,7 +1226,8 @@ impl Overlay {
             };
             return card.child(section_body().child(hint(cx, empty)));
         }
-        let disabled = !model.can_submit() || self.is_composing(Field::Lookup);
+        let composing = self.is_composing(Field::Lookup);
+        let save_disabled = !model.can_submit() || composing;
         card.child(lookup_columns(
             table_header_row(palette),
             div().child(tr(locale, "種別", "Type")),
@@ -1236,23 +1237,43 @@ impl Overlay {
             div().text_right().child(tr(locale, "操作", "Actions")),
         ))
         .children(hits.into_iter().enumerate().map(|(index, hit)| {
-            let search_hit = hit.clone();
+            let trade_hit = hit.clone();
             let save_hit = hit.clone();
             let actions = div()
                 .flex()
                 .justify_end()
                 .gap_1()
                 .child(
-                    Button::new(("lookup-search", index))
+                    Button::new(("lookup-trade", index))
                         .small()
                         .primary()
                         .outline()
-                        .label(tr(locale, "検索", "Search"))
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |overlay, _, window, cx| {
-                            overlay
-                                .update_model(cx, |model| model.search_lookup(search_hit.clone()));
-                            overlay.show_appraisal(window, cx);
+                        .label(tr(locale, "公式トレード", "Official Trade"))
+                        .child(Icon::new(IconName::ExternalLink).small())
+                        .tooltip(tr(
+                            locale,
+                            "公式トレードをブラウザで開く",
+                            "Open Official Trade in the browser",
+                        ))
+                        .disabled(composing)
+                        .on_click(cx.listener(move |overlay, _, _, cx| {
+                            let Some(url) = overlay.model.read(cx).lookup_browser_url(&trade_hit)
+                            else {
+                                overlay.model.update(cx, |model, cx| {
+                                    model.status = Message::new(
+                                        "この項目の公式トレード検索条件がありません。",
+                                        "No Official Trade search filter is available for this entry.",
+                                    );
+                                    cx.notify();
+                                });
+                                return;
+                            };
+                            overlay.preserve_on_next_blur();
+                            let model = overlay.model.downgrade();
+                            cx.spawn(async move |_, cx| {
+                                Model::open_trade_url(model, url, cx).await;
+                            })
+                            .detach();
                         })),
                 )
                 .child(
@@ -1262,7 +1283,7 @@ impl Overlay {
                         tr(locale, "保存", "Save"),
                         move |model| model.save_lookup(save_hit.clone()),
                     )
-                    .disabled(disabled),
+                    .disabled(save_disabled),
                 );
             lookup_row(catalog, &hit, locale, palette, actions)
         }))
@@ -1387,7 +1408,7 @@ fn lookup_columns(row: Div, kind: Div, ja: Div, en: Div, detail: Div, actions: D
         .child(ja.flex_1().min_w_0().truncate())
         .child(en.flex_1().min_w_0().truncate())
         .child(detail.w(px(72.)).flex_shrink_0().truncate())
-        .child(actions.w(px(108.)).flex_shrink_0())
+        .child(actions.w(px(196.)).flex_shrink_0())
 }
 
 fn lookup_row(
