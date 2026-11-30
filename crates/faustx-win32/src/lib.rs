@@ -20,7 +20,10 @@ mod window;
 #[cfg(windows)]
 pub use browser::open_url_in_browser;
 #[cfg(windows)]
-pub use clipboard::{clipboard_sequence_number, read_clipboard_text, write_clipboard_text};
+pub use clipboard::{
+    clipboard_sequence_number, read_changed_external_clipboard_text, read_clipboard_text,
+    write_clipboard_text,
+};
 #[cfg(windows)]
 pub use input::{
     ChatError, ChatTarget, CopyMode, HotkeyPress, cursor_position, is_single_chat_command,
@@ -36,6 +39,7 @@ pub use sound::{AlertSound, play_alert_sound};
 #[cfg(windows)]
 pub use window::{
     ForegroundWindow, OverlayWindow, cursor_monitor, process_cpu_time, process_memory,
+    trim_process_working_set,
 };
 
 /// Resolves the application data directory without creating it.

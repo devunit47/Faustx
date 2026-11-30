@@ -1,7 +1,8 @@
 use faustx_core::{
     BookmarkPatch, SavedTradeBookmark, SavedTradeFolder, TargetPrice, TargetPricePatch,
+    trade_conditions::ConditionEdits,
 };
-use faustx_data::normalize;
+use faustx_data::{CatalogView, normalize};
 use gpui_kit::{
     Context, Div, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
     Window,
@@ -19,9 +20,10 @@ use gpui_kit::{
 };
 
 use super::{
-    Field, Overlay, SavedView, SelectionButton, active_palette, command_card, game_label, hint,
-    kind_tag, pill_badge, preview, section_body, section_card, section_header, segment, sub_card,
-    tr,
+    Field, Overlay, SavedView, SelectionButton, active_palette, command_card,
+    conditions::{ConditionDraft, ConditionEditor},
+    game_label, hint, kind_tag, pill_badge, preview, section_body, section_card, section_header,
+    segment, sub_card, tr,
 };
 use crate::{
     model::Model,
@@ -44,6 +46,8 @@ pub(super) struct BookmarkEdit {
     folder: Option<String>,
     follow_league: bool,
     alert_only_under_target: bool,
+    pub(super) conditions: Option<ConditionDraft>,
+    condition_error: Option<&'static str>,
 }
 
 impl Overlay {
@@ -607,9 +611,15 @@ impl Overlay {
                 .disabled(!model.can_submit()),
             )
             .child(
-                Self::replay_button(cx, "search-bookmark", search, model)
-                    .primary()
-                    .outline(),
+                Self::replay_button(
+                    cx,
+                    "search-bookmark",
+                    search,
+                    Some(bookmark.id.clone()),
+                    model,
+                )
+                .primary()
+                .outline(),
             )
             .child(
                 Button::new("edit-bookmark")
@@ -712,6 +722,20 @@ impl Overlay {
         self.bookmark_edit.folder = Some(folder_id.to_owned());
         self.bookmark_edit.follow_league = bookmark.follow_active_league;
         self.bookmark_edit.alert_only_under_target = bookmark.alert_only_under_target;
+        self.bookmark_edit.conditions = if bookmark.query.raw_official_payload.is_some() {
+            let catalog = self.model.read(cx).dictionary.clone();
+            ConditionDraft::for_official_query(
+                &bookmark.query,
+                catalog
+                    .as_deref()
+                    .map(|catalog| catalog as &dyn CatalogView),
+                window,
+                cx,
+            )
+        } else {
+            Some(ConditionDraft::for_query(&bookmark.query, window, cx))
+        };
+        self.bookmark_edit.condition_error = None;
         self.update_model(cx, |model| {
             model.editing_bookmark = Some(bookmark.id.clone());
         });
@@ -746,8 +770,8 @@ impl Overlay {
                         tr(locale, "タグ（カンマ区切り）", "Tags (comma-separated)"),
                         tr(locale, "メモ", "Note"),
                         tr(locale, "目標価格メモ", "Target price note"),
-                        tr(locale, "目標価格の上限", "Target amount"),
-                        tr(locale, "目標価格の通貨", "Target currency"),
+                        tr(locale, "通知の目標価格（上限）", "Alert target price (max)"),
+                        tr(locale, "通知の目標価格の通貨", "Alert target currency"),
                     ])
                     .map(|(field, label)| self.labeled_input(cx, field, label)),
             )
@@ -774,36 +798,72 @@ impl Overlay {
                         }),
                 ),
             )
+            .children(
+                self.bookmark_edit
+                    .conditions
+                    .as_ref()
+                    .map(|draft| draft.render(ConditionEditor::Bookmark, bookmark.game, model, cx)),
+            )
+            .children(
+                self.bookmark_edit
+                    .condition_error
+                    .map(|error| hint(cx, error)),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Self::model_button(
-                            cx,
-                            "apply-bookmark",
-                            tr(locale, "変更を保存", "Save changes"),
-                            move |model| {
-                                model.save_action(SavedAction::Edit(id.clone(), patch.clone()));
-                            },
-                        )
-                        .disabled(
-                            !model.can_submit()
-                                || price.is_none()
-                                || self.value(Field::BookmarkTitle).trim().is_empty()
-                                || EDIT_FIELDS
-                                    .into_iter()
-                                    .any(|field| self.is_composing(field)),
-                        ),
+                        Button::new("apply-bookmark")
+                            .small()
+                            .label(tr(locale, "変更を保存", "Save changes"))
+                            .on_click(cx.listener(move |overlay, _, window, cx| {
+                                overlay.save_bookmark_edit(&id, patch.clone(), window, cx);
+                            }))
+                            .disabled(
+                                !model.can_submit()
+                                    || price.is_none()
+                                    || self.value(Field::BookmarkTitle).trim().is_empty()
+                                    || EDIT_FIELDS
+                                        .into_iter()
+                                        .any(|field| self.is_composing(field)),
+                            ),
                     )
-                    .child(Self::model_button(
-                        cx,
-                        "cancel-bookmark",
-                        tr(locale, "キャンセル", "Cancel"),
-                        |model| model.editing_bookmark = None,
-                    )),
+                    .child(
+                        Button::new("cancel-bookmark")
+                            .small()
+                            .label(tr(locale, "キャンセル", "Cancel"))
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                overlay.bookmark_edit = BookmarkEdit::default();
+                                overlay.update_model(cx, |model| model.editing_bookmark = None);
+                            })),
+                    ),
             )
+    }
+
+    fn save_bookmark_edit(
+        &mut self,
+        id: &str,
+        patch: BookmarkPatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edits = match &self.bookmark_edit.conditions {
+            Some(draft) => {
+                let Some(edits) = draft.edits(window, cx) else {
+                    return;
+                };
+                edits
+            }
+            None => ConditionEdits::default(),
+        };
+        let mut result = Ok(());
+        self.update_model(cx, |model| {
+            result = model.save_bookmark_edit(id, patch, &edits);
+        });
+        self.bookmark_edit.condition_error = result.err();
+        cx.notify();
     }
 
     fn bookmark_patch(&self, price: Option<TargetPricePatch>) -> BookmarkPatch {
@@ -838,6 +898,10 @@ impl Overlay {
     fn bookmark_options(&self, model: &Model, valid_price: bool, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         div().flex().flex_col().gap_2()
+            .child(hint(cx, tr(locale,
+                "通知の目標価格は検索条件には影響しません。",
+                "The alert target price does not affect the search query."
+            )))
             .children((!valid_price).then(|| hint(cx, tr(locale,
                 "目標価格を設定するには正の数値と通貨を入力してください。両方を空にすると解除します。",
                 "Enter a positive amount and a currency. Clear both fields to remove the target."
@@ -850,7 +914,7 @@ impl Overlay {
                     cx.notify();
                 })))
             .child(Switch::new("alert-only-under-target").small()
-                .label(tr(locale, "目標価格以下のみ通知", "Notify only at or below target"))
+                .label(tr(locale, "ライブサーチで目標価格以下のみ通知", "Live search alerts only at or below target"))
                 .checked(self.bookmark_edit.alert_only_under_target)
                 .on_change(cx.listener(|overlay, enabled, _, cx| {
                     overlay.bookmark_edit.alert_only_under_target = *enabled;

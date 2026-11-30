@@ -1,4 +1,7 @@
+#[cfg(test)]
+use faustx_data::Catalog;
 mod appraisal;
+mod clipboard_trade;
 mod currency_rates;
 mod equipment;
 #[cfg(test)]
@@ -14,29 +17,32 @@ use std::{
 };
 
 use equipment::{EquipmentRow, equipment_rows};
+#[cfg(test)]
+use faustx_core::SavedTradeFolder;
 use faustx_core::{
-    FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope,
-    ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
-    SavedAppraisalQueryShape, SavedTradeStore, StatKind, TradeQuery, TradeStatus,
-    build_trade_query, compare_items, official_trade_url, parse_item_text,
+    BookmarkPatch, FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale,
+    MarketScope, ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
+    SavedAppraisalQueryShape, SavedTradeBookmark, SavedTradeStore, StatKind, TradeQuery,
+    TradeStatus, build_trade_query, compare_items, official_trade_url, parse_item_text,
     query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
+    trade_conditions::{ConditionEdits, ConditionField, apply_edits},
 };
-#[cfg(test)]
-use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
-use faustx_data::Catalog;
+use faustx_data::CatalogView;
 use faustx_win32::open_url_in_browser;
 use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
 use crate::worker::{
-    Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, Output, PricesOutput,
-    SAVED_FILE, SavedAction, Search, catalog_needs_sync,
+    Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, OfficialImport, Output,
+    PricesOutput, SAVED_FILE, SavedAction, Search, catalog_needs_sync,
 };
 use crate::{
     settings::{Settings, game_key, trade_leagues},
     theme::{self, Themes},
 };
+use clipboard_trade::ClipboardTrade;
+pub(crate) use clipboard_trade::ClipboardTradeNotice;
 use currency_rates::CurrencyRates;
 pub use currency_rates::WatchPairError;
 pub use faustx_core::SavedAppraisalPreset as AppraisalPreset;
@@ -308,7 +314,7 @@ fn is_flask_automation(text: &str) -> bool {
 
 fn hide_aggregated_modifiers(
     item: &ParsedItem,
-    catalog: Option<&Catalog>,
+    catalog: Option<&dyn CatalogView>,
     mod_hidden: &mut [Option<HiddenModReason>],
 ) {
     let Some(catalog) = catalog else { return };
@@ -324,17 +330,16 @@ fn hide_aggregated_modifiers(
             _ => continue,
         };
         let Some(rule) = catalog
-            .pseudo_rules
-            .iter()
+            .pseudo_rules()
             .find(|rule| rule.game == item.game && rule.pseudo_stat_id == pseudo.stat_id)
         else {
             continue;
         };
-        let mut contributors = item
-            .modifiers
-            .iter()
-            .enumerate()
-            .filter(|(_, modifier)| modifier.pseudo_contribution(rule).is_some());
+        let mut contributors = item.modifiers.iter().enumerate().filter(|(_, modifier)| {
+            modifier
+                .pseudo_contribution_with(|id| rule.weight_for(id))
+                .is_some()
+        });
         let (Some(first), Some(second)) = (contributors.next(), contributors.next()) else {
             continue;
         };
@@ -374,6 +379,30 @@ fn parse_bound(text: &str) -> Result<Option<f64>, std::num::ParseFloatError> {
     } else {
         text.parse().map(Some)
     }
+}
+
+fn edit_search_price(query: &mut TradeQuery, edits: &ConditionEdits) -> Result<(), &'static str> {
+    use ConditionField::{Max, Min, Option as Currency};
+
+    let parse = |field, current| match edits.price.get(&field) {
+        Some(text) => parse_bound(text.as_deref().unwrap_or_default())
+            .map_err(|_| "検索価格に有限の数値を入力してください / Enter a finite search price."),
+        None => Ok(current),
+    };
+    let range = RangeFilter {
+        min: parse(Min, query.price_range.min)?,
+        max: parse(Max, query.price_range.max)?,
+    };
+    if !range.is_valid_price() {
+        return Err(
+            "検索価格は 0 以上の有限値で、最小値は最大値以下にしてください / Enter finite nonnegative search prices with Min ≤ Max.",
+        );
+    }
+    query.price_range = range;
+    if let Some(currency) = edits.price.get(&Currency) {
+        query.price_currency.clone_from(currency);
+    }
+    Ok(())
 }
 
 impl ModBounds {
@@ -429,7 +458,7 @@ impl RollRange {
 }
 
 impl ItemSelection {
-    fn new(item: ParsedItem, catalog: Option<&Catalog>) -> Self {
+    fn new(item: ParsedItem, catalog: Option<&dyn CatalogView>) -> Self {
         let equipment = equipment_rows(&item);
         let mut mod_hidden = classify_modifiers(&item, &equipment);
         hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
@@ -470,7 +499,7 @@ impl ItemSelection {
     fn refresh_item(
         &mut self,
         item: ParsedItem,
-        catalog: Option<&Catalog>,
+        catalog: Option<&dyn CatalogView>,
         auto_select_key_mods: bool,
     ) -> bool {
         let mut equipment = equipment_rows(&item);
@@ -690,8 +719,7 @@ impl ItemSelection {
         let min = parse_bound(min).ok()?;
         let max = parse_bound(max).ok()?;
         let range = RangeFilter { min, max };
-        (range.is_valid() && min.is_none_or(|v| v >= 0.0) && max.is_none_or(|v| v >= 0.0))
-            .then_some(range)
+        range.is_valid_price().then_some(range)
     }
 
     pub fn invalid_price_range(&self) -> bool {
@@ -1037,6 +1065,7 @@ pub struct Model {
     pub saved_folder: Option<String>,
     pub editing_bookmark: Option<String>,
     pub external_search: Option<Search>,
+    external_bookmark_id: Option<String>,
     pub price_search_status: TradeStatus,
     pub pinned_only: bool,
     pub warnings: Vec<String>,
@@ -1047,7 +1076,7 @@ pub struct Model {
     pub data_dir: Option<PathBuf>,
     pub settings: Settings,
     pub themes: Themes,
-    pub available_fonts: Vec<String>,
+    available_fonts: Option<Vec<String>>,
     pub settings_warning: Option<String>,
     pub settings_save_warning: Option<String>,
     pub update_check: update_check::UpdateCheck,
@@ -1059,6 +1088,7 @@ pub struct Model {
     jobs: Option<Jobs>,
     catalog_syncing: HashSet<GameVersion>,
     clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
+    pub clipboard_trade: ClipboardTrade,
     appraisal_requests: AppraisalRequests,
     trade_retry_at: Option<Instant>,
     pending_result: Option<PendingResult>,
@@ -1111,6 +1141,7 @@ impl Model {
             saved_folder: None,
             editing_bookmark: None,
             external_search: None,
+            external_bookmark_id: None,
             price_search_status: TradeStatus::default(),
             pinned_only: false,
             warnings: Vec::new(),
@@ -1125,7 +1156,7 @@ impl Model {
             settings_save_warning: None,
             update_check: update_check::UpdateCheck::default(),
             themes,
-            available_fonts: Vec::new(),
+            available_fonts: None,
             busy: false,
             leagues: HashMap::new(),
             manual_league_updates: HashSet::new(),
@@ -1133,6 +1164,7 @@ impl Model {
             jobs,
             catalog_syncing: HashSet::new(),
             clipboard_pending: None,
+            clipboard_trade: ClipboardTrade::default(),
             appraisal_requests: AppraisalRequests::default(),
             trade_retry_at: None,
             pending_result: None,
@@ -1162,7 +1194,7 @@ impl Model {
     pub fn catalog_needs_sync(&self, game: GameVersion) -> bool {
         self.dictionary
             .as_ref()
-            .is_some_and(|(catalog, _)| catalog_needs_sync(catalog, game))
+            .is_some_and(|catalog| catalog_needs_sync(catalog.as_ref(), game))
     }
 
     pub fn can_sync_catalog(&self, game: GameVersion) -> bool {
@@ -1268,12 +1300,27 @@ impl Model {
         })
     }
 
+    pub fn load_available_fonts(&mut self, list: impl FnOnce() -> Vec<String>) -> bool {
+        if self.available_fonts.is_some() {
+            return false;
+        }
+        let mut fonts = list();
+        fonts.sort_unstable();
+        fonts.dedup();
+        self.available_fonts = Some(fonts);
+        true
+    }
+
+    pub fn available_fonts(&self) -> &[String] {
+        self.available_fonts.as_deref().unwrap_or_default()
+    }
+
     pub fn installed_font_family(&self, family: &str) -> Option<&str> {
-        self.available_fonts
+        self.available_fonts()
             .iter()
             .find(|name| name.as_str() == family)
             .or_else(|| {
-                self.available_fonts
+                self.available_fonts()
                     .iter()
                     .find(|name| name.eq_ignore_ascii_case(family))
             })
@@ -1284,7 +1331,7 @@ impl Model {
         let family = self
             .configured_font_family()
             .unwrap_or(theme::DEFAULT_FONT_FAMILY);
-        if self.available_fonts.is_empty() {
+        if self.available_fonts().is_empty() {
             return family;
         }
         self.installed_font_family(family)
@@ -1294,7 +1341,7 @@ impl Model {
 
     pub fn unavailable_font_family(&self) -> Option<&str> {
         self.configured_font_family().filter(|family| {
-            !self.available_fonts.is_empty() && self.installed_font_family(family).is_none()
+            !self.available_fonts().is_empty() && self.installed_font_family(family).is_none()
         })
     }
 
@@ -1345,6 +1392,7 @@ impl Model {
 
     fn clear_market_results(&mut self) {
         self.external_search = None;
+        self.external_bookmark_id = None;
         self.clear_prices();
         self.clear_reference_price();
         self.clear_watched_prices();
@@ -1362,7 +1410,7 @@ impl Model {
     }
 
     fn refresh_item_from_dictionary(&mut self, game: GameVersion) {
-        if let Some((catalog, _)) = &self.dictionary
+        if let Some(catalog) = &self.dictionary
             && let Some(selection) = &mut self.item
             && selection.item.game == game
             && !selection.item.raw_text.is_empty()
@@ -1391,12 +1439,14 @@ impl Model {
     }
 
     fn set_item(&mut self, item: Option<ParsedItem>) {
+        self.external_search = None;
+        self.external_bookmark_id = None;
         self.price_filters_dirty = false;
         self.item = item.map(|item| {
             let catalog = self
                 .dictionary
                 .as_ref()
-                .map(|(catalog, _)| catalog.as_ref());
+                .map(|catalog| catalog.as_ref() as &dyn CatalogView);
             let mut selection = ItemSelection::new(item, catalog);
             if self.settings.auto_select_key_mods {
                 selection.select_key_mods(catalog);
@@ -1623,7 +1673,7 @@ impl Model {
                 return ClipboardLoad::Ignored;
             }
         }
-        let Some((catalog, _)) = &self.dictionary else {
+        let Some(catalog) = &self.dictionary else {
             if self.jobs.is_some() {
                 self.clipboard_pending = Some((text, Some(game), automatic));
                 return ClipboardLoad::New;
@@ -1634,7 +1684,6 @@ impl Model {
             Ok(item) => {
                 self.switch_game(game);
                 self.set_item(Some(item));
-                self.external_search = None;
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");
                 self.appraisal_requests.trade = automatic && self.can_auto_search_item();
@@ -1745,6 +1794,43 @@ impl Model {
         }
     }
 
+    pub fn official_external_search(&self) -> Option<&Search> {
+        self.external_search
+            .as_ref()
+            .filter(|search| self.item.is_none() && search.query.raw_official_payload.is_some())
+    }
+
+    fn edited_external_search(
+        &self,
+        edits: &ConditionEdits,
+    ) -> Result<Option<Search>, &'static str> {
+        let Some(mut search) = self.official_external_search().cloned() else {
+            return Ok(None);
+        };
+        if !edits.is_empty()
+            && let Some(payload) = &search.query.raw_official_payload
+        {
+            search.query.raw_official_payload = Some(apply_edits(payload, edits)?);
+        }
+        Ok(Some(search))
+    }
+
+    pub fn search_external_prices(&mut self, edits: &ConditionEdits) -> Result<(), &'static str> {
+        if self.can_submit()
+            && let Some(search) = self.edited_external_search(edits)?
+        {
+            self.submit(Job::Prices(search.clone(), self.locale), searching());
+            if self.busy {
+                self.external_search = Some(search);
+                if !edits.is_empty() {
+                    // Removals can shift group and filter indices in the draft.
+                    self.item_revision = self.item_revision.wrapping_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn has_uncommitted_price_filters(&self) -> bool {
         self.item
             .as_ref()
@@ -1819,14 +1905,14 @@ impl Model {
             Some(ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare)
         ) {
             if let Some(id) = &query.item_identity
-                && let Some((catalog, _)) = &self.dictionary
-                && let Some(base) = catalog.items.iter().find(|item| {
+                && let Some(catalog) = &self.dictionary
+                && let Some(base) = catalog.items().find(|item| {
                     item.game == query.game
                         && item.id == *id
                         && item.kind == faustx_data::ItemKind::BaseType
                 })
             {
-                return bilingual_name(Some(&base.name), &entry.title, self.locale);
+                return bilingual_name(Some(&base.name.to_owned()), &entry.title, self.locale);
             }
             if let Some(base) = &query.base_type
                 && !entry.title.contains(" / ")
@@ -1837,7 +1923,15 @@ impl Model {
         entry.title.clone()
     }
 
-    pub fn replay_search(&mut self, mut search: Search) {
+    pub fn replay_search(&mut self, search: Search) {
+        self.replay_search_from(search, None);
+    }
+
+    pub fn replay_bookmark(&mut self, search: Search, id: String) {
+        self.replay_search_from(search, Some(id));
+    }
+
+    fn replay_search_from(&mut self, mut search: Search, bookmark_id: Option<String>) {
         if !self.can_submit() {
             return;
         }
@@ -1853,7 +1947,7 @@ impl Model {
         let catalog = self
             .dictionary
             .as_ref()
-            .map(|(catalog, _)| catalog.as_ref());
+            .map(|catalog| catalog.as_ref() as &dyn CatalogView);
         self.item = if search.query.raw_official_payload.is_some() {
             None
         } else if let Some(snapshot) = search.appraisal.take() {
@@ -1867,6 +1961,9 @@ impl Model {
         if let Some(item) = &self.item {
             search.appraisal = Some(item.snapshot());
         } else {
+            if search.query.raw_official_payload.is_some() {
+                self.external_bookmark_id = bookmark_id;
+            }
             self.external_search = Some(search.clone());
         }
         // The first request uses the saved query, even if the snapshot includes
@@ -1877,7 +1974,6 @@ impl Model {
     pub fn search_lookup(&mut self, hit: LookupHit) {
         if self.can_submit() {
             self.set_item(None);
-            self.external_search = None;
             self.submit(
                 Job::LookupSearch(hit, self.market.league.clone(), self.locale),
                 searching(),
@@ -1901,7 +1997,7 @@ impl Model {
         if let Some(prices) = &self.prices {
             return prices.official_trade_url.clone();
         }
-        if let Some((catalog, _)) = &self.dictionary
+        if let Some(catalog) = &self.dictionary
             && let Some(search) = self.current_search()
         {
             return search
@@ -1960,7 +2056,7 @@ impl Model {
     }
 
     pub fn import_official_clipboard(&mut self, result: Result<Option<String>, String>) {
-        let Some((catalog, _)) = &self.dictionary else {
+        let Some(catalog) = &self.dictionary else {
             return;
         };
         let text = match result {
@@ -1977,17 +2073,9 @@ impl Model {
             catalog,
         ) {
             Ok(imported) => {
-                let league = imported
-                    .league
-                    .unwrap_or_else(|| self.active_league(imported.query.game).to_owned());
                 self.save_action(SavedAction::ImportOfficial(
-                    Search {
-                        query: imported.query,
-                        league,
-                        title: imported.title,
-                        appraisal: None,
-                    },
-                    self.saved_folder.clone(),
+                    self.imported_search(imported),
+                    OfficialImport::Manual(self.saved_folder.clone()),
                 ));
             }
             Err(error) => self.status = Message::new(error, error),
@@ -2011,6 +2099,68 @@ impl Model {
             Job::Saved(action),
             Message::new("保存トレードを処理中…", "Working with saved trades…"),
         );
+    }
+
+    pub fn external_bookmark_id(&self) -> Option<&str> {
+        self.external_bookmark_id.as_deref()
+    }
+
+    pub fn can_save_external_bookmark(&self) -> bool {
+        self.can_submit()
+            && self.official_external_search().is_some()
+            && self
+                .external_bookmark_id()
+                .is_some_and(|id| self.saved_bookmark(id).is_some())
+    }
+
+    pub fn save_external_bookmark(&mut self, edits: &ConditionEdits) -> Result<(), &'static str> {
+        // The active query still identifies the displayed search results.
+        if self.can_save_external_bookmark()
+            && let Some(id) = self.external_bookmark_id.clone()
+            && let Some(search) = self.edited_external_search(edits)?
+        {
+            self.save_action(SavedAction::Edit(
+                id,
+                BookmarkPatch {
+                    query: Some(search.query),
+                    ..BookmarkPatch::default()
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn saved_bookmark(&self, id: &str) -> Option<&SavedTradeBookmark> {
+        self.local
+            .saved
+            .folders
+            .iter()
+            .flat_map(|folder| &folder.bookmarks)
+            .find(|bookmark| bookmark.id == id)
+    }
+
+    pub fn save_bookmark_edit(
+        &mut self,
+        id: &str,
+        mut patch: BookmarkPatch,
+        edits: &ConditionEdits,
+    ) -> Result<(), &'static str> {
+        if !edits.is_empty() {
+            let Some(query) = self.saved_bookmark(id).map(|bookmark| &bookmark.query) else {
+                return Err("保存トレードが見つかりません / The saved trade was not found.");
+            };
+            let mut updated = query.clone();
+            if let Some(payload) = &query.raw_official_payload {
+                updated.raw_official_payload = Some(apply_edits(payload, edits)?);
+            } else {
+                edit_search_price(&mut updated, edits)?;
+            }
+            if updated != *query {
+                patch.query = Some(updated);
+            }
+        }
+        self.save_action(SavedAction::Edit(id.to_owned(), patch));
+        Ok(())
     }
 
     pub fn import_clipboard(&mut self, result: Result<Option<String>, String>) {
@@ -2043,6 +2193,7 @@ impl Model {
         self.appraisal_requests.reference = false;
         self.workflow.stop_monitors();
         self.status = Message::new("ワーカーの接続が終了しました", "Worker disconnected");
+        self.finish_copied_trade_save(None);
     }
 
     pub fn receive(&mut self, event: Event) {
@@ -2064,6 +2215,10 @@ impl Model {
             }
             Event::Complete(result) => {
                 self.busy = false;
+                let copied_trade_result = match &result {
+                    Ok(Output::Saved { imported, .. }) => *imported,
+                    _ => None,
+                };
                 if result.is_err() && self.pending_result == Some(PendingResult::WatchedRates) {
                     self.pending_result = None;
                 }
@@ -2083,6 +2238,7 @@ impl Model {
                         format!("Operation failed · {detail}"),
                     ),
                 };
+                self.finish_copied_trade_save(copied_trade_result);
                 self.run_pending_appraisal();
             }
             Event::LeaguesSynced(game, leagues) => {
@@ -2359,6 +2515,31 @@ fn conditions_changed() -> Message {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn caches_installed_fonts_on_first_use_even_if_empty() {
+        let mut model = Model::new(None, None);
+        let calls = std::cell::Cell::new(0);
+        assert!(model.available_fonts.is_none());
+        assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
+        assert_eq!(calls.get(), 0);
+
+        model.load_available_fonts(|| {
+            calls.set(calls.get() + 1);
+            vec!["Segoe UI".into(), "Meiryo UI".into(), "Segoe UI".into()]
+        });
+        model.load_available_fonts(|| {
+            calls.set(calls.get() + 1);
+            Vec::new()
+        });
+        assert_eq!(model.available_fonts(), ["Meiryo UI", "Segoe UI"]);
+        assert_eq!(calls.get(), 1);
+
+        let mut empty = Model::new(None, None);
+        empty.load_available_fonts(Vec::new);
+        empty.load_available_fonts(|| vec!["Meiryo UI".into()]);
+        assert_eq!(empty.available_fonts, Some(Vec::new()));
+    }
+
+    #[test]
     fn typography_resolves_settings_theme_and_installed_fallbacks() {
         let mut model = Model::new(None, None);
         assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
@@ -2367,14 +2548,16 @@ mod tests {
         let choice = &mut model.themes.choices[0];
         choice.font_family = Some("meiryo ui".into());
         choice.font_size = Some(18);
-        model.available_fonts = [
-            "Meiryo UI",
-            "MEIRYO UI",
-            "Segoe UI",
-            theme::DEFAULT_FONT_FAMILY,
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        model.available_fonts = Some(
+            [
+                "Meiryo UI",
+                "MEIRYO UI",
+                "Segoe UI",
+                theme::DEFAULT_FONT_FAMILY,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
         assert_eq!(model.configured_font_family(), Some("meiryo ui"));
         assert_eq!(model.resolved_font_family(), "Meiryo UI");
         assert_eq!(model.resolved_font_size(), 18);
@@ -2388,6 +2571,8 @@ mod tests {
         assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
         model
             .available_fonts
+            .as_mut()
+            .unwrap()
             .retain(|name| name != theme::DEFAULT_FONT_FAMILY);
         assert_eq!(model.resolved_font_family(), ".SystemUIFont");
 
@@ -2395,9 +2580,13 @@ mod tests {
         model.select_font_size(None);
         assert_eq!(model.unavailable_font_family(), None);
         assert_eq!(model.resolved_font_size(), 18);
-        model.available_fonts.retain(|name| name == "Segoe UI");
+        model
+            .available_fonts
+            .as_mut()
+            .unwrap()
+            .retain(|name| name == "Segoe UI");
         assert_eq!(model.unavailable_font_family(), Some("meiryo ui"));
-        model.available_fonts.clear();
+        model.available_fonts.as_mut().unwrap().clear();
         assert_eq!(model.unavailable_font_family(), None);
         assert_eq!(model.resolved_font_family(), "meiryo ui");
     }
@@ -2486,6 +2675,21 @@ mod tests {
             warnings: Vec::new(),
         });
         (model, jobs)
+    }
+
+    #[test]
+    fn copied_compressed_trade_url_offers_to_save_the_search() {
+        let (mut model, _) = ready_model();
+        model.settings.toast_notifications = true;
+        model.set_offer_copied_trade_urls(true);
+
+        let url = "https://jp.pathofexile.com/trade/search/Covens/H4sIAAAAAAAC_6uuBQBDv6ajAgAAAA";
+        assert!(model.notice_copied_trade_url(1, url));
+        assert!(matches!(
+            &model.clipboard_trade.notice,
+            Some((1, ClipboardTradeNotice::Offer(search)))
+                if search.league == "Covens" && search.query.game == GameVersion::Poe1
+        ));
     }
 
     #[test]
@@ -4443,7 +4647,7 @@ mod tests {
             let catalog = model
                 .dictionary
                 .as_ref()
-                .map(|(catalog, _)| catalog.as_ref());
+                .map(|catalog| catalog.as_ref() as &dyn CatalogView);
             assert_eq!(
                 ItemSelection::from_snapshot(replayed.appraisal.unwrap(), catalog).query(),
                 original
@@ -4523,6 +4727,471 @@ mod tests {
         assert_eq!(model.external_search.as_ref().unwrap().query, query);
         assert_eq!(replayed.query, query);
         assert!(replayed.appraisal.is_none());
+    }
+
+    fn imported_bookmark_store(
+        payload: &serde_json::Value,
+        catalog: &dyn CatalogView,
+    ) -> (SavedTradeStore, String) {
+        let imported = faustx_core::trade_import::parse_trade_import(
+            &payload.to_string(),
+            GameVersion::Poe1,
+            Locale::En,
+            catalog,
+        )
+        .unwrap();
+        let mut store = SavedTradeStore::default();
+        let folder = store.create_folder("Imported").unwrap();
+        let id = store
+            .add_bookmark(
+                &folder,
+                SavedTradeBookmark {
+                    id: String::new(),
+                    title: imported.title,
+                    game: GameVersion::Poe1,
+                    league: "Standard".into(),
+                    query: imported.query,
+                    appraisal: None,
+                    tags: vec![],
+                    note: String::new(),
+                    target_price_note: "unchanged".into(),
+                    follow_active_league: false,
+                    target_price: None,
+                    alert_only_under_target: false,
+                },
+            )
+            .unwrap();
+        (store, id)
+    }
+
+    fn external_bookmark_fixture(model: &Model) -> (SavedTradeStore, String, Search) {
+        let payload = serde_json::json!({
+            "query": {
+                "status": { "option": "online" },
+                "stats": [
+                    { "type": "count", "value": { "min": 1 }, "filters": [] },
+                    { "type": "future", "extra": true }
+                ]
+            },
+            "sort": { "price": "asc" }
+        });
+        let catalog = model.dictionary.as_ref().unwrap();
+        let (store, id) = imported_bookmark_store(&payload, catalog.as_ref());
+        let bookmark = &store.folders[0].bookmarks[0];
+        let search = Search {
+            query: bookmark.query.clone(),
+            league: bookmark.league.clone(),
+            title: bookmark.title.clone(),
+            appraisal: bookmark.appraisal.clone(),
+        };
+        (store, id, search)
+    }
+
+    fn external_price_edits(maximum: &str) -> ConditionEdits {
+        use faustx_core::trade_conditions::ConditionField::{Max, Option};
+        ConditionEdits {
+            price: [
+                (Max, Some(maximum.to_owned())),
+                (Option, Some("divine".into())),
+            ]
+            .into(),
+            ..ConditionEdits::default()
+        }
+    }
+
+    #[test]
+    fn external_research_uses_edited_payload_for_search_link_and_save_as() {
+        use faustx_core::trade_conditions::{ConditionField, GroupEdits, StatEdits};
+        use serde_json::json;
+
+        let (mut model, jobs) = ready_model();
+        let (store, _, search) = external_bookmark_fixture(&model);
+        model.local.saved = store;
+        model.replay_search(search.clone());
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+        model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+        assert!(model.external_bookmark_id().is_none());
+        assert!(!model.can_save_external_bookmark());
+        model
+            .save_external_bookmark(&external_price_edits("3"))
+            .unwrap();
+        assert!(jobs.try_recv().is_err());
+
+        let original_url = model.price_browser_url();
+        let revision = model.item_revision;
+        let mut edits = external_price_edits("3");
+        edits
+            .status
+            .insert(ConditionField::Option, Some("any".into()));
+        edits.groups.insert(
+            0,
+            GroupEdits {
+                row: StatEdits {
+                    remove: true,
+                    ..StatEdits::default()
+                },
+                ..GroupEdits::default()
+            },
+        );
+        model.search_external_prices(&edits).unwrap();
+        let Job::Prices(request, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected edited search job");
+        };
+        let mut expected = search.query.raw_official_payload.unwrap();
+        expected["query"]["status"]["option"] = json!("any");
+        expected["query"]["filters"] = json!({
+            "trade_filters": { "filters": { "price": { "option": "divine", "max": 3 } } }
+        });
+        expected["query"]["stats"] = json!([{ "type": "future", "extra": true }]);
+        assert_eq!(request.query.raw_official_payload.as_ref(), Some(&expected));
+        assert_eq!(
+            model.official_external_search().unwrap().query,
+            request.query
+        );
+        assert_ne!(revision, model.item_revision);
+        let url = model.price_browser_url();
+        assert_ne!(original_url, url);
+        let catalog = model.dictionary.as_ref().unwrap();
+        let imported = faustx_core::trade_import::parse_trade_import(
+            &url,
+            request.query.game,
+            model.locale,
+            catalog.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            imported.query.raw_official_payload.as_ref(),
+            Some(&expected)
+        );
+
+        model.receive(Event::Complete(Ok(Output::Prices(Box::new(
+            PricesOutput {
+                search: request.clone(),
+                prices: empty_result(),
+                history: Vec::new(),
+                history_warning: None,
+            },
+        )))));
+        let revision = model.item_revision;
+        model
+            .search_external_prices(&ConditionEdits::default())
+            .unwrap();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Prices(repeated, _)) if repeated.query == request.query)
+        );
+        assert_eq!(model.item_revision, revision);
+        model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+        model.save_prices();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Saved(SavedAction::Add(saved, _))) if saved.query == request.query)
+        );
+    }
+
+    #[test]
+    fn invalid_external_edits_dispatch_neither_search_nor_overwrite() {
+        let (mut model, jobs) = ready_model();
+        let (store, id, search) = external_bookmark_fixture(&model);
+        model.local.saved = store;
+        model.replay_bookmark(search.clone(), id);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+        model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+        let revision = model.item_revision;
+        let invalid = external_price_edits("-1");
+        let error = model.search_external_prices(&invalid).unwrap_err();
+        assert!(error.contains("Prices must be nonnegative"));
+        assert_eq!(model.save_external_bookmark(&invalid), Err(error));
+        assert!(jobs.try_recv().is_err());
+        assert!(model.can_submit());
+        assert_eq!(
+            model.official_external_search().unwrap().query,
+            search.query
+        );
+        assert_eq!(model.item_revision, revision);
+    }
+
+    #[test]
+    fn external_bookmark_overwrite_includes_pending_edits_without_changing_active_search() {
+        let (mut model, jobs) = ready_model();
+        let (mut store, id, search) = external_bookmark_fixture(&model);
+        model.local.saved = store.clone();
+        model.replay_bookmark(search.clone(), id.clone());
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+        model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+        assert_eq!(model.external_bookmark_id(), Some(id.as_str()));
+        assert!(model.can_save_external_bookmark());
+        model.workflow.watched.insert(id.clone());
+
+        model
+            .save_external_bookmark(&external_price_edits("4"))
+            .unwrap();
+        let Job::Saved(SavedAction::Edit(edited_id, patch)) = jobs.try_recv().unwrap() else {
+            unreachable!("expected bookmark overwrite");
+        };
+        assert_eq!(edited_id, id);
+        let stored_query = patch.query.clone().unwrap();
+        assert_eq!(
+            stored_query
+                .raw_official_payload
+                .as_ref()
+                .unwrap()
+                .pointer("/query/filters/trade_filters/filters/price"),
+            Some(&serde_json::json!({ "option": "divine", "max": 4 }))
+        );
+        store.update_bookmark(&id, patch).unwrap();
+        model.receive(Event::Complete(Ok(Output::Saved {
+            store: store.clone(),
+            imported: None,
+            edited_id: Some(edited_id),
+        })));
+        let bookmark = model.saved_bookmark(&id).unwrap();
+        assert_eq!(bookmark.query, stored_query);
+        assert_eq!(bookmark.target_price_note, "unchanged");
+        assert!(model.workflow.watched.contains(&id));
+        assert_eq!(
+            model.official_external_search().unwrap().query,
+            search.query
+        );
+
+        store.delete_bookmark(&id).unwrap();
+        model.receive(Event::Complete(Ok(Output::Saved {
+            store,
+            imported: None,
+            edited_id: None,
+        })));
+        assert_eq!(model.external_bookmark_id(), Some(id.as_str()));
+        assert!(!model.can_save_external_bookmark());
+        model
+            .save_external_bookmark(&ConditionEdits::default())
+            .unwrap();
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn edited_official_bookmark_round_trips_through_storage_and_replay() {
+        use faustx_core::trade_conditions::{ConditionField, GroupEdits, StatEdits};
+        use serde_json::json;
+
+        let (mut model, jobs) = ready_model();
+        let directory = crate::settings::tests::TestDirectory::new().unwrap();
+        let saved_path = directory.0.join(SAVED_FILE);
+        let catalog = Catalog::builtin_seed();
+        let payload = json!({
+            "query": {
+                "status": {"option": "online"},
+                "stats": [{"type": "weight", "value": {"min": 5}, "filters": [
+                    {"id": "explicit.fixture", "value": {"weight": 1}}
+                ]}],
+                "filters": {"misc_filters": {"filters": {"corrupted": {"option": "false"}}}}
+            },
+            "sort": {"price": "desc"}
+        });
+        let (mut store, id) = imported_bookmark_store(&payload, &catalog);
+        model.local.saved = store.clone();
+        model.editing_bookmark = Some(id.clone());
+        model.workflow.watched.insert(id.clone());
+        let edits = ConditionEdits {
+            status: [(ConditionField::Option, Some("any".into()))].into(),
+            groups: [(
+                0,
+                GroupEdits {
+                    row: StatEdits {
+                        values: [(ConditionField::Min, Some("15".into()))].into(),
+                        ..StatEdits::default()
+                    },
+                    filters: [(
+                        0,
+                        StatEdits {
+                            values: [(ConditionField::Weight, Some("2.5".into()))].into(),
+                            ..StatEdits::default()
+                        },
+                    )]
+                    .into(),
+                },
+            )]
+            .into(),
+            ..ConditionEdits::default()
+        };
+        let invalid = ConditionEdits {
+            price: [(ConditionField::Max, Some("-1".into()))].into(),
+            ..ConditionEdits::default()
+        };
+        assert!(
+            model
+                .save_bookmark_edit(&id, BookmarkPatch::default(), &invalid)
+                .is_err()
+        );
+        assert!(jobs.try_recv().is_err());
+        model
+            .save_bookmark_edit(
+                &id,
+                BookmarkPatch {
+                    title: Some("Updated title".into()),
+                    ..BookmarkPatch::default()
+                },
+                &edits,
+            )
+            .unwrap();
+        let Job::Saved(SavedAction::Edit(edited, patch)) = jobs.try_recv().unwrap() else {
+            unreachable!("expected bookmark edit job");
+        };
+        assert_eq!(id, edited);
+        store.update_bookmark(&edited, patch).unwrap();
+        store.save_to_path(&saved_path).unwrap();
+        let store = SavedTradeStore::load_from_path(&saved_path).unwrap();
+        assert_eq!(store.schema_version, 1);
+        model.receive(Event::Complete(Ok(Output::Saved {
+            store,
+            imported: None,
+            edited_id: Some(edited),
+        })));
+        assert!(model.editing_bookmark.is_none());
+        assert!(model.workflow.watched.contains(&id));
+        let bookmark = model.saved_bookmarks("").next().unwrap().1;
+        assert_eq!(bookmark.target_price_note, "unchanged");
+        model.replay_search(Search {
+            league: bookmark
+                .effective_league(model.active_league(bookmark.game))
+                .to_owned(),
+            title: bookmark.title.clone(),
+            query: bookmark.query.clone(),
+            appraisal: bookmark.appraisal.clone(),
+        });
+        let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+            unreachable!("expected replay search job");
+        };
+        let mut expected = payload;
+        expected["query"]["status"]["option"] = json!("any");
+        expected["query"]["stats"][0]["value"]["min"] = json!(15);
+        expected["query"]["stats"][0]["filters"][0]["value"]["weight"] = json!(2.5);
+        assert_eq!(replayed.query.to_official_payload(&catalog), expected);
+        assert_eq!(replayed.title, "Updated title");
+        assert_eq!(replayed.league, "Standard");
+    }
+
+    fn assert_appraisal_price_edit(
+        bookmark: &SavedTradeBookmark,
+        original: Option<&faustx_core::SavedAppraisal>,
+        bound_texts: [&str; 2],
+    ) {
+        let expected = original.cloned().map(|mut appraisal| {
+            appraisal
+                .price_currency
+                .clone_from(&bookmark.query.price_currency);
+            appraisal
+                .options
+                .price_currency
+                .clone_from(&bookmark.query.price_currency);
+            appraisal.options.price_range = bookmark.query.price_range;
+            appraisal.price_range_texts = bound_texts.map(str::to_owned);
+            appraisal
+        });
+        assert_eq!(bookmark.appraisal, expected);
+    }
+
+    #[test]
+    fn edited_structured_bookmark_price_round_trips_through_storage_and_replay() {
+        use ConditionField::{Max, Min, Option as Currency};
+        use serde_json::json;
+
+        let catalog = Catalog::builtin_seed();
+        for with_snapshot in [false, true] {
+            let (mut model, jobs) = ready_model();
+            model.parse_clipboard(ITEM.to_owned(), None, false);
+            let item = model.item.as_mut().unwrap();
+            item.price_currency = Some("chaos".into());
+            assert!(item.edit_price_range("", "10"));
+            let search = model.current_search().unwrap();
+            let store = &mut model.local.saved;
+            let folder = store.create_folder("Appraisals").unwrap();
+            let original_snapshot = search.appraisal.filter(|_| with_snapshot);
+            let id = store
+                .add_bookmark(
+                    &folder,
+                    SavedTradeBookmark {
+                        id: String::new(),
+                        title: search.title,
+                        game: search.query.game,
+                        league: search.league,
+                        query: search.query,
+                        appraisal: original_snapshot.clone(),
+                        tags: vec![],
+                        note: String::new(),
+                        target_price_note: String::new(),
+                        follow_active_league: false,
+                        target_price: None,
+                        alert_only_under_target: false,
+                    },
+                )
+                .unwrap();
+            for invalid in ["invalid", "NaN", "inf", "-1", "11"] {
+                let edits = ConditionEdits {
+                    price: [(Min, Some(invalid.into()))].into(),
+                    ..ConditionEdits::default()
+                };
+                let error = model
+                    .save_bookmark_edit(&id, BookmarkPatch::default(), &edits)
+                    .unwrap_err();
+                assert!(error.contains("検索価格") && error.contains(" / Enter "));
+                assert!(jobs.try_recv().is_err());
+            }
+
+            let price_path = "/query/filters/trade_filters/filters/price";
+            for (expected, bound_texts, edits) in [
+                (
+                    Some(json!({"min": 0.0, "max": 2.0, "option": "divine"})),
+                    ["0", "2"],
+                    [
+                        (Min, Some("0".into())),
+                        (Max, Some("2".into())),
+                        (Currency, Some("divine".into())),
+                    ],
+                ),
+                (None, ["", ""], [(Min, None), (Max, None), (Currency, None)]),
+            ] {
+                model
+                    .save_bookmark_edit(
+                        &id,
+                        BookmarkPatch::default(),
+                        &ConditionEdits {
+                            price: edits.into(),
+                            ..ConditionEdits::default()
+                        },
+                    )
+                    .unwrap();
+                let Job::Saved(SavedAction::Edit(edited, patch)) = jobs.try_recv().unwrap() else {
+                    unreachable!("expected bookmark edit job");
+                };
+                assert_eq!(id, edited);
+                let mut store = model.local.saved.clone();
+                store.update_bookmark(&edited, patch).unwrap();
+                let store = SavedTradeStore::import_json(&store.export_json().unwrap()).unwrap();
+                assert_eq!(store.schema_version, 1);
+                model.receive(Event::Complete(Ok(Output::Saved {
+                    store,
+                    imported: None,
+                    edited_id: Some(edited),
+                })));
+                let bookmark = model.saved_bookmarks("").next().unwrap().1;
+                assert_appraisal_price_edit(bookmark, original_snapshot.as_ref(), bound_texts);
+                model.replay_search(Search {
+                    league: bookmark.league.clone(),
+                    title: bookmark.title.clone(),
+                    query: bookmark.query.clone(),
+                    appraisal: bookmark.appraisal.clone(),
+                });
+                for replay in [true, false] {
+                    if !replay {
+                        model.search_prices();
+                    }
+                    let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+                        unreachable!("expected price search job");
+                    };
+                    let payload = search.query.to_official_payload(&catalog);
+                    assert_eq!(payload.pointer(price_path), expected.as_ref());
+                    model.receive(Event::Complete(Err(JobError::Detail("fixture".into()))));
+                }
+            }
+        }
     }
 
     #[test]
@@ -4823,7 +5492,7 @@ mod tests {
         ))));
         store.update_bookmark(
             &id,
-            faustx_core::BookmarkPatch {
+            BookmarkPatch {
                 folder_id: Some(target.clone()),
                 ..Default::default()
             },

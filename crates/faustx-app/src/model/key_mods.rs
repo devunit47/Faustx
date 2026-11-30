@@ -1,10 +1,12 @@
 use faustx_core::{ItemRarity, ParsedModifier, StatKind};
+#[cfg(test)]
 use faustx_data::Catalog;
+use faustx_data::CatalogView;
 
 use super::{ItemSelection, ModRow};
 
 impl ItemSelection {
-    pub(super) fn select_key_mods(&mut self, catalog: Option<&Catalog>) {
+    pub(super) fn select_key_mods(&mut self, catalog: Option<&dyn CatalogView>) {
         let category = self.item.category.as_deref().unwrap_or_default();
         if matches!(category, "map" | "map.waystone") {
             return;
@@ -43,7 +45,7 @@ impl ItemSelection {
             let Some((_, ModRow::Pseudo(pseudo))) = top.get(index).copied().flatten() else {
                 return None;
             };
-            catalog?.pseudo_rules.iter().find(|rule| {
+            catalog?.pseudo_rules().find(|rule| {
                 rule.game == self.item.game
                     && rule.pseudo_stat_id == self.item.pseudos[pseudo].stat_id
             })
@@ -51,10 +53,11 @@ impl ItemSelection {
         for (index, modifier) in self.item.modifiers.iter().enumerate() {
             if self.mod_hidden[index].is_some()
                 || !modifier.is_matched()
-                || rules
-                    .iter()
-                    .flatten()
-                    .any(|rule| modifier.pseudo_contribution(rule).is_some())
+                || rules.iter().flatten().any(|rule| {
+                    modifier
+                        .pseudo_contribution_with(|id| rule.weight_for(id))
+                        .is_some()
+                })
             {
                 continue;
             }

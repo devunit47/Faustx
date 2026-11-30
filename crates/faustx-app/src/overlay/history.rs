@@ -1,5 +1,7 @@
 use faustx_core::{Locale, SearchHistoryEntry, official_trade_url};
+#[cfg(test)]
 use faustx_data::Catalog;
+use faustx_data::CatalogView;
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
     base::{Disableable, StyledExt},
@@ -185,14 +187,14 @@ fn history_actions(
     let catalog = model
         .dictionary
         .as_ref()
-        .map(|(catalog, _)| catalog.as_ref());
+        .map(|catalog| catalog.as_ref() as &dyn CatalogView);
     div()
         .flex()
         .justify_end()
         .items_center()
         .gap_1()
         .child(
-            Overlay::replay_button(cx, ("history-replay", index), search, model)
+            Overlay::replay_button(cx, ("history-replay", index), search, None, model)
                 .primary()
                 .outline(),
         )
@@ -228,7 +230,7 @@ fn history_actions(
 
 fn trade_url(
     entry: &SearchHistoryEntry,
-    catalog: Option<&Catalog>,
+    catalog: Option<&dyn CatalogView>,
     locale: Locale,
 ) -> Option<String> {
     let url = entry.official_trade_url.as_ref()?;

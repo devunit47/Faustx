@@ -1,4 +1,4 @@
-use faustx_data::{Catalog, CrossLocaleIndex};
+use faustx_data::{CatalogView, LookupIndex};
 use serde::{Deserialize, Serialize};
 
 use crate::exchange::{ConversionRates, DIVINE_METADATA, ExchangeError, base_metadata};
@@ -145,8 +145,8 @@ fn parse_line(line: &str) -> BulkLineInput {
 pub(crate) fn assess(
     request: &BulkAssessRequest,
     rates: &ConversionRates<'_>,
-    catalog: &Catalog,
-    index: &CrossLocaleIndex,
+    catalog: &dyn CatalogView,
+    index: &dyn LookupIndex,
     mut reference: impl FnMut(&str, bool) -> Option<(ReferencePrice, Option<LocalizedText>)>,
 ) -> Result<BulkValuationReport, ExchangeError> {
     let divine_rate = rates
@@ -172,7 +172,7 @@ pub(crate) fn assess(
         let quote = match rates.valuation_quote(catalog, index, &input.query) {
             Ok((id, entry, unit, custom)) => Some((
                 id.to_owned(),
-                entry.map(|entry| entry.name.clone()),
+                entry.map(|entry| entry.name.to_owned()),
                 unit,
                 if custom {
                     Some(ReferenceSource::CustomRate)

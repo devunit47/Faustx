@@ -1,3 +1,5 @@
+#[cfg(test)]
+use faustx_data::Catalog;
 pub(super) mod bounds;
 mod currency_icon;
 pub(super) mod hover_fixture;
@@ -22,13 +24,14 @@ use faustx_core::{
         LISTINGS_PER_FETCH, PriceCheckResult, PriceSummary, summarize_listings,
         unique_seller_listings,
     },
+    trade_conditions::ConditionEdits,
 };
-use faustx_data::{Catalog, builtin_currency_icon};
+use faustx_data::{CatalogView, builtin_currency_icon};
 use faustx_win32::{Command, CopyMode};
 use gpui_kit::{
     Anchor, AnyElement, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Window,
-    anchored,
+    ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, anchored,
     assets::IconName,
     base::{Disableable, StyledExt},
     component::theme::ActiveTheme,
@@ -46,8 +49,9 @@ use gpui_kit::{
 };
 
 use super::{
-    Overlay, PriceView, SelectionButton, Tab, active_palette, badge, command_card, heading, hint,
-    kind_tag, pill_badge, section_body, section_card, section_header, segment, tr,
+    Overlay, PriceView, SelectionButton, Tab, active_palette, badge, command_card,
+    conditions::{ConditionDraft, ConditionEditor},
+    heading, hint, kind_tag, pill_badge, section_body, section_card, section_header, segment, tr,
 };
 use crate::model::{
     AppraisalPreset, HiddenModReason, ItemSelection, Message, MinimumFilter, ModRow, Model,
@@ -62,7 +66,78 @@ const BOUND_WIDTH: f32 = 56.;
 const KIND_WIDTH: f32 = 80.;
 const TIER_WIDTH: f32 = 32.;
 
+#[derive(Default)]
+pub(super) struct ExternalConditions {
+    revision: Option<u64>,
+    pub(super) draft: Option<ConditionDraft>,
+    error: Option<&'static str>,
+    _subscriptions: Vec<Subscription>,
+}
+
 impl Overlay {
+    pub(super) fn sync_external_conditions(
+        &mut self,
+        model: &Entity<Model>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = model.read(cx);
+        let Some(search) = state.official_external_search() else {
+            self.external_conditions = ExternalConditions::default();
+            return;
+        };
+        let revision = state.item_revision;
+        if self.external_conditions.revision == Some(revision) {
+            return;
+        }
+        let query = search.query.clone();
+        let catalog = state.dictionary.clone();
+        let draft = ConditionDraft::for_official_query(
+            &query,
+            catalog
+                .as_deref()
+                .map(|catalog| catalog as &dyn CatalogView),
+            window,
+            cx,
+        );
+        let subscriptions = draft
+            .iter()
+            .flat_map(ConditionDraft::inputs)
+            .map(|input| cx.observe(input, |_, _, cx| cx.notify()))
+            .collect();
+        self.external_conditions = ExternalConditions {
+            revision: Some(revision),
+            draft,
+            error: None,
+            _subscriptions: subscriptions,
+        };
+    }
+
+    fn submit_external_conditions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Model, &ConditionEdits) -> Result<(), &'static str>,
+    ) {
+        let edits = match &self.external_conditions.draft {
+            Some(draft) => draft.edits(window, cx),
+            None => Some(ConditionEdits::default()),
+        };
+        let Some(edits) = edits else {
+            self.external_conditions.error =
+                Some("文字入力を確定してください / Finish composing the text.");
+            cx.notify();
+            return;
+        };
+        let mut result = Ok(());
+        self.update_model(cx, |model| result = action(model, &edits));
+        self.external_conditions.error = result.err();
+        if result.is_ok() {
+            self.focus_overlay(window, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn price_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
         if let Some(selection) = &model.item
             && selection.item.rarity == ItemRarity::Currency
@@ -554,6 +629,62 @@ impl Overlay {
             .child(button)
     }
 
+    fn external_search_actions(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let changes_pending = self
+            .external_conditions
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.has_changes(cx));
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                Button::new("search-external-prices")
+                    .small()
+                    .primary()
+                    .label(tr(locale, "検索", "Search"))
+                    .disabled(!model.can_submit())
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.submit_external_conditions(
+                            window,
+                            cx,
+                            Model::search_external_prices,
+                        );
+                    })),
+            )
+            .children(model.external_bookmark_id().map(|_| {
+                Button::new("overwrite-external-bookmark")
+                    .small()
+                    .label(tr(locale, "上書き保存", "Save changes"))
+                    .tooltip(tr(
+                        locale,
+                        "編集中の条件を保存トレードに上書き",
+                        "Save the edited filters to the original saved trade",
+                    ))
+                    .disabled(!model.can_save_external_bookmark())
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.submit_external_conditions(
+                            window,
+                            cx,
+                            Model::save_external_bookmark,
+                        );
+                    }))
+            }))
+            .children(changes_pending.then(|| {
+                hint(
+                    cx,
+                    tr(
+                        locale,
+                        "検索に未適用の変更あり",
+                        "Changes pending for search",
+                    ),
+                )
+            }))
+    }
+
     fn search_bar(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let (disabled, tooltip) = reference_price_button_state(
@@ -562,6 +693,7 @@ impl Overlay {
             locale,
         );
         let palette = active_palette(model);
+        let external = model.official_external_search();
         command_card(palette)
             .child(section_header(palette).child(heading(tr(locale, "出品条件", "Listing filters"))))
             .child(section_body()
@@ -571,9 +703,8 @@ impl Overlay {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(
-                        self.search_button(model, cx),
-                    )
+                    .when(external.is_none(), |row| row.child(self.search_button(model, cx)))
+                    .when(external.is_some(), |row| row.child(self.external_search_actions(model, cx)))
                     .children(
                         model
                             .item
@@ -629,7 +760,16 @@ impl Overlay {
                             )
                             .child(official_trade_button(locale, cx)),
                     ),
-            ))
+            )
+            .children(self.external_conditions.error.map(|error| {
+                let text = error.split_once(" / ")
+                    .map_or(error, |(ja, en)| tr(locale, ja, en));
+                hint(cx, text)
+            }))
+            .children(external.and_then(|search| {
+                self.external_conditions.draft.as_ref()
+                    .map(|draft| draft.render(ConditionEditor::Price, search.query.game, model, cx))
+            })))
     }
 
     fn modifiers(
@@ -1322,14 +1462,13 @@ pub(super) fn currency_icon_sized(
     let Some(directory) = model.data_dir.as_deref() else {
         return slot;
     };
-    let entry = model.dictionary.as_ref().and_then(|(catalog, _)| {
+    let entry = model.dictionary.as_ref().and_then(|catalog| {
         catalog
-            .currencies
-            .iter()
+            .currencies()
             .find(|entry| entry.game == game && (entry.name.en == name || entry.name.ja == name))
     });
     let url = entry
-        .and_then(|entry| entry.icon_path.as_deref())
+        .and_then(|entry| entry.icon_path)
         .and_then(official_icon_url)
         .or_else(|| {
             let unit = [CHAOS, EXALTED, DIVINE]
@@ -1979,13 +2118,7 @@ fn trade_filters(
                 tr(locale, "取引ステータスを選択", "Choose a trade status"),
             ),
             selection.options.status,
-            [
-                TradeStatus::Instant,
-                TradeStatus::Available,
-                TradeStatus::Online,
-                TradeStatus::Any,
-            ]
-            .map(|value| (value, trade_status_label(value, locale))),
+            TradeStatus::ALL.map(|value| (value, trade_status_label(value, locale))),
             false,
             Anchor::TopLeft,
             |item, value| item.options.status = value,
@@ -2071,7 +2204,7 @@ fn price_range_controls(
         .children(field(Bound::Max, tr(locale, "価格の最大", "Maximum price")))
 }
 
-fn trade_status_label(value: TradeStatus, locale: Locale) -> &'static str {
+pub(super) fn trade_status_label(value: TradeStatus, locale: Locale) -> &'static str {
     match value {
         TradeStatus::Instant => tr(locale, "インスタントバイアウトのみ", "Instant Buyout"),
         TradeStatus::Available => tr(
@@ -2084,7 +2217,7 @@ fn trade_status_label(value: TradeStatus, locale: Locale) -> &'static str {
     }
 }
 
-fn price_currency_choices(
+pub(super) fn price_currency_choices(
     game: GameVersion,
     locale: Locale,
 ) -> [(Option<String>, &'static str); 5] {
@@ -2134,6 +2267,30 @@ fn trade_choice<T: Clone + Eq + 'static, L: Into<SharedString>>(
     anchor: Anchor,
     apply: fn(&mut ItemSelection, T),
 ) -> AnyElement {
+    filter_choice(
+        cx,
+        (id, tooltip),
+        selected,
+        choices,
+        disabled,
+        anchor,
+        move |overlay, value, cx| {
+            overlay.update_model(cx, |model| {
+                model.update_trade_filters(|item| apply(item, value));
+            });
+        },
+    )
+}
+
+pub(super) fn filter_choice<T: Clone + Eq + 'static, L: Into<SharedString>>(
+    cx: &Context<Overlay>,
+    (id, tooltip): (&'static str, &'static str),
+    selected: T,
+    choices: impl IntoIterator<Item = (T, L)>,
+    disabled: bool,
+    anchor: Anchor,
+    apply: impl Fn(&mut Overlay, T, &mut Context<Overlay>) + Clone + 'static,
+) -> AnyElement {
     let choices: Vec<_> = choices
         .into_iter()
         .map(|(value, label)| (value, label.into()))
@@ -2157,17 +2314,14 @@ fn trade_choice<T: Clone + Eq + 'static, L: Into<SharedString>>(
             choices.iter().cloned().fold(menu, |menu, (value, label)| {
                 let current = value == selected;
                 let overlay = overlay.clone();
+                let apply = apply.clone();
                 menu.item(
                     PopupMenuItem::new(label)
                         .checked(current)
                         .on_click(move |_, _, cx| {
                             if !current {
                                 let _updated = overlay.update(cx, |overlay, cx| {
-                                    overlay.update_model(cx, |model| {
-                                        model.update_trade_filters(|item| {
-                                            apply(item, value.clone());
-                                        });
-                                    });
+                                    apply(overlay, value.clone(), cx);
                                 });
                             }
                         }),
@@ -2504,7 +2658,7 @@ fn official_trade_button(locale: Locale, cx: &Context<Overlay>) -> Button {
 }
 
 fn display_listing_currency<'a>(
-    catalog: Option<&'a Catalog>,
+    catalog: Option<&'a dyn CatalogView>,
     game: GameVersion,
     id: &'a str,
     locale: Locale,
@@ -2512,8 +2666,7 @@ fn display_listing_currency<'a>(
     let name = catalog
         .and_then(|catalog| {
             catalog
-                .currencies
-                .iter()
+                .currencies()
                 .find(|entry| entry.game == game && entry.id.eq_ignore_ascii_case(id))
         })
         .map(|entry| entry.name.get(locale))
@@ -2682,7 +2835,7 @@ impl Overlay {
         let catalog = model
             .dictionary
             .as_ref()
-            .map(|(catalog, _)| catalog.as_ref());
+            .map(|catalog| catalog.as_ref() as &dyn CatalogView);
         let currency_name = |id| display_listing_currency(catalog, game, id, locale);
         let listings: Vec<_> = if model.settings.unique_seller_listings {
             unique_seller_listings(&prices.listings).collect()

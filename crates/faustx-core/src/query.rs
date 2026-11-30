@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use faustx_data::{Catalog, CurrencyEntry, ItemEntry, ItemKind, LookupHit, LookupKind};
+use faustx_data::{CatalogView, CurrencyRef, ItemKind, ItemRef, LookupHit, LookupKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -209,7 +209,7 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
 /// Resolves a dictionary hit by game, kind and ID so its display language
 /// does not affect the resulting official search.
 #[must_use]
-pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<TradeQuery> {
+pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &dyn CatalogView) -> Option<TradeQuery> {
     let mut query = TradeQuery {
         raw_official_payload: None,
         game: hit.game,
@@ -236,26 +236,26 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &Catalog) -> Option<Trade
     };
     match hit.kind {
         LookupKind::Item => {
-            let item = catalog.items.iter().find(|entry| {
+            let item = catalog.items().find(|entry| {
                 entry.game == hit.game && entry.id == hit.id && !entry.name.en.trim().is_empty()
             })?;
-            query.item_identity = Some(item.id.clone());
+            query.item_identity = Some(item.id.to_owned());
             query.rarity = (item.kind == ItemKind::Unique).then_some(ItemRarity::Unique);
         }
         LookupKind::Currency => {
-            let currency = catalog.currencies.iter().find(|entry| {
+            let currency = catalog.currencies().find(|entry| {
                 entry.game == hit.game && entry.id == hit.id && !entry.name.en.trim().is_empty()
             })?;
-            query.item_identity = Some(currency.id.clone());
+            query.item_identity = Some(currency.id.to_owned());
         }
         LookupKind::Stat => {
-            let stat = catalog.stats.iter().find(|entry| {
+            let stat = catalog.stats().find(|entry| {
                 entry.game == hit.game
                     && entry.stat_id == hit.id
                     && !entry.stat_id.trim().is_empty()
             })?;
             query.stats.push(StatFilter {
-                stat_id: stat.stat_id.clone(),
+                stat_id: stat.stat_id.to_owned(),
                 alternate_stat_ids: Vec::new(),
                 min: None,
                 max: None,
@@ -281,9 +281,7 @@ impl TradeQuery {
                     max: filter.max,
                 }
                 .is_valid()
-        }) && self.price_range.is_valid()
-            && self.price_range.min.is_none_or(|v| v >= 0.0)
-            && self.price_range.max.is_none_or(|v| v >= 0.0)
+        }) && self.price_range.is_valid_price()
             && self
                 .equipment
                 .ranges()
@@ -294,22 +292,17 @@ impl TradeQuery {
 
     /// Builds the request body for the corresponding game's official Trade search endpoint.
     #[must_use]
-    pub fn to_official_payload(&self, catalog: &Catalog) -> Value {
+    pub fn to_official_payload(&self, catalog: &dyn CatalogView) -> Value {
         if let Some(payload) = &self.raw_official_payload {
             return payload.clone();
         }
         let item = self.catalog_item(catalog);
         let mut query = json!({
-            "status": { "option": match self.status {
-                TradeStatus::Instant => "securable",
-                TradeStatus::Available => "available",
-                TradeStatus::Online => "online",
-                TradeStatus::Any => "any",
-            }},
+            "status": { "option": self.status.official_option() },
             "stats": self.stat_groups()
         });
         if let Some(item) = item {
-            let option = item.trade_type.as_deref().unwrap_or(&item.name.en);
+            let option = item.trade_type.unwrap_or(item.name.en);
             let selector = item.discriminator.as_ref().map_or_else(
                 || json!(option),
                 |disc| json!({ "option": option, "discriminator": disc }),
@@ -330,7 +323,7 @@ impl TradeQuery {
         if let Some(category) = self
             .category
             .as_deref()
-            .or_else(|| item.map(|item| item.category.as_str()))
+            .or_else(|| item.map(|item| item.category))
             .filter(|category| !category.is_empty())
         {
             query["filters"]["type_filters"]["filters"]["category"] = json!({ "option": category });
@@ -388,7 +381,7 @@ impl TradeQuery {
     #[must_use]
     pub fn official_browser_url(
         &self,
-        catalog: &Catalog,
+        catalog: &dyn CatalogView,
         locale: Locale,
         league: &str,
         en_search_id: Option<&str>,
@@ -425,31 +418,29 @@ impl TradeQuery {
             .map_or(Locale::En, |_| Locale::Ja)
     }
 
-    fn catalog_item<'a>(&self, catalog: &'a Catalog) -> Option<&'a ItemEntry> {
+    fn catalog_item<'a>(&self, catalog: &'a dyn CatalogView) -> Option<ItemRef<'a>> {
         let id = self.item_identity.as_deref()?;
         catalog
-            .items
-            .iter()
+            .items()
             .find(|entry| entry.game == self.game && entry.id == id)
     }
 
-    fn catalog_currency<'a>(&self, catalog: &'a Catalog) -> Option<&'a CurrencyEntry> {
+    fn catalog_currency<'a>(&self, catalog: &'a dyn CatalogView) -> Option<CurrencyRef<'a>> {
         let id = self.item_identity.as_deref()?;
         catalog
-            .currencies
-            .iter()
+            .currencies()
             .find(|entry| entry.game == self.game && entry.id == id)
     }
 
-    fn localize_selector(&self, catalog: &Catalog, query: &mut Value) -> bool {
+    fn localize_selector(&self, catalog: &dyn CatalogView, query: &mut Value) -> bool {
         let is_name = query.get("name").is_some();
         let Some(selector) = query.get_mut(if is_name { "name" } else { "type" }) else {
             return true;
         };
         let japanese = if let Some(entry) = self.catalog_item(catalog) {
-            Some(entry.trade_type.as_deref().unwrap_or(&entry.name.ja))
+            Some(entry.trade_type.unwrap_or(entry.name.ja))
         } else if let Some(entry) = self.catalog_currency(catalog) {
-            Some(entry.name.ja.as_str())
+            Some(entry.name.ja)
         } else {
             selector
                 .as_str()
@@ -468,24 +459,22 @@ impl TradeQuery {
 
     fn translate_raw_selector<'a>(
         &self,
-        catalog: &'a Catalog,
+        catalog: &'a dyn CatalogView,
         english: &str,
         is_name: bool,
     ) -> Option<&'a str> {
         let items = catalog
-            .items
-            .iter()
+            .items()
             .filter(|entry| entry.game == self.game && (entry.kind == ItemKind::Unique) == is_name)
-            .map(|entry| &entry.name);
+            .map(|entry| entry.name);
         let currencies = catalog
-            .currencies
-            .iter()
+            .currencies()
             .filter(|entry| !is_name && entry.game == self.game)
-            .map(|entry| &entry.name);
+            .map(|entry| entry.name);
         let mut translations = items
             .chain(currencies)
             .filter(|name| name.en == english)
-            .map(|name| name.ja.as_str());
+            .map(|name| name.ja);
         let japanese = translations.next()?;
         translations
             .all(|other| other == japanese)
@@ -687,6 +676,7 @@ pub(crate) fn encode_segment(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use faustx_data::Catalog;
 
     const OLD_QUERY: &str = r#"{"game":"poe1","rarity":"rare","status":"available","stats":[]}"#;
 

@@ -692,6 +692,24 @@ fn rgb_to_colorref(rgb: u32) -> u32 {
     u32::from_le_bytes([red, green, blue, 0])
 }
 
+/// Releases the current process's resident working-set pages when possible.
+pub fn trim_process_working_set() {
+    use windows::Win32::System::Memory::{
+        SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    };
+
+    // SAFETY: The current-process pseudo handle is valid. Both limits set to
+    // SIZE_T::MAX request eviction of as many working-set pages as possible.
+    drop(unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        )
+    });
+}
+
 /// Reads the current process's working set and private bytes.
 ///
 /// # Errors

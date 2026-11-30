@@ -2,8 +2,7 @@ pub mod workflow;
 
 use std::{
     collections::{BTreeSet, HashMap},
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Weak, mpsc},
     time::{SystemTime, UNIX_EPOCH},
@@ -23,11 +22,11 @@ use faustx_core::{
         TradeClientError,
     },
 };
-use faustx_data::{Catalog, CrossLocaleIndex, ImportReport, Locale};
+use faustx_data::{CatalogView, CompiledCatalog, ImportReport, Locale};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use workflow::{WorkflowJob, WorkflowUpdate, WorkflowWorker};
 
-pub type Dictionary = (Arc<Catalog>, Arc<CrossLocaleIndex>);
+pub type Dictionary = Arc<CompiledCatalog>;
 pub type Jobs = Arc<mpsc::Sender<Job>>;
 type CatalogFetch =
     Box<dyn FnMut(&TradeClient, GameVersion) -> Result<OfficialTradeData, TradeClientError> + Send>;
@@ -43,6 +42,24 @@ pub struct Search {
     pub league: String,
     pub title: String,
     pub appraisal: Option<SavedAppraisal>,
+}
+
+impl Search {
+    pub fn is_saved(&self, store: &SavedTradeStore, catalog: &dyn CatalogView) -> bool {
+        let payload = self.query.to_official_payload(catalog);
+        store
+            .folders
+            .iter()
+            .flat_map(|folder| &folder.bookmarks)
+            .any(|bookmark| {
+                bookmark.game == self.query.game
+                    && bookmark.league == self.league
+                    && bookmark.query.raw_official_payload.as_ref().map_or_else(
+                        || bookmark.query.to_official_payload(catalog)["query"] == payload["query"],
+                        |saved| saved["query"] == payload["query"],
+                    )
+            })
+    }
 }
 
 pub enum Job {
@@ -78,7 +95,12 @@ pub enum SavedAction {
     Delete(String),
     Export(Option<String>),
     Import(String),
-    ImportOfficial(Search, Option<String>),
+    ImportOfficial(Search, OfficialImport),
+}
+
+pub enum OfficialImport {
+    Manual(Option<String>),
+    Clipboard,
 }
 
 pub enum HistoryAction {
@@ -213,14 +235,21 @@ fn run(
     (replies, fetch_catalog): (Weak<mpsc::Sender<Job>>, CatalogFetch),
 ) {
     let mut warnings = Vec::new();
-    let catalog = directory
-        .and_then(|directory| load_catalog(directory, &mut warnings))
-        .unwrap_or_else(Catalog::builtin_seed);
-    let mut service = CoreService::with_transport(
-        catalog,
-        Arc::new(UreqTransport::default()),
-        directory.map(|path| path.join("exchange-cache")),
-    );
+    let catalog = directory.and_then(|directory| {
+        CompiledCatalog::load_or_build(directory)
+            .map_err(|error| warnings.push(format!("catalog.bin · {error}")))
+            .ok()
+    });
+    let transport = Arc::new(UreqTransport::default());
+    let exchange_cache = directory.map(|path| path.join("exchange-cache"));
+    let mut service = match catalog {
+        Some(catalog) => CoreService::with_compiled_catalog(catalog, transport, exchange_cache),
+        None => CoreService::with_transport(
+            faustx_data::Catalog::builtin_seed(),
+            transport,
+            exchange_cache,
+        ),
+    };
     if let Some(directory) = directory {
         load_local_stores(&mut service, directory, &mut warnings);
     }
@@ -247,7 +276,7 @@ fn run(
         return;
     }
     if directory.is_some() {
-        start_league_fetcher(service.dictionary().0, events.clone(), fetch);
+        start_league_fetcher(events.clone(), fetch);
     }
     let mut workflow = WorkflowWorker::new(Settings::load(directory).0.active_leagues());
     loop {
@@ -319,27 +348,24 @@ fn load_local_stores(service: &mut CoreService, directory: &Path, warnings: &mut
     });
 }
 
-pub fn catalog_needs_sync(catalog: &Catalog, game: GameVersion) -> bool {
+pub fn catalog_needs_sync(catalog: &dyn CatalogView, game: GameVersion) -> bool {
     // Both official tables contain hundreds of entries per game. The offline seed
     // has only a few dozen, including in legacy catalog files.
     const MIN_OFFICIAL_ENTRIES: usize = 100;
     catalog
-        .items
-        .iter()
+        .items()
         .filter(|item| item.game == game)
         .take(MIN_OFFICIAL_ENTRIES)
         .count()
         < MIN_OFFICIAL_ENTRIES
         || catalog
-            .stats
-            .iter()
+            .stats()
             .filter(|stat| stat.game == game)
             .take(MIN_OFFICIAL_ENTRIES)
             .count()
             < MIN_OFFICIAL_ENTRIES
         || !catalog
-            .currencies
-            .iter()
+            .currencies()
             .any(|entry| entry.game == game && entry.category.is_some())
 }
 
@@ -350,7 +376,7 @@ fn start_catalog_fetcher(
     mut fetch: CatalogFetch,
 ) -> io::Result<(mpsc::Sender<GameVersion>, Vec<GameVersion>)> {
     let (sender, requests) = mpsc::channel();
-    let client = TradeClient::new(Arc::new(UreqTransport::default()), service.dictionary().0);
+    let client = discovery_client();
     std::thread::Builder::new()
         .name("faustx-catalog".into())
         .spawn(move || {
@@ -384,22 +410,39 @@ fn finish_catalog_sync(
     game: GameVersion,
     fetched: Result<OfficialTradeData, TradeClientError>,
 ) -> Event {
-    match fetched.and_then(|data| service.merge_official_trade_data(data)) {
-        Ok(report) => {
-            let warning = directory.and_then(|path| {
-                fs::create_dir_all(path)
-                    .and_then(|()| service.save_catalog(&path.join("catalog.json")))
-                    .err()
-                    .map(|error| error.to_string())
-            });
-            Event::CatalogSynced(game, service.dictionary(), report, warning)
-        }
+    let imported = fetched.and_then(|data| {
+        let path =
+            directory.map(|path| fs::create_dir_all(path).map(|()| path.join("catalog.json")));
+        let (json, directory_error) = match path {
+            Some(Ok(path)) => (Some(path), None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
+        };
+        let (report, warning) =
+            service.merge_and_save_official_trade_data(data, json.as_deref())?;
+        Ok((report, warning.or(directory_error)))
+    });
+    match imported {
+        Ok((report, warning)) => Event::CatalogSynced(
+            game,
+            service.dictionary(),
+            report,
+            warning.map(|error| error.to_string()),
+        ),
         Err(error) => Event::CatalogSyncFailed(game, error.into()),
     }
 }
 
+fn discovery_client() -> TradeClient {
+    // Discovery calls never consult the dictionary. Avoid keeping a stale
+    // mapping alive through the fetch worker's lifetime.
+    TradeClient::new(
+        Arc::new(UreqTransport::default()),
+        Arc::new(faustx_data::Catalog::default()),
+    )
+}
+
 fn start_league_fetcher(
-    catalog: Arc<Catalog>,
     events: UnboundedSender<Event>,
     mut fetch: impl FnMut(&TradeClient, GameVersion) -> Result<Vec<String>, TradeClientError>
     + Send
@@ -411,7 +454,7 @@ fn start_league_fetcher(
             .spawn(move || {
                 // Startup discovery uses a separate rate-limited client so it
                 // cannot hold the foreground client's request lock.
-                let client = TradeClient::new(Arc::new(UreqTransport::default()), catalog);
+                let client = discovery_client();
                 for game in [GameVersion::Poe1, GameVersion::Poe2] {
                     if events.is_closed() {
                         break;
@@ -452,21 +495,6 @@ fn load_local<E: std::fmt::Display>(
     if let Some(error) = error {
         warnings.push(format!("{file} · {error}"));
     }
-}
-
-fn load_catalog(directory: &Path, warnings: &mut Vec<String>) -> Option<Catalog> {
-    let result = match File::open(directory.join("catalog.json")) {
-        Ok(file) => Catalog::read_json(io::BufReader::new(file)).map_err(io::Error::from),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-        Err(error) => Err(error),
-    };
-    result
-        .map(|mut catalog| {
-            catalog.refresh_builtin_pseudos();
-            catalog
-        })
-        .map_err(|error| warnings.push(format!("catalog.json · {error}")))
-        .ok()
 }
 
 fn execute(
@@ -701,8 +729,9 @@ fn saved(
         ));
     }
     let path = data_path(directory, SAVED_FILE)?;
+    let catalog = service.dictionary();
     let (imported, edited_id) = service
-        .edit_saved_trades(&path, |store| edit_saved(store, action))
+        .edit_saved_trades(&path, |store| edit_saved(store, action, catalog.as_ref()))
         .map_err(|error| detail(&error))?;
     Ok(Output::Saved {
         store: service.saved_trades().clone(),
@@ -714,6 +743,7 @@ fn saved(
 fn edit_saved(
     store: &mut SavedTradeStore,
     action: SavedAction,
+    catalog: &dyn CatalogView,
 ) -> Result<(Option<ImportSummary>, Option<String>), SavedTradeError> {
     match action {
         SavedAction::CreateFolder(title) => {
@@ -729,12 +759,35 @@ fn edit_saved(
             };
             drop(store.add_bookmark(&folder, new_bookmark(search))?);
         }
-        SavedAction::ImportOfficial(search, folder) => {
+        SavedAction::ImportOfficial(search, source) => {
+            let folder = match &source {
+                OfficialImport::Manual(folder) => folder.as_deref(),
+                OfficialImport::Clipboard if search.is_saved(store, catalog) => {
+                    return Ok((
+                        Some(ImportSummary {
+                            added_folders: 0,
+                            added_bookmarks: 0,
+                        }),
+                        None,
+                    ));
+                }
+                OfficialImport::Clipboard => None,
+            };
+            let folders_before = store.folders.len();
             drop(store.add_to_folder(
-                folder.as_deref(),
+                folder,
                 faustx_core::trade_import::IMPORTED_FOLDER_TITLE,
                 new_bookmark(search),
             )?);
+            if matches!(source, OfficialImport::Clipboard) {
+                return Ok((
+                    Some(ImportSummary {
+                        added_folders: store.folders.len() - folders_before,
+                        added_bookmarks: 1,
+                    }),
+                    None,
+                ));
+            }
         }
         SavedAction::Edit(id, patch) => {
             store.update_bookmark(&id, patch)?;
@@ -833,7 +886,9 @@ fn watched_rates(
 
 #[cfg(test)]
 mod tests {
+    use faustx_data::Catalog;
     use std::collections::BTreeMap;
+    use std::fs::File;
     use std::time::Duration;
 
     use super::*;
@@ -845,6 +900,122 @@ mod tests {
     };
     use faustx_data::{LookupKind, LookupRequest};
     use futures::{StreamExt, executor::block_on};
+
+    #[test]
+    fn copied_official_search_saves_once_and_notifies_after_persistence() {
+        use crate::model::ClipboardTradeNotice;
+        use faustx_core::trade_import::IMPORTED_FOLDER_TITLE;
+
+        const URL: &str = "https://www.pathofexile.com/trade/search/Standard?q=%7B%22type%22%3A%22Divine%20Orb%22%7D";
+        let directory = crate::settings::tests::TestDirectory::new().unwrap();
+        let (sender, jobs) = mpsc::channel();
+        let mut service = CoreService::default();
+        let mut model = Model::new(Some(Arc::new(sender)), Some(directory.0.clone()));
+        let manual_folder = model.local.saved.create_folder("Other").unwrap();
+        model.saved_folder = Some(manual_folder.clone());
+        let path = directory.0.join(SAVED_FILE);
+        model.local.saved.save_to_path(&path).unwrap();
+        let local = std::mem::take(&mut model.local);
+        model.receive(Event::Ready {
+            dictionary: service.dictionary(),
+            catalog_syncing: Vec::new(),
+            local,
+            warnings: Vec::new(),
+        });
+        assert!(!model.notice_copied_trade_url(1, URL));
+        model.set_offer_copied_trade_urls(true);
+        assert!(!model.notice_copied_trade_url(2, "Rarity: Rare\nStorm Coil"));
+        assert!(model.notice_copied_trade_url(3, URL));
+        assert!(!model.notice_copied_trade_url(4, "unrelated text"));
+        assert!(!model.notice_copied_trade_url(5, URL));
+        let Some((3, ClipboardTradeNotice::Offer(search))) = &model.clipboard_trade.notice else {
+            unreachable!("expected the original save offer");
+        };
+        assert_eq!(search.title, "神のオーブ");
+        model.save_copied_trade(5);
+        assert!(jobs.try_recv().is_err());
+        model.save_copied_trade(3);
+        let Job::Saved(SavedAction::ImportOfficial(search, OfficialImport::Clipboard)) =
+            jobs.try_recv().unwrap()
+        else {
+            unreachable!("expected the official import job");
+        };
+        assert!(model.clipboard_trade.feedback().is_none());
+        model.save_copied_trade(3);
+        assert!(jobs.try_recv().is_err());
+        let action = SavedAction::ImportOfficial(search.clone(), OfficialImport::Clipboard);
+        model.receive(Event::Complete(saved(
+            &mut service,
+            Some(&directory.0),
+            action,
+        )));
+        assert_eq!(
+            model.clipboard_trade.feedback().unwrap().text(Locale::En),
+            "Official search saved"
+        );
+        assert!(model.clipboard_trade.notice.is_none());
+
+        // The worker re-checks the current on-disk store even if an older model offered Save.
+        saved(
+            &mut service,
+            Some(&directory.0),
+            SavedAction::ImportOfficial(search, OfficialImport::Clipboard),
+        )
+        .unwrap();
+        let persisted = SavedTradeStore::load_from_path(&path).unwrap();
+        assert_eq!(persisted.folders.len(), 2);
+        assert!(persisted.folders[0].bookmarks.is_empty());
+        assert_eq!(persisted.folders[1].title, IMPORTED_FOLDER_TITLE);
+        assert_eq!(persisted.folders[1].bookmarks.len(), 1);
+        let other_host = URL.replace("www.pathofexile.com", "jp.pathofexile.com");
+        assert!(model.notice_copied_trade_url(6, &other_host));
+        assert!(matches!(
+            model.clipboard_trade.notice,
+            Some((6, ClipboardTradeNotice::AlreadySaved(_)))
+        ));
+        model.save_copied_trade(6);
+        assert!(jobs.try_recv().is_err());
+        model.import_official_clipboard(Ok(Some(URL.into())));
+        let Job::Saved(action @ SavedAction::ImportOfficial(_, OfficialImport::Manual(_))) =
+            jobs.try_recv().unwrap()
+        else {
+            unreachable!("expected the manual import job");
+        };
+        model.receive(Event::Complete(saved(
+            &mut service,
+            Some(&directory.0),
+            action,
+        )));
+        let persisted = SavedTradeStore::load_from_path(path).unwrap();
+        assert_eq!(persisted.folders[0].id, manual_folder);
+        assert_eq!(persisted.folders[0].bookmarks.len(), 1);
+    }
+
+    #[test]
+    fn copied_search_id_has_no_save_action() {
+        use crate::model::ClipboardTradeNotice;
+
+        let (sender, jobs) = mpsc::channel();
+        let mut model = Model::new(Some(Arc::new(sender)), None);
+        model.receive(Event::Ready {
+            dictionary: CoreService::default().dictionary(),
+            catalog_syncing: Vec::new(),
+            local: LocalData::default(),
+            warnings: Vec::new(),
+        });
+        model.set_offer_copied_trade_urls(true);
+        let url = "https://jp.pathofexile.com/trade2/search/poe2/Standard/Example";
+        assert!(model.notice_copied_trade_url(1, url));
+        assert!(matches!(
+            model.clipboard_trade.notice,
+            Some((1, ClipboardTradeNotice::MissingQuery))
+        ));
+        model.save_copied_trade(1);
+        assert!(jobs.try_recv().is_err());
+        model.set_toast_notifications(false);
+        assert!(model.clipboard_trade.notice.is_none());
+        assert!(!model.notice_copied_trade_url(2, url));
+    }
 
     struct CatalogFixture;
 
@@ -1307,7 +1478,7 @@ mod tests {
             fetching.recv_timeout(timeout).map_err(io::Error::other)?,
             GameVersion::Poe1
         );
-        let Ok(Event::CatalogSynced(GameVersion::Poe1, (catalog, _), _, None)) =
+        let Ok(Event::CatalogSynced(GameVersion::Poe1, catalog, _, None)) =
             updates.recv_timeout(timeout)
         else {
             return Err(io::Error::other("Missing PoE1 catalog result"));
@@ -1318,13 +1489,12 @@ mod tests {
         ] {
             assert!(
                 catalog
-                    .items
-                    .iter()
+                    .items()
                     .any(|item| item.game == game && item.name.en == name)
             );
         }
         assert_eq!(
-            *catalog,
+            catalog.to_catalog(),
             Catalog::read_json(io::BufReader::new(File::open(
                 directory.0.join("catalog.json")
             )?))?

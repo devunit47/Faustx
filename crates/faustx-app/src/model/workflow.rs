@@ -298,6 +298,7 @@ impl Model {
     pub fn set_toast_notifications(&mut self, enabled: bool) {
         self.settings.toast_notifications = enabled;
         if !enabled {
+            self.clear_copied_trade_notices();
             self.workflow.chat_feedback = None;
             self.workflow.hide_purchase_replies();
             for row in &mut self.workflow.whispers {

@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use faustx_data::{Catalog, ItemEntry, ItemKind, normalize};
+use faustx_data::{CatalogView, ItemKind, ItemRef, normalize};
 use serde::{Deserialize, Serialize};
 
 use crate::equipment::EquipmentMetrics;
@@ -79,7 +79,7 @@ pub fn detect_game_version(text: &str) -> Option<GameVersion> {
 /// Returns an error for missing headers/name or when the game cannot be inferred.
 pub fn parse_item_text(
     text: &str,
-    catalog: &Catalog,
+    catalog: &dyn CatalogView,
     game_hint: Option<GameVersion>,
 ) -> Result<ParsedItem, ParseError> {
     let sections = text
@@ -100,10 +100,10 @@ pub fn parse_item_text(
         Some(item) if !item.category.is_empty() => class_category
             .filter(|class| {
                 class
-                    .strip_prefix(&item.category)
+                    .strip_prefix(item.category)
                     .is_some_and(|tail| tail.starts_with('.'))
             })
-            .unwrap_or(&item.category),
+            .unwrap_or(item.category),
         _ => class_category.unwrap_or_default(),
     };
 
@@ -115,9 +115,10 @@ pub fn parse_item_text(
         rarity,
         name,
         base_type,
-        item_identity: entry.map(|item| item.id.clone()),
-        localized_name: entry.map(|item| item.name.clone()),
-        localized_base_type: entry.and_then(|item| item.base_type.clone()),
+        item_identity: entry.map(|item| item.id.to_owned()),
+        localized_name: entry.map(|item| item.name.to_owned()),
+        localized_base_type: entry
+            .and_then(|item| item.base_type.map(faustx_data::TextRef::to_owned)),
         item_level: None,
         memory_strands: None,
         quality: None,
@@ -192,7 +193,7 @@ fn parse_rarity(text: &str, class: &str) -> ItemRarity {
 }
 
 fn infer_game(
-    catalog: &Catalog,
+    catalog: &dyn CatalogView,
     locale: Locale,
     rarity: ItemRarity,
     name: &str,
@@ -208,18 +209,17 @@ fn infer_game(
 }
 
 fn find_item<'a>(
-    catalog: &'a Catalog,
+    catalog: &'a dyn CatalogView,
     game: GameVersion,
     locale: Locale,
     rarity: ItemRarity,
     name: &str,
     base: &str,
-) -> Option<&'a ItemEntry> {
+) -> Option<ItemRef<'a>> {
     let name = normalize(name);
     let base = normalize(base);
     catalog
-        .items
-        .iter()
+        .items()
         .filter(|entry| entry.game == game)
         .filter_map(|entry| {
             if (rarity == ItemRarity::Unique) != (entry.kind == ItemKind::Unique) {
@@ -394,7 +394,7 @@ fn poe2_class(class: &str) -> bool {
 fn parse_section<'a>(
     section: &[&str],
     item: &mut ParsedItem,
-    catalog: &'a Catalog,
+    catalog: &'a dyn CatalogView,
     matcher: &OnceCell<ModifierMatcher<'a>>,
     detailed: bool,
 ) {
@@ -745,20 +745,19 @@ fn influence(line: &str) -> Option<Influence> {
     })
 }
 
-fn calculate_pseudos(item: &ParsedItem, catalog: &Catalog) -> Vec<PseudoStat> {
+fn calculate_pseudos(item: &ParsedItem, catalog: &dyn CatalogView) -> Vec<PseudoStat> {
     catalog
-        .pseudo_rules
-        .iter()
+        .pseudo_rules()
         .filter(|rule| rule.game == item.game)
         .filter_map(|rule| {
             let mut contributions = item
                 .modifiers
                 .iter()
-                .filter_map(|modifier| modifier.pseudo_contribution(rule));
+                .filter_map(|modifier| modifier.pseudo_contribution_with(|id| rule.weight_for(id)));
             let value = contributions.next()? + contributions.sum::<f64>();
             value.is_finite().then(|| PseudoStat {
-                stat_id: rule.pseudo_stat_id.clone(),
-                label: rule.label.clone(),
+                stat_id: rule.pseudo_stat_id.to_owned(),
+                label: rule.label.to_owned(),
                 value,
             })
         })
@@ -776,7 +775,7 @@ pub(super) fn count_socket_tokens(value: &str, valid_tokens: &[&str]) -> u32 {
 mod tests {
     use super::*;
     use crate::{QueryOptions, StatFilter, StatKind, build_trade_query};
-    use faustx_data::{LocalizedText, StatEntry};
+    use faustx_data::{Catalog, LocalizedText, StatEntry};
 
     const JA_FLASK: &str = include_str!("../tests/fixtures/divine_life_flask_ja.txt");
     const EN_FLASK: &str = include_str!("../tests/fixtures/divine_life_flask_en.txt");

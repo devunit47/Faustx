@@ -616,7 +616,7 @@ pub(super) fn definitions() -> Vec<Value> {
 fn import_trade_tool(game: &Value, string: &Value, boolean: &Value) -> Value {
     tool(
         "import_trade_url",
-        "Save an official Trade URL with ?q= or an official search JSON string.",
+        "Save an official Trade URL that includes search criteria or an official search JSON string.",
         json!({"input":string,"game":game,"league":string,"title":string,
         "folder_id":string,"folder_title":string,"tags":{"type":"array","items":string},"note":string,
         "follow_active_league":boolean,"target_price":target_price_schema(),

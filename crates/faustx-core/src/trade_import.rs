@@ -1,4 +1,11 @@
-use faustx_data::{Catalog, normalize};
+use std::io::Read;
+
+use base64::{
+    Engine, alphabet,
+    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+};
+use faustx_data::{CatalogView, normalize};
+use flate2::bufread::GzDecoder;
 use serde_json::{Value, json};
 
 use crate::{
@@ -16,8 +23,19 @@ pub struct ImportedTrade {
 }
 
 const INVALID_URL: &str = "公式 Trade URL を貼り付けてください / Paste an official Trade URL.";
-const MISSING_QUERY: &str = "検索 ID から検索条件は取得できません。?q= 付き URL または検索 JSON を貼り付けてください / Search criteria cannot be recovered from a search ID. Paste a URL with ?q= or search JSON.";
+const MISSING_QUERY: &str = "検索 ID だけでは条件を取得できません。公式サイトで検索条件を開き、表示された URL をそのままコピーするか、検索 JSON を貼り付けてください / A search ID alone has no criteria. Open the search filters on the official site and copy the URL as shown, or paste search JSON.";
 const INVALID_JSON: &str = "公式検索 JSON が無効です / Invalid official search JSON.";
+const MAX_COMPRESSED_SEGMENT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INFLATED_QUERY_BYTES: usize = 1024 * 1024;
+const QUERY_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+enum UrlQuery<'a> {
+    Parameter(&'a str),
+    Compressed(&'a str),
+}
 
 /// Parses official search criteria without requesting any web pages.
 /// A bare JSON body uses the fallback game when it has no game or realm.
@@ -28,7 +46,7 @@ pub fn parse_trade_import(
     input: &str,
     fallback_game: GameVersion,
     locale: Locale,
-    catalog: &Catalog,
+    catalog: &dyn CatalogView,
 ) -> Result<ImportedTrade, &'static str> {
     let input = input.trim().trim_start_matches('\u{feff}').trim_start();
     let (game, league, text) = if input.contains("://") && !input.starts_with(['{', '[']) {
@@ -104,7 +122,27 @@ pub fn parse_trade_import(
     })
 }
 
+/// Recognizes a standalone official search URL and reports whether it includes search criteria.
+#[must_use]
+pub fn official_trade_url_has_query(input: &str) -> Option<bool> {
+    let input = input.trim().trim_start_matches('\u{feff}').trim_start();
+    if input.contains(char::is_whitespace) {
+        return None;
+    }
+    url_parts(input).ok().map(|(_, _, query)| query.is_some())
+}
+
 fn parse_url(input: &str) -> Result<(GameVersion, String, String), &'static str> {
+    let (game, league, query) = url_parts(input)?;
+    let text = match query.ok_or(MISSING_QUERY)? {
+        UrlQuery::Parameter(query) => decode_part(query, true),
+        UrlQuery::Compressed(segment) => decode_compressed_query(segment),
+    }
+    .ok_or(INVALID_JSON)?;
+    Ok((game, league, text))
+}
+
+fn url_parts(input: &str) -> Result<(GameVersion, String, Option<UrlQuery<'_>>), &'static str> {
     let path = input
         .strip_prefix("https://www.pathofexile.com/")
         .or_else(|| input.strip_prefix("https://jp.pathofexile.com/"))
@@ -125,15 +163,44 @@ fn parse_url(input: &str) -> Result<(GameVersion, String, String), &'static str>
     let league = decode_part(league, false)
         .filter(|name| !name.trim().is_empty())
         .ok_or(INVALID_URL)?;
-    if search_id.trim_end_matches('/').contains('/') {
+    let search_id = search_id.trim_end_matches('/');
+    let compressed = search_id.starts_with("H4sI");
+    // Standard base64 may include a literal slash inside the compressed query.
+    if !compressed && search_id.contains('/') {
         return Err(INVALID_URL);
     }
     let q = params
         .split('&')
         .find_map(|param| param.strip_prefix("q="))
-        .ok_or(MISSING_QUERY)?;
-    let text = decode_part(q, true).ok_or(INVALID_JSON)?;
-    Ok((game, league, text))
+        .map(UrlQuery::Parameter)
+        .or_else(|| compressed.then_some(UrlQuery::Compressed(search_id)));
+    Ok((game, league, q))
+}
+
+fn decode_compressed_query(segment: &str) -> Option<String> {
+    if segment.len() > MAX_COMPRESSED_SEGMENT_BYTES {
+        return None;
+    }
+    let mut encoded = decode_part(segment, false)?.into_bytes();
+    for byte in &mut encoded {
+        *byte = match *byte {
+            b'+' => b'-',
+            b'/' => b'_',
+            other => other,
+        };
+    }
+    let compressed = QUERY_BASE64.decode(encoded).ok()?;
+    let mut decoder = GzDecoder::new(compressed.as_slice());
+    let mut output = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_INFLATED_QUERY_BYTES as u64 + 1)
+        .read_to_end(&mut output)
+        .ok()?;
+    if output.len() > MAX_INFLATED_QUERY_BYTES || !decoder.into_inner().is_empty() {
+        return None;
+    }
+    String::from_utf8(output).ok()
 }
 
 fn decode_part(text: &str, form_encoded: bool) -> Option<String> {
@@ -166,28 +233,31 @@ pub(crate) fn selector(value: &Value) -> Option<&str> {
         .filter(|text| !text.trim().is_empty())
 }
 
-fn initial_title(query: &Value, game: GameVersion, locale: Locale, catalog: &Catalog) -> String {
+fn initial_title(
+    query: &Value,
+    game: GameVersion,
+    locale: Locale,
+    catalog: &dyn CatalogView,
+) -> String {
     if let Some(text) = selector(&query["name"]).or_else(|| selector(&query["type"])) {
         let key = normalize(text);
         return catalog
-            .items
-            .iter()
+            .items()
             .filter(|entry| entry.game == game)
-            .map(|entry| &entry.name)
+            .map(|entry| entry.name)
             .chain(
                 catalog
-                    .currencies
-                    .iter()
+                    .currencies()
                     .filter(|entry| entry.game == game)
-                    .map(|entry| &entry.name),
+                    .map(|entry| entry.name),
             )
-            .find(|name| normalize(&name.en) == key || normalize(&name.ja) == key)
+            .find(|name| normalize(name.en) == key || normalize(name.ja) == key)
             .map(|name| match locale {
-                Locale::Ja => &name.ja,
-                Locale::En => &name.en,
+                Locale::Ja => name.ja,
+                Locale::En => name.en,
             })
             .filter(|name| !name.trim().is_empty())
-            .map_or_else(|| text.to_owned(), String::clone);
+            .map_or_else(|| text.to_owned(), str::to_owned);
     }
     let category = selector(&query["filters"]["type_filters"]["filters"]["category"])
         .or_else(|| selector(&query["category"]));
@@ -208,8 +278,130 @@ fn initial_title(query: &Value, game: GameVersion, locale: Locale, catalog: &Cat
 
 #[cfg(test)]
 mod tests {
+    use faustx_data::Catalog;
+    use std::io::Write;
+
+    use flate2::{Compression, write::GzEncoder};
+
     use super::*;
     use crate::query::official_trade_query_url;
+
+    const COVENS_SEGMENT: &str = "H4sIAAAAAAAACo2QSwrDMAxE7zJrU-jWVynFOLZMDf5hyaUh-O4lSTeFLrrSwBuekDawWBkMvaE2ibVAg8mNbpdEmOrgDH3bIGsjaNjioRBiEuoniB4ajWn4ejmHkSo2GUqUqeypE0cWWxxh3hV85N3voYNNTFNt_wndw1b-kqmf7TLyQt3UYCg3WU3rFOLL5Or52P85xdVRBApPmwbtL8ixQF_nvM83E7AIMBkBAAA";
+
+    #[test]
+    fn imports_official_compressed_covens_search() {
+        let catalog = Catalog::builtin_seed();
+        let url = format!("https://jp.pathofexile.com/trade/search/Covens/{COVENS_SEGMENT}");
+        assert_eq!(official_trade_url_has_query(&url), Some(true));
+        let imported = parse_trade_import(&url, GameVersion::Poe2, Locale::Ja, &catalog).unwrap();
+        assert_eq!(imported.query.game, GameVersion::Poe1);
+        assert_eq!(imported.league.as_deref(), Some("Covens"));
+        assert_eq!(
+            imported.query.to_official_payload(&catalog),
+            json!({
+                "query": {
+                    "status": {"option": "securable"},
+                    "stats": [
+                        {"type": "and", "filters": [{"id": "pseudo.pseudo_total_elemental_resistance"}], "disabled": false},
+                        {"type": "count", "value": {"min": 1}, "filters": [
+                            {"id": "pseudo.pseudo_total_chaos_resistance"},
+                            {"id": "pseudo.pseudo_number_of_empty_prefix_mods"}
+                        ]}
+                    ]
+                },
+                "sort": {"price": "asc"}
+            })
+        );
+    }
+
+    #[test]
+    fn imports_poe2_compressed_search_with_standard_base64_and_padding() {
+        let catalog = Catalog::builtin_seed();
+        for realm in ["", "poe2/"] {
+            for segment in [
+                "H4sIAAAAAAAC_6uuBQBDv6ajAgAAAA",
+                "H4sIAAAAAAAC/6uuBQBDv6ajAgAAAA==",
+                "H4sIAAAAAAAC%2F6uuBQBDv6ajAgAAAA%3D%3D",
+            ] {
+                let url = format!(
+                    "https://www.pathofexile.com/trade2/search/{realm}League%20%2B/{segment}"
+                );
+                assert_eq!(official_trade_url_has_query(&url), Some(true));
+                let imported =
+                    parse_trade_import(&url, GameVersion::Poe1, Locale::En, &catalog).unwrap();
+                assert_eq!(imported.query.game, GameVersion::Poe2);
+                assert_eq!(imported.league.as_deref(), Some("League +"));
+                assert_eq!(
+                    imported.query.to_official_payload(&catalog),
+                    json!({"query": {}, "sort": {"price": "asc"}})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_and_oversized_compressed_queries() {
+        let catalog = Catalog::builtin_seed();
+        let parse = |segment: &str| {
+            let url = format!("https://jp.pathofexile.com/trade/search/Covens/{segment}");
+            parse_trade_import(&url, GameVersion::Poe1, Locale::Ja, &catalog)
+        };
+        let compress = |body: &[u8]| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(body).unwrap();
+            QUERY_BASE64.encode(encoder.finish().unwrap())
+        };
+        assert_eq!(parse("H4sI!"), Err(INVALID_JSON));
+        assert_eq!(parse("H4sIAAAA"), Err(INVALID_JSON));
+        assert_eq!(parse("e30"), Err(MISSING_QUERY)); // Base64 for JSON without gzip.
+        assert_eq!(parse(&compress(b"{")), Err(INVALID_JSON));
+        assert_eq!(
+            parse(&format!("H4sI{}", "A".repeat(MAX_COMPRESSED_SEGMENT_BYTES))),
+            Err(INVALID_JSON)
+        );
+        let mut body = vec![b' '; MAX_INFLATED_QUERY_BYTES];
+        body[..2].copy_from_slice(b"{}");
+        assert!(parse(&compress(&body)).is_ok());
+        body.push(b' ');
+        assert_eq!(parse(&compress(&body)), Err(INVALID_JSON));
+    }
+
+    #[test]
+    fn recognizes_only_standalone_supported_search_urls() {
+        for (input, expected) in [
+            (
+                " https://www.pathofexile.com/trade/search/Standard?q=%7B%7D ",
+                Some(true),
+            ),
+            (
+                "https://jp.pathofexile.com/trade2/search/poe2/Standard/abc",
+                Some(false),
+            ),
+            (
+                "https://www.pathofexile.com/trade2/search/Standard?q=%7B%7D",
+                Some(true),
+            ),
+            (
+                "https://jp.pathofexile.com/trade/search/Standard/abc#?q=%7B%7D",
+                Some(false),
+            ),
+            (
+                "https://www.pathofexile.com.example/trade/search/Standard",
+                None,
+            ),
+            ("https://poe.game.qq.com/trade/search/Standard", None),
+            ("https://www.pathofexile.com/trade/exchange/Standard", None),
+            (
+                "https://www.pathofexile.com/trade/search/Standard/abc\nnotes",
+                None,
+            ),
+            ("Item Class: Rings\nRarity: Rare\nStorm Coil", None),
+            ("copied text", None),
+            ("{\"query\":{}}", None),
+        ] {
+            assert_eq!(official_trade_url_has_query(input), expected, "{input}");
+        }
+    }
 
     #[test]
     fn round_trips_advanced_payload_and_localized_selectors() {

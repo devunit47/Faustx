@@ -9,8 +9,9 @@ use std::{
 use faustx_data::GameVersion;
 use faustx_win32::{
     ChatError, ChatTarget, Command, CopyMode, ForegroundWindow, HotkeyPress, MemoryUsage,
-    OverlayWindow, Resident, app_data_directory, cursor_monitor, cursor_position, process_cpu_time,
-    process_memory, send_chat_command, validate_hotkey_spec, write_clipboard_text,
+    OverlayWindow, Resident, app_data_directory, clipboard_sequence_number, cursor_monitor,
+    cursor_position, process_cpu_time, process_memory, read_changed_external_clipboard_text,
+    send_chat_command, trim_process_working_set, validate_hotkey_spec, write_clipboard_text,
 };
 use futures::{StreamExt, channel::mpsc::UnboundedSender};
 use gpui_kit::{
@@ -34,7 +35,23 @@ use crate::{
 
 gpui_kit::assets::icon_assets!(
     OverlayIcons,
-    [Pin, Minus, ClipboardPaste, BookmarkPlus, Scale, Clock]
+    [
+        Pin,
+        Minus,
+        ClipboardPaste,
+        BookmarkPlus,
+        Scale,
+        Clock,
+        Settings,
+        ChevronDown,
+        ChevronRight,
+        ChevronUp,
+        FolderOpen,
+        Folder,
+        ExternalLink,
+        Close,
+        Loader
+    ]
 );
 
 struct AppAssets;
@@ -50,17 +67,57 @@ impl AssetSource for AppAssets {
                     .into(),
             ));
         }
-        match OverlayIcons.load(path)? {
-            Some(icon) => Ok(Some(icon)),
-            None => gpui_kit::assets::Assets.load(path),
-        }
+        OverlayIcons.load(path)
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
-        let mut paths = gpui_kit::assets::Assets.list(path)?;
-        paths.extend(OverlayIcons.list(path)?);
+        let mut paths = OverlayIcons.list(path)?;
+        if HEADER_ICON.starts_with(path) {
+            paths.push(HEADER_ICON.into());
+        }
         Ok(paths)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn every_used_icon_is_available() -> gpui_kit::Result<()> {
+    use gpui_kit::assets::IconName;
+
+    // Includes component-provided clear and loading controls.
+    let icons = [
+        IconName::Pin,
+        IconName::Minus,
+        IconName::ClipboardPaste,
+        IconName::BookmarkPlus,
+        IconName::Scale,
+        IconName::Clock,
+        IconName::Settings,
+        IconName::ChevronDown,
+        IconName::ChevronRight,
+        IconName::ChevronUp,
+        IconName::FolderOpen,
+        IconName::Folder,
+        IconName::ExternalLink,
+        IconName::Close,
+        IconName::Loader,
+    ];
+    let listed = AppAssets.list("icons/")?;
+    for path in icons
+        .into_iter()
+        .map(IconName::path)
+        .chain([HEADER_ICON.into()])
+    {
+        assert!(listed.contains(&path));
+        assert!(
+            AppAssets
+                .load(&path)?
+                .is_some_and(|bytes| !bytes.is_empty()),
+            "{path}"
+        );
+    }
+    assert_eq!(listed.len(), icons.len() + 1);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,9 +164,6 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
             let settings = Settings::load(data_dir.as_deref());
             let (jobs, updates) = start_worker(data_dir.clone(), settings.0.game);
             let mut state = Model::with_settings(jobs, data_dir, settings);
-            state.available_fonts = cx.text_system().all_font_names();
-            state.available_fonts.sort_unstable();
-            state.available_fonts.dedup();
             let pinned = state.settings.hotkey.as_deref();
             let unpinned = state.settings.unpinned_hotkey.as_deref();
             let (resident, commands, events) = if self_test {
@@ -135,6 +189,7 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
                 observe_worker(&model, updates, cx);
             }
             if !self_test {
+                observe_trade_clipboard(&model, cx);
                 let commands = commands.clone();
                 cx.observe(&model, move |_, _| {
                     drop(commands.unbounded_send(Command::SyncToast));
@@ -189,6 +244,19 @@ pub fn run(self_test: bool, startup: Option<Surface>) -> ExitCode {
     // There is no watchdog receiver in a normal run.
     let _watchdog_notification = watchdog_done.send(());
     outcome.get()
+}
+
+pub(crate) fn ensure_font_names(entity: &Entity<Model>, cx: &mut App) {
+    if let Some(appearance) = entity.update(cx, |model, cx| {
+        if model.load_available_fonts(|| cx.text_system().all_font_names()) {
+            cx.notify();
+            Some(model.appearance())
+        } else {
+            None
+        }
+    }) {
+        theme::apply(&appearance, cx);
+    }
 }
 
 fn startup_hotkey_status(settings: &Settings, resident: &Resident) -> Option<Message> {
@@ -263,9 +331,13 @@ fn observe_worker(
                 event,
                 worker::Event::Complete(Err(worker::JobError::RateLimit(_)))
             );
+            let ready = matches!(event, worker::Event::Ready { .. });
             if model
                 .update(cx, |model, cx| {
                     model.receive(event);
+                    if ready {
+                        cx.defer(|_| trim_process_working_set());
+                    }
                     cx.notify();
                     if rate_limited && let Some(wait) = model.trade_retry_wait() {
                         cx.spawn(async move |model, cx| {
@@ -286,6 +358,62 @@ fn observe_worker(
         }));
     })
     .detach();
+}
+
+fn observe_trade_clipboard(model: &Entity<Model>, cx: &mut App) {
+    let mut watcher = model
+        .read(cx)
+        .watches_copied_trade_urls()
+        .then(|| watch_trade_clipboard(model, cx));
+    cx.observe(model, move |model, cx| {
+        match (
+            model.read(cx).watches_copied_trade_urls(),
+            watcher.is_some(),
+        ) {
+            (true, false) => watcher = Some(watch_trade_clipboard(&model, cx)),
+            (false, true) => watcher = None,
+            _ => {}
+        }
+    })
+    .detach();
+}
+
+fn watch_trade_clipboard(model: &Entity<Model>, cx: &mut App) -> Task<()> {
+    let model = model.downgrade();
+    let mut previous = clipboard_sequence_number();
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        loop {
+            executor.timer(Duration::from_millis(500)).await;
+            let sequence = clipboard_sequence_number();
+            let mut copied = None;
+            if sequence != 0 && sequence != previous {
+                let ready = model.update(cx, |model, _| model.dictionary.is_some());
+                if matches!(ready, Ok(true))
+                    && let Some((current, text)) = executor
+                        .spawn(async move { read_changed_external_clipboard_text(previous) })
+                        .await
+                {
+                    previous = current;
+                    copied = text;
+                }
+            }
+            if model
+                .update(cx, |model, cx| {
+                    let expires = model.clipboard_trade.expire_feedback(Instant::now());
+                    let updated = copied
+                        .as_deref()
+                        .is_some_and(|text| model.notice_copied_trade_url(previous, text));
+                    if expires || updated {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -578,7 +706,7 @@ impl Desktop {
                     let close_model = model.clone();
                     window.on_window_should_close(cx, move |_, cx| {
                         close_model.update(cx, |model, cx| {
-                            model.workflow.dismiss_toasts();
+                            model.dismiss_toasts();
                             cx.notify();
                         });
                         false
@@ -615,6 +743,9 @@ impl Desktop {
                 open.window
                     .update(cx, |_, window, _| window.remove_window()),
             );
+            if self.windows.iter().all(Option::is_none) {
+                cx.defer(|_| trim_process_working_set());
+            }
         }
     }
 
@@ -812,6 +943,14 @@ impl Desktop {
         }
     }
 
+    fn validate_configured_fonts(&self, cx: &mut AsyncApp) {
+        cx.update(|cx| {
+            if self.model.read(cx).configured_font_family().is_some() {
+                ensure_font_names(&self.model, cx);
+            }
+        });
+    }
+
     fn show(
         &mut self,
         surface: Surface,
@@ -821,6 +960,7 @@ impl Desktop {
         cx: &mut AsyncApp,
     ) {
         self.idle_memory = process_memory().ok();
+        self.validate_configured_fonts(cx);
         let (window_bounds, display_id, remember_position) =
             cx.update(|cx| self.placement(surface, cx));
         let is_main = surface == Surface::Main;
@@ -1028,8 +1168,14 @@ impl Desktop {
             window.remove_window();
         }));
         // Defer sampling until GPUI releases the window and its renderer.
+        let idle = self.windows.iter().all(Option::is_none) && self.toast.is_none();
         cx.update(|cx| {
-            cx.defer(|_| println!("idle after hide: {}", memory_label(process_memory().ok())));
+            cx.defer(move |_| {
+                if idle {
+                    trim_process_working_set();
+                }
+                println!("idle after hide: {}", memory_label(process_memory().ok()));
+            });
         });
     }
 
@@ -1082,9 +1228,14 @@ fn toast_height(model: &Model) -> Option<u16> {
     let whispers =
         model.workflow.toast_whispers().count() + model.workflow.toast_purchase_replies().count();
     let live = model.workflow.toast_live_notices().count();
+    let copied_trade = model.clipboard_trade.notice.is_some();
     (model.settings.toast_notifications
-        && (whispers > 0 || live > 0 || model.workflow.chat_feedback.is_some()))
-    .then(|| toast::height(whispers, live, model.resolved_font_size()))
+        && (whispers > 0
+            || live > 0
+            || copied_trade
+            || model.clipboard_trade.feedback().is_some()
+            || model.workflow.chat_feedback.is_some()))
+    .then(|| toast::height(whispers, live, copied_trade, model.resolved_font_size()))
 }
 
 fn sync_chat_shortcuts(model: &mut Model, resident: &Resident) {
@@ -1323,6 +1474,7 @@ async fn verify_typography(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
     let Some(open) = desktop.open(Surface::Main) else {
         return false;
     };
+    cx.update(|cx| ensure_font_names(&desktop.model, cx));
     let (original, alternate_font) = cx.update(|cx| {
         let model = desktop.model.read(cx);
         let appearance = model.appearance();
@@ -1331,7 +1483,7 @@ async fn verify_typography(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
             .filter(|name| *name != appearance.font_family)
             .or_else(|| {
                 model
-                    .available_fonts
+                    .available_fonts()
                     .iter()
                     .map(String::as_str)
                     .find(|name| *name != appearance.font_family && !name.starts_with('@'))
@@ -1726,7 +1878,12 @@ async fn verify_toast(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
             .update(cx, |_, window, _| {
                 let actual = window.viewport_size();
                 let width = px(f32::from(toast::width(theme::DEFAULT_FONT_SIZE)));
-                let height = px(f32::from(toast::height(count, 0, theme::DEFAULT_FONT_SIZE)));
+                let height = px(f32::from(toast::height(
+                    count,
+                    0,
+                    false,
+                    theme::DEFAULT_FONT_SIZE,
+                )));
                 (width - px(1.)..=width + px(1.)).contains(&actual.width)
                     && (height - px(1.)..=height + px(1.)).contains(&actual.height)
             })
@@ -1824,7 +1981,7 @@ mod tests {
     #[test]
     fn anchors_to_each_work_area_corner_and_scales_on_high_dpi() {
         let area = [-1280, -100, 0, 860];
-        let height = toast::height(1, 1, theme::DEFAULT_FONT_SIZE);
+        let height = toast::height(1, 1, false, theme::DEFAULT_FONT_SIZE);
         let width = toast::width(theme::DEFAULT_FONT_SIZE);
         assert_eq!(height, 156);
         for (corner, x, y) in [
@@ -1852,7 +2009,7 @@ mod tests {
             ),
             [26, 36, 168, 68]
         );
-        assert!(toast::height(30, 30, theme::DEFAULT_FONT_SIZE) <= 320);
+        assert!(toast::height(30, 30, false, theme::DEFAULT_FONT_SIZE) <= 320);
         assert_eq!(toast::width(24), 540);
     }
 

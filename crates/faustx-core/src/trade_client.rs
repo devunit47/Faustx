@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use faustx_data::{Catalog, ImportReport, TradeData};
+use faustx_data::{Catalog, CompiledCatalog, ImportReport, TradeData};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -547,6 +547,7 @@ pub fn unique_seller_listings(listings: &[PriceListing]) -> impl Iterator<Item =
 pub enum TradeClientError {
     Http(HttpError),
     Json(serde_json::Error),
+    Catalog(std::io::Error),
     Api {
         status: u16,
         code: Option<i64>,
@@ -563,6 +564,7 @@ impl fmt::Display for TradeClientError {
         match self {
             Self::Http(error) => error.fmt(out),
             Self::Json(error) => write!(out, "invalid Trade data: {error}"),
+            Self::Catalog(error) => write!(out, "invalid catalog: {error}"),
             Self::Api {
                 status,
                 code,
@@ -592,15 +594,24 @@ impl std::error::Error for TradeClientError {
         match self {
             Self::Http(error) => Some(error),
             Self::Json(error) => Some(error),
+            Self::Catalog(error) => Some(error),
             _ => None,
         }
     }
 }
 
+// The legacy constructors accept programmatically built catalogs and are infallible.
+// File loading and official imports use the fallible compiled constructor.
+#[allow(clippy::panic)]
+pub(crate) fn compile_catalog(catalog: &Catalog) -> CompiledCatalog {
+    CompiledCatalog::from_catalog(catalog)
+        .unwrap_or_else(|error| panic!("cannot compile catalog: {error}"))
+}
+
 /// Share a client across calls to share the rate limiter and in-memory cache.
 pub struct TradeClient {
     transport: Arc<dyn HttpTransport>,
-    catalog: Arc<Catalog>,
+    catalog: Arc<CompiledCatalog>,
     started: Instant,
     state: Mutex<ClientState>,
 }
@@ -612,8 +623,20 @@ impl fmt::Debug for TradeClient {
 }
 
 impl TradeClient {
+    /// # Panics
+    /// Panics if the supplied catalog cannot be represented in the compiled format.
     #[must_use]
     pub fn new(transport: Arc<dyn HttpTransport>, catalog: Arc<Catalog>) -> Self {
+        let compiled = compile_catalog(&catalog);
+        drop(catalog);
+        Self::with_compiled_catalog(transport, Arc::new(compiled))
+    }
+
+    #[must_use]
+    pub fn with_compiled_catalog(
+        transport: Arc<dyn HttpTransport>,
+        catalog: Arc<CompiledCatalog>,
+    ) -> Self {
         Self {
             transport,
             catalog,
@@ -622,7 +645,7 @@ impl TradeClient {
         }
     }
 
-    pub(crate) fn set_catalog(&mut self, catalog: Arc<Catalog>) {
+    pub(crate) fn set_catalog(&mut self, catalog: Arc<CompiledCatalog>) {
         self.catalog = catalog;
     }
 
@@ -701,7 +724,7 @@ impl TradeClient {
         let search_host = locale_host(query.official_payload_locale());
         let fetch_host = locale_host(result_locale);
         let url = format!("{search_host}/api/{search}/{league_segment}");
-        let payload = query.to_official_payload(&self.catalog);
+        let payload = query.to_official_payload(self.catalog.as_ref());
         let result: SearchResponse = self.request(
             search_policy,
             url,
@@ -737,7 +760,7 @@ impl TradeClient {
         let summary = summarize_listings(listings.iter());
         Ok(PriceCheckResult {
             official_trade_url: query.official_browser_url(
-                &self.catalog,
+                self.catalog.as_ref(),
                 result_locale,
                 league,
                 (search_host == EN_HOST).then_some(result.id.as_str()),

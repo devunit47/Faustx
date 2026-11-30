@@ -509,6 +509,21 @@ impl Overlay {
                     ),
             )
             .child(
+                Switch::new("offer-copied-trade-urls")
+                    .small()
+                    .label(tr(
+                        locale,
+                        "公式 Trade URL をコピーしたら保存を提案する",
+                        "Offer to save copied official Trade URLs",
+                    ))
+                    .checked(model.settings.offer_copied_trade_urls)
+                    .disabled(!model.settings.toast_notifications)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay
+                            .update_model(cx, |model| model.set_offer_copied_trade_urls(*enabled));
+                    })),
+            )
+            .child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1127,7 +1142,7 @@ impl Overlay {
                             .highlight_selected(model.settings.font_family.is_none()),
                     )
                     .children(QUICK_FONTS.into_iter().filter_map(|family| {
-                        let family = if model.available_fonts.is_empty() {
+                        let family = if model.available_fonts().is_empty() {
                             family
                         } else {
                             model.installed_font_family(family)?
@@ -1176,7 +1191,7 @@ impl Overlay {
                 panel.child(
                     div().flex().flex_wrap().gap_1().children(
                         model
-                            .available_fonts
+                            .available_fonts()
                             .iter()
                             .filter(|family| family.to_lowercase().contains(&query))
                             .take(12)

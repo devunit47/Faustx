@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use faustx_data::{Catalog, CrossLocaleIndex, CurrencyEntry, LookupKind, LookupRequest, normalize};
+use faustx_data::{CatalogView, CurrencyRef, LookupIndex, LookupKind, LookupRequest, normalize};
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
@@ -403,8 +403,8 @@ impl ExchangeSnapshot {
     /// Returns an error for unknown currencies, unavailable rates, or invalid amounts.
     pub fn convert_amount(
         &self,
-        catalog: &Catalog,
-        index: &CrossLocaleIndex,
+        catalog: &dyn CatalogView,
+        index: &dyn LookupIndex,
         from: &str,
         to: &str,
         amount: f64,
@@ -429,10 +429,10 @@ pub(crate) struct ConversionRates<'a> {
 impl ConversionRates<'_> {
     pub(crate) fn valuation_quote<'a>(
         &'a self,
-        catalog: &'a Catalog,
-        index: &CrossLocaleIndex,
+        catalog: &'a dyn CatalogView,
+        index: &dyn LookupIndex,
         query: &str,
-    ) -> Result<(&'a str, Option<&'a CurrencyEntry>, f64, bool), ExchangeError> {
+    ) -> Result<(&'a str, Option<CurrencyRef<'a>>, f64, bool), ExchangeError> {
         let (id, entry) = self.resolve(catalog, index, query)?;
         let custom = self.custom_rate_for(id, entry);
         let rate = self.rate(id, custom)?;
@@ -444,8 +444,8 @@ impl ConversionRates<'_> {
 
     pub(crate) fn convert(
         &self,
-        catalog: &Catalog,
-        index: &CrossLocaleIndex,
+        catalog: &dyn CatalogView,
+        index: &dyn LookupIndex,
         from: &str,
         to: &str,
         amount: f64,
@@ -499,12 +499,12 @@ impl ConversionRates<'_> {
             .ok_or_else(|| ExchangeError::MissingQuote(id.to_owned()))
     }
 
-    fn custom_rate_for(&self, id: &str, entry: Option<&CurrencyEntry>) -> Option<f64> {
+    fn custom_rate_for(&self, id: &str, entry: Option<CurrencyRef<'_>>) -> Option<f64> {
         if id == base_metadata(self.game) {
             return None;
         }
         self.custom_rate(id)
-            .or_else(|| entry.and_then(|entry| self.custom_rate(&entry.id)))
+            .or_else(|| entry.and_then(|entry| self.custom_rate(entry.id)))
     }
 
     fn custom_rate(&self, id: &str) -> Option<f64> {
@@ -515,20 +515,17 @@ impl ConversionRates<'_> {
 
     pub(crate) fn resolve<'a>(
         &'a self,
-        catalog: &'a Catalog,
-        index: &CrossLocaleIndex,
+        catalog: &'a dyn CatalogView,
+        index: &dyn LookupIndex,
         text: &str,
-    ) -> Result<(&'a str, Option<&'a CurrencyEntry>), ExchangeError> {
+    ) -> Result<(&'a str, Option<CurrencyRef<'a>>), ExchangeError> {
         let normalized = normalize(text);
-        let currencies = catalog
-            .currencies
-            .iter()
-            .filter(|entry| entry.game == self.game);
+        let currencies = || catalog.currencies().filter(|entry| entry.game == self.game);
         if normalized.is_empty() {
             return Err(ExchangeError::UnknownCurrency(text.to_owned()));
         }
-        if let Some(entry) = currencies.clone().find(|entry| {
-            normalize(&entry.id) == normalized || normalize(&entry.metadata_id) == normalized
+        if let Some(entry) = currencies().find(|entry| {
+            normalize(entry.id) == normalized || normalize(entry.metadata_id) == normalized
         }) {
             return self.resolve_entry(catalog, entry);
         }
@@ -538,9 +535,9 @@ impl ConversionRates<'_> {
                 .keys()
                 .find(|id| normalize(id) == normalized)
         }) {
-            let entry = currencies.clone().find(|entry| {
-                entry.exchange_icon_stem.as_deref() == id.rsplit('/').next()
-                    && self.metadata_for(catalog, entry) == Some(id.as_str())
+            let entry = currencies().find(|entry| {
+                entry.exchange_icon_stem == id.rsplit('/').next()
+                    && self.metadata_for(catalog, *entry) == Some(id.as_str())
             });
             return Ok((id, entry));
         }
@@ -556,9 +553,7 @@ impl ConversionRates<'_> {
             .map(|hit| hit.id.as_str())
             .collect();
         if exact_ids.len() == 1
-            && let Some(entry) = currencies
-                .clone()
-                .find(|entry| exact_ids.contains(entry.id.as_str()))
+            && let Some(entry) = currencies().find(|entry| exact_ids.contains(entry.id))
         {
             return self.resolve_entry(catalog, entry);
         }
@@ -577,30 +572,34 @@ impl ConversionRates<'_> {
 
     fn resolve_entry<'a>(
         &'a self,
-        catalog: &Catalog,
-        entry: &'a CurrencyEntry,
-    ) -> Result<(&'a str, Option<&'a CurrencyEntry>), ExchangeError> {
+        catalog: &dyn CatalogView,
+        entry: CurrencyRef<'a>,
+    ) -> Result<(&'a str, Option<CurrencyRef<'a>>), ExchangeError> {
         self.metadata_for(catalog, entry)
-            .or_else(|| self.custom_rate(&entry.id).map(|_| entry.id.as_str()))
+            .or_else(|| self.custom_rate(entry.id).map(|_| entry.id))
             .map(|id| (id, Some(entry)))
-            .ok_or_else(|| ExchangeError::MissingQuote(entry.id.clone()))
+            .ok_or_else(|| ExchangeError::MissingQuote(entry.id.to_owned()))
     }
 
-    fn metadata_for<'a>(&'a self, catalog: &Catalog, entry: &'a CurrencyEntry) -> Option<&'a str> {
+    fn metadata_for<'a>(
+        &'a self,
+        catalog: &dyn CatalogView,
+        entry: CurrencyRef<'a>,
+    ) -> Option<&'a str> {
         if !entry.metadata_id.is_empty() {
-            return Some(&entry.metadata_id);
+            return Some(entry.metadata_id);
         }
-        let stem = entry.exchange_icon_stem.as_deref()?;
+        let stem = entry.exchange_icon_stem?;
         let mut candidates = self
             .snapshot?
             .quotes
             .keys()
             .filter(|id| id.rsplit('/').next() == Some(stem));
         let id = candidates.next()?;
-        let shared = catalog.currencies.iter().any(|other| {
+        let shared = catalog.currencies().any(|other| {
             other.game == self.game
                 && other.id != entry.id
-                && (other.exchange_icon_stem.as_deref() == Some(stem) || &other.metadata_id == id)
+                && (other.exchange_icon_stem == Some(stem) || other.metadata_id == id)
         });
         (candidates.next().is_none() && !shared).then_some(id)
     }

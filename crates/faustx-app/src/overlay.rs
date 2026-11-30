@@ -1,3 +1,4 @@
+mod conditions;
 mod exchange;
 mod history;
 mod preferences;
@@ -12,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use faustx_data::{Catalog, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
+use faustx_data::{CatalogView, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
 use faustx_win32::{Command, MemoryUsage, OverlayWindow};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{
@@ -126,6 +127,7 @@ pub struct Overlay {
     show_sent_whispers: bool,
     purchase_expiry: Option<(Instant, gpui_kit::Task<()>)>,
     bookmark_edit: saved::BookmarkEdit,
+    external_conditions: price::ExternalConditions,
     confirming_folder: Option<String>,
     collapsed_folders: HashSet<String>,
     collapsible: CollapsibleControls,
@@ -229,6 +231,7 @@ impl Overlay {
             show_sent_whispers: false,
             purchase_expiry: None,
             bookmark_edit: saved::BookmarkEdit::default(),
+            external_conditions: price::ExternalConditions::default(),
             confirming_folder: None,
             collapsed_folders: HashSet::new(),
             collapsible: CollapsibleControls::default(),
@@ -334,6 +337,7 @@ impl Overlay {
         }
         if self.info.surface == Surface::Price {
             self.sync_bound_inputs(model, window, cx);
+            self.sync_external_conditions(model, window, cx);
         } else {
             self.sync_currency_registration(model.read(cx).market.game, window, cx);
             self.sync_hotkey_inputs(model, window, cx);
@@ -459,7 +463,9 @@ impl Overlay {
         if tab == Tab::Whispers && self.model.read(cx).data_dir.is_some() {
             self.client_log_candidates = Some(workflow::client_log_candidates());
         }
-        if tab != Tab::Settings {
+        if tab == Tab::Settings {
+            crate::desktop::ensure_font_names(&self.model, cx);
+        } else {
             self.return_tab = tab;
         }
         let was_exchange = self.tab == Tab::Exchange;
@@ -523,10 +529,19 @@ impl Overlay {
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
+    fn external_condition_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.external_conditions
+            .draft
+            .iter()
+            .flat_map(conditions::ConditionDraft::inputs)
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     fn replay_button(
         cx: &Context<Self>,
         id: impl Into<ElementId>,
         search: Search,
+        bookmark_id: Option<String>,
         model: &Model,
     ) -> Button {
         Button::new(id)
@@ -539,7 +554,13 @@ impl Overlay {
             ))
             .disabled(!model.can_submit())
             .on_click(cx.listener(move |overlay, _, window, cx| {
-                overlay.update_model(cx, |model| model.replay_search(search.clone()));
+                overlay.update_model(cx, |model| {
+                    if let Some(id) = &bookmark_id {
+                        model.replay_bookmark(search.clone(), id.clone());
+                    } else {
+                        model.replay_search(search.clone());
+                    }
+                });
                 overlay.show_appraisal(window, cx);
             }))
     }
@@ -1125,8 +1146,8 @@ impl Overlay {
         let locale = model.locale;
         let query = self.value(Field::Lookup);
         let palette = active_palette(model);
-        let results = model.dictionary.as_ref().map(|(catalog, index)| {
-            let (hits, count) = index.lookup_with_count(&LookupRequest {
+        let results = model.dictionary.as_ref().map(|catalog| {
+            let (hits, count) = catalog.lookup_with_count(&LookupRequest {
                 query: query.to_string(),
                 game: Some(model.market.game),
                 kind: self.lookup_kind,
@@ -1183,7 +1204,7 @@ impl Overlay {
 
     fn lookup_results(
         &self,
-        catalog: &Catalog,
+        catalog: &dyn CatalogView,
         hits: Vec<LookupHit>,
         model: &Model,
         cx: &Context<Self>,
@@ -1274,6 +1295,7 @@ impl Render for Overlay {
                 if event.keystroke.key == "escape"
                     && !composing
                     && !overlay.bound_inputs.is_editing(window, cx)
+                    && !overlay.external_condition_input_focused(window, cx)
                     && !overlay
                         .inputs
                         .iter()
@@ -1367,7 +1389,7 @@ fn lookup_columns(row: Div, kind: Div, ja: Div, en: Div, detail: Div, actions: D
 }
 
 fn lookup_row(
-    catalog: &Catalog,
+    catalog: &dyn CatalogView,
     hit: &LookupHit,
     locale: Locale,
     palette: theme::Palette,
@@ -1378,10 +1400,9 @@ fn lookup_row(
         LookupKind::Item => (
             tr(locale, "アイテム", "Item"),
             catalog
-                .items
-                .iter()
+                .items()
                 .find(|entry| entry.game == hit.game && entry.id == hit.id)
-                .map(|entry| entry.category.as_str()),
+                .map(|entry| entry.category),
         ),
         LookupKind::Stat => ("Mod", hit.id.split_once('.').map(|(kind, _)| kind)),
         LookupKind::Currency => (tr(locale, "通貨", "Currency"), Some(hit.id.as_str())),

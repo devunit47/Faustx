@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use faustx_core::{ReferencePrice, exchange::PriceTrend};
-use faustx_data::CurrencyEntry;
+use faustx_data::{CatalogView, CurrencyRef};
 
 use super::{Message, Model, PendingResult, conditions_changed};
 use crate::{
@@ -26,12 +26,10 @@ pub enum WatchPairError {
 }
 
 impl Model {
-    pub fn watch_currency_entry(&self, id: &str) -> Option<&CurrencyEntry> {
+    pub fn watch_currency_entry(&self, id: &str) -> Option<CurrencyRef<'_>> {
         self.dictionary
             .as_ref()?
-            .0
-            .currencies
-            .iter()
+            .currencies()
             .find(|entry| entry.game == self.market.game && entry.id == id)
     }
 

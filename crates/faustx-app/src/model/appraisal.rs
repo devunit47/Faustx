@@ -5,7 +5,7 @@ use faustx_core::{
     QueryOptions, RangeFilter, SavedAppraisal, SavedAppraisalQueryShape, SavedAppraisalStatRow,
     SavedEquipmentFilter, StatFilter, StatKind, TradeQuery,
 };
-use faustx_data::{Catalog, ItemEntry, ItemKind, LocalizedText, normalize};
+use faustx_data::{CatalogView, ItemKind, ItemRef, LocalizedText, normalize};
 
 use super::{
     AppraisalPreset, ItemSelection, MinimumFilter, ModBounds, ModRow, ModSelectionSource,
@@ -99,7 +99,10 @@ impl ItemSelection {
         }
     }
 
-    pub(super) fn from_snapshot(mut snapshot: SavedAppraisal, catalog: Option<&Catalog>) -> Self {
+    pub(super) fn from_snapshot(
+        mut snapshot: SavedAppraisal,
+        catalog: Option<&dyn CatalogView>,
+    ) -> Self {
         let mut selection = Self::new(snapshot.item, catalog);
         for (selected, saved) in selection.mods.iter_mut().zip(snapshot.mods) {
             *selected = saved;
@@ -146,7 +149,7 @@ impl ItemSelection {
         selection
     }
 
-    pub(super) fn from_query(query: &TradeQuery, title: &str, catalog: &Catalog) -> Self {
+    pub(super) fn from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -> Self {
         let mut item = item_from_query(query, title, catalog);
         let stat_rows: Vec<_> = query
             .stats
@@ -306,14 +309,11 @@ fn query_options(
 fn catalog_item<'a>(
     query: &TradeQuery,
     title: &str,
-    catalog: &'a Catalog,
-) -> Option<&'a ItemEntry> {
-    let same_game = catalog
-        .items
-        .iter()
-        .filter(|entry| entry.game == query.game);
+    catalog: &'a dyn CatalogView,
+) -> Option<ItemRef<'a>> {
+    let same_game = catalog.items().filter(|entry| entry.game == query.game);
     if let Some(id) = &query.item_identity {
-        return same_game.into_iter().find(|entry| &entry.id == id);
+        return same_game.into_iter().find(|entry| entry.id == id);
     }
     let names: Vec<_> = query
         .name
@@ -327,7 +327,7 @@ fn catalog_item<'a>(
         query
             .category
             .as_ref()
-            .is_none_or(|category| category == &entry.category)
+            .is_none_or(|category| category == entry.category)
             && match query.rarity {
                 Some(ItemRarity::Unique) => entry.kind == ItemKind::Unique,
                 Some(ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare) => {
@@ -335,20 +335,19 @@ fn catalog_item<'a>(
                 }
                 _ => true,
             }
-            && [&entry.name.en, &entry.name.ja]
+            && [entry.name.en, entry.name.ja]
                 .into_iter()
-                .chain(&entry.aliases)
+                .chain(entry.aliases.iter())
                 .any(|name| !name.is_empty() && names.contains(&normalize(name)))
     })
 }
 
-fn item_from_query(query: &TradeQuery, title: &str, catalog: &Catalog) -> ParsedItem {
+fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -> ParsedItem {
     let entry = catalog_item(query, title, catalog);
     let currency = query.item_identity.as_ref().and_then(|id| {
         catalog
-            .currencies
-            .iter()
-            .find(|entry| entry.game == query.game && &entry.id == id)
+            .currencies()
+            .find(|entry| entry.game == query.game && entry.id == id)
     });
     let rarity = query
         .rarity
@@ -362,13 +361,13 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &Catalog) -> Parsed
             _ => ItemRarity::Unknown,
         });
     let localized_name = entry
-        .map(|entry| entry.name.clone())
-        .or_else(|| currency.map(|entry| entry.name.clone()));
+        .map(|entry| entry.name.to_owned())
+        .or_else(|| currency.map(|entry| entry.name.to_owned()));
     let localized_base_type = entry.and_then(|entry| {
         entry
             .base_type
-            .clone()
-            .or_else(|| (entry.kind != ItemKind::Unique).then(|| entry.name.clone()))
+            .or_else(|| (entry.kind != ItemKind::Unique).then_some(entry.name))
+            .map(faustx_data::TextRef::to_owned)
     });
     let name = query
         .name
@@ -382,7 +381,7 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &Catalog) -> Parsed
         .unwrap_or_default();
     let category = query.category.clone().or_else(|| {
         entry
-            .map(|entry| entry.category.clone())
+            .map(|entry| entry.category.to_owned())
             .filter(|category| !category.is_empty())
     });
     ParsedItem {
@@ -399,7 +398,7 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &Catalog) -> Parsed
         item_identity: query
             .item_identity
             .clone()
-            .or_else(|| entry.map(|entry| entry.id.clone())),
+            .or_else(|| entry.map(|entry| entry.id.to_owned())),
         localized_name,
         localized_base_type,
         item_level: None,
@@ -422,27 +421,25 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &Catalog) -> Parsed
 fn add_stat_row(
     item: &mut ParsedItem,
     filter: &StatFilter,
-    catalog: &Catalog,
+    catalog: &dyn CatalogView,
 ) -> SavedAppraisalStatRow {
     let stat = catalog
-        .stats
-        .iter()
+        .stats()
         .find(|stat| stat.game == item.game && stat.stat_id == filter.stat_id);
     let rule = catalog
-        .pseudo_rules
-        .iter()
+        .pseudo_rules()
         .find(|rule| rule.game == item.game && rule.pseudo_stat_id == filter.stat_id);
     let kind = stat.map_or_else(
         || StatKind::from_trade_kind(filter.stat_id.split('.').next().unwrap_or_default()),
         |stat| stat.kind,
     );
-    let template = stat.map(|stat| stat.template.clone());
+    let template = stat.map(|stat| stat.template.to_owned());
     if kind == StatKind::Pseudo || rule.is_some() {
         let index = item.pseudos.len();
         item.pseudos.push(PseudoStat {
             stat_id: filter.stat_id.clone(),
             label: rule
-                .map(|rule| rule.label.clone())
+                .map(|rule| rule.label.to_owned())
                 .or(template)
                 .unwrap_or_else(|| LocalizedText::new(&filter.stat_id, &filter.stat_id)),
             value: 0.,
@@ -473,7 +470,7 @@ fn add_stat_row(
         is_local: stat.is_some_and(|stat| {
             item.category
                 .as_ref()
-                .is_some_and(|category| stat.local_categories.contains(category))
+                .is_some_and(|category| stat.local_categories.iter().any(|local| local == category))
         }),
     });
     SavedAppraisalStatRow::Modifier(index)

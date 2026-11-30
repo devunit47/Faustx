@@ -117,15 +117,21 @@ impl ParsedModifier {
     /// Ambiguous IDs contribute only when every candidate has the same weight.
     #[must_use]
     pub fn pseudo_contribution(&self, rule: &faustx_data::PseudoRule) -> Option<f64> {
-        if self.is_local {
-            return None;
-        }
-        let weight_for = |id: &str| {
+        self.pseudo_contribution_with(|id| {
             rule.components
                 .iter()
                 .find(|component| component.stat_id == id)
                 .map(|component| component.weight)
-        };
+        })
+    }
+
+    pub fn pseudo_contribution_with(
+        &self,
+        weight_for: impl Fn(&str) -> Option<f64>,
+    ) -> Option<f64> {
+        if self.is_local {
+            return None;
+        }
         if let Some(id) = self.stat_id.as_deref() {
             return Some(weight_for(id)? * self.trade_value()?);
         }
@@ -246,6 +252,20 @@ pub enum TradeStatus {
     Any,
 }
 
+impl TradeStatus {
+    pub const ALL: [Self; 4] = [Self::Instant, Self::Available, Self::Online, Self::Any];
+
+    #[must_use]
+    pub const fn official_option(self) -> &'static str {
+        match self {
+            Self::Instant => "securable",
+            Self::Available => "available",
+            Self::Online => "online",
+            Self::Any => "any",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListedWithin {
@@ -299,6 +319,13 @@ impl RangeFilter {
         self.min.is_none_or(f64::is_finite)
             && self.max.is_none_or(f64::is_finite)
             && self.min.zip(self.max).is_none_or(|(min, max)| min <= max)
+    }
+
+    #[must_use]
+    pub fn is_valid_price(self) -> bool {
+        self.is_valid()
+            && self.min.is_none_or(|value| value >= 0.0)
+            && self.max.is_none_or(|value| value >= 0.0)
     }
 
     #[must_use]
