@@ -59,6 +59,7 @@ use crate::model::{
     display_base_type, display_item_name, unknown_base_type,
 };
 use crate::theme::{Palette, category_text, readable_text, tint};
+use crate::{settings::SECONDS_PER_DAY, worker::now};
 use bounds::{Bound, BoundInputs, FilterInput};
 use item_card::ListingItemCard;
 use listings::{ListingRow, listing_rows};
@@ -254,6 +255,7 @@ impl Overlay {
                         modifier.trade_value(),
                         selection.margin,
                         modifier.negated,
+                        modifier.auto_bound_mode(),
                     );
                     (modifier, minimum)
                 })
@@ -381,7 +383,7 @@ impl Overlay {
     }
 
     fn catalog_hint(item: &ParsedItem, model: &Model, cx: &Context<Self>) -> Option<Div> {
-        if !unknown_base_type(item) && item.modifiers.iter().all(ParsedModifier::is_matched) {
+        if !has_unmatched_lines(item) {
             return None;
         }
         let locale = model.locale;
@@ -392,27 +394,42 @@ impl Overlay {
                 tr(locale, "公式辞書を同期中…", "Syncing official dictionary…"),
             ));
         }
-        if !model.catalog_needs_sync(game) || !model.can_sync_catalog(game) {
+        if !model.can_sync_catalog(game) {
             return None;
         }
+        let (message, button) = if model.catalog_needs_sync(game) {
+            (
+                tr(
+                    locale,
+                    "公式辞書が未同期です",
+                    "Official dictionary unavailable",
+                )
+                .to_owned(),
+                tr(locale, "辞書を同期", "Sync dictionary"),
+            )
+        } else {
+            let days = dictionary_update_age_days(item, model, now().ok()?)?;
+            (
+                match locale {
+                    Locale::Ja => format!("未照合の項目があります（辞書更新: {days}日前）"),
+                    Locale::En => {
+                        format!("Some lines are unmatched (dictionary updated {days}d ago)")
+                    }
+                },
+                tr(locale, "辞書を更新", "Update dictionary"),
+            )
+        };
         Some(
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(hint(
-                    cx,
-                    tr(
-                        locale,
-                        "公式辞書が未同期です",
-                        "Official dictionary unavailable",
-                    ),
-                ))
+                .child(hint(cx, message))
                 .child(Self::model_button(
                     cx,
                     "price-sync-catalog",
-                    tr(locale, "辞書を同期", "Sync dictionary"),
+                    button,
                     move |model| model.sync_catalog(game),
                 )),
         )
@@ -3473,6 +3490,19 @@ fn rarity_name(rarity: ItemRarity, locale: Locale) -> &'static str {
     }
 }
 
+fn has_unmatched_lines(item: &ParsedItem) -> bool {
+    unknown_base_type(item) || item.modifiers.iter().any(|modifier| !modifier.is_matched())
+}
+
+fn dictionary_update_age_days(item: &ParsedItem, model: &Model, now: u64) -> Option<u64> {
+    if !has_unmatched_lines(item) || !model.catalog_update_recommended(item.game, now) {
+        return None;
+    }
+    model
+        .catalog_synced_at(item.game)
+        .map(|synced_at| now.saturating_sub(synced_at) / SECONDS_PER_DAY)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3485,6 +3515,66 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn unmatched_modifier_recommends_sync_after_seven_days() {
+        use faustx_core::CoreService;
+        use faustx_data::TradeData;
+
+        let game = GameVersion::Poe1;
+        let mut catalog = Catalog::builtin_seed();
+        let mut item = faustx_core::parse_item_text(
+            "Rarity: Rare\nDoom Cord\nLeather Belt\n--------\n+30 to maximum Life",
+            &catalog,
+            Some(game),
+        )
+        .unwrap();
+        assert!(!has_unmatched_lines(&item));
+        let seen_item = catalog
+            .items
+            .iter()
+            .find(|entry| entry.game == game)
+            .unwrap()
+            .clone();
+        let stat = catalog
+            .stats
+            .iter()
+            .find(|entry| entry.game == game)
+            .unwrap()
+            .clone();
+        catalog.items.extend(vec![seen_item; 100]);
+        catalog.stats.extend(vec![stat; 100]);
+        let data = TradeData {
+            items: r#"{"result":[]}"#,
+            stats: r#"{"result":[]}"#,
+            static_data: r#"{"result":[{"id":"Currency","entries":[{"id":"divine","text":"Divine Orb"}]}]}"#,
+        };
+        catalog.merge_trade_data(game, data, data).unwrap();
+        let synced_at = 1_000;
+        let deadline = synced_at + 7 * SECONDS_PER_DAY;
+        let mut model = Model::new(None, None);
+        model.receive(crate::worker::Event::Ready {
+            dictionary: CoreService::new(catalog).dictionary(),
+            catalog_file_modified_at: Some(synced_at),
+            catalog_syncing: Vec::new(),
+            local: crate::worker::LocalData::default(),
+            warnings: Vec::new(),
+        });
+        assert_eq!(model.catalog_synced_at(game), Some(synced_at));
+        assert_eq!(model.catalog_synced_at(GameVersion::Poe2), None);
+        assert_eq!(dictionary_update_age_days(&item, &model, deadline), None);
+        item.modifiers[0].stat_id = None;
+        assert_eq!(
+            dictionary_update_age_days(&item, &model, deadline - 1),
+            None
+        );
+        assert_eq!(dictionary_update_age_days(&item, &model, deadline), Some(7));
+        model
+            .settings
+            .catalog_synced_at
+            .insert("poe1".into(), deadline);
+        assert_eq!(dictionary_update_age_days(&item, &model, deadline), None);
+    }
 
     #[test]
     fn reference_price_button_explains_eligibility_in_both_locales() {

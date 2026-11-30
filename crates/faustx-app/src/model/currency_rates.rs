@@ -5,7 +5,7 @@ use faustx_data::{CatalogView, CurrencyRef};
 
 use super::{Message, Model, PendingResult, conditions_changed};
 use crate::{
-    settings::{MajorCurrency, WatchedCurrencyRate, game_key},
+    settings::{MajorCurrency, WatchedCurrencyRate, game_key, is_private_league},
     worker::{Job, WatchedRatesOutput},
 };
 
@@ -166,9 +166,22 @@ impl Model {
             latest_hour,
             observed_leagues,
         } = output;
-        if !observed_leagues.is_empty() {
+        if !observed_leagues.is_empty()
+            && self
+                .settings
+                .league_lists
+                .get(game_key(market.game))
+                .is_none_or(Vec::is_empty)
+        {
             let known = self.leagues.remove(&market.game).unwrap_or_default();
-            self.update_leagues(market.game, known.into_iter().chain(observed_leagues));
+            self.update_leagues(
+                market.game,
+                known.into_iter().chain(
+                    observed_leagues
+                        .into_iter()
+                        .filter(|league| !is_private_league(league)),
+                ),
+            );
         }
         if self.market != market || self.pending_result != Some(PendingResult::WatchedRates) {
             return conditions_changed();

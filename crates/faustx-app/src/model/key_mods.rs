@@ -1,4 +1,4 @@
-use faustx_core::{ItemRarity, ParsedModifier, StatKind};
+use faustx_core::{AutoBoundMode, ItemRarity, ParsedModifier, StatKind};
 #[cfg(test)]
 use faustx_data::Catalog;
 use faustx_data::CatalogView;
@@ -11,6 +11,16 @@ impl ItemSelection {
         if matches!(category, "map" | "map.waystone") {
             return;
         }
+        for index in 0..self.item.modifiers.len() {
+            let modifier = &self.item.modifiers[index];
+            if self.mod_hidden[index].is_none()
+                && modifier.is_matched()
+                && modifier.auto_bound_mode() == AutoBoundMode::ExactMax
+            {
+                self.assign_row_selected(ModRow::Modifier(index), true);
+            }
+        }
+        let category = self.item.category.as_deref().unwrap_or_default();
         let limit = match self.item.rarity {
             ItemRarity::Rare => 3,
             ItemRarity::Magic => 2,
@@ -53,6 +63,7 @@ impl ItemSelection {
         for (index, modifier) in self.item.modifiers.iter().enumerate() {
             if self.mod_hidden[index].is_some()
                 || !modifier.is_matched()
+                || modifier.auto_bound_mode() == AutoBoundMode::ExactMax
                 || rules.iter().flatten().any(|rule| {
                     modifier
                         .pseudo_contribution_with(|id| rule.weight_for(id))
@@ -198,6 +209,76 @@ mod tests {
         let mut selection = ItemSelection::new(item, Some(catalog));
         selection.select_key_mods(Some(catalog));
         selection
+    }
+
+    #[test]
+    fn cluster_passive_counts_are_selected_and_survive_refresh() {
+        use faustx_data::{LocalizedText, StatEntry};
+        let mut catalog = Catalog::builtin_seed();
+        for (kind, id, template) in [
+            (
+                StatKind::Enchant,
+                "enchant.stat_3086156145",
+                "Adds # Passive Skills",
+            ),
+            (
+                StatKind::Explicit,
+                "explicit.stat_1085446536",
+                "Adds # Small Passive Skills which grant nothing",
+            ),
+            (
+                StatKind::Explicit,
+                "explicit.test_cast",
+                "#% increased Cast Speed",
+            ),
+            (
+                StatKind::Explicit,
+                "explicit.test_crit",
+                "#% increased Critical Strike Chance",
+            ),
+        ] {
+            catalog.stats.push(StatEntry {
+                game: GameVersion::Poe1,
+                stat_id: id.into(),
+                template: LocalizedText::new("", template),
+                kind,
+                local_categories: Vec::new(),
+            });
+        }
+        for (rarity, line, id, max) in [
+            (
+                "Normal",
+                "Adds 8 Passive Skills (enchant)",
+                "enchant.stat_3086156145",
+                8.0,
+            ),
+            (
+                "Unique",
+                "{ Explicit Modifier }\nAdds 3 Small Passive Skills which grant nothing",
+                "explicit.stat_1085446536",
+                3.0,
+            ),
+        ] {
+            let text = format!(
+                "Item Class: Cluster Jewels\nRarity: {rarity}\nVoices\nLarge Cluster Jewel\n--------\n{line}"
+            );
+            let mut selection = select(&text, &catalog);
+            assert_eq!(selection.hidden_reason(ModRow::Modifier(0)), None);
+            assert!(selection.mods[0]);
+            let query = selection.query();
+            let stat = query.stats.iter().find(|stat| stat.stat_id == id).unwrap();
+            assert_eq!(stat.min, None);
+            assert_eq!(stat.max, Some(max));
+            selection.set_all_filters(false);
+            let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
+            selection.refresh_item(item, Some(&catalog), true);
+            assert!(!selection.mods[0]);
+        }
+        let rare = select(
+            "Item Class: Cluster Jewels\nRarity: Rare\nTest\nLarge Cluster Jewel\n--------\nAdds 8 Passive Skills (enchant)\n{ Prefix Modifier \"One\" (Tier: 1) }\n12% increased Attack Speed\n{ Prefix Modifier \"Two\" (Tier: 1) }\n12% increased Cast Speed\n{ Suffix Modifier \"Three\" (Tier: 1) }\n30% increased Critical Strike Chance",
+            &catalog,
+        );
+        assert_eq!(rare.mods.iter().filter(|selected| **selected).count(), 4);
     }
 
     #[test]

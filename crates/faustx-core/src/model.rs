@@ -89,7 +89,74 @@ pub struct ParsedModifier {
     pub is_local: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutoBoundMode {
+    MinWithMargin,
+    MaxWithMargin,
+    ExactMax,
+}
+
+impl AutoBoundMode {
+    #[must_use]
+    pub fn automatic_min(self, value: f64, margin_fraction: f64) -> Option<f64> {
+        (!self.uses_max()).then(|| value - value.abs() * margin_fraction)
+    }
+
+    #[must_use]
+    pub fn automatic_max(self, value: f64, margin_fraction: f64) -> Option<f64> {
+        match self {
+            Self::MinWithMargin => None,
+            Self::MaxWithMargin => Some(value + value.abs() * margin_fraction),
+            Self::ExactMax => Some(value),
+        }
+    }
+
+    #[must_use]
+    pub fn uses_max(self) -> bool {
+        self != Self::MinWithMargin
+    }
+
+    fn for_stat_id(id: &str) -> Self {
+        let hash = id
+            .split_once(".stat_")
+            .map(|(_, rest)| rest.split('|').next().unwrap_or(rest));
+        match hash {
+            Some("3086156145" | "1085446536") => Self::ExactMax,
+            Some(
+                // Mana cost and cooldown
+                "677564538" | "3736589033" | "2421446548" | "2264586521"
+                | "396200591" | "1504905117" | "3013430129" | "470459031"
+                // Damage taken by the player
+                | "3853018505" | "3691641145" | "2734809852" | "3743301799"
+                | "928477193" | "969865219" | "146268648" | "1625103793"
+                | "3557561376" | "3616645755" | "388639924" | "2477636501"
+                | "3522931817" | "1443108510" | "261654754" | "465051235" | "496011033"
+                // Requirements, cost and reservation
+                | "3639275092" | "752930724" | "2904711338" | "683273571"
+                | "2264523604" | "3415234440" | "3452986510" | "3964669425"
+                | "2650053239" | "1375431760" | "3229976559"
+                // Self-damage, resource loss and energy shield recharge delay
+                | "2924302129" | "1902409192" | "2590715472" | "4076381228" | "1912660783",
+            ) => Self::MaxWithMargin,
+            _ => Self::MinWithMargin,
+        }
+    }
+}
+
 impl ParsedModifier {
+    #[must_use]
+    pub fn auto_bound_mode(&self) -> AutoBoundMode {
+        if !self.negated
+            && let Some((first, rest)) = self.matched_stat_ids().split_first()
+        {
+            let mode = AutoBoundMode::for_stat_id(first);
+            if mode.uses_max() && rest.iter().all(|id| AutoBoundMode::for_stat_id(id) == mode) {
+                return mode;
+            }
+        }
+        AutoBoundMode::MinWithMargin
+    }
+
     #[must_use]
     pub fn is_matched(&self) -> bool {
         self.stat_id.is_some() || !self.ambiguous_stat_ids.is_empty()

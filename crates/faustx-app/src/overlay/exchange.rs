@@ -806,6 +806,7 @@ mod tests {
         let mut model = Model::new(None, None);
         model.receive(Event::Ready {
             dictionary: CoreService::default().dictionary(),
+            catalog_file_modified_at: None,
             catalog_syncing: Vec::new(),
             local: LocalData::default(),
             warnings: Vec::new(),
@@ -865,6 +866,7 @@ mod tests {
         let mut model = Model::new(None, None);
         model.receive(Event::Ready {
             dictionary: CoreService::new(catalog).dictionary(),
+            catalog_file_modified_at: None,
             catalog_syncing: Vec::new(),
             local: LocalData::default(),
             warnings: Vec::new(),

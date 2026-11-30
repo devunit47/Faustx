@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, ItemRarity,
-    ListedWithin, Locale, ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeStatus,
+    AutoBoundMode, CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence,
+    ItemRarity, ListedWithin, Locale, ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeStatus,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -125,7 +125,6 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
     } else {
         QueryOptions::default().min_margin
     };
-    let displayed_min = |value: f64| value - value.abs() * margin;
     let mut selected: BTreeMap<Vec<&str>, StatBounds> = BTreeMap::new();
     for modifier in &item.modifiers {
         let matched_ids = modifier.matched_stat_ids();
@@ -139,9 +138,10 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
             )
         {
             let roll = modifier.trade_value();
+            let mode = modifier.auto_bound_mode();
             selected.entry(matched_ids).or_default().add(
-                roll.map(displayed_min),
-                None,
+                roll.and_then(|value| mode.automatic_min(value, margin)),
+                roll.and_then(|value| mode.automatic_max(value, margin)),
                 roll,
                 modifier.negated,
             );
@@ -152,7 +152,7 @@ pub fn build_trade_query(item: &ParsedItem, options: &QueryOptions) -> TradeQuer
             if ids.contains(&pseudo.stat_id) {
                 let mut bounds = StatBounds::default();
                 bounds.add(
-                    Some(displayed_min(pseudo.value)),
+                    AutoBoundMode::MinWithMargin.automatic_min(pseudo.value, margin),
                     None,
                     Some(pseudo.value),
                     false,
@@ -679,6 +679,133 @@ mod tests {
     use faustx_data::Catalog;
 
     const OLD_QUERY: &str = r#"{"game":"poe1","rarity":"rare","status":"available","stats":[]}"#;
+
+    #[test]
+    fn smaller_rolls_use_automatic_maximum_in_trade_queries() {
+        use faustx_data::{LocalizedText, StatEntry, StatKind};
+
+        for (game, kind, id, template, line, negated, maximum) in [
+            (
+                GameVersion::Poe1,
+                StatKind::Enchant,
+                "enchant.stat_3086156145",
+                "Adds # Passive Skills",
+                "Adds 8 Passive Skills (enchant)",
+                false,
+                8.,
+            ),
+            (
+                GameVersion::Poe1,
+                StatKind::Explicit,
+                "explicit.stat_1085446536",
+                "Adds # Small Passive Skills which grant nothing",
+                "Adds 3 Small Passive Skills which grant nothing",
+                false,
+                3.,
+            ),
+            (
+                GameVersion::Poe1,
+                StatKind::Crafted,
+                "crafted.stat_677564538",
+                "Non-Channelling Skills have # to Total Mana Cost",
+                "Non-Channelling Skills have -7 to Total Mana Cost (crafted)",
+                false,
+                -6.3,
+            ),
+            (
+                GameVersion::Poe2,
+                StatKind::Explicit,
+                "explicit.stat_396200591",
+                "Skills have # seconds to Cooldown",
+                "Skills have -3.5 seconds to Cooldown",
+                false,
+                -3.15,
+            ),
+            (
+                GameVersion::Poe1,
+                StatKind::Explicit,
+                "explicit.stat_3853018505",
+                "#% increased Physical Damage taken",
+                "42% increased Physical Damage taken",
+                false,
+                46.2,
+            ),
+            (
+                GameVersion::Poe1,
+                StatKind::Explicit,
+                "explicit.stat_3639275092",
+                "#% increased Attribute Requirements",
+                "30% increased Attribute Requirements",
+                false,
+                33.,
+            ),
+            (
+                GameVersion::Poe1,
+                StatKind::Explicit,
+                "explicit.stat_3639275092",
+                "#% increased Attribute Requirements",
+                "30% reduced Attribute Requirements",
+                true,
+                -27.,
+            ),
+        ] {
+            let catalog = Catalog {
+                stats: vec![StatEntry {
+                    game,
+                    stat_id: id.into(),
+                    template: LocalizedText::new("", template),
+                    kind,
+                    local_categories: Vec::new(),
+                }],
+                ..Catalog::default()
+            };
+            let item = crate::parse_item_text(
+                &format!("Rarity: Rare\nTest Item\nUnknown Base\n--------\n{line}"),
+                &catalog,
+                Some(game),
+            )
+            .unwrap();
+            assert_eq!(item.modifiers[0].negated, negated, "{line}");
+            let query = build_trade_query(
+                &item,
+                &QueryOptions {
+                    min_margin: 0.1,
+                    ..QueryOptions::default()
+                },
+            );
+            assert_eq!(query.stats.len(), 1, "{line}");
+            let filter = &query.stats[0];
+            assert_eq!(filter.stat_id, id, "{line}");
+            assert_eq!((filter.min, filter.max), (None, Some(maximum)), "{line}");
+        }
+    }
+
+    #[test]
+    fn automatic_maximum_requires_agreement_between_stat_candidates() {
+        let mut item = crate::parse_item_text(
+            "Item Class: Rings\nRarity: Rare\nTest Ring\nTwo-Stone Ring\n--------\n+80 to maximum Life",
+            &Catalog::default(),
+            Some(GameVersion::Poe1),
+        ).unwrap();
+        let modifier = &mut item.modifiers[0];
+        modifier.stat_id = Some("enchant.stat_3086156145".into());
+        modifier.ambiguous_stat_ids = vec!["explicit.stat_1085446536|1".into()];
+        assert_eq!(modifier.auto_bound_mode(), AutoBoundMode::ExactMax);
+        modifier
+            .ambiguous_stat_ids
+            .push("implicit.stat_3853018505".into());
+        assert_eq!(modifier.auto_bound_mode(), AutoBoundMode::MinWithMargin);
+        modifier.stat_id = None;
+        modifier.ambiguous_stat_ids = vec![
+            "fractured.stat_3853018505".into(),
+            "crafted.stat_677564538".into(),
+        ];
+        assert_eq!(modifier.auto_bound_mode(), AutoBoundMode::MaxWithMargin);
+        modifier.ambiguous_stat_ids.push("explicit.stat_1".into());
+        assert_eq!(modifier.auto_bound_mode(), AutoBoundMode::MinWithMargin);
+        modifier.ambiguous_stat_ids.clear();
+        assert_eq!(modifier.auto_bound_mode(), AutoBoundMode::MinWithMargin);
+    }
 
     #[test]
     fn equipment_filters_use_game_specific_groups_and_integer_socket_minima() {

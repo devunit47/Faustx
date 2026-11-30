@@ -72,11 +72,16 @@ impl Overlay {
             return None;
         };
         let range = selection.roll_range(row)?;
-        let bounds = selection.bounds(row);
+        let uses_max = selection.row_auto_bound_mode(row).uses_max();
         let min = range.ratio(selection.roll_search_min(row, range));
-        let max = range.ratio(bounds.max.unwrap_or(range.max));
+        let max = range.ratio(selection.roll_search_max(row, range));
+        let handle = if uses_max { max } else { min };
         let current = range.ratio(range.current);
-        let perfect = range.current >= range.max;
+        let perfect = if uses_max {
+            range.current <= range.min
+        } else {
+            range.current >= range.max
+        };
         let colors = (
             cx.theme().border,
             cx.theme().primary,
@@ -102,7 +107,7 @@ impl Overlay {
                 if let Some(check) = check {
                     check
                         .track
-                        .set(clear_of_clip(bounds, window).then_some((track, min)));
+                        .set(clear_of_clip(bounds, window).then_some((track, handle)));
                 }
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 (hitbox, track)
@@ -123,18 +128,26 @@ impl Overlay {
                         size(px(width), px(height)),
                     )
                 };
-                window.paint_quad(fill(marker(x(min), 6., 6.), colors.1));
+                window.paint_quad(fill(marker(x(handle), 6., 6.), colors.1));
                 window.paint_quad(fill(marker(x(current), 2., 12.), colors.2));
                 track_events(overlay, drag_key, hitbox, track, window);
             },
         )
         .w_full()
         .h(px(16.));
-        let tooltip = tr(
-            locale,
-            "クリック／ドラッグで最小を設定。右クリックで自動下限に戻します。縦線は実ロールです。",
-            "Click or drag to set Min. Right-click to restore automatic Min. The vertical mark shows the item roll.",
-        );
+        let tooltip = if uses_max {
+            tr(
+                locale,
+                "クリック／ドラッグで最大を設定。右クリックで自動上限に戻します。縦線は実ロールです。",
+                "Click or drag to set Max. Right-click to restore automatic Max. The vertical mark shows the item roll.",
+            )
+        } else {
+            tr(
+                locale,
+                "クリック／ドラッグで最小を設定。右クリックで自動下限に戻します。縦線は実ロールです。",
+                "Click or drag to set Min. Right-click to restore automatic Min. The vertical mark shows the item roll.",
+            )
+        };
         Some(
             div()
                 .flex()

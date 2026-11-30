@@ -122,6 +122,7 @@ pub struct LocalData {
 pub enum Event {
     Ready {
         dictionary: Dictionary,
+        catalog_file_modified_at: Option<u64>,
         catalog_syncing: Vec<GameVersion>,
         local: LocalData,
         warnings: Vec<String>,
@@ -247,6 +248,15 @@ fn create_service(directory: Option<&Path>, warnings: &mut Vec<String>) -> CoreS
     .with_poe_ninja_cache_directory(directory.map(|path| path.join("poe-ninja-cache")))
 }
 
+fn catalog_file_modified_at(directory: &Path) -> Option<u64> {
+    ["catalog.json", "catalog.bin"]
+        .into_iter()
+        .find_map(|file| {
+            let modified = fs::metadata(directory.join(file)).ok()?.modified().ok()?;
+            Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs())
+        })
+}
+
 fn run(
     directory: Option<&Path>,
     initial_game: GameVersion,
@@ -273,6 +283,7 @@ fn run(
     if events
         .unbounded_send(Event::Ready {
             dictionary: service.dictionary(),
+            catalog_file_modified_at: directory.and_then(catalog_file_modified_at),
             catalog_syncing: catalog_syncing.clone(),
             local: LocalData {
                 saved: service.saved_trades().clone(),
@@ -284,10 +295,18 @@ fn run(
     {
         return;
     }
+    let settings = Settings::load(directory).0;
     if directory.is_some() {
-        start_league_fetcher(events.clone(), fetch);
+        let now = now().ok();
+        let games = [GameVersion::Poe1, GameVersion::Poe2]
+            .into_iter()
+            .filter(|&game| now.is_none_or(|now| settings.leagues_need_startup_sync(game, now)))
+            .collect::<Vec<_>>();
+        if !games.is_empty() {
+            start_league_fetcher(events.clone(), games, fetch);
+        }
     }
-    let mut workflow = WorkflowWorker::new(Settings::load(directory).0.active_leagues());
+    let mut workflow = WorkflowWorker::new(settings.active_leagues());
     loop {
         let job = match workflow.next_timeout() {
             Some(timeout) => jobs.recv_timeout(timeout),
@@ -453,6 +472,7 @@ fn discovery_client() -> TradeClient {
 
 fn start_league_fetcher(
     events: UnboundedSender<Event>,
+    games: Vec<GameVersion>,
     mut fetch: impl FnMut(&TradeClient, GameVersion) -> Result<Vec<String>, TradeClientError>
     + Send
     + 'static,
@@ -464,7 +484,7 @@ fn start_league_fetcher(
                 // Startup discovery uses a separate rate-limited client so it
                 // cannot hold the foreground client's request lock.
                 let client = discovery_client();
-                for game in [GameVersion::Poe1, GameVersion::Poe2] {
+                for game in games {
                     if events.is_closed() {
                         break;
                     }
@@ -596,7 +616,7 @@ fn execute(
     }
 }
 
-fn now() -> Result<u64, JobError> {
+pub(crate) fn now() -> Result<u64, JobError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|time| time.as_secs())
@@ -934,6 +954,7 @@ mod tests {
         let local = std::mem::take(&mut model.local);
         model.receive(Event::Ready {
             dictionary: service.dictionary(),
+            catalog_file_modified_at: None,
             catalog_syncing: Vec::new(),
             local,
             warnings: Vec::new(),
@@ -1015,6 +1036,7 @@ mod tests {
         let mut model = Model::new(Some(Arc::new(sender)), None);
         model.receive(Event::Ready {
             dictionary: CoreService::default().dictionary(),
+            catalog_file_modified_at: None,
             catalog_syncing: Vec::new(),
             local: LocalData::default(),
             warnings: Vec::new(),
@@ -1062,6 +1084,7 @@ mod tests {
         let mut model = Model::new(Some(Arc::new(sender)), None);
         model.receive(Event::Ready {
             dictionary: service.dictionary(),
+            catalog_file_modified_at: None,
             catalog_syncing: Vec::new(),
             local: LocalData::default(),
             warnings: Vec::new(),
@@ -1392,6 +1415,55 @@ mod tests {
             observed.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_leagues_fetch_only_missing_or_expired_games() -> io::Result<()> {
+        use crate::settings::{SECONDS_PER_DAY, game_key};
+
+        let current = now().map_err(|error| io::Error::other(format!("{error:?}")))?;
+        for (cached_poe2, expected) in [
+            (None, vec![GameVersion::Poe2]),
+            (Some(current - SECONDS_PER_DAY), vec![GameVersion::Poe2]),
+            (Some(current), Vec::new()),
+        ] {
+            let directory = crate::settings::tests::TestDirectory::new()?;
+            let mut settings = Settings::default();
+            settings
+                .league_lists
+                .insert("poe1".into(), vec!["Standard".into()]);
+            settings.leagues_synced_at.insert("poe1".into(), current);
+            if let Some(synced_at) = cached_poe2 {
+                let key = game_key(GameVersion::Poe2);
+                settings
+                    .league_lists
+                    .insert(key.into(), vec!["Standard".into()]);
+                settings.leagues_synced_at.insert(key.into(), synced_at);
+            }
+            settings.save(&directory.0)?;
+            let (calls, observed) = mpsc::channel();
+            let (jobs, mut events) = start_with_fetchers(
+                Some(directory.0.clone()),
+                GameVersion::Poe1,
+                move |_, game| {
+                    calls
+                        .send(game)
+                        .map_err(|_| TradeClientError::StateUnavailable)?;
+                    Ok(Vec::new())
+                },
+                Box::new(|_, _| Err(TradeClientError::StateUnavailable)),
+            )?;
+            assert!(matches!(block_on(events.next()), Some(Event::Ready { .. })));
+            drop(jobs);
+            for game in expected {
+                assert_eq!(observed.recv_timeout(Duration::from_secs(5)), Ok(game));
+            }
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
         Ok(())
     }
 

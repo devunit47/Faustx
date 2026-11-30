@@ -20,10 +20,10 @@ use equipment::{EquipmentRow, equipment_rows};
 #[cfg(test)]
 use faustx_core::SavedTradeFolder;
 use faustx_core::{
-    BookmarkPatch, FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale,
-    MarketScope, ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
-    SavedAppraisalQueryShape, SavedTradeBookmark, SavedTradeStore, StatKind, TradeQuery,
-    TradeStatus, build_trade_query, compare_items, official_trade_url, parse_item_text,
+    AutoBoundMode, BookmarkPatch, FracturedFilter, GameVersion, ImportSummary, ItemComparison,
+    ItemRarity, Locale, MarketScope, ParsedItem, QueryOptions, RangeFilter, ReferenceError,
+    ReferencePriceResult, SavedAppraisalQueryShape, SavedTradeBookmark, SavedTradeStore, StatKind,
+    TradeQuery, TradeStatus, build_trade_query, compare_items, official_trade_url, parse_item_text,
     query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
@@ -35,10 +35,10 @@ use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
 use crate::worker::{
     Dictionary, Event, HISTORY_FILE, Job, JobError, Jobs, LocalData, OfficialImport, Output,
-    PricesOutput, SAVED_FILE, SavedAction, Search, catalog_needs_sync,
+    PricesOutput, SAVED_FILE, SavedAction, Search, catalog_needs_sync, now,
 };
 use crate::{
-    settings::{Settings, game_key, trade_leagues},
+    settings::{SECONDS_PER_DAY, Settings, game_key, trade_leagues},
     theme::{self, Themes},
 };
 use clipboard_trade::ClipboardTrade;
@@ -282,6 +282,7 @@ fn classify_modifiers(
         .map(|modifier| match modifier.kind {
             StatKind::Explicit
                 if unique
+                    && modifier.auto_bound_mode() != AutoBoundMode::ExactMax
                     && (modifier.values.is_empty()
                         || (advanced
                             && modifier.roll_min.is_none()
@@ -406,15 +407,26 @@ fn edit_search_price(query: &mut TradeQuery, edits: &ConditionEdits) -> Result<(
 }
 
 impl ModBounds {
-    pub fn effective_min(self, roll: Option<f64>, margin: u8, negated: bool) -> Option<f64> {
-        if negated && self.max.is_some() {
+    pub fn effective_min(
+        self,
+        roll: Option<f64>,
+        margin: u8,
+        negated: bool,
+        mode: AutoBoundMode,
+    ) -> Option<f64> {
+        if mode.uses_max() || (negated && self.max.is_some()) {
             return self.min;
         }
         self.min.or_else(|| {
-            roll.map(|value| {
-                let auto = value - value.abs() * (f64::from(margin) / 100.0);
-                self.max.map_or(auto, |max| auto.min(max))
-            })
+            roll.and_then(|value| mode.automatic_min(value, f64::from(margin) / 100.0))
+                .map(|auto| self.max.map_or(auto, |max| auto.min(max)))
+        })
+    }
+
+    pub fn effective_max(self, roll: Option<f64>, margin: u8, mode: AutoBoundMode) -> Option<f64> {
+        self.max.or_else(|| {
+            roll.and_then(|value| mode.automatic_max(value, f64::from(margin) / 100.0))
+                .map(|auto| self.min.map_or(auto, |min| auto.max(min)))
         })
     }
 }
@@ -618,15 +630,37 @@ impl ItemSelection {
             })
     }
 
+    pub fn row_auto_bound_mode(&self, row: ModRow) -> AutoBoundMode {
+        match row {
+            ModRow::Modifier(index) => self.item.modifiers[index].auto_bound_mode(),
+            ModRow::Pseudo(_) | ModRow::Equipment(_) => AutoBoundMode::MinWithMargin,
+        }
+    }
+
     pub fn roll_search_min(&self, row: ModRow, range: RollRange) -> f64 {
         let (_, negated) = self.row_roll(row);
         self.bounds(row)
-            .effective_min(Some(range.current), self.margin, negated)
+            .effective_min(
+                Some(range.current),
+                self.margin,
+                negated,
+                self.row_auto_bound_mode(row),
+            )
             .unwrap_or(range.min)
     }
 
-    /// Moves only the displayed minimum. A committed maximum limits the slider.
-    pub fn set_roll_min(&mut self, row: ModRow, ratio: Option<f64>) -> bool {
+    pub fn roll_search_max(&self, row: ModRow, range: RollRange) -> f64 {
+        self.bounds(row)
+            .effective_max(
+                Some(range.current),
+                self.margin,
+                self.row_auto_bound_mode(row),
+            )
+            .unwrap_or(range.max)
+    }
+
+    /// Moves the displayed bound on the automatic side of the filter.
+    pub fn set_roll_bound(&mut self, row: ModRow, ratio: Option<f64>) -> bool {
         let Some(range) = self.roll_range(row) else {
             return false;
         };
@@ -637,28 +671,51 @@ impl ItemSelection {
             return false;
         }
         let mut bounds = self.bounds(row);
-        let min = if let Some(ratio) = ratio {
-            if !ratio.is_finite() || bounds.max.is_some_and(|max| max < range.min) {
+        let uses_max = self.row_auto_bound_mode(row).uses_max();
+        let value = if let Some(ratio) = ratio {
+            if !ratio.is_finite() {
                 return false;
             }
             let value = range.value_at(ratio);
-            let limit = bounds.max.filter(|&max| max < value);
-            Some(limit.map_or(value, |max| {
-                let scale = range.tick_scale();
-                if max.fract() == 0. {
-                    max
-                } else {
-                    ((max * scale).floor() / scale).max(range.min) + 0.
+            if uses_max {
+                if bounds.min.is_some_and(|min| min > range.max) {
+                    return false;
                 }
-            }))
+                Some(bounds.min.filter(|&min| min > value).map_or(value, |min| {
+                    let scale = range.tick_scale();
+                    if min.fract() == 0. {
+                        min
+                    } else {
+                        ((min * scale).ceil() / scale).min(range.max) + 0.
+                    }
+                }))
+            } else {
+                if bounds.max.is_some_and(|max| max < range.min) {
+                    return false;
+                }
+                let limit = bounds.max.filter(|&max| max < value);
+                Some(limit.map_or(value, |max| {
+                    let scale = range.tick_scale();
+                    if max.fract() == 0. {
+                        max
+                    } else {
+                        ((max * scale).floor() / scale).max(range.min) + 0.
+                    }
+                }))
+            }
         } else {
             None
         };
-        if min == bounds.min && (min.is_none() || self.row_selected(row)) {
+        let bound = if uses_max {
+            &mut bounds.max
+        } else {
+            &mut bounds.min
+        };
+        if value == *bound && (value.is_none() || self.row_selected(row)) {
             return false;
         }
-        bounds.min = min;
-        let keep_unchecked = min.is_none() && !self.row_selected(row);
+        *bound = value;
+        let keep_unchecked = value.is_none() && !self.row_selected(row);
         let updated = self.set_bounds(row, bounds);
         if updated && keep_unchecked {
             self.set_row_selected(row, false);
@@ -950,7 +1007,12 @@ impl ItemSelection {
     fn apply_equipment_bounds(&self, query: &mut TradeQuery) {
         for row in self.equipment.iter().filter(|row| row.enabled) {
             *row.metric.bounds(&mut query.equipment) = RangeFilter {
-                min: row.bounds.effective_min(row.value, self.margin, false),
+                min: row.bounds.effective_min(
+                    row.value,
+                    self.margin,
+                    false,
+                    AutoBoundMode::MinWithMargin,
+                ),
                 max: row.bounds.max,
             };
         }
@@ -991,6 +1053,7 @@ impl ItemSelection {
                     modifier.trade_value(),
                     *bounds,
                     modifier.negated,
+                    modifier.auto_bound_mode(),
                 )
             })
             .chain(
@@ -1006,6 +1069,7 @@ impl ItemSelection {
                             Some(pseudo.value),
                             *bounds,
                             false,
+                            AutoBoundMode::MinWithMargin,
                         )
                     }),
             )
@@ -1015,14 +1079,14 @@ impl ItemSelection {
                 .chain(filter.alternate_stat_ids.iter().map(String::as_str));
             let mut total = StatBounds::default();
             let mut edited = false;
-            for (_, roll, bounds, negated) in rows
+            for (_, roll, bounds, negated, mode) in rows
                 .iter()
-                .filter(|(row_ids, _, _, _)| row_ids.iter().copied().eq(ids.clone()))
+                .filter(|(row_ids, _, _, _, _)| row_ids.iter().copied().eq(ids.clone()))
             {
                 edited |= *bounds != ModBounds::default();
                 total.add(
-                    bounds.effective_min(*roll, self.margin, *negated),
-                    bounds.max,
+                    bounds.effective_min(*roll, self.margin, *negated, *mode),
+                    bounds.effective_max(*roll, self.margin, *mode),
                     *roll,
                     *negated,
                 );
@@ -1060,6 +1124,7 @@ pub struct Model {
     pub market: MarketScope,
     pub locale: Locale,
     pub dictionary: Option<Dictionary>,
+    catalog_file_modified_at: Option<u64>,
     pub item: Option<ItemSelection>,
     pub item_revision: u64,
     pub prices: Option<PriceCheckResult>,
@@ -1136,6 +1201,7 @@ impl Model {
             },
             locale: settings.locale,
             dictionary: None,
+            catalog_file_modified_at: None,
             item: None,
             item_revision: 0,
             prices: None,
@@ -1203,6 +1269,31 @@ impl Model {
         self.dictionary
             .as_ref()
             .is_some_and(|catalog| catalog_needs_sync(catalog.as_ref(), game))
+    }
+
+    pub fn catalog_synced_at(&self, game: GameVersion) -> Option<u64> {
+        if self.dictionary.is_none() || self.catalog_needs_sync(game) {
+            return None;
+        }
+        self.settings
+            .catalog_synced_at
+            .get(game_key(game))
+            .copied()
+            .or(self.catalog_file_modified_at)
+    }
+
+    pub fn catalog_update_recommended(&self, game: GameVersion, now_unix_secs: u64) -> bool {
+        self.catalog_synced_at(game)
+            .is_some_and(|synced_at| now_unix_secs.saturating_sub(synced_at) >= 7 * SECONDS_PER_DAY)
+    }
+
+    fn record_catalog_sync(&mut self, game: GameVersion) {
+        if let Ok(synced_at) = now() {
+            self.settings
+                .catalog_synced_at
+                .insert(game_key(game).into(), synced_at);
+            self.persist_settings();
+        }
     }
 
     pub fn can_sync_catalog(&self, game: GameVersion) -> bool {
@@ -2228,11 +2319,13 @@ impl Model {
         match event {
             Event::Ready {
                 dictionary,
+                catalog_file_modified_at,
                 catalog_syncing,
                 local,
                 warnings,
             } => {
                 self.dictionary = Some(dictionary);
+                self.catalog_file_modified_at = catalog_file_modified_at;
                 self.catalog_syncing.extend(catalog_syncing);
                 self.local = local;
                 self.warnings = warnings;
@@ -2277,6 +2370,7 @@ impl Model {
             Event::CatalogSynced(game, dictionary, report, warning) => {
                 self.catalog_syncing.remove(&game);
                 self.dictionary = Some(dictionary);
+                self.record_catalog_sync(game);
                 self.refresh_item_from_dictionary(game);
                 self.warnings
                     .retain(|warning| !warning.starts_with("catalog.json ·"));
@@ -2495,6 +2589,11 @@ impl Model {
         self.settings
             .league_lists
             .insert(game_key(game).into(), leagues);
+        if let Ok(synced_at) = now() {
+            self.settings
+                .leagues_synced_at
+                .insert(game_key(game).into(), synced_at);
+        }
         self.leagues.remove(&game);
         // Keep the market used by a foreground operation or a displayed result.
         if game == self.market.game
@@ -2698,6 +2797,7 @@ mod tests {
         let mut model = Model::new(Some(Arc::new(sender)), None);
         model.receive(Event::Ready {
             dictionary: CoreService::default().dictionary(),
+            catalog_file_modified_at: None,
             catalog_syncing: Vec::new(),
             local: LocalData::default(),
             warnings: Vec::new(),
@@ -2749,7 +2849,7 @@ mod tests {
             assert!(model.edit_trade_filters(|item| item.edit_bounds(row, "70", "100")));
         });
         check_edit(&|model| {
-            assert!(model.edit_trade_filters(|item| item.set_roll_min(row, Some(0.5))));
+            assert!(model.edit_trade_filters(|item| item.set_roll_bound(row, Some(0.5))));
         });
         check_edit(&|model| model.edit_price_minimum(MinimumFilter::ItemLevel, "80"));
         check_edit(&|model| assert!(model.edit_price_range("1", "5")));
@@ -2764,7 +2864,7 @@ mod tests {
             });
         });
 
-        assert!(!model.edit_trade_filters(|item| item.set_roll_min(row, Some(0.5))));
+        assert!(!model.edit_trade_filters(|item| item.set_roll_bound(row, Some(0.5))));
         assert!(!model.edit_price_range("1.0", "5"));
         model.select_league(model.market.league.clone());
         model.select_locale(model.locale);
@@ -3247,7 +3347,7 @@ mod tests {
         assert!(selection.roll_range(ModRow::Modifier(1)).is_none());
         selection.item.modifiers[0].values.push(1.);
         assert!(selection.roll_range(row).is_none());
-        assert!(!selection.set_roll_min(row, Some(0.5)));
+        assert!(!selection.set_roll_bound(row, Some(0.5)));
         assert_eq!(selection.item.modifiers[0].values.pop(), Some(1.));
         selection.item.modifiers[0].roll_max = Some(60.);
         assert!(selection.roll_range(row).is_none());
@@ -3265,10 +3365,10 @@ mod tests {
         let row = ModRow::Modifier(0);
         selection.set_row_selected(row, false);
         selection.set_row_selected(ModRow::Modifier(1), false);
-        assert!(selection.set_roll_min(row, Some(0.75)));
+        assert!(selection.set_roll_bound(row, Some(0.75)));
         assert!(selection.row_selected(row));
         assert_eq!(selection.bounds(row).min, Some(90.));
-        assert!(!selection.set_roll_min(row, Some(0.75)));
+        assert!(!selection.set_roll_bound(row, Some(0.75)));
         let id = selection.item.modifiers[0].stat_id.clone().unwrap();
         let stat = |selection: &ItemSelection| {
             selection
@@ -3279,14 +3379,14 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(stat(selection).min, Some(90.));
-        assert!(selection.set_roll_min(row, None));
+        assert!(selection.set_roll_bound(row, None));
         assert_eq!(selection.bounds(row), ModBounds::default());
         assert!(selection.row_selected(row));
         assert_eq!(stat(selection).min, Some(72.));
 
         selection.item.modifiers[0].negated = true;
         assert!(selection.edit_bounds(row, "", "85.5"));
-        assert!(selection.set_roll_min(row, Some(1.2)));
+        assert!(selection.set_roll_bound(row, Some(1.2)));
         assert_eq!(
             selection.bounds(row),
             ModBounds {
@@ -3294,22 +3394,90 @@ mod tests {
                 max: Some(85.5)
             }
         );
-        assert!(selection.set_roll_min(row, Some(0.5)));
+        assert!(selection.set_roll_bound(row, Some(0.5)));
         assert_eq!(
             (stat(selection).min, stat(selection).max),
             (Some(-85.5), Some(-80.))
         );
-        assert!(selection.set_roll_min(row, None));
+        assert!(selection.set_roll_bound(row, None));
         assert_eq!(selection.bounds(row).max, Some(85.5));
         assert_eq!(
             (stat(selection).min, stat(selection).max),
             (Some(-85.5), None)
         );
-        assert!(selection.set_roll_min(row, Some(0.5)));
+        assert!(selection.set_roll_bound(row, Some(0.5)));
         selection.set_row_selected(row, false);
-        assert!(selection.set_roll_min(row, None));
+        assert!(selection.set_roll_bound(row, None));
         assert!(!selection.row_selected(row));
         assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn automatic_maximum_can_be_edited_clamped_and_restored() {
+        let mut selection = damage_taken_selection();
+        let row = ModRow::Modifier(0);
+        let range = |selection: &ItemSelection| {
+            let query = selection.query();
+            let stat = query
+                .stats
+                .iter()
+                .find(|stat| stat.stat_id == "explicit.stat_3853018505")
+                .unwrap();
+            (stat.min, stat.max)
+        };
+        assert_eq!(range(&selection), (None, Some(46.2)));
+        assert!(selection.edit_bounds(row, "", "44"));
+        assert_eq!(range(&selection), (None, Some(44.)));
+        assert!(selection.edit_bounds(row, "48", ""));
+        assert_eq!(range(&selection), (Some(48.), Some(48.)));
+        assert!(selection.edit_bounds(row, "", ""));
+        assert_eq!(range(&selection), (None, Some(46.2)));
+    }
+
+    #[test]
+    fn maximum_roll_slider_edits_and_resets_the_upper_bound() {
+        let mut selection = damage_taken_selection();
+        let row = ModRow::Modifier(0);
+        let range = selection.roll_range(row).unwrap();
+        selection.set_row_selected(row, false);
+        assert!((selection.roll_search_min(row, range) - 40.).abs() < f64::EPSILON);
+        assert!((selection.roll_search_max(row, range) - 46.2).abs() < f64::EPSILON);
+        assert!(selection.set_roll_bound(row, Some(0.4)));
+        assert!(selection.row_selected(row));
+        assert_eq!(selection.bounds(row).min, None);
+        assert_eq!(selection.bounds(row).max, Some(44.));
+
+        assert!(selection.edit_bounds(row, "43.5", "44"));
+        assert!(!selection.set_roll_bound(row, Some(0.)));
+        assert!(selection.set_roll_bound(row, Some(0.7)));
+        assert!(selection.set_roll_bound(row, Some(0.)));
+        assert_eq!(selection.bounds(row).max, Some(44.));
+
+        // A right click sends no ratio and clears only the active bound.
+        assert!(selection.set_roll_bound(row, None));
+        assert_eq!(selection.bounds(row).min, Some(43.5));
+        assert_eq!(selection.bounds(row).max, None);
+        assert!((selection.roll_search_max(row, range) - 46.2).abs() < f64::EPSILON);
+    }
+
+    fn damage_taken_selection() -> ItemSelection {
+        use faustx_data::{LocalizedText, StatEntry};
+
+        let catalog = Catalog {
+            stats: vec![StatEntry {
+                game: GameVersion::Poe1,
+                stat_id: "explicit.stat_3853018505".into(),
+                template: LocalizedText::new("", "#% increased Physical Damage taken"),
+                kind: StatKind::Explicit,
+                local_categories: Vec::new(),
+            }],
+            ..Catalog::default()
+        };
+        let text = "Item Class: Helmets\nRarity: Unique\nAbyssus\nEzomyte Burgonet\n--------\n42(40-50)% increased Physical Damage taken";
+        let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        let mut selection = ItemSelection::new(item, Some(&catalog));
+        selection.set_row_selected(ModRow::Modifier(0), true);
+        selection
     }
 
     #[test]
@@ -4260,25 +4428,50 @@ mod tests {
     }
 
     #[test]
-    fn observed_exchange_leagues_extend_trade_candidates() {
+    fn observed_exchange_leagues_are_public_fallback_candidates() {
         let (mut model, _) = ready_model();
         let market = model.market.clone();
-        model.apply(Output::Leagues(
-            market.game,
-            ["Current", "Standard"].map(str::to_owned).to_vec(),
-        ));
         model.apply(Output::WatchedRates(crate::worker::WatchedRatesOutput {
             market,
             prices: HashMap::new(),
             trends: HashMap::new(),
             latest_hour: None,
-            observed_leagues: ["Current", "Hardcore", "HC Solo Self-Found"]
+            observed_leagues: [
+                "Current",
+                "Hardcore",
+                "HC Solo Self-Found",
+                "Other (PL88398)",
+            ]
+            .map(str::to_owned)
+            .into(),
+        }));
+        let leagues = model.available_leagues();
+        assert!(leagues.iter().any(|league| league == "Current"));
+        assert!(leagues.iter().any(|league| league == "Hardcore"));
+        assert!(!leagues.iter().any(|league| league.contains("PL88398")));
+        assert!(!leagues.iter().any(|league| league == "HC Solo Self-Found"));
+    }
+
+    #[test]
+    fn observed_exchange_leagues_do_not_extend_official_candidates() {
+        let (mut model, _) = ready_model();
+        let game = model.market.game;
+        model.apply(Output::Leagues(
+            game,
+            ["Current", "Standard", "Official (PL12345)"]
                 .map(str::to_owned)
-                .into(),
+                .to_vec(),
+        ));
+        model.apply(Output::WatchedRates(crate::worker::WatchedRatesOutput {
+            market: model.market.clone(),
+            prices: HashMap::new(),
+            trends: HashMap::new(),
+            latest_hour: None,
+            observed_leagues: ["Event", "Other (PL88398)"].map(str::to_owned).into(),
         }));
         assert_eq!(
             model.available_leagues(),
-            ["Current", "Standard", "Hardcore"]
+            ["Current", "Standard", "Official (PL12345)"]
         );
     }
 
@@ -4572,6 +4765,13 @@ mod tests {
         assert_eq!(restored.market.league, "Standard");
         assert_eq!(restored.available_leagues(), ["Current", "Standard"]);
         assert_eq!(restored.settings.resolved_league(GameVersion::Poe2), "Dawn");
+        assert!(
+            restored
+                .settings
+                .leagues_synced_at
+                .contains_key(game_key(game))
+        );
+        assert!(restored.settings.leagues_synced_at.contains_key("poe2"));
         Ok(())
     }
 

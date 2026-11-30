@@ -1261,6 +1261,22 @@ impl Overlay {
 
     fn data_settings(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let synced = model.catalog_synced_at(model.market.game);
+        let sync_status: String = match synced {
+            Some(synced) => {
+                let days = crate::worker::now()
+                    .unwrap_or(synced)
+                    .saturating_sub(synced)
+                    / crate::settings::SECONDS_PER_DAY;
+                match (locale, days) {
+                    (Locale::Ja, 0) => "最終更新: 今日".into(),
+                    (Locale::En, 0) => "Last synced: Today".into(),
+                    (Locale::Ja, _) => format!("最終更新: {days}日前"),
+                    (Locale::En, _) => format!("Last synced: {days}d ago"),
+                }
+            }
+            None => tr(locale, "未同期", "Not synced").into(),
+        };
         let selected = model.selected_theme_id();
         let palette = cx.theme();
         let warnings = model
@@ -1283,6 +1299,7 @@ impl Overlay {
                 )
                 .disabled(!model.can_sync_catalog(model.market.game)),
             )
+            .child(hint(cx, sync_status))
             .when(model.catalog_syncing(model.market.game), |panel| {
                 panel.child(hint(
                     cx,

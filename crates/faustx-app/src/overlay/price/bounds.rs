@@ -49,6 +49,32 @@ struct BoundSpec {
 }
 
 impl BoundSpec {
+    fn for_row(selection: &ItemSelection, row: ModRow, locale: Locale) -> [Self; 2] {
+        let (roll, negated) = selection.row_roll(row);
+        let bounds = selection.bounds(row);
+        let mode = selection.row_auto_bound_mode(row);
+        Bound::ALL.map(|bound| {
+            let automatic = match bound {
+                Bound::Min => ModBounds {
+                    min: None,
+                    ..bounds
+                }
+                .effective_min(roll, selection.margin, negated, mode),
+                Bound::Max => ModBounds {
+                    max: None,
+                    ..bounds
+                }
+                .effective_max(roll, selection.margin, mode),
+            };
+            Self {
+                explicit: bound.get(bounds),
+                automatic: automatic
+                    .map_or_else(SharedString::default, |value| compact_number(value).into()),
+                caption: bound.caption(locale),
+            }
+        })
+    }
+
     fn display(&self) -> SharedString {
         self.explicit.map_or_else(
             || self.automatic.clone(),
@@ -353,13 +379,20 @@ impl Overlay {
         let index = self.bound_inputs.index(row);
         let draft = self.bound_inputs.rows.get(index).filter(|row| row.invalid);
         let reset = self.model.update(cx, |model, cx| {
-            let changed = model.edit_trade_filters(|item| item.set_roll_min(row, ratio));
-            let bounds = model.item.as_ref()?.bounds(row);
+            let changed = model.edit_trade_filters(|item| item.set_roll_bound(row, ratio));
+            let selection = model.item.as_ref()?;
+            let bounds = selection.bounds(row);
             let reset = draft.map(|draft| {
-                let max_valid = draft.inputs[Bound::Max as usize].matches_bound(bounds.max);
-                (bounds.min, max_valid)
+                let (active, opposite) = if selection.row_auto_bound_mode(row).uses_max() {
+                    (Bound::Max, Bound::Min)
+                } else {
+                    (Bound::Min, Bound::Max)
+                };
+                let opposite_valid =
+                    draft.inputs[opposite as usize].matches_bound(opposite.get(bounds));
+                (active, active.get(bounds), opposite_valid)
             });
-            if reset.map_or(changed, |(_, max_valid)| max_valid) {
+            if reset.map_or(changed, |(_, _, opposite_valid)| opposite_valid) {
                 model.status = Message::new("検索条件を更新しました", "Search filter updated");
             }
             if changed || reset.is_some() {
@@ -367,19 +400,19 @@ impl Overlay {
             }
             reset
         });
-        // An explicit slider gesture replaces a draft in Min, including when
+        // An explicit slider gesture replaces a draft on its active side, including when
         // the committed value already equals the clicked value.
-        if let Some((min_value, max_valid)) = reset {
+        if let Some((active, value, opposite_valid)) = reset {
             let row = &mut self.bound_inputs.rows[index];
-            let min = &mut row.inputs[Bound::Min as usize];
+            let input = &mut row.inputs[active as usize];
             let spec = BoundSpec {
-                explicit: min_value,
-                automatic: min.spec.automatic.clone(),
-                caption: min.spec.caption,
+                explicit: value,
+                automatic: input.spec.automatic.clone(),
+                caption: input.spec.caption,
             };
-            min.show_spec(&spec, window, cx);
-            min.spec = spec;
-            row.invalid = !max_valid;
+            input.show_spec(&spec, window, cx);
+            input.spec = spec;
+            row.invalid = !opposite_valid;
             cx.notify();
         }
     }
@@ -471,16 +504,7 @@ impl Overlay {
         let pseudo_count = selection.pseudos.len();
         let desired: Vec<_> = selection
             .rows()
-            .map(|row| {
-                let (roll, negated) = selection.row_roll(row);
-                let bounds = selection.bounds(row);
-                let automatic_min = ModBounds {
-                    min: None,
-                    ..bounds
-                }
-                .effective_min(roll, selection.margin, negated);
-                (row, bounds, automatic_min)
-            })
+            .map(|row| (row, BoundSpec::for_row(selection, row, locale)))
             .collect();
         let hiding_edited_row = !reset
             && selection
@@ -512,35 +536,20 @@ impl Overlay {
             self.bound_inputs.pseudo_count = pseudo_count;
         }
         self.bound_inputs.sync_price_locale(locale, window, cx);
-        for (row, bounds, automatic_min) in desired {
-            let values = [Bound::Min, Bound::Max].map(|bound| {
-                let explicit = bound.get(bounds);
-                let automatic = match (bound, automatic_min) {
-                    (Bound::Min, Some(value)) => compact_number(value).into(),
-                    _ => SharedString::default(),
-                };
-                (
-                    bound,
-                    BoundSpec {
-                        explicit,
-                        automatic,
-                        caption: bound.caption(locale),
-                    },
-                )
-            });
+        for (row, specs) in desired {
             if reset {
+                let [min, max] = specs;
                 self.bound_inputs.rows.push(BoundRow {
-                    inputs: values.map(|(bound, spec)| {
-                        BoundInput::new(revision, row, bound, spec, window, cx)
-                    }),
+                    inputs: [
+                        BoundInput::new(revision, row, Bound::Min, min, window, cx),
+                        BoundInput::new(revision, row, Bound::Max, max, window, cx),
+                    ],
                     invalid: false,
                     pending: false,
                 });
             } else {
                 let index = self.bound_inputs.index(row);
-                for (input, (_, spec)) in
-                    self.bound_inputs.rows[index].inputs.iter_mut().zip(values)
-                {
+                for (input, spec) in self.bound_inputs.rows[index].inputs.iter_mut().zip(specs) {
                     input.sync(spec, window, cx);
                 }
             }

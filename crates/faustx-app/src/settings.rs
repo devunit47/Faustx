@@ -11,6 +11,7 @@ use crate::theme::{DEFAULT_ID, MAX_FONT_SIZE, MIN_FONT_SIZE};
 
 const FILE: &str = "settings.json";
 const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -27,6 +28,10 @@ pub struct Settings {
     pub leagues: BTreeMap<String, String>,
     #[serde(default)]
     pub league_lists: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leagues_synced_at: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalog_synced_at: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub watched_currency_rates: BTreeMap<String, Vec<WatchedCurrencyRate>>,
     pub client_log_path: Option<String>,
@@ -302,6 +307,8 @@ impl Default for Settings {
             locale: Locale::Ja,
             leagues: BTreeMap::new(),
             league_lists: BTreeMap::new(),
+            leagues_synced_at: BTreeMap::new(),
+            catalog_synced_at: BTreeMap::new(),
             watched_currency_rates: BTreeMap::new(),
             client_log_path: None,
             hotkey: None,
@@ -378,6 +385,19 @@ impl Settings {
     fn normalize(&mut self) {
         self.normalize_typography();
         self.normalize_league_lists();
+        self.leagues_synced_at
+            .retain(|game, _| matches!(game.as_str(), "poe1" | "poe2"));
+        self.catalog_synced_at
+            .retain(|game, _| matches!(game.as_str(), "poe1" | "poe2"));
+    }
+
+    pub fn leagues_need_startup_sync(&self, game: GameVersion, now_unix_secs: u64) -> bool {
+        let key = game_key(game);
+        self.league_lists.get(key).is_none_or(Vec::is_empty)
+            || self
+                .leagues_synced_at
+                .get(key)
+                .is_none_or(|&synced_at| now_unix_secs.saturating_sub(synced_at) >= SECONDS_PER_DAY)
     }
 
     pub fn normalize_typography(&mut self) {
@@ -532,6 +552,44 @@ impl SavedWindowBounds {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn startup_league_cache_expires_at_twenty_four_hours() {
+        let mut settings = Settings::default();
+        let game = GameVersion::Poe1;
+        let key = game_key(game);
+        let synced_at = 1_000;
+        settings.leagues_synced_at.insert(key.into(), synced_at);
+        assert!(settings.leagues_need_startup_sync(game, synced_at));
+        settings.league_lists.insert(key.into(), Vec::new());
+        assert!(settings.leagues_need_startup_sync(game, synced_at));
+        settings
+            .league_lists
+            .insert(key.into(), vec!["Standard".into()]);
+        assert!(!settings.leagues_need_startup_sync(game, synced_at + SECONDS_PER_DAY - 1));
+        assert!(settings.leagues_need_startup_sync(game, synced_at + SECONDS_PER_DAY));
+        settings.leagues_synced_at.clear();
+        assert!(settings.leagues_need_startup_sync(game, synced_at));
+    }
+
+    #[test]
+    fn sync_timestamps_are_optional_in_schema_one() -> serde_json::Result<()> {
+        let mut settings: Settings = serde_json::from_str(r#"{"schema_version":1}"#)?;
+        assert!(settings.catalog_synced_at.is_empty());
+        assert!(settings.leagues_synced_at.is_empty());
+        let json = serde_json::to_value(&settings)?;
+        assert!(json.get("catalog_synced_at").is_none());
+        assert!(json.get("leagues_synced_at").is_none());
+
+        settings.catalog_synced_at = [("poe1".into(), 10), ("other".into(), 11)].into();
+        settings.leagues_synced_at = [("poe2".into(), 20), ("other".into(), 21)].into();
+        settings.normalize();
+        let json = serde_json::to_value(&settings)?;
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["catalog_synced_at"], serde_json::json!({"poe1": 10}));
+        assert_eq!(json["leagues_synced_at"], serde_json::json!({"poe2": 20}));
+        assert_eq!(serde_json::from_value::<Settings>(json)?, settings);
+        Ok(())
+    }
     use std::{
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
