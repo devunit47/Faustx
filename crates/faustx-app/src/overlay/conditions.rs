@@ -40,12 +40,14 @@ pub(super) struct ConditionDraft {
 #[derive(Clone, Copy)]
 pub(super) enum ConditionEditor {
     Bookmark,
+    Price,
 }
 
 impl ConditionEditor {
     fn draft_mut(self, overlay: &mut Overlay) -> Option<&mut ConditionDraft> {
         match self {
             Self::Bookmark => overlay.bookmark_edit.conditions.as_mut(),
+            Self::Price => overlay.external_conditions.draft.as_mut(),
         }
     }
 }
@@ -192,6 +194,24 @@ impl ConditionDraft {
                     .then(|| input.value())
             })
         })
+    }
+
+    pub(super) fn has_changes(&self, cx: &Context<Overlay>) -> bool {
+        self.collect_edits(&mut |input| Some(input.read(cx).value()))
+            .is_some_and(|edits| !edits.is_empty())
+    }
+
+    pub(super) fn inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
+        self.price
+            .iter()
+            .chain(self.groups.iter().flat_map(|group| {
+                group
+                    .row
+                    .cells
+                    .iter()
+                    .chain(group.filters.iter().flat_map(|filter| &filter.row.cells))
+            }))
+            .filter_map(|cell| cell.input.as_ref())
     }
 
     fn collect_edits(

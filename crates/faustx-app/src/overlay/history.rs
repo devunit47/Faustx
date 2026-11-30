@@ -194,7 +194,7 @@ fn history_actions(
         .items_center()
         .gap_1()
         .child(
-            Overlay::replay_button(cx, ("history-replay", index), search, model)
+            Overlay::replay_button(cx, ("history-replay", index), search, None, model)
                 .primary()
                 .outline(),
         )

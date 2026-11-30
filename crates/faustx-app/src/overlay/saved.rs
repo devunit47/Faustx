@@ -611,9 +611,15 @@ impl Overlay {
                 .disabled(!model.can_submit()),
             )
             .child(
-                Self::replay_button(cx, "search-bookmark", search, model)
-                    .primary()
-                    .outline(),
+                Self::replay_button(
+                    cx,
+                    "search-bookmark",
+                    search,
+                    Some(bookmark.id.clone()),
+                    model,
+                )
+                .primary()
+                .outline(),
             )
             .child(
                 Button::new("edit-bookmark")
