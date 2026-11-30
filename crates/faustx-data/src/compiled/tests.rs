@@ -79,7 +79,7 @@ fn rejects_bad_versions_truncation_and_invalid_utf8_or_references() -> io::Resul
         + (0..REFS)
             .map(|section| word(&bytes, section + 3) as usize)
             .sum::<usize>();
-    for (offset, value) in [(0, 0), (4, 2), (8, 2), (HEADER_LEN, 255), (refs + 3, 255)] {
+    for (offset, value) in [(0, 0), (4, 0), (8, 0), (HEADER_LEN, 255), (refs + 3, 255)] {
         let mut corrupt = bytes.clone();
         corrupt[offset] = value;
         fs::write(&path, corrupt)?;
@@ -99,7 +99,7 @@ fn binary_is_reused_and_rebuilt_while_the_old_mapping_is_live() -> io::Result<()
     let json = dir.0.join("catalog.json");
     let binary = dir.0.join("catalog.bin");
     let mut catalog = Catalog::builtin_seed();
-    catalog.write_json(File::create(&json)?)?;
+    write_current_json(&catalog, File::create(&json)?)?;
     let first = CompiledCatalog::load_or_build(&dir.0)?;
     let built_at = modified(&binary)?;
     assert_eq!(
@@ -109,7 +109,7 @@ fn binary_is_reused_and_rebuilt_while_the_old_mapping_is_live() -> io::Result<()
     assert_eq!(modified(&binary)?, built_at);
     catalog.items.clear();
     let changed = File::create(&json)?;
-    catalog.write_json(&changed)?;
+    write_current_json(&catalog, &changed)?;
     let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
     changed.set_modified(newer)?;
     drop(changed);
@@ -136,10 +136,39 @@ fn rebuilds_a_corrupt_cache_if_json_is_available() -> io::Result<()> {
     let binary = dir.0.join("catalog.bin");
     fs::write(&binary, b"corrupt")?;
     assert!(CompiledCatalog::load_or_build(&dir.0).is_err());
-    Catalog::builtin_seed().write_json(File::create(&json)?)?;
+    write_current_json(&Catalog::builtin_seed(), File::create(&json)?)?;
     assert_eq!(
         CompiledCatalog::load_or_build(&dir.0)?.to_catalog(),
         Catalog::builtin_seed()
     );
+    Ok(())
+}
+
+fn write_current_json(catalog: &Catalog, writer: impl io::Write) -> io::Result<()> {
+    serde_json::to_writer(
+        writer,
+        &CatalogCacheJson {
+            import_revision: IMPORT_REVISION,
+            catalog,
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn ignores_legacy_binary_and_json_with_obsolete_translations() -> io::Result<()> {
+    let dir = TestDirectory::new()?;
+    let json = dir.0.join("catalog.json");
+    let binary = dir.0.join("catalog.bin");
+    let seed = Catalog::builtin_seed();
+    let mut legacy = seed.clone();
+    legacy.items[0].name.ja = "誤対訳".into();
+    legacy.write_json(File::create(&json)?)?;
+    let mut encoded = encode(&legacy)?;
+    encoded[4..8].copy_from_slice(&1_u32.to_le_bytes());
+    fs::write(&binary, &encoded)?;
+    assert_eq!(CompiledCatalog::load_or_build(&dir.0)?.to_catalog(), seed);
+    assert_eq!(fs::read(&binary)?, encoded);
+    assert_eq!(Catalog::read_json(File::open(&json)?)?, legacy);
     Ok(())
 }

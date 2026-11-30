@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_data::{
@@ -48,6 +49,114 @@ pub struct ParseItemRequest {
 pub struct MarketScope {
     pub game: GameVersion,
     pub league: String,
+}
+
+#[derive(Debug, Default)]
+struct ExchangeSnapshots {
+    entries: HashMap<MarketScope, (ExchangeSnapshot, AtomicU64)>,
+    selected: HashMap<GameVersion, String>,
+    access_count: AtomicU64,
+}
+
+impl ExchangeSnapshots {
+    fn get(&self, market: &MarketScope) -> Option<&ExchangeSnapshot> {
+        let (snapshot, last_used) = self.entries.get(market)?;
+        last_used.fetch_max(
+            self.access_count.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        Some(snapshot)
+    }
+
+    fn insert(&mut self, market: &MarketScope, snapshot: ExchangeSnapshot) -> &ExchangeSnapshot {
+        const LEAGUES_PER_GAME: usize = 4;
+        if !self.entries.contains_key(market)
+            && self
+                .entries
+                .keys()
+                .filter(|key| key.game == market.game)
+                .count()
+                >= LEAGUES_PER_GAME
+        {
+            let selected = self.selected.get(&market.game);
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(key, _)| key.game == market.game && selected != Some(&key.league))
+                .min_by_key(|(_, (_, last_used))| last_used.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        let last_used = *self.access_count.get_mut();
+        *self.access_count.get_mut() += 1;
+        &self
+            .entries
+            .entry(market.clone())
+            .insert_entry((snapshot, AtomicU64::new(last_used)))
+            .into_mut()
+            .0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exchange_snapshots_evict_least_recently_used_unselected_league_per_game() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn market(game: GameVersion, league: &str) -> MarketScope {
+        MarketScope {
+            game,
+            league: league.into(),
+        }
+    }
+
+    fn insert(service: &mut CoreService, market: &MarketScope) {
+        service.snapshots.insert(
+            market,
+            ExchangeSnapshot {
+                game: market.game,
+                league: market.league.clone(),
+                latest_hour: 0,
+                hours_requested: 1,
+                hours_available: 1,
+                observed_leagues: BTreeSet::new(),
+                quotes: BTreeMap::new(),
+                hourly_prices: BTreeMap::new(),
+            },
+        );
+    }
+
+    let mut service = CoreService::default();
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        service.set_selected_exchange_league(game, "Selected");
+        for league in ["Selected", "Read again", "Old", "Recent"] {
+            insert(&mut service, &market(game, league));
+        }
+    }
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        assert!(
+            service
+                .exchange_snapshot(&market(game, "Read again"))
+                .is_some()
+        );
+        insert(&mut service, &market(game, "Newest"));
+    }
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        assert!(service.exchange_snapshot(&market(game, "Old")).is_none());
+        for league in ["Selected", "Read again", "Recent", "Newest"] {
+            assert!(service.exchange_snapshot(&market(game, league)).is_some());
+        }
+    }
+    assert_eq!(service.snapshots.entries.len(), 8);
+    service.set_selected_exchange_league(GameVersion::Poe1, "Recent");
+    insert(&mut service, &market(GameVersion::Poe1, "Another"));
+    assert!(
+        service
+            .exchange_snapshot(&market(GameVersion::Poe1, "Selected"))
+            .is_none()
+    );
 }
 
 /// Returns whether the item is eligible for a reference price lookup.
@@ -244,7 +353,7 @@ pub fn unidentified_unique_candidates<'a>(
 pub struct CoreService {
     catalog: Arc<CompiledCatalog>,
     exchange: ExchangeEngine,
-    snapshots: HashMap<MarketScope, ExchangeSnapshot>,
+    snapshots: ExchangeSnapshots,
     trade: TradeClient,
     poe_ninja: PoeNinjaClient,
     saved_trades: SavedTradeStore,
@@ -300,7 +409,7 @@ impl CoreService {
             poe_ninja: PoeNinjaClient::new(Arc::clone(&transport)),
             exchange: ExchangeEngine::new(transport, exchange_cache_directory),
             catalog,
-            snapshots: HashMap::new(),
+            snapshots: ExchangeSnapshots::default(),
             saved_trades: SavedTradeStore::default(),
             game_saved_trades: GameSavedTrades::default(),
             search_history: SearchHistoryStore::default(),
@@ -389,11 +498,12 @@ impl CoreService {
             request.now_unix_secs,
             request.hours,
         )?;
-        Ok(self
-            .snapshots
-            .entry(request.market.clone())
-            .insert_entry(snapshot)
-            .into_mut())
+        Ok(self.snapshots.insert(&request.market, snapshot))
+    }
+
+    /// Protects the selected league for this game from snapshot eviction.
+    pub fn set_selected_exchange_league(&mut self, game: GameVersion, league: &str) {
+        self.snapshots.selected.insert(game, league.into());
     }
 
     #[must_use]
@@ -885,7 +995,7 @@ impl CoreService {
             request.hours,
         )?;
         if snapshot.hours_available > 0 {
-            self.snapshots.insert(request.market.clone(), snapshot);
+            self.snapshots.insert(&request.market, snapshot);
         }
         Ok(())
     }

@@ -19,7 +19,18 @@ use crate::{
 };
 
 const MAGIC: &[u8; 4] = b"FXCT";
-const FORMAT_VERSION: u32 = 1;
+// Version 1 could contain positional matches between unrelated unique items.
+const FORMAT_VERSION: u32 = 2;
+const IMPORT_REVISION: u32 = 1;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct CatalogCacheJson<C> {
+    #[serde(default)]
+    import_revision: u32,
+    #[serde(flatten)]
+    catalog: C,
+}
+
 const ABSENT: u32 = u32::MAX;
 const GAMES: [GameVersion; 2] = [GameVersion::Poe1, GameVersion::Poe2];
 const ITEM_KINDS: [ItemKind; 7] = [
@@ -101,8 +112,8 @@ impl CompiledCatalog {
         Self::open(storage)
     }
 
-    /// Uses the current binary cache, or rebuilds it from the version 1 JSON catalog.
-    /// When neither exists, uses the built-in seed in memory.
+    /// Uses the current binary cache, or rebuilds it from the current JSON cache.
+    /// Uses the built-in seed when no cache exists or the JSON predates the current importer.
     ///
     /// # Errors
     /// Returns an error if the available sources cannot be read or the cache cannot be rebuilt.
@@ -122,7 +133,18 @@ impl CompiledCatalog {
             return Ok(catalog);
         }
         {
-            let mut catalog = Catalog::read_json(BufReader::new(File::open(json)?))?;
+            let CatalogCacheJson {
+                import_revision,
+                mut catalog,
+            } = serde_json::from_reader::<_, CatalogCacheJson<Catalog>>(BufReader::new(
+                File::open(json)?,
+            ))?;
+            if catalog.schema_version != Catalog::SCHEMA_VERSION {
+                return Err(invalid("unsupported catalog schema version"));
+            }
+            if import_revision != IMPORT_REVISION {
+                return Self::from_catalog(&Catalog::builtin_seed());
+            }
             catalog.refresh_builtin_pseudos();
             // Preserve the source's timestamp so an editor replacing JSON during
             // compilation cannot leave a stale cache marked as current.
@@ -728,8 +750,10 @@ fn open_current(
 fn write_pair(catalog: &Catalog, encoded: &[u8], json: &Path) -> io::Result<std::path::PathBuf> {
     let binary = json.with_extension("bin");
     let _lock = lock_updates(&binary)?;
-    let mut bytes = Vec::new();
-    catalog.write_json(&mut bytes)?;
+    let bytes = serde_json::to_vec(&CatalogCacheJson {
+        import_revision: IMPORT_REVISION,
+        catalog,
+    })?;
     crate::atomic_file::write(json, &bytes)?;
     crate::atomic_file::write_at(&binary, encoded, modified(json)?)?;
     Ok(binary)
