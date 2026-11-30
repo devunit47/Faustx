@@ -46,6 +46,8 @@ pub struct Settings {
     pub window_size: Option<WindowSizePreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_window_size: Option<PriceWindowSizePreset>,
+    pub price_window_height: PriceWindowHeight,
+    pub listing_card_size: ListingCardSize,
     pub poe_only_hotkey: bool,
     pub copy_mode: CopyMode,
     pub auto_search_on_hotkey: bool,
@@ -344,17 +346,60 @@ pub enum PriceWindowSizePreset {
 }
 
 impl PriceWindowSizePreset {
-    pub fn dimensions(self) -> (u16, u16) {
-        match self {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Standard, Self::Wide];
+
+    pub fn dimensions(self, height: PriceWindowHeight) -> (u16, u16) {
+        let (width, base_height) = match self {
             Self::Compact => (520, 780),
             Self::Standard => (580, 900),
             Self::Wide => (660, 960),
-        }
+        };
+        (width, base_height + height.extra())
     }
 
-    pub fn size(self) -> Size<Pixels> {
-        let (width, height) = self.dimensions();
+    pub fn size(self, height: PriceWindowHeight) -> Size<Pixels> {
+        let (width, height) = self.dimensions(height);
         size(px(f32::from(width)), px(f32::from(height)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceWindowHeight {
+    #[default]
+    Standard,
+    Tall,
+    Taller,
+}
+
+impl PriceWindowHeight {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Tall, Self::Taller];
+
+    fn extra(self) -> u16 {
+        match self {
+            Self::Standard => 0,
+            Self::Tall => 120,
+            Self::Taller => 240,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingCardSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl ListingCardSize {
+    pub fn width_and_scale(self) -> (f32, f32) {
+        match self {
+            Self::Small => (330., 0.9),
+            Self::Medium => (370., 1.),
+            Self::Large => (430., 1.15),
+        }
     }
 }
 
@@ -379,6 +424,8 @@ impl Default for Settings {
             price_window_bounds: None,
             window_size: None,
             price_window_size: None,
+            price_window_height: PriceWindowHeight::default(),
+            listing_card_size: ListingCardSize::default(),
             poe_only_hotkey: true,
             copy_mode: CopyMode::default(),
             auto_search_on_hotkey: true,
@@ -878,29 +925,47 @@ pub(crate) mod tests {
         )?;
         assert!(legacy.price_window_size.is_none());
         assert!(legacy.price_window_bounds.is_some());
+        assert_eq!(legacy.price_window_height, PriceWindowHeight::Standard);
+        assert_eq!(legacy.listing_card_size, ListingCardSize::Medium);
         assert_eq!(
-            legacy.price_window_size.unwrap_or_default().size(),
+            legacy
+                .price_window_size
+                .unwrap_or_default()
+                .size(legacy.price_window_height),
             size(px(580.), px(900.))
         );
-        for (preset, width, height) in [
+        let old_wide: Settings =
+            serde_json::from_str(r#"{"schema_version":1,"price_window_size":"wide"}"#)?;
+        assert_eq!(
+            old_wide
+                .price_window_size
+                .unwrap_or_default()
+                .dimensions(old_wide.price_window_height),
+            (660, 960)
+        );
+        for (preset, width, base_height) in [
             (PriceWindowSizePreset::Compact, 520, 780),
             (PriceWindowSizePreset::Standard, 580, 900),
             (PriceWindowSizePreset::Wide, 660, 960),
         ] {
-            let settings = Settings {
-                price_window_size: Some(preset),
-                ..legacy.clone()
-            };
-            let json = serde_json::to_value(&settings)?;
-            assert_eq!(json["schema_version"], 1);
-            let restored: Settings = serde_json::from_value(json)?;
-            assert_eq!(restored, settings);
-            assert_eq!(restored.price_window_bounds, legacy.price_window_bounds);
-            assert_eq!(preset.dimensions(), (width, height));
-            assert_eq!(
-                preset.size(),
-                size(px(f32::from(width)), px(f32::from(height)))
-            );
+            for (height, extra, card_size) in [
+                (PriceWindowHeight::Standard, 0, ListingCardSize::Small),
+                (PriceWindowHeight::Tall, 120, ListingCardSize::Medium),
+                (PriceWindowHeight::Taller, 240, ListingCardSize::Large),
+            ] {
+                let settings = Settings {
+                    price_window_size: Some(preset),
+                    price_window_height: height,
+                    listing_card_size: card_size,
+                    ..legacy.clone()
+                };
+                let json = serde_json::to_value(&settings)?;
+                assert_eq!(json["schema_version"], 1);
+                let restored: Settings = serde_json::from_value(json)?;
+                assert_eq!(restored, settings);
+                assert_eq!(restored.price_window_bounds, legacy.price_window_bounds);
+                assert_eq!(preset.dimensions(height), (width, base_height + extra));
+            }
         }
         Ok(())
     }

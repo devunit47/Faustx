@@ -1315,8 +1315,11 @@ impl Model {
         }
     }
 
-    pub fn price_window_size(&self) -> crate::settings::PriceWindowSizePreset {
-        self.settings.price_window_size.unwrap_or_default()
+    pub fn price_window_dimensions(&self) -> (u16, u16) {
+        self.settings
+            .price_window_size
+            .unwrap_or_default()
+            .dimensions(self.settings.price_window_height)
     }
 
     pub fn persist_settings(&mut self) {

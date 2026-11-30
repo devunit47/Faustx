@@ -8,11 +8,12 @@ use faustx_core::{
     },
 };
 use gpui_kit::{
-    Context, Div, HighlightStyle, IntoElement, ParentElement, Render, Styled, StyledText, Window,
-    base::StyledExt, div, prelude::FluentBuilder, px, rgb,
+    Context, Div, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, StyledText, Window, base::StyledExt, div,
+    prelude::FluentBuilder, px, rems, rgb,
 };
 
-use crate::overlay::tr;
+use crate::{overlay::tr, settings::ListingCardSize};
 
 const LABEL: u32 = 0x009a_9a9a;
 const VALUE: u32 = 0x00ff_ffff;
@@ -24,6 +25,8 @@ pub(super) struct ListingItemCard {
     level: Option<u32>,
     details: ListingItemDetails,
     locale: Locale,
+    size: ListingCardSize,
+    pub(super) scroll: ScrollHandle,
 }
 
 impl ListingItemCard {
@@ -31,12 +34,15 @@ impl ListingItemCard {
         listing: &PriceListing,
         details: &ListingItemDetails,
         locale: Locale,
+        size: ListingCardSize,
     ) -> Self {
         Self {
             name: listing.item_name.clone(),
             level: listing.item_level,
             details: details.clone(),
             locale,
+            size,
+            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -45,6 +51,7 @@ impl Render for ListingItemCard {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let details = &self.details;
         let locale = self.locale;
+        let (width, scale) = self.size.width_and_scale();
         let (header_bg, border, title_color) = match details.frame_type {
             Some(1) => (0x0016_1a30, 0x004d_5696, 0x0088_88ff),
             Some(2) => (0x002b_2312, 0x007c_6533, 0x00ff_ff77),
@@ -59,22 +66,10 @@ impl Render for ListingItemCard {
             .or(details.type_line.as_ref())
             .unwrap_or(&self.name);
         let base = details.type_line.as_ref().filter(|base| *base != title);
-        let mod_groups = [
-            (&details.enchant_mods, 0x00b4_b4ff),
-            (&details.implicit_mods, MOD_BLUE),
-            (&details.rune_mods, 0x007f_d8d8),
-            (&details.fractured_mods, 0x00a2_9162),
-            (&details.explicit_mods, MOD_BLUE),
-            (&details.crafted_mods, 0x00b4_b4ff),
-            (&details.veiled_mods, 0x00b5_acc9),
-            (&details.utility_mods, MOD_BLUE),
-            (&details.desecrated_mods, 0x007f_d8d8),
-        ];
 
         div()
-            .w(px(370.))
+            .w(px(width))
             .max_w((window.viewport_size().width - px(16.)).max(px(0.)))
-            .max_h((window.viewport_size().height - px(16.)).max(px(0.)))
             .flex()
             .flex_col()
             .bg(rgb(0x000c_0d11))
@@ -83,67 +78,88 @@ impl Render for ListingItemCard {
             .rounded_sm()
             .shadow_lg()
             .overflow_hidden()
-            .text_size(gpui_kit::rems(13. / 16.))
-            .line_height(gpui_kit::rems(17. / 16.))
+            .text_size(rems(13. / 16. * scale))
+            .line_height(rems(17. / 16. * scale))
             .text_color(rgb(VALUE))
             .text_center()
-            .when(!title.is_empty(), |card| {
-                card.child(
-                    div()
-                        .bg(rgb(header_bg))
-                        .border_b_1()
-                        .border_color(rgb(border))
-                        .font_bold()
-                        .text_size(gpui_kit::rems(14. / 16.))
-                        .line_height(gpui_kit::rems(18. / 16.))
-                        .text_color(rgb(title_color))
-                        .px_2()
-                        .py_1()
-                        .child(div().child(title.clone()))
-                        .children(base.map(|text| div().child(text.clone()))),
-                )
-            })
             .child(
                 div()
+                    .id("listing-card-scroll")
+                    .max_h((window.viewport_size().height - px(18.)).max(px(0.)))
                     .flex()
                     .flex_col()
-                    .px_2()
-                    .children((!details.properties.is_empty()).then(|| {
-                        section().children(details.properties.iter().map(|property| {
-                            let mut line = ColoredLine::default();
-                            line.property(property, false);
-                            div().child(line.styled())
-                        }))
-                    }))
-                    .children(level_and_requirements(
-                        self.level,
-                        &details.requirements,
-                        locale,
-                    ))
-                    .children(
-                        mod_groups
-                            .into_iter()
-                            .filter(|(mods, _)| !mods.is_empty())
-                            .map(|(mods, color)| {
-                                section()
-                                    .children(mods.iter().map(|modifier| mod_row(modifier, color)))
-                            }),
-                    )
-                    .children(flags(details, locale))
+                    // Apply wheel input explicitly from the hovered price row.
+                    .overflow_hidden()
+                    .track_scroll(&self.scroll)
+                    .when(!title.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .flex_shrink_0()
+                                .bg(rgb(header_bg))
+                                .border_b_1()
+                                .border_color(rgb(border))
+                                .font_bold()
+                                .text_size(rems(14. / 16. * scale))
+                                .line_height(rems(18. / 16. * scale))
+                                .text_color(rgb(title_color))
+                                .px_2()
+                                .py_1()
+                                .child(div().child(title.clone()))
+                                .children(base.map(|text| div().child(text.clone()))),
+                        )
+                    })
+                    .child(card_body(details, self.level, locale, scale))
                     .children(
                         details
-                            .note
+                            .extended
                             .as_ref()
-                            .map(|note| section().text_color(rgb(LABEL)).child(note.clone())),
+                            .map(|extended| footer(extended, locale, scale)),
                     ),
             )
-            .children(
-                details
-                    .extended
-                    .as_ref()
-                    .map(|extended| footer(extended, locale)),
-            )
     }
+}
+
+fn card_body(details: &ListingItemDetails, level: Option<u32>, locale: Locale, scale: f32) -> Div {
+    let mod_groups = [
+        (&details.enchant_mods, 0x00b4_b4ff),
+        (&details.implicit_mods, MOD_BLUE),
+        (&details.rune_mods, 0x007f_d8d8),
+        (&details.fractured_mods, 0x00a2_9162),
+        (&details.explicit_mods, MOD_BLUE),
+        (&details.crafted_mods, 0x00b4_b4ff),
+        (&details.veiled_mods, 0x00b5_acc9),
+        (&details.utility_mods, MOD_BLUE),
+        (&details.desecrated_mods, 0x007f_d8d8),
+    ];
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .px_2()
+        .children((!details.properties.is_empty()).then(|| {
+            section().children(details.properties.iter().map(|property| {
+                let mut line = ColoredLine::default();
+                line.property(property, false);
+                div().child(line.styled())
+            }))
+        }))
+        .children(level_and_requirements(level, &details.requirements, locale))
+        .children(
+            mod_groups
+                .into_iter()
+                .filter(|(mods, _)| !mods.is_empty())
+                .map(|(mods, color)| {
+                    section().children(mods.iter().map(|modifier| mod_row(modifier, color, scale)))
+                }),
+        )
+        .children(flags(details, locale))
+        .children(
+            details
+                .note
+                .as_ref()
+                .map(|note| section().text_color(rgb(LABEL)).child(note.clone())),
+        )
 }
 
 fn section() -> Div {
@@ -189,8 +205,8 @@ fn mod_color(modifier: &ListingMod, default_color: u32) -> u32 {
     }
 }
 
-fn mod_row(modifier: &ListingMod, default_color: u32) -> Div {
-    const TIER_WIDTH: f32 = 26.;
+fn mod_row(modifier: &ListingMod, default_color: u32, scale: f32) -> Div {
+    let tier_width = px(26. * scale);
     let color = mod_color(modifier, default_color);
     let tier = modifier.tier.as_deref().unwrap_or_default();
     let tier_color = match tier.as_bytes().first() {
@@ -202,9 +218,9 @@ fn mod_row(modifier: &ListingMod, default_color: u32) -> Div {
         .flex()
         .child(
             div()
-                .w(px(TIER_WIDTH))
+                .w(tier_width)
                 .flex_shrink_0()
-                .text_size(gpui_kit::rems(11. / 16.))
+                .text_size(rems(11. / 16. * scale))
                 .font_semibold()
                 .text_color(rgb(tier_color))
                 .child(tier.to_owned()),
@@ -217,7 +233,7 @@ fn mod_row(modifier: &ListingMod, default_color: u32) -> Div {
                     .map(|line| div().child(line.to_owned())),
             ),
         )
-        .child(div().w(px(TIER_WIDTH)).flex_shrink_0())
+        .child(div().w(tier_width).flex_shrink_0())
 }
 
 fn flags(details: &ListingItemDetails, locale: Locale) -> Option<Div> {
@@ -243,7 +259,7 @@ fn flags(details: &ListingItemDetails, locale: Locale) -> Option<Div> {
     ))
 }
 
-fn footer(extended: &ListingExtended, locale: Locale) -> Div {
+fn footer(extended: &ListingExtended, locale: Locale, scale: f32) -> Div {
     let percentile = extended
         .base_defence_percentile
         .map(|value| format!("{}: {value}%", tr(locale, "基礎割合", "Base Percentile")));
@@ -266,6 +282,7 @@ fn footer(extended: &ListingExtended, locale: Locale) -> Div {
     );
     div()
         .flex()
+        .flex_shrink_0()
         .flex_wrap()
         .justify_center()
         .gap_x_2()
@@ -274,7 +291,7 @@ fn footer(extended: &ListingExtended, locale: Locale) -> Div {
         .border_color(rgb(DIVIDER))
         .px_2()
         .py_1()
-        .text_size(gpui_kit::rems(12. / 16.))
+        .text_size(rems(12. / 16. * scale))
         .text_color(rgb(0x00bc_c0ca))
         .children(
             percentile

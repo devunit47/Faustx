@@ -23,8 +23,8 @@ use crate::{
     desktop::resize_overlay,
     model::{Message, Model, valid_chat_template},
     settings::{
-        ChatMode, ChatShortcut, MinimizeBehavior, OverlayPositionMode, PriceWindowSizePreset,
-        ToastCorner, WindowSizePreset,
+        ChatMode, ChatShortcut, MinimizeBehavior, OverlayPositionMode, PriceWindowHeight,
+        PriceWindowSizePreset, ToastCorner, WindowSizePreset,
     },
     theme,
 };
@@ -866,6 +866,7 @@ impl Overlay {
             .child(
                 setting_group(tr(locale, "査定画面と結果", "Window and results"))
                     .child(Self::price_window_size_controls(model, cx))
+                    .child(Self::price_window_height_controls(model, cx))
                     .child(Self::seller_name_control(model, cx))
                     .child(Self::initial_pin_control(model, cx)),
             )
@@ -1000,7 +1001,7 @@ impl Overlay {
     fn price_window_size_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         setting_row(
-            tr(locale, "査定画面のサイズ", "Price Check window size"),
+            tr(locale, "査定画面の幅", "Price Check window width"),
             None,
             div().flex().flex_wrap().items_center().gap_2().children(
                 [
@@ -1021,11 +1022,46 @@ impl Overlay {
                     ),
                 ]
                 .map(|(preset, id, name)| {
-                    let (width, height) = preset.dimensions();
-                    Self::model_button(cx, id, format!("{name} ({width}×{height})"), move |model| {
+                    let (width, _) = preset.dimensions(PriceWindowHeight::Standard);
+                    Self::model_button(cx, id, format!("{name} ({width})"), move |model| {
                         model.settings.price_window_size = Some(preset);
                     })
-                    .highlight_selected(model.price_window_size() == preset)
+                    .highlight_selected(
+                        model.settings.price_window_size.unwrap_or_default() == preset,
+                    )
+                }),
+            ),
+        )
+    }
+
+    fn price_window_height_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_row(
+            tr(locale, "査定画面の高さ", "Price Check window height"),
+            None,
+            div().flex().flex_wrap().items_center().gap_2().children(
+                [
+                    (
+                        PriceWindowHeight::Standard,
+                        "price-window-height-standard",
+                        tr(locale, "標準", "Standard"),
+                    ),
+                    (
+                        PriceWindowHeight::Tall,
+                        "price-window-height-tall",
+                        tr(locale, "高め", "Tall"),
+                    ),
+                    (
+                        PriceWindowHeight::Taller,
+                        "price-window-height-taller",
+                        tr(locale, "さらに高め", "Taller"),
+                    ),
+                ]
+                .map(|(height, id, label)| {
+                    Self::model_button(cx, id, label, move |model| {
+                        model.settings.price_window_height = height;
+                    })
+                    .highlight_selected(model.settings.price_window_height == height)
                 }),
             ),
         )
