@@ -40,12 +40,12 @@ pub enum Command {
     },
     SyncChatShortcuts,
     OverlayBlurred(OverlayWindow),
+    OverlayVisibilityChanged(OverlayWindow),
     OutsideClick(OverlayWindow),
     Toggle(Option<ForegroundWindow>),
     ShowOverlay,
     ShowPriceCheck,
     SyncToast,
-    RefreshMemory,
     ResetOverlayPosition,
     SetHotkey(Option<String>),
     SetUnpinnedHotkey(Option<String>),
@@ -426,9 +426,8 @@ fn create_tray(
 ) -> Result<TrayIcon, Box<dyn std::error::Error>> {
     let menu = Menu::new();
     let toggle = MenuItem::new("表示／非表示切替", true, None);
-    let refresh = MenuItem::new("メモリ計測更新", true, None);
     let quit = MenuItem::new("終了", true, None);
-    menu.append_items(&[&toggle, &refresh, &quit])?;
+    menu.append_items(&[&toggle, &quit])?;
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -468,7 +467,6 @@ fn create_tray(
     }));
     let sender = sender.clone();
     let toggle = toggle.id().clone();
-    let refresh = refresh.id().clone();
     let quit = quit.id().clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         let command = if event.id == toggle {
@@ -478,8 +476,6 @@ fn create_tray(
                     .unwrap_or_else(PoisonError::into_inner)
                     .take(),
             )
-        } else if event.id == refresh {
-            Command::RefreshMemory
         } else if event.id == quit {
             Command::Quit
         } else {

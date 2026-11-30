@@ -34,7 +34,7 @@ use windows::{
                 GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
                 GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
                 HWND_TOPMOST, ICON_BIG, ICON_SMALL, IsIconic, IsWindow, IsWindowVisible,
-                LR_DEFAULTCOLOR, MA_NOACTIVATE, SM_CXSMICON, SPI_GETWORKAREA, SW_MINIMIZE,
+                LR_DEFAULTCOLOR, MA_NOACTIVATE, SM_CXSMICON, SPI_GETWORKAREA, SW_HIDE, SW_MINIMIZE,
                 SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
                 SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW,
                 SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
@@ -562,9 +562,20 @@ impl OverlayWindow {
         unsafe { IsIconic(self.hwnd()).as_bool() }
     }
 
+    #[must_use]
+    pub fn is_visible(self) -> bool {
+        // SAFETY: IsWindowVisible validates the HWND.
+        (unsafe { IsWindowVisible(self.hwnd()).as_bool() }) && !self.is_minimized()
+    }
+
     pub fn minimize(self) {
         // SAFETY: ShowWindow validates the HWND. Its return value is prior visibility.
         let _was_visible = unsafe { ShowWindow(self.hwnd(), SW_MINIMIZE) };
+    }
+
+    pub fn hide(self) {
+        // SAFETY: ShowWindow validates the HWND. Its return value is prior visibility.
+        let _was_visible = unsafe { ShowWindow(self.hwnd(), SW_HIDE) };
     }
 
     #[must_use]

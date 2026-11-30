@@ -1336,10 +1336,10 @@ impl Desktop {
             return;
         }
 
-        let overlays = self
-            .windows
-            .each_ref()
-            .map(|open| open.as_ref().map(|open| (open.native, open.view.downgrade())));
+        let overlays = self.windows.each_ref().map(|open| {
+            open.as_ref()
+                .map(|open| (open.native, open.view.downgrade()))
+        });
         let sample = move |cx: &mut AsyncApp| {
             if !overlays
                 .iter()
