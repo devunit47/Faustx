@@ -1,7 +1,6 @@
 # Rust / Cargo
 /target
 **/*.rs.bk
-Cargo.lock
 
 # Local data, caches & internal handoff notes (not for public distribution)
 /.dev-user-data/
