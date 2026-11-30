@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::http::{HttpError, HttpTransport};
 use crate::model::{GameVersion, Locale, TradeQuery};
 use crate::query::encode_segment;
-pub use crate::rate_limit::{RateLimitHeaders, RateLimitWindow, RateLimiter};
+use crate::rate_limit::GggHost;
+pub use crate::rate_limit::{GggRateLimits, RateLimitHeaders, RateLimitWindow, RateLimiter};
 use crate::statistics::median;
 
 const EN_HOST: &str = "https://www.pathofexile.com";
@@ -548,6 +549,7 @@ pub enum TradeClientError {
     Http(HttpError),
     Json(serde_json::Error),
     Catalog(std::io::Error),
+    InvalidQuery,
     Api {
         status: u16,
         code: Option<i64>,
@@ -565,6 +567,7 @@ impl fmt::Display for TradeClientError {
             Self::Http(error) => error.fmt(out),
             Self::Json(error) => write!(out, "invalid Trade data: {error}"),
             Self::Catalog(error) => write!(out, "invalid catalog: {error}"),
+            Self::InvalidQuery => out.write_str("invalid official Trade query"),
             Self::Api {
                 status,
                 code,
@@ -608,12 +611,13 @@ pub(crate) fn compile_catalog(catalog: &Catalog) -> CompiledCatalog {
         .unwrap_or_else(|error| panic!("cannot compile catalog: {error}"))
 }
 
-/// Share a client across calls to share the rate limiter and in-memory cache.
+/// Reuse a client for its response cache. Inject shared limits for clients using the same API.
 pub struct TradeClient {
     transport: Arc<dyn HttpTransport>,
     catalog: Arc<CompiledCatalog>,
     started: Instant,
     state: Mutex<ClientState>,
+    rate_limits: GggRateLimits,
 }
 
 impl fmt::Debug for TradeClient {
@@ -642,7 +646,18 @@ impl TradeClient {
             catalog,
             started: Instant::now(),
             state: Mutex::new(ClientState::default()),
+            rate_limits: GggRateLimits::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_rate_limits(mut self, rate_limits: GggRateLimits) -> Self {
+        self.set_rate_limits(rate_limits);
+        self
+    }
+
+    pub(crate) fn set_rate_limits(&mut self, rate_limits: GggRateLimits) {
+        self.rate_limits = rate_limits;
     }
 
     pub(crate) fn set_catalog(&mut self, catalog: Arc<CompiledCatalog>) {
@@ -667,12 +682,12 @@ impl TradeClient {
                     ..
                 }) => match game {
                     GameVersion::Poe1 => self.get_json(
-                        endpoint,
+                        "poe1/leagues-fallback",
                         format!("{EN_HOST}/api/leagues?type=main&realm=pc"),
                     )?,
                     GameVersion::Poe2 => {
                         self.get_json::<Envelope<LeagueEntry>>(
-                            endpoint,
+                            "poe2/leagues-fallback",
                             format!("{EN_HOST}/api/trade2/data/leagues"),
                         )?
                         .result
@@ -716,6 +731,9 @@ impl TradeClient {
         max_fetch: usize,
         bypass_cache: bool,
     ) -> Result<PriceCheckResult, TradeClientError> {
+        if !query.has_valid_raw_official_payload() {
+            return Err(TradeClientError::InvalidQuery);
+        }
         let league_segment = encode_segment(league);
         let (search, search_policy) = match query.game {
             GameVersion::Poe1 => ("trade/search", "poe1/search"),
@@ -902,13 +920,17 @@ impl TradeClient {
     ) -> Result<OwnedTradeData, TradeClientError> {
         let host = locale_host(locale);
         let api = trade_path(game);
-        let policy = match game {
-            GameVersion::Poe1 => "poe1/data",
-            GameVersion::Poe2 => "poe2/data",
-        };
-        let get = |name: &str| {
+        let get = |name| {
+            let endpoint = match (game, name) {
+                (GameVersion::Poe1, "items") => "poe1/items",
+                (GameVersion::Poe1, "stats") => "poe1/stats",
+                (GameVersion::Poe1, _) => "poe1/static",
+                (GameVersion::Poe2, "items") => "poe2/items",
+                (GameVersion::Poe2, "stats") => "poe2/stats",
+                (GameVersion::Poe2, _) => "poe2/static",
+            };
             self.request(
-                policy,
+                endpoint,
                 format!("{host}/api/{api}/data/{name}"),
                 None,
                 false,
@@ -945,8 +967,7 @@ impl TradeClient {
             url,
             payload: payload.map(Value::to_string),
         };
-        // Serialize wait, send, and observation so concurrent callers cannot
-        // spend the same remaining quota or duplicate an in-flight request.
+        // Keep the per-client cache locked to deduplicate in-flight requests.
         let mut state = self
             .state
             .lock()
@@ -955,22 +976,31 @@ impl TradeClient {
         if !bypass_cache && let Some(body) = state.cache.get(&key, now) {
             return decode(body);
         }
-        let wait = state.limiter.wait_time(endpoint, now);
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        let host = if key.url.starts_with(JA_HOST) {
+            GggHost::TradeJa
+        } else {
+            GggHost::TradeEn
+        };
+        let mut limiter = self
+            .rate_limits
+            .lock(host)
+            .map_err(|_| TradeClientError::StateUnavailable)?;
+        let retry_after = limiter.wait_time(endpoint, self.rate_limits.elapsed());
+        if !retry_after.is_zero() {
+            return Err(TradeClientError::RateLimited { retry_after });
         }
         let response = match payload {
             Some(body) => self.transport.post_json(&key.url, body),
             None => self.transport.get(&key.url),
         }
         .map_err(TradeClientError::Http)?;
-        let now = self.started.elapsed();
-        let retry_after = state.limiter.observe(
+        let retry_after = limiter.observe(
             endpoint,
-            now,
+            self.rate_limits.elapsed(),
             response.status,
             RateLimitHeaders::parse(&response.headers),
         );
+        drop(limiter);
         if response.status == 429 {
             return Err(TradeClientError::RateLimited { retry_after });
         }
@@ -987,7 +1017,7 @@ impl TradeClient {
         }
         let body = Arc::from(response.body);
         let result = decode(&body)?;
-        state.cache.insert(key, body, now);
+        state.cache.insert(key, body, self.started.elapsed());
         Ok(result)
     }
 }
@@ -1012,7 +1042,6 @@ fn decode_json<T: DeserializeOwned>(body: &Arc<str>) -> Result<T, TradeClientErr
 
 #[derive(Debug, Default)]
 struct ClientState {
-    limiter: RateLimiter,
     cache: ResponseCache,
     search_hosts: VecDeque<(GameVersion, String, &'static str)>,
 }

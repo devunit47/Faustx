@@ -263,7 +263,63 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &dyn CatalogView) -> Opti
     Some(query)
 }
 
+pub(crate) fn valid_raw_official_payload(payload: &Value) -> bool {
+    payload.get("sort").is_none_or(Value::is_object)
+        && payload.get("query").is_some_and(|query| {
+            let optional_type = |key, valid: fn(&Value) -> bool| query.get(key).is_none_or(valid);
+            query.is_object()
+                && optional_type("term", Value::is_string)
+                && ["name", "type", "category"].into_iter().all(|key| {
+                    optional_type(key, |value| {
+                        value.is_string()
+                            || (value.is_object()
+                                && value.get("option").is_none_or(Value::is_string))
+                    })
+                })
+                && optional_type("status", |status| {
+                    status.is_object() && status.get("option").is_none_or(Value::is_string)
+                })
+                && optional_type("stats", |stats| {
+                    stats
+                        .as_array()
+                        .is_some_and(|groups| groups.iter().all(valid_stat_group))
+                })
+                && optional_type("filters", |filters| {
+                    filters.as_object().is_some_and(|groups| {
+                        groups.values().all(|group| {
+                            group.is_object()
+                                && group.get("disabled").is_none_or(Value::is_boolean)
+                                && group.get("filters").is_none_or(Value::is_object)
+                        })
+                    })
+                })
+        })
+}
+
+fn valid_stat_group(group: &Value) -> bool {
+    let valid_options = |value: &Value| {
+        value.is_object()
+            && value.get("disabled").is_none_or(Value::is_boolean)
+            && value.get("value").is_none_or(Value::is_object)
+    };
+    valid_options(group)
+        && group.get("type").is_none_or(Value::is_string)
+        && group.get("filters").is_none_or(|filters| {
+            filters.as_array().is_some_and(|filters| {
+                filters.iter().all(|filter| {
+                    valid_options(filter) && filter.get("id").is_some_and(Value::is_string)
+                })
+            })
+        })
+}
+
 impl TradeQuery {
+    pub(crate) fn has_valid_raw_official_payload(&self) -> bool {
+        self.raw_official_payload
+            .as_ref()
+            .is_none_or(valid_raw_official_payload)
+    }
+
     pub(crate) fn has_valid_stat_filters(&self) -> bool {
         if let Some(payload) = &self.raw_official_payload {
             return payload.get("query").is_some_and(Value::is_object);

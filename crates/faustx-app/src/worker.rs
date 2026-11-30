@@ -20,8 +20,8 @@ use faustx_core::{
     live_search::BookmarkKey,
     service::LookupHit,
     trade_client::{
-        LISTINGS_PER_FETCH, OfficialTradeData, PriceCheckResult, PriceListing, TradeClient,
-        TradeClientError,
+        GggRateLimits, LISTINGS_PER_FETCH, OfficialTradeData, PriceCheckResult, PriceListing,
+        TradeClient, TradeClientError,
     },
 };
 use faustx_data::{CatalogView, CompiledCatalog, ImportReport, Locale};
@@ -78,6 +78,7 @@ pub enum Job {
     },
     Catalog(GameVersion),
     CatalogFetched(GameVersion, Result<OfficialTradeData, TradeClientError>),
+    TradeRateLimited(u64),
     WatchedRates {
         market: MarketScope,
         currency_ids: BTreeSet<String>,
@@ -199,9 +200,11 @@ pub enum JobError {
 impl From<TradeClientError> for JobError {
     fn from(error: TradeClientError) -> Self {
         match error {
-            TradeClientError::RateLimited { retry_after } => {
-                Self::RateLimit(retry_after.as_secs() + u64::from(retry_after.subsec_nanos() != 0))
-            }
+            TradeClientError::RateLimited { retry_after } => Self::RateLimit(
+                retry_after
+                    .as_secs()
+                    .saturating_add(u64::from(retry_after.subsec_nanos() != 0)),
+            ),
             error => detail(&error),
         }
     }
@@ -266,6 +269,7 @@ fn create_service(directory: Option<&Path>, warnings: &mut Vec<String>) -> CoreS
             exchange_cache,
         ),
     }
+    .with_ggg_rate_limits(GggRateLimits::process())
     .with_poe_ninja_cache_directory(directory.map(|path| path.join("poe-ninja-cache")))
 }
 
@@ -294,7 +298,7 @@ fn run(
         load_local_stores(&mut service, directory, &mut warnings);
     }
     let catalog_jobs = directory.and_then(|_| {
-        start_catalog_fetcher(&service, initial_game, replies, fetch_catalog)
+        start_catalog_fetcher(&service, initial_game, replies.clone(), fetch_catalog)
             .map_err(|error| warnings.push(format!("catalog.json · {error}")))
             .ok()
     });
@@ -318,14 +322,7 @@ fn run(
     }
     let settings = Settings::load(directory).0;
     if directory.is_some() {
-        let now = now().ok();
-        let games = [GameVersion::Poe1, GameVersion::Poe2]
-            .into_iter()
-            .filter(|&game| now.is_none_or(|now| settings.leagues_need_startup_sync(game, now)))
-            .collect::<Vec<_>>();
-        if !games.is_empty() {
-            start_league_fetcher(events.clone(), games, fetch);
-        }
+        start_league_fetcher(events.clone(), &settings, fetch, replies);
     }
     let mut workflow = WorkflowWorker::new(settings.active_leagues());
     loop {
@@ -356,19 +353,28 @@ fn run(
             }
             Ok(Job::CatalogFetched(game, fetched)) => {
                 catalog_syncing.retain(|pending| *pending != game);
-                events
-                    .unbounded_send(finish_catalog_sync(&mut service, directory, game, fetched))
-                    .is_ok()
+                let event = finish_catalog_sync(&mut service, directory, game, fetched);
+                if let Event::CatalogSyncFailed(_, error) = &event
+                    && !forward_trade_rate_limit(events, &mut workflow, error)
+                {
+                    break;
+                }
+                events.unbounded_send(event).is_ok()
             }
+            Ok(Job::TradeRateLimited(seconds)) => events
+                .unbounded_send(Event::Workflow(workflow.stop_for_rate_limit(seconds)))
+                .is_ok(),
             Ok(Job::ActiveLeagues(leagues)) => {
                 workflow.active_leagues = leagues;
                 continue;
             }
+            Ok(Job::Workflow(job)) if job.is_live_stop() => workflow
+                .execute(job, &mut service)
+                .is_ok_and(|update| events.unbounded_send(Event::Workflow(update)).is_ok()),
             Ok(job) => {
                 let result = execute(job, directory, &mut service, &mut workflow);
-                if let Err(JobError::RateLimit(seconds)) = &result
-                    && let Some(update) = workflow.stop_for_rate_limit(*seconds)
-                    && events.unbounded_send(Event::Workflow(update)).is_err()
+                if let Err(error) = &result
+                    && !forward_trade_rate_limit(events, &mut workflow, error)
                 {
                     break;
                 }
@@ -382,6 +388,19 @@ fn run(
         if !delivered {
             break;
         }
+    }
+}
+
+fn forward_trade_rate_limit(
+    events: &UnboundedSender<Event>,
+    workflow: &mut WorkflowWorker,
+    error: &JobError,
+) -> bool {
+    match error {
+        JobError::RateLimit(seconds) => events
+            .unbounded_send(Event::Workflow(workflow.stop_for_rate_limit(*seconds)))
+            .is_ok(),
+        JobError::Detail(_) => true,
     }
 }
 
@@ -489,33 +508,53 @@ fn discovery_client() -> TradeClient {
         Arc::new(UreqTransport::default()),
         Arc::new(faustx_data::Catalog::default()),
     )
+    .with_rate_limits(GggRateLimits::process())
 }
 
 fn start_league_fetcher(
     events: UnboundedSender<Event>,
-    games: Vec<GameVersion>,
+    settings: &Settings,
     mut fetch: impl FnMut(&TradeClient, GameVersion) -> Result<Vec<String>, TradeClientError>
     + Send
     + 'static,
+    replies: Weak<mpsc::Sender<Job>>,
 ) {
+    let now = now().ok();
+    let games = [GameVersion::Poe1, GameVersion::Poe2]
+        .into_iter()
+        .filter(|&game| now.is_none_or(|now| settings.leagues_need_startup_sync(game, now)))
+        .collect::<Vec<_>>();
+    if games.is_empty() {
+        return;
+    }
     drop(
         std::thread::Builder::new()
             .name("faustx-leagues".into())
             .spawn(move || {
-                // Startup discovery uses a separate rate-limited client so it
-                // cannot hold the foreground client's request lock.
+                // Discovery has its own response cache and shares the API limits.
                 let client = discovery_client();
                 for game in games {
                     if events.is_closed() {
                         break;
                     }
-                    if let Ok(leagues) = fetch(&client, game)
-                        && !leagues.is_empty()
-                        && events
-                            .unbounded_send(Event::LeaguesSynced(game, leagues))
-                            .is_err()
-                    {
-                        break;
+                    match fetch(&client, game) {
+                        Ok(leagues) if !leagues.is_empty() => {
+                            if events
+                                .unbounded_send(Event::LeaguesSynced(game, leagues))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            if let JobError::RateLimit(seconds) = error.into() {
+                                if let Some(sender) = replies.upgrade() {
+                                    drop(sender.send(Job::TradeRateLimited(seconds)));
+                                }
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
                     }
                 }
             }),
@@ -610,9 +649,10 @@ fn execute(
             let search = lookup_search(service, &hit, league, locale)?;
             saved(service, directory, SavedAction::Add(search, folder))
         }
-        Job::Catalog(_) | Job::CatalogFetched(..) | Job::ActiveLeagues(_) => {
-            Err(JobError::Detail("Unexpected background job".into()))
-        }
+        Job::Catalog(_)
+        | Job::CatalogFetched(..)
+        | Job::TradeRateLimited(_)
+        | Job::ActiveLeagues(_) => Err(JobError::Detail("Unexpected background job".into())),
         Job::WatchedRates {
             market,
             currency_ids,

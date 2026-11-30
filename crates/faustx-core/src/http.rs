@@ -58,16 +58,31 @@ pub trait HttpTransport: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct UreqTransport {
     agent: ureq::Agent,
+    ggg_agent: Option<ureq::Agent>,
 }
+
+const FAUSTX_USER_AGENT: &str = concat!("OAuth Faustx/", env!("CARGO_PKG_VERSION"));
 
 impl UreqTransport {
     #[must_use]
     pub fn new(timeout: Duration) -> Self {
-        Self::with_user_agent(timeout, "Faustx/0.1")
+        let mut transport = Self::with_user_agent(timeout, FAUSTX_USER_AGENT);
+        transport.ggg_agent = std::env::var("FAUSTX_GGG_CONTACT")
+            .ok()
+            .and_then(|contact| ggg_user_agent(&contact))
+            .map(|user_agent| Self::build_agent(timeout, &user_agent));
+        transport
     }
 
     #[must_use]
-    pub fn with_user_agent(timeout: Duration, user_agent: &'static str) -> Self {
+    pub fn with_user_agent(timeout: Duration, user_agent: &str) -> Self {
+        Self {
+            agent: Self::build_agent(timeout, user_agent),
+            ggg_agent: None,
+        }
+    }
+
+    fn build_agent(timeout: Duration, user_agent: &str) -> ureq::Agent {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
@@ -78,10 +93,35 @@ impl UreqTransport {
             .http_status_as_error(false)
             .user_agent(user_agent)
             .build();
-        Self {
-            agent: config.into(),
-        }
+        config.into()
     }
+
+    fn agent_for(&self, url: &str) -> &ureq::Agent {
+        if let Some(agent) = &self.ggg_agent
+            && is_ggg_url(url)
+        {
+            return agent;
+        }
+        &self.agent
+    }
+}
+
+fn ggg_user_agent(contact: &str) -> Option<String> {
+    let contact = contact.trim();
+    (!contact.is_empty()
+        && contact.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        && !contact.contains(['(', ')']))
+    .then(|| format!("{FAUSTX_USER_AGENT} (contact: {contact})"))
+}
+
+fn is_ggg_url(url: &str) -> bool {
+    matches!(
+        url.strip_prefix("https://")
+            .and_then(|url| url.split('/').next()),
+        Some(
+            "www.pathofexile.com" | "jp.pathofexile.com" | "api.pathofexile.com" | "web.poecdn.com"
+        )
+    )
 }
 
 impl Default for UreqTransport {
@@ -92,12 +132,12 @@ impl Default for UreqTransport {
 
 impl HttpTransport for UreqTransport {
     fn get(&self, url: &str) -> Result<HttpResponse, HttpError> {
-        read_response(self.agent.get(url).call().map_err(request_error)?)
+        read_response(self.agent_for(url).get(url).call().map_err(request_error)?)
     }
 
     fn get_if_changed(&self, url: &str, etag: &str) -> Result<HttpResponse, HttpError> {
         read_response(
-            self.agent
+            self.agent_for(url)
                 .get(url)
                 .header("If-None-Match", etag)
                 .call()
@@ -107,7 +147,7 @@ impl HttpTransport for UreqTransport {
 
     fn post_json(&self, url: &str, body: &Value) -> Result<HttpResponse, HttpError> {
         read_response(
-            self.agent
+            self.agent_for(url)
                 .post(url)
                 .send_json(body)
                 .map_err(request_error)?,
@@ -154,4 +194,30 @@ fn read_response(
         headers,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ggg_contact_is_optional_and_limited_to_valid_header_text_and_ggg_urls() {
+        assert_eq!(
+            FAUSTX_USER_AGENT,
+            format!("OAuth Faustx/{}", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            ggg_user_agent("  https://example.invalid/contact  "),
+            Some(format!(
+                "{FAUSTX_USER_AGENT} (contact: https://example.invalid/contact)"
+            ))
+        );
+        assert_eq!(ggg_user_agent(" "), None);
+        assert_eq!(ggg_user_agent("value\r\nInjected: value"), None);
+        assert!(is_ggg_url(
+            "https://web.poecdn.com/api/currency-exchange/123"
+        ));
+        assert!(!is_ggg_url("https://poe.ninja/api/data"));
+        assert!(!is_ggg_url("https://www.pathofexile.com.invalid/api"));
+    }
 }

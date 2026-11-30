@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use faustx_data::{
     Catalog, CatalogView, CompiledCatalog, CurrencyRef, ImportReport, ItemKind, ItemRef,
@@ -15,7 +16,7 @@ use crate::compare::{ItemComparison, compare_items};
 use crate::custom_rates::{CustomRateEntry, CustomRateError, CustomRateStore};
 use crate::exchange::{
     ConversionRates, CurrencyConversion, DIVINE_METADATA, ExchangeEngine, ExchangeError,
-    ExchangeSnapshot, PriceTrend,
+    ExchangeSnapshot, PriceTrend, base_metadata, latest_completed_hour,
 };
 use crate::history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 use crate::http::{HttpTransport, UreqTransport};
@@ -35,8 +36,8 @@ use crate::saved_trade::{
     SavedTradeError, SavedTradeFolder, SavedTradeStore, saved_trades_file_name,
 };
 use crate::trade_client::{
-    OfficialTradeData, PriceCheckResult, PriceListing, TradeClient, TradeClientError, TradeLeague,
-    compile_catalog,
+    GggRateLimits, OfficialTradeData, PriceCheckResult, PriceListing, TradeClient,
+    TradeClientError, TradeLeague, compile_catalog,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -266,6 +267,14 @@ impl CoreService {
     #[must_use]
     pub fn new(catalog: Catalog) -> Self {
         Self::with_transport(catalog, Arc::new(UreqTransport::default()), None)
+            .with_ggg_rate_limits(GggRateLimits::process())
+    }
+
+    #[must_use]
+    pub fn with_ggg_rate_limits(mut self, rate_limits: GggRateLimits) -> Self {
+        self.trade.set_rate_limits(rate_limits.clone());
+        self.exchange.set_rate_limits(rate_limits);
+        self
     }
 
     /// # Panics
@@ -763,7 +772,7 @@ impl CoreService {
             .filter(|value| positive(*value));
         let base_with_custom_divine = allow_base_with_custom_divine
             && rates.snapshot.is_none()
-            && id == crate::exchange::base_metadata(market.game)
+            && id == base_metadata(market.game)
             && divine_amount.is_some();
         if !custom && rates.snapshot.is_none() && !base_with_custom_divine {
             return None;
@@ -1013,6 +1022,19 @@ impl CoreService {
         from: &str,
         to: &str,
     ) -> Option<f64> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        self.convert_live_price_at(market, amount, from, to, now.as_secs())
+    }
+
+    #[must_use]
+    pub fn convert_live_price_at(
+        &self,
+        market: &MarketScope,
+        amount: f64,
+        from: &str,
+        to: &str,
+        now_unix_secs: u64,
+    ) -> Option<f64> {
         let rates = ConversionRates {
             game: market.game,
             league: &market.league,
@@ -1049,8 +1071,18 @@ impl CoreService {
         }
         let quote = |text, entry: Option<CurrencyRef<'_>>| {
             let id = entry.map_or(text, |entry| entry.id);
-            if let Ok((_, _, rate, _)) =
+            if let Ok((metadata, _, rate, custom)) =
                 rates.valuation_quote(self.catalog.as_ref(), self.catalog.as_ref(), id)
+                && (custom
+                    || metadata == base_metadata(market.game)
+                    || rates
+                        .snapshot
+                        .and_then(|snapshot| snapshot.hourly_prices.get(metadata))
+                        .is_some_and(|points| {
+                            points.iter().any(|point| {
+                                point.hour_unix_secs == latest_completed_hour(now_unix_secs)
+                            })
+                        }))
             {
                 return Some(rate);
             }

@@ -327,15 +327,14 @@ fn observe_worker(
     let model = model.downgrade();
     cx.spawn(async move |cx| {
         while let Some(event) = updates.next().await {
-            let rate_limited = matches!(
-                event,
-                worker::Event::Complete(Err(worker::JobError::RateLimit(_)))
-            );
             if model
                 .update(cx, |model, cx| {
+                    let previous_deadline = model.trade_retry_deadline();
                     model.receive(event);
                     cx.notify();
-                    if rate_limited && let Some(wait) = model.trade_retry_wait() {
+                    if previous_deadline != model.trade_retry_deadline()
+                        && let Some(wait) = model.trade_retry_wait()
+                    {
                         cx.spawn(async move |model, cx| {
                             cx.background_executor().timer(wait).await;
                             drop(model.update(cx, |_, cx| cx.notify()));

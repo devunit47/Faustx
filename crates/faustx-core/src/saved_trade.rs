@@ -307,6 +307,7 @@ impl SavedTradeStore {
     ) -> Result<SavedTradeBookmark, SavedTradeError> {
         bookmark.id = record_id::next("bookmark", |id| self.bookmark_position(id).is_some());
         bookmark.validate()?;
+        bookmark.validate_query_for_save()?;
         Ok(bookmark)
     }
 
@@ -327,6 +328,7 @@ impl SavedTradeStore {
             .transpose()?
             .unwrap_or(folder);
         let original = &self.folders[folder].bookmarks[position];
+        let query_edited = patch.query.is_some();
         let updated = SavedTradeBookmark {
             id: original.id.clone(),
             game: original.game,
@@ -350,6 +352,9 @@ impl SavedTradeStore {
             query: patch.query.unwrap_or_else(|| original.query.clone()),
         };
         updated.validate()?;
+        if query_edited {
+            updated.validate_query_for_save()?;
+        }
         if destination == folder {
             self.folders[folder].bookmarks[position] = updated;
         } else {
@@ -623,6 +628,13 @@ impl SavedTradeFolder {
 }
 
 impl SavedTradeBookmark {
+    fn validate_query_for_save(&self) -> Result<(), SavedTradeError> {
+        if !self.query.has_valid_raw_official_payload() {
+            return Err(SavedTradeError::InvalidStatFilter(self.id.clone()));
+        }
+        Ok(())
+    }
+
     fn appraisal_after_query_edit(&self, query: Option<&TradeQuery>) -> Option<SavedAppraisal> {
         let appraisal = self.appraisal.as_ref()?;
         let Some(query) = query else {

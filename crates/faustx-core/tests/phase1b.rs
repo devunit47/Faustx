@@ -11,7 +11,9 @@ use faustx_core::exchange::{
     latest_completed_hour,
 };
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport, UreqTransport};
-use faustx_core::trade_client::{PriceCheckResult, SellerStatus, TradeClient, TradeClientError};
+use faustx_core::trade_client::{
+    GggRateLimits, PriceCheckResult, SellerStatus, TradeClient, TradeClientError,
+};
 use faustx_core::{
     ConvertCurrencyRequest, CoreService, GameVersion, Locale, MarketScope, PriceCheckRequest,
     SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, SyncExchangeRequest, TradeQuery,
@@ -301,14 +303,20 @@ fn exchange_prunes_only_old_hour_files_and_preserves_the_daily_series()
 }
 
 #[test]
-fn exchange_caps_window_and_rechecks_unpublished_slot() {
+fn exchange_caps_window_and_rechecks_unpublished_slot_at_next_hour() {
     let game = GameVersion::Poe1;
     let mut pending = digest(game, 3600, Vec::new());
     pending.response.body = json!({"next_change_id": 3600, "markets": []}).to_string();
     let mut missing = digest(game, 0, Vec::new());
     missing.response.status = 404;
     let directory = TempDir::new("missing").unwrap();
-    let mock = Mock::new([pending, missing, digest(game, 3600, Vec::new())]);
+    let mock = Mock::new([
+        pending,
+        missing,
+        digest(GameVersion::Poe2, 3600, Vec::new()),
+        digest(game, 7200, Vec::new()),
+        digest(game, 3600, Vec::new()),
+    ]);
     let engine = ExchangeEngine::new(mock.clone(), Some(directory.0.clone()));
     assert_eq!(latest_completed_hour(7199), 0);
     assert_eq!(latest_completed_hour(7200), 3600);
@@ -324,11 +332,88 @@ fn exchange_caps_window_and_rechecks_unpublished_slot() {
     assert_eq!(first.hours_available, 0);
     assert_eq!(
         engine
-            .sync(game, STANDARD, 7200, 1)
+            .sync(game, "Different League", 10_799, 1)
+            .unwrap()
+            .hours_available,
+        0
+    );
+    assert_eq!(
+        engine
+            .sync(GameVersion::Poe2, STANDARD, 10_799, 1)
             .unwrap()
             .hours_available,
         1
     );
+    assert_eq!(
+        engine
+            .sync(game, STANDARD, 10_800, 2)
+            .unwrap()
+            .hours_available,
+        2
+    );
+    mock.done();
+}
+
+#[test]
+fn exchange_retry_after_blocks_both_realms() {
+    let mut limited = digest(GameVersion::Poe1, 3600, Vec::new());
+    limited.response.status = 429;
+    limited
+        .response
+        .headers
+        .insert("retry-after".into(), "90".into());
+    let mock = Mock::new([limited]);
+    let engine = ExchangeEngine::new(mock.clone(), None);
+    assert!(matches!(
+        engine.sync(GameVersion::Poe1, STANDARD, 7200, 1),
+        Err(ExchangeError::RateLimited { retry_after }) if retry_after == Duration::from_secs(90)
+    ));
+    assert!(matches!(
+        engine.sync(GameVersion::Poe2, STANDARD, 7200, 1),
+        Err(ExchangeError::RateLimited { retry_after }) if retry_after > Duration::from_secs(80)
+    ));
+    mock.done();
+}
+
+#[test]
+fn exchange_bridge_uses_only_matched_hourly_samples() {
+    let game = GameVersion::Poe1;
+    let base = base_metadata(game);
+    let mock = Mock::new([
+        digest(
+            game,
+            14_400,
+            vec![
+                market(REGAL, DIVINE_METADATA, 2, 2, 2),
+                market(ALCH, DIVINE_METADATA, 1, 1, 1),
+            ],
+        ),
+        digest(
+            game,
+            10_800,
+            vec![
+                market(REGAL, DIVINE_METADATA, 2, 2, 2),
+                market(DIVINE_METADATA, base, 100, 100, 100),
+            ],
+        ),
+        digest(
+            game,
+            7200,
+            vec![
+                market(REGAL, base, 9, 9, 9),
+                market(DIVINE_METADATA, base, 140, 140, 140),
+            ],
+        ),
+        digest(game, 3600, vec![market(REGAL, base, 10, 10, 10)]),
+    ]);
+    let engine = ExchangeEngine::new(mock.clone(), None);
+    let snapshot = engine.sync(game, STANDARD, 18_000, 4).unwrap();
+    let regal = &snapshot.quotes[REGAL];
+    assert_eq!(regal.route, RouteDecision::Direct);
+    assert_eq!(regal.via_divine.samples, 1);
+    close(regal.via_divine.rate_in_base.unwrap(), 200.0);
+    assert_eq!(snapshot.quotes[ALCH].route, RouteDecision::Unavailable);
+    assert_eq!(snapshot.quotes[ALCH].via_divine.samples, 0);
     mock.done();
 }
 
@@ -697,6 +782,129 @@ fn trade_429_is_returned_and_does_not_cache_the_error() {
 }
 
 #[test]
+fn malformed_imported_query_is_rejected_when_saving_and_before_sending() {
+    let game = GameVersion::Poe1;
+    let mut query = query(game);
+    query.raw_official_payload = Some(json!({
+        "query":{"type":"Example Base","stats":[{"type":"and","filters":[{"id":42}]}]},
+        "sort":{"price":"asc"}
+    }));
+    let mut store = SavedTradeStore::default();
+    let bookmark = SavedTradeBookmark {
+        id: "legacy".into(),
+        title: "Fixture".into(),
+        game,
+        league: STANDARD.into(),
+        query: query.clone(),
+        appraisal: None,
+        tags: vec![],
+        note: String::new(),
+        target_price_note: String::new(),
+        follow_active_league: false,
+        target_price: None,
+        alert_only_under_target: false,
+    };
+    assert!(
+        store
+            .add_to_folder(None, "Fixture", bookmark.clone())
+            .is_err()
+    );
+    assert!(store.folders.is_empty());
+    store.folders.push(SavedTradeFolder {
+        id: "legacy-folder".into(),
+        title: "Legacy".into(),
+        bookmarks: vec![bookmark],
+    });
+    let legacy = serde_json::to_string(&store).unwrap();
+    assert!(SavedTradeStore::import_json(&legacy).is_ok());
+
+    let mock = Mock::new([]);
+    let client = TradeClient::new(mock.clone(), Arc::new(Catalog::builtin_seed()));
+    assert!(matches!(
+        client.search_prices(&query, STANDARD, Locale::En, 10),
+        Err(TradeClientError::InvalidQuery)
+    ));
+    mock.done();
+}
+
+#[test]
+fn trade_clients_share_retry_after_by_host_across_endpoints() {
+    let mut limited = Expected::get(format!("{EN}/api/trade/data/leagues"), &json!({}));
+    limited.response.status = 429;
+    limited
+        .response
+        .headers
+        .insert("retry-after".into(), "90".into());
+    let japanese = Expected::get(
+        format!("{JA}/api/trade/fetch/listing?query=search"),
+        &json!({"result":[]}),
+    );
+    let mock = Mock::new([limited, japanese]);
+    let limits = GggRateLimits::default();
+    let catalog = Arc::new(Catalog::builtin_seed());
+    let discovery =
+        TradeClient::new(mock.clone(), catalog.clone()).with_rate_limits(limits.clone());
+    let appraisal = TradeClient::new(mock.clone(), catalog).with_rate_limits(limits);
+    let game = GameVersion::Poe1;
+    assert!(matches!(
+        discovery.fetch_leagues(game),
+        Err(TradeClientError::RateLimited { retry_after }) if retry_after == Duration::from_secs(90)
+    ));
+    assert!(matches!(
+        appraisal.search_prices(&query(game), STANDARD, Locale::En, 10),
+        Err(TradeClientError::RateLimited { retry_after }) if retry_after > Duration::from_secs(80)
+    ));
+    assert!(
+        appraisal
+            .fetch_more_listings(game, "search", &["listing".into()], Locale::Ja)
+            .is_ok()
+    );
+    mock.done();
+}
+
+#[test]
+fn dynamic_policy_rules_prevent_another_clients_request_before_429() {
+    let game = GameVersion::Poe1;
+    let catalog = Arc::new(Catalog::builtin_seed());
+    let query = query(game);
+    let mut leagues = Expected::get(
+        format!("{EN}/api/trade/data/leagues"),
+        &json!({"result":[{"id":"Standard"}]}),
+    );
+    let mut search = Expected::post(
+        format!("{EN}/api/trade/search/Standard"),
+        query.to_official_payload(&catalog),
+        &json!({"id":"search","result":[]}),
+    );
+    for (step, state) in [(&mut leagues, "1:30:0"), (&mut search, "2:30:0")] {
+        for (key, value) in [
+            ("x-rate-limit-policy", "shared"),
+            ("x-rate-limit-rules", "proxy"),
+            ("x-rate-limit-proxy", "2:30:60"),
+            ("x-rate-limit-proxy-state", state),
+        ] {
+            step.response.headers.insert(key.into(), value.into());
+        }
+    }
+    let mock = Mock::new([leagues, search]);
+    let limits = GggRateLimits::default();
+    let discovery =
+        TradeClient::new(mock.clone(), catalog.clone()).with_rate_limits(limits.clone());
+    let appraisal = TradeClient::new(mock.clone(), catalog).with_rate_limits(limits);
+    assert!(discovery.fetch_leagues(game).is_ok());
+    assert!(
+        appraisal
+            .search_prices(&query, STANDARD, Locale::En, 10)
+            .is_ok()
+    );
+    assert!(matches!(
+        appraisal.fetch_leagues(game),
+        Err(TradeClientError::RateLimited { retry_after }) if retry_after > Duration::from_secs(20)
+    ));
+    mock.done();
+}
+
+#[test]
 fn trade_loads_league_shapes_and_uses_fallbacks() -> Result<(), TradeClientError> {
     let mut poe1_unavailable = Expected::get(format!("{EN}/api/trade/data/leagues"), &json!({}));
     poe1_unavailable.response.status = 404;
@@ -889,8 +1097,11 @@ fn ureq_returns_error_status_headers_and_body() {
         assert!(
             String::from_utf8(request)
                 .unwrap()
-                .to_ascii_lowercase()
-                .contains("user-agent: faustx/0.1")
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(concat!(
+                    "user-agent: OAuth Faustx/",
+                    env!("CARGO_PKG_VERSION")
+                )))
         );
         socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 6\r\nConnection: close\r\n\r\n\xE5\xBE\x85\xE6\xA9\x9F").unwrap();
     });
