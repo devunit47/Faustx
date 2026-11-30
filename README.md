@@ -159,6 +159,10 @@ cargo build --release --workspace
 cargo run --release -p faustx-app -- --self-test
 ```
 
+ローカルでは `pwsh -File scripts/verify.ps1` で fmt・Clippy・全テスト・セルフテストを実行し、続けて今回のビルドで使われなかった `target/` 内の古い成果物を削除できます。掃除には `cargo install cargo-sweep` が必要です（未導入なら検証のみ実行）。掃除を省く場合は `-NoSweep` を指定します。
+
+マージ済みで変更のない worktree は `pwsh -File scripts/prune-worktrees.ps1` で候補を確認し、`-Apply` で削除します。ブランチ先頭が main と同じもの・実行中プロセスが使っているものは除外し、ブランチは削除しません。
+
 ## 規約遵守（Grinding Gear Games Developer Policy）
 
 Faustx はゲームプロセスとは独立して動作し、ゲームメモリの読み取り・書き換え、コード注入、パケット傍受を行いません。ゲームへのキー入力は、査定のコピー操作と、ユーザーがボタンまたはホットキーで明示的に実行したチャット操作に限ります。チャットは 1 回の操作につき 1 件送信します。公式 Trade の検索と出品取得には Trade サイトの経路を使い、応答のレート制限と再試行間隔に従います。この検索経路は GGG の公開開発者 API リファレンスの掲載対象外です。バックグラウンドでは、ユーザーが有効化したログの読み取りと公式 Trade の定期チェックを実行します。[GGG API Reference](https://www.pathofexile.com/developer/docs/reference)
@@ -168,6 +172,3 @@ Faustx は Grinding Gear Games と提携しておらず、同社の承認・推�
 ## ライセンス
 
 本プロジェクトは [MIT License](LICENSE-MIT) または [Apache License, Version 2.0](LICENSE-APACHE) のいずれか（`MIT OR Apache-2.0`）のデュアルライセンスで提供されます。利用しているサードパーティクレートおよび公開データ出典については [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
-
-開発用の検証と成果物の掃除は `pwsh -File scripts/verify.ps1` で実行します。掃除には `cargo install cargo-sweep` が必要です。掃除を省く場合は `-NoSweep` を指定します。
-マージ済みで変更のない worktree は `pwsh -File scripts/prune-worktrees.ps1` で候補を確認でき、`-Apply` で削除します。ブランチは削除しません。
