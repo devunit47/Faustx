@@ -15,7 +15,7 @@
 
 ## ローカルで同じ手順を実行
 
-Windows x64、PowerShell 7、Rust stable の `x86_64-pc-windows-msvc` ターゲット、MSVC ビルドツールが必要です。配布元と同じ既定値を再現する場合は `owner/repo` を実際の配布先に置き換えてください。
+Windows x64、PowerShell 7.3 以降、Rust stable の `x86_64-pc-windows-msvc` ターゲット、MSVC ビルドツールが必要です。配布元と同じ既定値を再現する場合は `owner/repo` を実際の配布先に置き換えてください。
 
 ```powershell
 $env:FAUSTX_UPDATE_REPOSITORY = 'owner/repo'

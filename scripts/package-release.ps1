@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.3
 [CmdletBinding()]
 param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../target/dist'),
