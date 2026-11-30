@@ -1,5 +1,5 @@
 use faustx_data::Locale;
-use faustx_win32::{AlertSound, ChatShortcutIssue, Command, CopyMode, validate_chat_hotkey_spec};
+use faustx_win32::{ChatShortcutIssue, Command, CopyMode, validate_chat_hotkey_spec};
 use gpui_kit::{
     Context, Div, ParentElement, SharedString, Styled, Window,
     base::{Disableable, StyledExt},
@@ -28,6 +28,9 @@ use crate::{
     },
     theme,
 };
+
+mod sound;
+pub(super) use sound::SoundControls;
 
 impl Overlay {
     pub(super) fn settings_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
@@ -62,7 +65,12 @@ impl Overlay {
                     .flex_col()
                     .gap_2()
                     .child(Self::toast_controls(model, cx))
-                    .child(Self::sound_controls(model, cx)),
+                    .child(Self::sound_switches(model, cx))
+                    .children(
+                        self.sound_controls
+                            .as_ref()
+                            .map(|controls| controls.render(model, self.native.is_some(), cx)),
+                    ),
             ))
             .child(card(
                 "外観・テーマ",
@@ -563,7 +571,7 @@ impl Overlay {
             )
     }
 
-    fn sound_controls(model: &Model, cx: &Context<Self>) -> Div {
+    fn sound_switches(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         div()
             .flex()
@@ -591,12 +599,6 @@ impl Overlay {
                         });
                     })),
             )
-            .child(Self::model_button(
-                cx,
-                "test-alert-sound",
-                tr(locale, "音声テスト", "Test sound"),
-                |model| model.play_notification_sound(AlertSound::LiveTargetHit),
-            ))
     }
 
     fn hotkey_controls(&self, model: &Model, cx: &Context<Self>) -> Div {

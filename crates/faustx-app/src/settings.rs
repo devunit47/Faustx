@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 use faustx_core::exchange::{DIVINE_METADATA, base_metadata};
 use faustx_core::{CorruptedFilter, ListedWithin, TradeStatus, trade_client::is_trade_league_name};
 use faustx_data::{GameVersion, Locale};
-use faustx_win32::CopyMode;
+use faustx_win32::{AlertSound, CopyMode};
 use gpui_kit::{Bounds, Pixels, Size, point, px, size};
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +60,10 @@ pub struct Settings {
     pub offer_copied_trade_urls: bool,
     pub live_alert_sound: bool,
     pub whisper_alert_sound: bool,
+    #[serde(skip_serializing_if = "is_default_alert_volume")]
+    pub alert_sound_volume: u8,
+    #[serde(skip_serializing_if = "AlertSoundPaths::is_empty")]
+    pub alert_sounds: AlertSoundPaths,
     pub toast_corner: ToastCorner,
     pub remember_trade_filters: bool,
     pub grouped_listings: bool,
@@ -79,6 +83,64 @@ pub struct Settings {
     pub chat_mode: ChatMode,
     #[serde(default = "default_chat_shortcuts")]
     pub chat_shortcuts: Vec<ChatShortcut>,
+}
+
+const DEFAULT_ALERT_VOLUME: u8 = 100;
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
+fn is_default_alert_volume(volume: &u8) -> bool {
+    *volume == DEFAULT_ALERT_VOLUME
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct AlertSoundPaths {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_listing: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_target_hit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whisper: Option<String>,
+}
+
+impl AlertSoundPaths {
+    fn is_empty(&self) -> bool {
+        AlertSound::ALL
+            .into_iter()
+            .all(|sound| self.get(sound).is_none())
+    }
+
+    pub fn get(&self, sound: AlertSound) -> Option<&str> {
+        match sound {
+            AlertSound::LiveListing => &self.live_listing,
+            AlertSound::LiveTargetHit => &self.live_target_hit,
+            AlertSound::Whisper => &self.whisper,
+        }
+        .as_deref()
+    }
+
+    pub fn set(&mut self, sound: AlertSound, path: Option<&str>) {
+        let field = match sound {
+            AlertSound::LiveListing => &mut self.live_listing,
+            AlertSound::LiveTargetHit => &mut self.live_target_hit,
+            AlertSound::Whisper => &mut self.whisper,
+        };
+        *field = path.map(str::trim).and_then(|path| {
+            let path = ['"', '\'']
+                .into_iter()
+                .find_map(|quote| path.strip_prefix(quote)?.strip_suffix(quote))
+                .unwrap_or(path)
+                .trim();
+            (!path.is_empty()).then(|| path.to_owned())
+        });
+    }
+
+    fn normalize(&mut self) {
+        for sound in AlertSound::ALL {
+            let path = self.get(sound).map(str::to_owned);
+            self.set(sound, path.as_deref());
+        }
+    }
 }
 
 const UPDATE_REPOSITORY: Option<&str> = None;
@@ -329,6 +391,8 @@ impl Default for Settings {
             offer_copied_trade_urls: false,
             live_alert_sound: true,
             whisper_alert_sound: true,
+            alert_sound_volume: DEFAULT_ALERT_VOLUME,
+            alert_sounds: AlertSoundPaths::default(),
             toast_corner: ToastCorner::default(),
             remember_trade_filters: true,
             grouped_listings: true,
@@ -385,6 +449,8 @@ impl Settings {
     fn normalize(&mut self) {
         self.normalize_typography();
         self.normalize_league_lists();
+        self.alert_sound_volume = self.alert_sound_volume.min(100);
+        self.alert_sounds.normalize();
         self.leagues_synced_at
             .retain(|game, _| matches!(game.as_str(), "poe1" | "poe2"));
         self.catalog_synced_at
@@ -552,6 +618,51 @@ impl SavedWindowBounds {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn notification_audio_preserves_schema_one_and_normalizes_paths_and_volume() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let file = directory.0.join(FILE);
+        fs::write(&file, r#"{"schema_version":1,"live_alert_sound":false}"#)?;
+        let (legacy, warning) = Settings::load(Some(&directory.0));
+        assert_eq!(warning, None);
+        assert!(!legacy.live_alert_sound);
+        assert_eq!(legacy.alert_sound_volume, 100);
+        assert!(legacy.alert_sounds.is_empty());
+        legacy.save(&directory.0)?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(saved["schema_version"], 1);
+        assert!(saved.get("alert_sound_volume").is_none());
+        assert!(saved.get("alert_sounds").is_none());
+
+        fs::write(
+            &file,
+            r#"{"schema_version":1,"alert_sound_volume":255,"alert_sounds":{"live_listing":" \"  新着.wav  \" ","live_target_hit":" '' ","whisper":" 'whisper.mp3' "}}"#,
+        )?;
+        let (mut settings, warning) = Settings::load(Some(&directory.0));
+        assert_eq!(warning, None);
+        assert_eq!(settings.alert_sound_volume, 100);
+        assert_eq!(
+            settings.alert_sounds.get(AlertSound::LiveListing),
+            Some("新着.wav")
+        );
+        assert_eq!(settings.alert_sounds.get(AlertSound::LiveTargetHit), None);
+        assert_eq!(
+            settings.alert_sounds.get(AlertSound::Whisper),
+            Some("whisper.mp3")
+        );
+
+        settings.alert_sound_volume = 0;
+        settings
+            .alert_sounds
+            .set(AlertSound::LiveTargetHit, Some("target.flac"));
+        settings.save(&directory.0)?;
+        assert_eq!(Settings::load(Some(&directory.0)), (settings, None));
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(saved["schema_version"], 1);
+        assert_eq!(saved["alert_sound_volume"], 0);
+        Ok(())
+    }
+
     #[test]
     fn startup_league_cache_expires_at_twenty_four_hours() {
         let mut settings = Settings::default();

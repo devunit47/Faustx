@@ -4,6 +4,12 @@ mod browser;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
+#[allow(unsafe_code)]
+mod com;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod file_dialog;
+#[cfg(windows)]
 mod icon;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -11,7 +17,6 @@ mod input;
 #[cfg(windows)]
 mod resident;
 #[cfg(windows)]
-#[allow(unsafe_code)]
 mod sound;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -35,7 +40,7 @@ pub use resident::{
     validate_chat_hotkey_spec, validate_hotkey_spec,
 };
 #[cfg(windows)]
-pub use sound::{AlertSound, play_alert_sound};
+pub use sound::{AlertSound, AlertSoundError, mute_alert_sound, validate_alert_sound};
 #[cfg(windows)]
 pub use window::{
     ForegroundWindow, OverlayWindow, cursor_monitor, process_cpu_time, process_memory,
