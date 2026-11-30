@@ -839,7 +839,10 @@ impl Desktop {
                 "コピーしました。ゲーム内チャットへ手動で貼り付けて送信してください",
                 "Copied. Paste and send it manually in game chat.",
             ),
-            Ok(()) => Message::new("ゲーム内チャットへ送信しました", "Sent to game chat"),
+            Ok(()) => Message::new(
+                "チャットの送信キーを入力しました。チャット欄が空のときに使ってください。",
+                "Chat keystrokes sent. Use direct send with an empty chat box.",
+            ),
             Err(error) => chat_error_message(error),
         };
         self.show_chat_feedback(message, notify, cx);

@@ -155,7 +155,58 @@ fn saved_trade_migration_partitions_folders_and_preserves_backup() {
 }
 
 #[test]
-fn saved_trade_migration_preserves_invalid_legacy_and_skips_existing_game_file() {
+fn saved_trade_migration_resumes_without_replacing_the_written_game() {
+    use faustx_core::{LEGACY_SAVED_TRADES_FILE, saved_trades_file_name};
+
+    let mut legacy = SavedTradeStore::default();
+    let folder = legacy.create_folder("Builds").unwrap();
+    legacy.add_bookmark(&folder, bookmark("")).unwrap();
+    legacy
+        .add_bookmark(
+            &folder,
+            SavedTradeBookmark {
+                game: POE2,
+                query: query(POE2, "ring"),
+                ..bookmark("")
+            },
+        )
+        .unwrap();
+    let (one, two) = legacy.split_by_game();
+    for (written, missing, expected) in [(POE1, POE2, &two), (POE2, POE1, &one)] {
+        let directory = TempDir::new().unwrap();
+        let legacy_path = directory.0.join(LEGACY_SAVED_TRADES_FILE);
+        let written_path = directory.0.join(saved_trades_file_name(written));
+        let missing_path = directory.0.join(saved_trades_file_name(missing));
+        legacy.save_to_path(&legacy_path).unwrap();
+        let legacy_bytes = fs::read(&legacy_path).unwrap();
+        let mut existing = if written == POE1 {
+            one.clone()
+        } else {
+            two.clone()
+        };
+        existing
+            .create_folder("Created after interruption")
+            .unwrap();
+        existing.save_to_path(&written_path).unwrap();
+        let written_bytes = fs::read(&written_path).unwrap();
+        assert!(!missing_path.exists());
+
+        let mut core = CoreService::default();
+        let stores = core.load_game_saved_trades(&directory.0).unwrap();
+        assert_eq!(stores.get(written), &existing);
+        assert_eq!(stores.get(missing), expected);
+        assert_eq!(fs::read(&written_path).unwrap(), written_bytes);
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes);
+
+        fs::remove_file(&missing_path).unwrap();
+        core.reload_game_saved_trades(&directory.0).unwrap();
+        assert!(!missing_path.exists());
+        assert_eq!(core.saved_trades_for(missing), &SavedTradeStore::default());
+    }
+}
+
+#[test]
+fn saved_trade_migration_preserves_invalid_legacy_and_existing_game_file() {
     use faustx_core::{LEGACY_SAVED_TRADES_FILE, saved_trades_file_name};
 
     let directory = TempDir::new().unwrap();
@@ -171,15 +222,19 @@ fn saved_trade_migration_preserves_invalid_legacy_and_skips_existing_game_file()
         .unwrap_err();
     assert_eq!(fs::read(&legacy).unwrap(), b"{invalid");
     SavedTradeStore::default().save_to_path(&second).unwrap();
-    assert!(!CoreService::migrate_legacy_saved_trades(&directory.0).unwrap());
+    let before = fs::read(&second).unwrap();
+    assert!(CoreService::migrate_legacy_saved_trades(&directory.0).is_err());
     assert!(!first.exists());
+    assert_eq!(fs::read(&second).unwrap(), before);
     assert_eq!(fs::read(&legacy).unwrap(), b"{invalid");
+
+    SavedTradeStore::default().save_to_path(&first).unwrap();
+    assert!(!CoreService::migrate_legacy_saved_trades(&directory.0).unwrap());
     core.reload_game_saved_trades(&directory.0).unwrap();
 
     let mut wrong = SavedTradeStore::default();
     let folder = wrong.create_folder("Wrong game").unwrap();
     let id = wrong.add_bookmark(&folder, bookmark("")).unwrap();
-    let before = fs::read(&second).unwrap();
     let replace = core.edit_game_saved_trades(&directory.0, POE2, |store| {
         *store = wrong.clone();
         Ok(())

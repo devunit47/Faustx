@@ -1516,21 +1516,32 @@ fn lock_saved_trades(path: &Path) -> Result<File, SavedTradeError> {
 
 fn migrate_locked(directory: &Path) -> Result<bool, SavedTradeError> {
     let legacy = directory.join(LEGACY_SAVED_TRADES_FILE);
-    if directory
-        .join(saved_trades_file_name(GameVersion::Poe1))
-        .try_exists()
-        .map_err(SavedTradeError::from)?
-        || directory
-            .join(saved_trades_file_name(GameVersion::Poe2))
-            .try_exists()
-            .map_err(SavedTradeError::from)?
+    let marker = directory.join("saved-trades.json.migration-complete");
+    if marker.try_exists().map_err(SavedTradeError::from)?
         || !legacy.try_exists().map_err(SavedTradeError::from)?
     {
         return Ok(false);
     }
-    let (poe1, poe2) = SavedTradeStore::load_from_path(legacy)?.split_by_game();
-    write_game_stores(directory, Some(&poe1), Some(&poe2))?;
-    Ok(true)
+    let exists = |game| {
+        directory
+            .join(saved_trades_file_name(game))
+            .try_exists()
+            .map_err(SavedTradeError::from)
+    };
+    let missing_poe1 = !exists(GameVersion::Poe1)?;
+    let missing_poe2 = !exists(GameVersion::Poe2)?;
+    let needs_migration = missing_poe1 || missing_poe2;
+    if needs_migration {
+        let (poe1, poe2) = SavedTradeStore::load_from_path(legacy)?.split_by_game();
+        write_game_stores(
+            directory,
+            missing_poe1.then_some(&poe1),
+            missing_poe2.then_some(&poe2),
+        )?;
+    }
+    // Keep the legacy backup, but never restore it over later edits or deletions.
+    crate::atomic_file::write(&marker, b"").map_err(SavedTradeError::from)?;
+    Ok(needs_migration)
 }
 
 fn read_game_saved_trades(directory: &Path) -> Result<GameSavedTrades, SavedTradeError> {
