@@ -1,3 +1,5 @@
+#[cfg(test)]
+use faustx_data::Catalog;
 pub(super) mod bounds;
 mod currency_icon;
 pub(super) mod hover_fixture;
@@ -23,7 +25,7 @@ use faustx_core::{
         unique_seller_listings,
     },
 };
-use faustx_data::{Catalog, builtin_currency_icon};
+use faustx_data::{CatalogView, builtin_currency_icon};
 use faustx_win32::{Command, CopyMode};
 use gpui_kit::{
     Anchor, AnyElement, AppContext, Bounds, Context, Div, Entity, InteractiveElement, IntoElement,
@@ -1322,14 +1324,13 @@ pub(super) fn currency_icon_sized(
     let Some(directory) = model.data_dir.as_deref() else {
         return slot;
     };
-    let entry = model.dictionary.as_ref().and_then(|(catalog, _)| {
+    let entry = model.dictionary.as_ref().and_then(|catalog| {
         catalog
-            .currencies
-            .iter()
+            .currencies()
             .find(|entry| entry.game == game && (entry.name.en == name || entry.name.ja == name))
     });
     let url = entry
-        .and_then(|entry| entry.icon_path.as_deref())
+        .and_then(|entry| entry.icon_path)
         .and_then(official_icon_url)
         .or_else(|| {
             let unit = [CHAOS, EXALTED, DIVINE]
@@ -2504,7 +2505,7 @@ fn official_trade_button(locale: Locale, cx: &Context<Overlay>) -> Button {
 }
 
 fn display_listing_currency<'a>(
-    catalog: Option<&'a Catalog>,
+    catalog: Option<&'a dyn CatalogView>,
     game: GameVersion,
     id: &'a str,
     locale: Locale,
@@ -2512,8 +2513,7 @@ fn display_listing_currency<'a>(
     let name = catalog
         .and_then(|catalog| {
             catalog
-                .currencies
-                .iter()
+                .currencies()
                 .find(|entry| entry.game == game && entry.id.eq_ignore_ascii_case(id))
         })
         .map(|entry| entry.name.get(locale))
@@ -2682,7 +2682,7 @@ impl Overlay {
         let catalog = model
             .dictionary
             .as_ref()
-            .map(|(catalog, _)| catalog.as_ref());
+            .map(|catalog| catalog.as_ref() as &dyn CatalogView);
         let currency_name = |id| display_listing_currency(catalog, game, id, locale);
         let listings: Vec<_> = if model.settings.unique_seller_listings {
             unique_seller_listings(&prices.listings).collect()

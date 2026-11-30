@@ -117,15 +117,21 @@ impl ParsedModifier {
     /// Ambiguous IDs contribute only when every candidate has the same weight.
     #[must_use]
     pub fn pseudo_contribution(&self, rule: &faustx_data::PseudoRule) -> Option<f64> {
-        if self.is_local {
-            return None;
-        }
-        let weight_for = |id: &str| {
+        self.pseudo_contribution_with(|id| {
             rule.components
                 .iter()
                 .find(|component| component.stat_id == id)
                 .map(|component| component.weight)
-        };
+        })
+    }
+
+    pub fn pseudo_contribution_with(
+        &self,
+        weight_for: impl Fn(&str) -> Option<f64>,
+    ) -> Option<f64> {
+        if self.is_local {
+            return None;
+        }
         if let Some(id) = self.stat_id.as_deref() {
             return Some(weight_for(id)? * self.trade_value()?);
         }

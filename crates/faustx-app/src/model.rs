@@ -1,3 +1,5 @@
+#[cfg(test)]
+use faustx_data::Catalog;
 mod appraisal;
 mod currency_rates;
 mod equipment;
@@ -14,6 +16,8 @@ use std::{
 };
 
 use equipment::{EquipmentRow, equipment_rows};
+#[cfg(test)]
+use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
 use faustx_core::{
     FracturedFilter, GameVersion, ImportSummary, ItemComparison, ItemRarity, Locale, MarketScope,
     ParsedItem, QueryOptions, RangeFilter, ReferenceError, ReferencePriceResult,
@@ -23,9 +27,7 @@ use faustx_core::{
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
 };
-#[cfg(test)]
-use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
-use faustx_data::Catalog;
+use faustx_data::CatalogView;
 use faustx_win32::open_url_in_browser;
 use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
@@ -308,7 +310,7 @@ fn is_flask_automation(text: &str) -> bool {
 
 fn hide_aggregated_modifiers(
     item: &ParsedItem,
-    catalog: Option<&Catalog>,
+    catalog: Option<&dyn CatalogView>,
     mod_hidden: &mut [Option<HiddenModReason>],
 ) {
     let Some(catalog) = catalog else { return };
@@ -324,17 +326,16 @@ fn hide_aggregated_modifiers(
             _ => continue,
         };
         let Some(rule) = catalog
-            .pseudo_rules
-            .iter()
+            .pseudo_rules()
             .find(|rule| rule.game == item.game && rule.pseudo_stat_id == pseudo.stat_id)
         else {
             continue;
         };
-        let mut contributors = item
-            .modifiers
-            .iter()
-            .enumerate()
-            .filter(|(_, modifier)| modifier.pseudo_contribution(rule).is_some());
+        let mut contributors = item.modifiers.iter().enumerate().filter(|(_, modifier)| {
+            modifier
+                .pseudo_contribution_with(|id| rule.weight_for(id))
+                .is_some()
+        });
         let (Some(first), Some(second)) = (contributors.next(), contributors.next()) else {
             continue;
         };
@@ -429,7 +430,7 @@ impl RollRange {
 }
 
 impl ItemSelection {
-    fn new(item: ParsedItem, catalog: Option<&Catalog>) -> Self {
+    fn new(item: ParsedItem, catalog: Option<&dyn CatalogView>) -> Self {
         let equipment = equipment_rows(&item);
         let mut mod_hidden = classify_modifiers(&item, &equipment);
         hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
@@ -470,7 +471,7 @@ impl ItemSelection {
     fn refresh_item(
         &mut self,
         item: ParsedItem,
-        catalog: Option<&Catalog>,
+        catalog: Option<&dyn CatalogView>,
         auto_select_key_mods: bool,
     ) -> bool {
         let mut equipment = equipment_rows(&item);
@@ -1047,7 +1048,7 @@ pub struct Model {
     pub data_dir: Option<PathBuf>,
     pub settings: Settings,
     pub themes: Themes,
-    pub available_fonts: Vec<String>,
+    available_fonts: Option<Vec<String>>,
     pub settings_warning: Option<String>,
     pub settings_save_warning: Option<String>,
     pub update_check: update_check::UpdateCheck,
@@ -1125,7 +1126,7 @@ impl Model {
             settings_save_warning: None,
             update_check: update_check::UpdateCheck::default(),
             themes,
-            available_fonts: Vec::new(),
+            available_fonts: None,
             busy: false,
             leagues: HashMap::new(),
             manual_league_updates: HashSet::new(),
@@ -1162,7 +1163,7 @@ impl Model {
     pub fn catalog_needs_sync(&self, game: GameVersion) -> bool {
         self.dictionary
             .as_ref()
-            .is_some_and(|(catalog, _)| catalog_needs_sync(catalog, game))
+            .is_some_and(|catalog| catalog_needs_sync(catalog.as_ref(), game))
     }
 
     pub fn can_sync_catalog(&self, game: GameVersion) -> bool {
@@ -1268,12 +1269,27 @@ impl Model {
         })
     }
 
+    pub fn load_available_fonts(&mut self, list: impl FnOnce() -> Vec<String>) -> bool {
+        if self.available_fonts.is_some() {
+            return false;
+        }
+        let mut fonts = list();
+        fonts.sort_unstable();
+        fonts.dedup();
+        self.available_fonts = Some(fonts);
+        true
+    }
+
+    pub fn available_fonts(&self) -> &[String] {
+        self.available_fonts.as_deref().unwrap_or_default()
+    }
+
     pub fn installed_font_family(&self, family: &str) -> Option<&str> {
-        self.available_fonts
+        self.available_fonts()
             .iter()
             .find(|name| name.as_str() == family)
             .or_else(|| {
-                self.available_fonts
+                self.available_fonts()
                     .iter()
                     .find(|name| name.eq_ignore_ascii_case(family))
             })
@@ -1284,7 +1300,7 @@ impl Model {
         let family = self
             .configured_font_family()
             .unwrap_or(theme::DEFAULT_FONT_FAMILY);
-        if self.available_fonts.is_empty() {
+        if self.available_fonts().is_empty() {
             return family;
         }
         self.installed_font_family(family)
@@ -1294,7 +1310,7 @@ impl Model {
 
     pub fn unavailable_font_family(&self) -> Option<&str> {
         self.configured_font_family().filter(|family| {
-            !self.available_fonts.is_empty() && self.installed_font_family(family).is_none()
+            !self.available_fonts().is_empty() && self.installed_font_family(family).is_none()
         })
     }
 
@@ -1362,7 +1378,7 @@ impl Model {
     }
 
     fn refresh_item_from_dictionary(&mut self, game: GameVersion) {
-        if let Some((catalog, _)) = &self.dictionary
+        if let Some(catalog) = &self.dictionary
             && let Some(selection) = &mut self.item
             && selection.item.game == game
             && !selection.item.raw_text.is_empty()
@@ -1396,7 +1412,7 @@ impl Model {
             let catalog = self
                 .dictionary
                 .as_ref()
-                .map(|(catalog, _)| catalog.as_ref());
+                .map(|catalog| catalog.as_ref() as &dyn CatalogView);
             let mut selection = ItemSelection::new(item, catalog);
             if self.settings.auto_select_key_mods {
                 selection.select_key_mods(catalog);
@@ -1623,7 +1639,7 @@ impl Model {
                 return ClipboardLoad::Ignored;
             }
         }
-        let Some((catalog, _)) = &self.dictionary else {
+        let Some(catalog) = &self.dictionary else {
             if self.jobs.is_some() {
                 self.clipboard_pending = Some((text, Some(game), automatic));
                 return ClipboardLoad::New;
@@ -1819,14 +1835,14 @@ impl Model {
             Some(ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare)
         ) {
             if let Some(id) = &query.item_identity
-                && let Some((catalog, _)) = &self.dictionary
-                && let Some(base) = catalog.items.iter().find(|item| {
+                && let Some(catalog) = &self.dictionary
+                && let Some(base) = catalog.items().find(|item| {
                     item.game == query.game
                         && item.id == *id
                         && item.kind == faustx_data::ItemKind::BaseType
                 })
             {
-                return bilingual_name(Some(&base.name), &entry.title, self.locale);
+                return bilingual_name(Some(&base.name.to_owned()), &entry.title, self.locale);
             }
             if let Some(base) = &query.base_type
                 && !entry.title.contains(" / ")
@@ -1853,7 +1869,7 @@ impl Model {
         let catalog = self
             .dictionary
             .as_ref()
-            .map(|(catalog, _)| catalog.as_ref());
+            .map(|catalog| catalog.as_ref() as &dyn CatalogView);
         self.item = if search.query.raw_official_payload.is_some() {
             None
         } else if let Some(snapshot) = search.appraisal.take() {
@@ -1901,7 +1917,7 @@ impl Model {
         if let Some(prices) = &self.prices {
             return prices.official_trade_url.clone();
         }
-        if let Some((catalog, _)) = &self.dictionary
+        if let Some(catalog) = &self.dictionary
             && let Some(search) = self.current_search()
         {
             return search
@@ -1960,7 +1976,7 @@ impl Model {
     }
 
     pub fn import_official_clipboard(&mut self, result: Result<Option<String>, String>) {
-        let Some((catalog, _)) = &self.dictionary else {
+        let Some(catalog) = &self.dictionary else {
             return;
         };
         let text = match result {
@@ -2359,6 +2375,31 @@ fn conditions_changed() -> Message {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn caches_installed_fonts_on_first_use_even_if_empty() {
+        let mut model = Model::new(None, None);
+        let calls = std::cell::Cell::new(0);
+        assert!(model.available_fonts.is_none());
+        assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
+        assert_eq!(calls.get(), 0);
+
+        model.load_available_fonts(|| {
+            calls.set(calls.get() + 1);
+            vec!["Segoe UI".into(), "Meiryo UI".into(), "Segoe UI".into()]
+        });
+        model.load_available_fonts(|| {
+            calls.set(calls.get() + 1);
+            Vec::new()
+        });
+        assert_eq!(model.available_fonts(), ["Meiryo UI", "Segoe UI"]);
+        assert_eq!(calls.get(), 1);
+
+        let mut empty = Model::new(None, None);
+        empty.load_available_fonts(Vec::new);
+        empty.load_available_fonts(|| vec!["Meiryo UI".into()]);
+        assert_eq!(empty.available_fonts, Some(Vec::new()));
+    }
+
+    #[test]
     fn typography_resolves_settings_theme_and_installed_fallbacks() {
         let mut model = Model::new(None, None);
         assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
@@ -2367,14 +2408,16 @@ mod tests {
         let choice = &mut model.themes.choices[0];
         choice.font_family = Some("meiryo ui".into());
         choice.font_size = Some(18);
-        model.available_fonts = [
-            "Meiryo UI",
-            "MEIRYO UI",
-            "Segoe UI",
-            theme::DEFAULT_FONT_FAMILY,
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        model.available_fonts = Some(
+            [
+                "Meiryo UI",
+                "MEIRYO UI",
+                "Segoe UI",
+                theme::DEFAULT_FONT_FAMILY,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
         assert_eq!(model.configured_font_family(), Some("meiryo ui"));
         assert_eq!(model.resolved_font_family(), "Meiryo UI");
         assert_eq!(model.resolved_font_size(), 18);
@@ -2388,6 +2431,8 @@ mod tests {
         assert_eq!(model.resolved_font_family(), theme::DEFAULT_FONT_FAMILY);
         model
             .available_fonts
+            .as_mut()
+            .unwrap()
             .retain(|name| name != theme::DEFAULT_FONT_FAMILY);
         assert_eq!(model.resolved_font_family(), ".SystemUIFont");
 
@@ -2395,9 +2440,13 @@ mod tests {
         model.select_font_size(None);
         assert_eq!(model.unavailable_font_family(), None);
         assert_eq!(model.resolved_font_size(), 18);
-        model.available_fonts.retain(|name| name == "Segoe UI");
+        model
+            .available_fonts
+            .as_mut()
+            .unwrap()
+            .retain(|name| name == "Segoe UI");
         assert_eq!(model.unavailable_font_family(), Some("meiryo ui"));
-        model.available_fonts.clear();
+        model.available_fonts.as_mut().unwrap().clear();
         assert_eq!(model.unavailable_font_family(), None);
         assert_eq!(model.resolved_font_family(), "meiryo ui");
     }
@@ -4443,7 +4492,7 @@ mod tests {
             let catalog = model
                 .dictionary
                 .as_ref()
-                .map(|(catalog, _)| catalog.as_ref());
+                .map(|catalog| catalog.as_ref() as &dyn CatalogView);
             assert_eq!(
                 ItemSelection::from_snapshot(replayed.appraisal.unwrap(), catalog).query(),
                 original

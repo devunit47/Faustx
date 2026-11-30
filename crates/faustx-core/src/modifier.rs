@@ -1,4 +1,4 @@
-use faustx_data::{Catalog, StatEntry, normalize};
+use faustx_data::{CatalogView, StatRef, normalize};
 
 use crate::model::{AffixKind, GameVersion, Locale, ParsedItem, ParsedModifier, StatKind};
 
@@ -23,18 +23,17 @@ pub(super) struct ModifierMatcher<'a> {
 }
 
 struct PreparedStat<'a> {
-    entry: &'a StatEntry,
+    entry: StatRef<'a>,
     template: String,
     lines: usize,
     placeholders: usize,
 }
 
 impl<'a> ModifierMatcher<'a> {
-    pub(super) fn new(item: &ParsedItem, catalog: &'a Catalog) -> Self {
+    pub(super) fn new(item: &ParsedItem, catalog: &'a dyn CatalogView) -> Self {
         let mut max_lines = 1;
         let stats = catalog
-            .stats
-            .iter()
+            .stats()
             .filter(|entry| entry.game == item.game && entry.kind != StatKind::Pseudo)
             .filter_map(|entry| {
                 let raw = entry.template.get(item.source_locale);
@@ -142,10 +141,10 @@ pub(super) fn parse_modifiers(
             stat_id: resolved
                 .as_ref()
                 .filter(|result| result.ids.len() == 1)
-                .map(|result| result.entry.stat_id.clone()),
+                .map(|result| result.entry.stat_id.to_owned()),
             matched_template: resolved
                 .as_ref()
-                .map(|result| result.entry.template.clone()),
+                .map(|result| result.entry.template.to_owned()),
             is_local: resolved.as_ref().is_some_and(|result| result.local),
             ambiguous_stat_ids: resolved
                 .filter(|result| result.ids.len() > 1)
@@ -354,7 +353,7 @@ enum MatchMode {
 }
 
 struct Resolution<'a> {
-    entry: &'a StatEntry,
+    entry: StatRef<'a>,
     ids: Vec<&'a str>,
     numbers: Vec<Number>,
     lines: usize,
@@ -407,7 +406,7 @@ fn resolve<'a>(
         if score < best_score {
             continue;
         }
-        let id = stat.entry.stat_id.as_str();
+        let id = stat.entry.stat_id;
         if score > best_score {
             best = Some(Resolution {
                 entry: stat.entry,
@@ -503,7 +502,7 @@ fn without_locality_marker(text: &str) -> &str {
     locality_marker(text).map_or(text, |(text, _)| text)
 }
 
-fn stat_locality(entry: &StatEntry, item: &ParsedItem) -> Option<bool> {
+fn stat_locality(entry: StatRef<'_>, item: &ParsedItem) -> Option<bool> {
     let local_suffix = entry
         .template
         .en
@@ -547,10 +546,7 @@ fn stat_locality(entry: &StatEntry, item: &ParsedItem) -> Option<bool> {
                 .is_some_and(|tail| tail.starts_with('.'))
     };
     let local = if !entry.local_categories.is_empty() {
-        entry
-            .local_categories
-            .iter()
-            .any(|local| is_category(local))
+        entry.local_categories.iter().any(&is_category)
     } else if family.is_empty() {
         return Some(local_suffix);
     } else {

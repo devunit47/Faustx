@@ -1,5 +1,5 @@
 use faustx_core::{ReferencePrice, ReferenceSource, exchange::PriceTrend};
-use faustx_data::{CurrencyEntry, GameVersion, Locale, LookupKind, LookupRequest};
+use faustx_data::{CurrencyRef, GameVersion, Locale, LookupKind, LookupRequest};
 use gpui_kit::{
     Context, Div, InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Window,
@@ -265,13 +265,13 @@ impl Overlay {
     fn currency_candidate(
         &self,
         model: &Model,
-        entry: &CurrencyEntry,
+        entry: CurrencyRef<'_>,
         cx: &Context<Self>,
     ) -> Button {
-        let id: SharedString = entry.id.clone().into();
+        let id: SharedString = entry.id.to_owned().into();
         let game = entry.game;
         let names = if entry.name.ja == entry.name.en || entry.name.ja.is_empty() {
-            entry.name.en.clone()
+            entry.name.en.to_owned()
         } else {
             format!("{} / {}", entry.name.ja, entry.name.en)
         };
@@ -279,7 +279,7 @@ impl Overlay {
             .small()
             .accessibility_label(names.clone())
             .highlight_selected(self.currency_registration.selected.as_deref() == Some(id.as_ref()))
-            .child(currency_icon_sized(model, game, &entry.name.en, None, 18.))
+            .child(currency_icon_sized(model, game, entry.name.en, None, 18.))
             .child(div().min_w_0().truncate().child(names))
             .on_click(cx.listener(move |overlay, _, _, cx| {
                 if !overlay.is_composing(Field::WatchCurrency)
@@ -333,13 +333,13 @@ fn watch_pair_error(error: WatchPairError, locale: Locale) -> &'static str {
     }
 }
 
-fn currency_candidates<'a>(model: &'a Model, query: &str) -> (Vec<&'a CurrencyEntry>, usize) {
+fn currency_candidates<'a>(model: &'a Model, query: &str) -> (Vec<CurrencyRef<'a>>, usize) {
     let query = query.trim();
     if query.is_empty() {
         return (Vec::new(), 0);
     }
     let game = model.market.game;
-    let Some((_, index)) = &model.dictionary else {
+    let Some(index) = &model.dictionary else {
         return (Vec::new(), 0);
     };
     let (hits, count) = index.lookup_with_count(&LookupRequest {
@@ -355,10 +355,10 @@ fn currency_candidates<'a>(model: &'a Model, query: &str) -> (Vec<&'a CurrencyEn
     (entries, count)
 }
 
-fn currency_name(entry: &CurrencyEntry, locale: Locale) -> &str {
+fn currency_name(entry: CurrencyRef<'_>, locale: Locale) -> &str {
     let label = entry.name.get(locale);
     if label.is_empty() {
-        &entry.name.en
+        entry.name.en
     } else {
         label
     }
@@ -380,7 +380,7 @@ fn rate_row(model: &Model, pair: &WatchedCurrencyRate, index: usize, cx: &Contex
     let locale = model.locale;
     let entry = model.watch_currency_entry(&pair.from_id);
     let price = model.watched_rate_price(&pair.from_id);
-    let en = entry.map_or(pair.from_id.as_str(), |entry| entry.name.en.as_str());
+    let en = entry.map_or(pair.from_id.as_str(), |entry| entry.name.en);
     let name = entry.map_or(en, |entry| currency_name(entry, locale));
     let label = tr(locale, "登録を削除", "Remove currency pair");
     let delete = pair.clone();

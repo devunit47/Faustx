@@ -1,11 +1,11 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use faustx_core::CoreService;
 use faustx_core::http::{HttpTransport, UreqTransport};
-use faustx_data::Catalog;
+use faustx_data::CompiledCatalog;
 use serde_json::{Value, json};
 
 mod tools;
@@ -40,13 +40,12 @@ impl McpServer {
         transport: Arc<dyn HttpTransport>,
     ) -> io::Result<Self> {
         let data_dir = data_dir.into();
-        let catalog = match File::open(data_dir.join("catalog.json")) {
-            Ok(file) => Catalog::read_json(io::BufReader::new(file))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Catalog::builtin_seed(),
-            Err(error) => return Err(error),
-        };
-        let core =
-            CoreService::with_transport(catalog, transport, Some(data_dir.join("exchange-cache")));
+        let catalog = CompiledCatalog::load_or_build(&data_dir)?;
+        let core = CoreService::with_compiled_catalog(
+            catalog,
+            transport,
+            Some(data_dir.join("exchange-cache")),
+        );
         Ok(Self { core, data_dir })
     }
 

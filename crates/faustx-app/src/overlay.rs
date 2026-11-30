@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use faustx_data::{Catalog, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
+use faustx_data::{CatalogView, GameVersion, Locale, LookupHit, LookupKind, LookupRequest};
 use faustx_win32::{Command, MemoryUsage, OverlayWindow};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{
@@ -459,7 +459,9 @@ impl Overlay {
         if tab == Tab::Whispers && self.model.read(cx).data_dir.is_some() {
             self.client_log_candidates = Some(workflow::client_log_candidates());
         }
-        if tab != Tab::Settings {
+        if tab == Tab::Settings {
+            crate::desktop::ensure_font_names(&self.model, cx);
+        } else {
             self.return_tab = tab;
         }
         let was_exchange = self.tab == Tab::Exchange;
@@ -1125,8 +1127,8 @@ impl Overlay {
         let locale = model.locale;
         let query = self.value(Field::Lookup);
         let palette = active_palette(model);
-        let results = model.dictionary.as_ref().map(|(catalog, index)| {
-            let (hits, count) = index.lookup_with_count(&LookupRequest {
+        let results = model.dictionary.as_ref().map(|catalog| {
+            let (hits, count) = catalog.lookup_with_count(&LookupRequest {
                 query: query.to_string(),
                 game: Some(model.market.game),
                 kind: self.lookup_kind,
@@ -1183,7 +1185,7 @@ impl Overlay {
 
     fn lookup_results(
         &self,
-        catalog: &Catalog,
+        catalog: &dyn CatalogView,
         hits: Vec<LookupHit>,
         model: &Model,
         cx: &Context<Self>,
@@ -1367,7 +1369,7 @@ fn lookup_columns(row: Div, kind: Div, ja: Div, en: Div, detail: Div, actions: D
 }
 
 fn lookup_row(
-    catalog: &Catalog,
+    catalog: &dyn CatalogView,
     hit: &LookupHit,
     locale: Locale,
     palette: theme::Palette,
@@ -1378,10 +1380,9 @@ fn lookup_row(
         LookupKind::Item => (
             tr(locale, "アイテム", "Item"),
             catalog
-                .items
-                .iter()
+                .items()
                 .find(|entry| entry.game == hit.game && entry.id == hit.id)
-                .map(|entry| entry.category.as_str()),
+                .map(|entry| entry.category),
         ),
         LookupKind::Stat => ("Mod", hit.id.split_once('.').map(|(kind, _)| kind)),
         LookupKind::Currency => (tr(locale, "通貨", "Currency"), Some(hit.id.as_str())),

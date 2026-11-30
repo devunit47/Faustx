@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Catalog, GameVersion, LocalizedText};
+use crate::{Catalog, GameVersion, LocalizedText, TextRef};
 
 /// Folds ASCII case, width variants, Japanese kana voicing and whitespace.
 #[must_use]
@@ -89,6 +89,23 @@ pub struct CrossLocaleIndex {
     entries: Vec<IndexedEntry>,
 }
 
+/// Ranked bilingual lookup shared by the editable and compiled catalog paths.
+pub trait LookupIndex {
+    fn lookup(&self, request: &LookupRequest) -> Vec<LookupHit>;
+}
+
+impl LookupIndex for CrossLocaleIndex {
+    fn lookup(&self, request: &LookupRequest) -> Vec<LookupHit> {
+        self.lookup(request)
+    }
+}
+
+impl LookupIndex for crate::CompiledCatalog {
+    fn lookup(&self, request: &LookupRequest) -> Vec<LookupHit> {
+        self.lookup(request)
+    }
+}
+
 impl CrossLocaleIndex {
     #[must_use]
     pub fn new(catalog: &Catalog) -> Self {
@@ -140,34 +157,47 @@ impl CrossLocaleIndex {
     /// Returns the ranked results and the total number of matches before the display limit.
     #[must_use]
     pub fn lookup_with_count(&self, request: &LookupRequest) -> (Vec<LookupHit>, usize) {
-        let query = normalize(&request.query);
-        if query.is_empty() {
-            return (Vec::new(), 0);
-        }
-        let terms: Vec<_> = query.split_whitespace().collect();
-        let mut hits: Vec<_> = self
+        let entries = self
             .entries
             .iter()
             .filter(|entry| request.game.is_none_or(|game| entry.result.game == game))
             .filter(|entry| request.kind.is_none_or(|kind| entry.result.kind == kind))
-            .filter_map(|entry| {
-                let score = entry.score(&query, &terms);
-                (score > 0).then_some((score, &entry.result))
-            })
-            .collect();
-        // Stable ordering preserves catalog order for equal scores.
-        hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        let total = hits.len();
-        let results = hits
-            .into_iter()
-            .take(request.limit.unwrap_or(20))
-            .map(|(score, result)| LookupHit {
-                score,
-                ..result.clone()
-            })
-            .collect();
-        (results, total)
+            .map(|entry| (&entry.result, entry.keys.iter().map(String::as_str)));
+        lookup_ranked(request, entries, |score, result| LookupHit {
+            score,
+            ..result.clone()
+        })
     }
+}
+
+pub(crate) fn lookup_ranked<'a, T, K>(
+    request: &LookupRequest,
+    entries: impl Iterator<Item = (T, K)>,
+    hit: impl Fn(u16, T) -> LookupHit,
+) -> (Vec<LookupHit>, usize)
+where
+    K: Iterator<Item = &'a str> + Clone,
+{
+    let query = normalize(&request.query);
+    if query.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let terms: Vec<_> = query.split_whitespace().collect();
+    let mut hits: Vec<_> = entries
+        .filter_map(|(entry, keys)| {
+            let score = score(&keys, &query, &terms);
+            (score > 0).then_some((score, entry))
+        })
+        .collect();
+    // Stable ordering preserves catalog order for equal scores.
+    hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let total = hits.len();
+    let results = hits
+        .into_iter()
+        .take(request.limit.unwrap_or(20))
+        .map(|(score, entry)| hit(score, entry))
+        .collect();
+    (results, total)
 }
 
 fn indexed<'a>(
@@ -177,14 +207,7 @@ fn indexed<'a>(
     text: &'a LocalizedText,
     keys: impl Iterator<Item = &'a str>,
 ) -> IndexedEntry {
-    let mut keys: Vec<_> = [text.en.as_str(), text.ja.as_str()]
-        .into_iter()
-        .chain(keys)
-        .map(normalize)
-        .filter(|key| !key.is_empty())
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
+    let keys = normalized_keys(text.into(), keys);
     IndexedEntry {
         result: LookupHit {
             game,
@@ -197,32 +220,45 @@ fn indexed<'a>(
     }
 }
 
-impl IndexedEntry {
-    fn score(&self, query: &str, terms: &[&str]) -> u16 {
-        if self.keys.iter().any(|key| key == query) {
-            100
-        } else if self.keys.iter().any(|key| key.starts_with(query)) {
-            80
-        } else if self.keys.iter().any(|key| key.contains(query)) {
-            60
-        } else if terms.len() > 1
-            && terms.iter().all(|term| {
-                self.keys.iter().any(|key| {
-                    if term.is_ascii() {
-                        key.split_whitespace().any(|word| {
-                            word.trim_start_matches(|ch: char| ch.is_ascii_punctuation())
-                                .starts_with(term)
-                        })
-                    } else {
-                        key.contains(term)
-                    }
-                })
+pub(crate) fn normalized_keys<'a>(
+    text: TextRef<'a>,
+    extra: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut keys: Vec<_> = [text.en, text.ja]
+        .into_iter()
+        .chain(extra)
+        .map(normalize)
+        .filter(|key| !key.is_empty())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+fn score<'a>(keys: &(impl Iterator<Item = &'a str> + Clone), query: &str, terms: &[&str]) -> u16 {
+    if keys.clone().any(|key| key == query) {
+        100
+    } else if keys.clone().any(|key| key.starts_with(query)) {
+        80
+    } else if keys.clone().any(|key| key.contains(query)) {
+        60
+    } else if terms.len() > 1
+        && terms.iter().all(|term| {
+            keys.clone().any(|key| {
+                if term.is_ascii() {
+                    key.split_whitespace().any(|word| {
+                        word.trim_start_matches(|ch: char| ch.is_ascii_punctuation())
+                            .starts_with(term)
+                    })
+                } else {
+                    key.contains(term)
+                }
             })
-        {
-            40
-        } else {
-            0
-        }
+        })
+    {
+        40
+    } else {
+        0
     }
 }
 

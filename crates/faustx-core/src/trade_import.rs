@@ -1,4 +1,4 @@
-use faustx_data::{Catalog, normalize};
+use faustx_data::{CatalogView, normalize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -28,7 +28,7 @@ pub fn parse_trade_import(
     input: &str,
     fallback_game: GameVersion,
     locale: Locale,
-    catalog: &Catalog,
+    catalog: &dyn CatalogView,
 ) -> Result<ImportedTrade, &'static str> {
     let input = input.trim().trim_start_matches('\u{feff}').trim_start();
     let (game, league, text) = if input.contains("://") && !input.starts_with(['{', '[']) {
@@ -166,28 +166,31 @@ pub(crate) fn selector(value: &Value) -> Option<&str> {
         .filter(|text| !text.trim().is_empty())
 }
 
-fn initial_title(query: &Value, game: GameVersion, locale: Locale, catalog: &Catalog) -> String {
+fn initial_title(
+    query: &Value,
+    game: GameVersion,
+    locale: Locale,
+    catalog: &dyn CatalogView,
+) -> String {
     if let Some(text) = selector(&query["name"]).or_else(|| selector(&query["type"])) {
         let key = normalize(text);
         return catalog
-            .items
-            .iter()
+            .items()
             .filter(|entry| entry.game == game)
-            .map(|entry| &entry.name)
+            .map(|entry| entry.name)
             .chain(
                 catalog
-                    .currencies
-                    .iter()
+                    .currencies()
                     .filter(|entry| entry.game == game)
-                    .map(|entry| &entry.name),
+                    .map(|entry| entry.name),
             )
-            .find(|name| normalize(&name.en) == key || normalize(&name.ja) == key)
+            .find(|name| normalize(name.en) == key || normalize(name.ja) == key)
             .map(|name| match locale {
-                Locale::Ja => &name.ja,
-                Locale::En => &name.en,
+                Locale::Ja => name.ja,
+                Locale::En => name.en,
             })
             .filter(|name| !name.trim().is_empty())
-            .map_or_else(|| text.to_owned(), String::clone);
+            .map_or_else(|| text.to_owned(), str::to_owned);
     }
     let category = selector(&query["filters"]["type_filters"]["filters"]["category"])
         .or_else(|| selector(&query["category"]));
@@ -209,6 +212,7 @@ fn initial_title(query: &Value, game: GameVersion, locale: Locale, catalog: &Cat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use faustx_data::Catalog;
     use crate::query::official_trade_query_url;
 
     #[test]

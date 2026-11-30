@@ -1127,7 +1127,7 @@ impl Overlay {
                             .highlight_selected(model.settings.font_family.is_none()),
                     )
                     .children(QUICK_FONTS.into_iter().filter_map(|family| {
-                        let family = if model.available_fonts.is_empty() {
+                        let family = if model.available_fonts().is_empty() {
                             family
                         } else {
                             model.installed_font_family(family)?
@@ -1176,7 +1176,7 @@ impl Overlay {
                 panel.child(
                     div().flex().flex_wrap().gap_1().children(
                         model
-                            .available_fonts
+                            .available_fonts()
                             .iter()
                             .filter(|family| family.to_lowercase().contains(&query))
                             .take(12)

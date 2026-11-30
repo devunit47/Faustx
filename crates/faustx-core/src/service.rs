@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use faustx_data::{
-    Catalog, CrossLocaleIndex, CurrencyEntry, ImportReport, ItemEntry, ItemKind, LookupKind,
-    builtin_currency_icon, normalize,
+    Catalog, CatalogView, CompiledCatalog, CurrencyRef, ImportReport, ItemKind, ItemRef,
+    LookupKind, builtin_currency_icon, normalize,
 };
 pub use faustx_data::{LookupHit, LookupRequest};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ use crate::saved_trade::{
 };
 use crate::trade_client::{
     OfficialTradeData, PriceCheckResult, PriceListing, TradeClient, TradeClientError, TradeLeague,
+    compile_catalog,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -78,11 +79,10 @@ fn reference_item_categories(item: &ParsedItem) -> &'static [&'static str] {
     }
 }
 
-fn reference_currency_types(entry: &CurrencyEntry) -> &'static [&'static str] {
+fn reference_currency_types(entry: CurrencyRef<'_>) -> &'static [&'static str] {
     entry
         .category
-        .as_deref()
-        .and_then(|group| static_group_types(entry.game, group, &normalize(&entry.name.en)))
+        .and_then(|group| static_group_types(entry.game, group, &normalize(entry.name.en)))
         .unwrap_or_else(|| currency_types(entry.game))
 }
 
@@ -196,9 +196,9 @@ pub struct PriceCheckRequest {
 /// Finds unique names that can be revealed by identifying this base.
 #[must_use]
 pub fn unidentified_unique_candidates<'a>(
-    catalog: &'a Catalog,
+    catalog: &'a dyn CatalogView,
     item: &ParsedItem,
-) -> Vec<&'a ItemEntry> {
+) -> Vec<ItemRef<'a>> {
     let copied_base = normalize(&item.base_type);
     if !item.is_unidentified_unique() || copied_base.is_empty() {
         return Vec::new();
@@ -207,29 +207,27 @@ pub fn unidentified_unique_candidates<'a>(
         Some(copied_base.clone())
     } else {
         catalog
-            .items
-            .iter()
+            .items()
             .filter(|entry| entry.game == item.game)
             .find_map(|entry| {
                 let base = match entry.kind {
-                    ItemKind::BaseType => &entry.name,
-                    ItemKind::Unique => entry.base_type.as_ref()?,
+                    ItemKind::BaseType => entry.name,
+                    ItemKind::Unique => entry.base_type?,
                     _ => return None,
                 };
-                (normalize(&base.ja) == copied_base && !base.en.is_empty())
-                    .then(|| normalize(&base.en))
+                (normalize(base.ja) == copied_base && !base.en.is_empty())
+                    .then(|| normalize(base.en))
             })
     };
     let mut candidates: Vec<_> = catalog
-        .items
-        .iter()
+        .items()
         .filter(|entry| {
             entry.game == item.game
                 && entry.kind == ItemKind::Unique
                 && entry.base_type.as_ref().is_some_and(|base| {
                     english_base
                         .as_ref()
-                        .is_some_and(|english| normalize(&base.en) == *english)
+                        .is_some_and(|english| normalize(base.en) == *english)
                         || normalize(base.get(item.source_locale)) == copied_base
                 })
         })
@@ -237,7 +235,7 @@ pub fn unidentified_unique_candidates<'a>(
     candidates.sort_by(|a, b| {
         a.name
             .en
-            .cmp(&b.name.en)
+            .cmp(b.name.en)
             .then_with(|| a.name.ja.is_empty().cmp(&b.name.ja.is_empty()))
     });
     candidates.dedup_by(|a, b| a.name.en == b.name.en);
@@ -246,8 +244,7 @@ pub fn unidentified_unique_candidates<'a>(
 
 #[derive(Debug)]
 pub struct CoreService {
-    catalog: Arc<Catalog>,
-    lookup: Arc<CrossLocaleIndex>,
+    catalog: Arc<CompiledCatalog>,
     exchange: ExchangeEngine,
     snapshots: HashMap<MarketScope, ExchangeSnapshot>,
     trade: TradeClient,
@@ -264,25 +261,38 @@ impl Default for CoreService {
 }
 
 impl CoreService {
+    /// # Panics
+    /// Panics if the supplied catalog cannot be represented in the compiled format.
     #[must_use]
     pub fn new(catalog: Catalog) -> Self {
         Self::with_transport(catalog, Arc::new(UreqTransport::default()), None)
     }
 
+    /// # Panics
+    /// Panics if the supplied catalog cannot be represented in the compiled format.
     #[must_use]
     pub fn with_transport(
         catalog: Catalog,
         transport: Arc<dyn HttpTransport>,
         exchange_cache_directory: Option<PathBuf>,
     ) -> Self {
-        let lookup = Arc::new(CrossLocaleIndex::new(&catalog));
+        let compiled = compile_catalog(&catalog);
+        drop(catalog);
+        Self::with_compiled_catalog(compiled, transport, exchange_cache_directory)
+    }
+
+    #[must_use]
+    pub fn with_compiled_catalog(
+        catalog: CompiledCatalog,
+        transport: Arc<dyn HttpTransport>,
+        exchange_cache_directory: Option<PathBuf>,
+    ) -> Self {
         let catalog = Arc::new(catalog);
         Self {
-            trade: TradeClient::new(Arc::clone(&transport), Arc::clone(&catalog)),
+            trade: TradeClient::with_compiled_catalog(Arc::clone(&transport), Arc::clone(&catalog)),
             poe_ninja: PoeNinjaClient::new(Arc::clone(&transport)),
             exchange: ExchangeEngine::new(transport, exchange_cache_directory),
             catalog,
-            lookup,
             snapshots: HashMap::new(),
             saved_trades: SavedTradeStore::default(),
             search_history: SearchHistoryStore::default(),
@@ -291,29 +301,33 @@ impl CoreService {
     }
 
     #[must_use]
-    pub fn catalog(&self) -> &Catalog {
-        &self.catalog
+    pub fn catalog(&self) -> &CompiledCatalog {
+        self.catalog.as_ref()
     }
 
     /// Shares an immutable, matching catalog and index for local UI operations.
     #[must_use]
-    pub fn dictionary(&self) -> (Arc<Catalog>, Arc<CrossLocaleIndex>) {
-        (Arc::clone(&self.catalog), Arc::clone(&self.lookup))
+    pub fn dictionary(&self) -> Arc<CompiledCatalog> {
+        Arc::clone(&self.catalog)
     }
 
     /// Saves the compact catalog with atomic replacement.
     ///
     /// # Errors
     /// Returns an error if serialization or file replacement fails.
-    pub fn save_catalog(&self, path: &Path) -> std::io::Result<()> {
-        let mut bytes = Vec::new();
-        self.catalog.write_json(&mut bytes)?;
-        crate::atomic_file::write(path, &bytes)
+    pub fn save_catalog(&mut self, path: &Path) -> std::io::Result<()> {
+        self.replace_catalog(self.catalog.save(path)?);
+        Ok(())
+    }
+
+    fn replace_catalog(&mut self, catalog: CompiledCatalog) {
+        self.catalog = Arc::new(catalog);
+        self.trade.set_catalog(Arc::clone(&self.catalog));
     }
 
     #[must_use]
     pub fn lookup_cross_locale(&self, request: &LookupRequest) -> Vec<LookupHit> {
-        self.lookup.lookup(request)
+        self.catalog.lookup(request)
     }
 
     /// # Errors
@@ -322,7 +336,7 @@ impl CoreService {
         &self,
         request: &ParseItemRequest,
     ) -> Result<ParsedItem, ParseError> {
-        parse_item_text(&request.text, &self.catalog, request.game_hint)
+        parse_item_text(&request.text, self.catalog.as_ref(), request.game_hint)
     }
 
     #[must_use]
@@ -332,7 +346,7 @@ impl CoreService {
 
     #[must_use]
     pub fn query_from_lookup_hit(&self, hit: &LookupHit) -> Option<TradeQuery> {
-        query_from_lookup_hit(hit, &self.catalog)
+        query_from_lookup_hit(hit, self.catalog.as_ref())
     }
 
     /// Builds the official payload and its browser link locally.
@@ -343,7 +357,7 @@ impl CoreService {
         league: &str,
         locale: Locale,
     ) -> (serde_json::Value, String) {
-        let payload = query.to_official_payload(&self.catalog);
+        let payload = query.to_official_payload(self.catalog.as_ref());
         let url = official_trade_query_url(query.game, locale, league, &payload);
         (payload, url)
     }
@@ -415,7 +429,11 @@ impl CoreService {
                         )
                     })?;
                 Some(RelatedReferencePrice {
-                    localized_name: Self::reference_labels(&self.lookup, market.game, &quote.name),
+                    localized_name: Self::reference_labels(
+                        self.catalog.as_ref(),
+                        market.game,
+                        &quote.name,
+                    ),
                     name: quote.name,
                     base_amount: quote.base_amount,
                     base_currency: quote.base_currency,
@@ -454,8 +472,7 @@ impl CoreService {
     ) -> Result<ReferencePrice, ReferenceError> {
         let entry = self
             .catalog
-            .currencies
-            .iter()
+            .currencies()
             .find(|entry| entry.game == market.game && entry.id == currency_id)
             .ok_or(ReferenceError::Unavailable)?;
         let mut price = if let Some(price) = self.local_reference_price(market, currency_id, true) {
@@ -463,7 +480,7 @@ impl CoreService {
         } else {
             self.poe_ninja.lookup(
                 market,
-                &entry.name.en,
+                entry.name.en,
                 reference_currency_types(entry),
                 None,
                 None,
@@ -502,28 +519,29 @@ impl CoreService {
         item: &ParsedItem,
         mut offline: bool,
     ) -> Result<ReferencePriceResult, ReferenceError> {
-        let unidentified_candidates: Vec<_> = unidentified_unique_candidates(&self.catalog, item)
-            .into_iter()
-            .take(4)
-            .map(|entry| {
-                let categories = match market.game {
-                    GameVersion::Poe1 => unique_types(&entry.category),
-                    GameVersion::Poe2 => poe2_unique_types(&entry.category),
-                };
-                let base = entry.base_type.as_ref().map(|base| base.en.as_str());
-                let price = self.poe_ninja.lookup_best_effort(
-                    market,
-                    &entry.name.en,
-                    categories,
-                    base,
-                    &mut offline,
-                );
-                UnidentifiedCandidate {
-                    name: entry.name.clone(),
-                    price,
-                }
-            })
-            .collect();
+        let unidentified_candidates: Vec<_> =
+            unidentified_unique_candidates(self.catalog.as_ref(), item)
+                .into_iter()
+                .take(4)
+                .map(|entry| {
+                    let categories = match market.game {
+                        GameVersion::Poe1 => unique_types(entry.category),
+                        GameVersion::Poe2 => poe2_unique_types(entry.category),
+                    };
+                    let base = entry.base_type.as_ref().map(|base| base.en);
+                    let price = self.poe_ninja.lookup_best_effort(
+                        market,
+                        entry.name.en,
+                        categories,
+                        base,
+                        &mut offline,
+                    );
+                    UnidentifiedCandidate {
+                        name: entry.name.to_owned(),
+                        price,
+                    }
+                })
+                .collect();
         if unidentified_candidates.is_empty() {
             Err(ReferenceError::Unavailable)
         } else {
@@ -566,7 +584,7 @@ impl CoreService {
                 .map(|name| name.en.as_str())
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| {
-                    Self::reference_name(&self.catalog, &self.lookup, market.game, name).0
+                    Self::reference_name(self.catalog.as_ref(), market.game, name).0
                 });
             if market.game == GameVersion::Poe2
                 && english.starts_with("Uncut ")
@@ -583,13 +601,12 @@ impl CoreService {
             let base_type = (item.rarity == ItemRarity::Unique)
                 .then(|| {
                     self.catalog
-                        .items
-                        .iter()
+                        .items()
                         .find(|entry| {
                             entry.game == market.game
-                                && Some(entry.id.as_str()) == item.item_identity.as_deref()
+                                && Some(entry.id) == item.item_identity.as_deref()
                         })
-                        .and_then(|entry| entry.base_type.as_ref().map(|base| base.en.as_str()))
+                        .and_then(|entry| entry.base_type.as_ref().map(|base| base.en))
                         .or_else(|| {
                             (item.source_locale == Locale::En && item.name != item.base_type)
                                 .then_some(item.base_type.as_str())
@@ -599,7 +616,7 @@ impl CoreService {
             (english, categories, base_type)
         } else {
             let (english, categories) =
-                Self::reference_name(&self.catalog, &self.lookup, market.game, name);
+                Self::reference_name(self.catalog.as_ref(), market.game, name);
             (english, categories, None)
         };
         self.poe_ninja
@@ -621,7 +638,7 @@ impl CoreService {
             custom: Some(&self.custom_rates),
         };
         let (id, entry, base_amount, custom) = rates
-            .valuation_quote(&self.catalog, &self.lookup, name)
+            .valuation_quote(self.catalog.as_ref(), self.catalog.as_ref(), name)
             .ok()?;
         let note = custom
             .then(|| {
@@ -629,14 +646,18 @@ impl CoreService {
                     .get_rate(market.game, &market.league, id)
                     .or_else(|| {
                         self.custom_rates
-                            .get_rate(market.game, &market.league, &entry?.id)
+                            .get_rate(market.game, &market.league, entry?.id)
                     })
                     .map(|rate| rate.note.clone())
                     .filter(|note| !note.is_empty())
             })
             .flatten();
         let divine_amount = rates
-            .valuation_quote(&self.catalog, &self.lookup, DIVINE_METADATA)
+            .valuation_quote(
+                self.catalog.as_ref(),
+                self.catalog.as_ref(),
+                DIVINE_METADATA,
+            )
             .ok()
             .map(|(_, _, divine, _)| base_amount / divine)
             .filter(|value| positive(*value));
@@ -648,9 +669,7 @@ impl CoreService {
             return None;
         }
         Some(ReferencePrice {
-            name: entry
-                .map_or(name, |entry| entry.name.en.as_str())
-                .to_owned(),
+            name: entry.map_or(name, |entry| entry.name.en).to_owned(),
             source: if custom || base_with_custom_divine {
                 ReferenceSource::CustomRate
             } else {
@@ -665,10 +684,9 @@ impl CoreService {
             icon_url: entry.and_then(|entry| {
                 entry
                     .icon_path
-                    .as_deref()
                     .and_then(crate::icon_cache::official_icon_url)
                     .or_else(|| {
-                        builtin_currency_icon(market.game, &entry.id)
+                        builtin_currency_icon(market.game, entry.id)
                             .and_then(crate::icon_cache::official_icon_url)
                     })
             }),
@@ -679,12 +697,11 @@ impl CoreService {
     }
 
     fn reference_name<'a>(
-        catalog: &'a Catalog,
-        lookup: &CrossLocaleIndex,
+        catalog: &'a CompiledCatalog,
         game: GameVersion,
         name: &'a str,
     ) -> (&'a str, &'static [&'static str]) {
-        let hits = lookup.lookup(&LookupRequest {
+        let hits = catalog.lookup(&LookupRequest {
             query: name.to_owned(),
             game: Some(game),
             kind: Some(LookupKind::Currency),
@@ -694,36 +711,35 @@ impl CoreService {
         if let Some(hit) = exact.next()
             && exact.next().is_none()
             && let Some(entry) = catalog
-                .currencies
-                .iter()
+                .currencies()
                 .find(|entry| entry.game == game && entry.id == hit.id)
         {
-            return (&entry.name.en, reference_currency_types(entry));
+            return (entry.name.en, reference_currency_types(entry));
         }
         let normalized = normalize(name);
-        if let Some(entry) = catalog.items.iter().find(|entry| {
+        if let Some(entry) = catalog.items().find(|entry| {
             entry.game == game
                 && entry.kind != ItemKind::BaseType
                 && !entry.name.en.is_empty()
-                && [&entry.name.en, &entry.name.ja]
+                && [entry.name.en, entry.name.ja]
                     .into_iter()
-                    .chain(&entry.aliases)
+                    .chain(entry.aliases.iter())
                     .any(|label| normalize(label) == normalized)
         }) {
             let categories = match (game, entry.kind) {
-                (GameVersion::Poe1, ItemKind::Unique) => unique_types(&entry.category),
+                (GameVersion::Poe1, ItemKind::Unique) => unique_types(entry.category),
                 (GameVersion::Poe1, ItemKind::Gem) => &["SkillGem"],
                 (GameVersion::Poe1, ItemKind::DivinationCard) => &["DivinationCard"],
                 (_, ItemKind::Currency) => currency_types(game),
                 _ => all_types(game),
             };
-            return (&entry.name.en, categories);
+            return (entry.name.en, categories);
         }
         (name, all_types(game))
     }
 
     fn reference_labels(
-        lookup: &CrossLocaleIndex,
+        lookup: &CompiledCatalog,
         game: GameVersion,
         name: &str,
     ) -> Option<crate::LocalizedText> {
@@ -777,7 +793,13 @@ impl CoreService {
             snapshot: self.exchange_snapshot(&request.market),
             custom: Some(&self.custom_rates),
         };
-        bulk::assess(request, &rates, &self.catalog, &self.lookup, |_, _| None)
+        bulk::assess(
+            request,
+            &rates,
+            self.catalog.as_ref(),
+            self.catalog.as_ref(),
+            |_, _| None,
+        )
     }
 
     /// Values a list using custom and official rates, then poe.ninja for missing rows.
@@ -802,11 +824,11 @@ impl CoreService {
         bulk::assess(
             request,
             &rates,
-            &self.catalog,
-            &self.lookup,
+            self.catalog.as_ref(),
+            self.catalog.as_ref(),
             |query, cache_only| {
                 let (name, categories) =
-                    Self::reference_name(&self.catalog, &self.lookup, market.game, query);
+                    Self::reference_name(self.catalog.as_ref(), market.game, query);
                 let quote = client
                     .lookup(market, name, categories, None, None, true)
                     .ok()
@@ -823,7 +845,8 @@ impl CoreService {
                             }
                         }
                     })?;
-                let labels = Self::reference_labels(&self.lookup, market.game, &quote.name);
+                let labels =
+                    Self::reference_labels(self.catalog.as_ref(), market.game, &quote.name);
                 Some((quote, labels))
             },
         )
@@ -839,7 +862,11 @@ impl CoreService {
             custom: None,
         };
         let (id, _) = rates
-            .resolve(&self.catalog, &self.lookup, &request.currency_id)
+            .resolve(
+                self.catalog.as_ref(),
+                self.catalog.as_ref(),
+                &request.currency_id,
+            )
             .ok()?;
         snapshot.price_trend(id)
     }
@@ -857,8 +884,8 @@ impl CoreService {
             custom: Some(&self.custom_rates),
         }
         .convert(
-            &self.catalog,
-            &self.lookup,
+            self.catalog.as_ref(),
+            self.catalog.as_ref(),
             &request.from,
             &request.to,
             request.amount,
@@ -884,19 +911,18 @@ impl CoreService {
         let resolve = |text: &str| {
             let key = normalize(text);
             let matches = |value: &str| normalize(value) == key;
-            let entries = self
-                .catalog
-                .currencies
-                .iter()
-                .filter(|entry| entry.game == market.game);
-            entries
-                .clone()
-                .find(|entry| matches(&entry.id) || matches(&entry.metadata_id))
+            let entries = || {
+                self.catalog
+                    .currencies()
+                    .filter(|entry| entry.game == market.game)
+            };
+            entries()
+                .find(|entry| matches(entry.id) || matches(entry.metadata_id))
                 .or_else(|| {
-                    let mut matches = entries.filter(|entry| {
-                        matches(&entry.name.en)
-                            || matches(&entry.name.ja)
-                            || entry.aliases.iter().any(|alias| matches(alias))
+                    let mut matches = entries().filter(|entry| {
+                        matches(entry.name.en)
+                            || matches(entry.name.ja)
+                            || entry.aliases.iter().any(&matches)
                     });
                     let entry = matches.next()?;
                     matches.next().is_none().then_some(entry)
@@ -910,12 +936,14 @@ impl CoreService {
         {
             return Some(amount);
         }
-        let quote = |text, entry: Option<&CurrencyEntry>| {
-            let id = entry.map_or(text, |entry| entry.id.as_str());
-            if let Ok((_, _, rate, _)) = rates.valuation_quote(&self.catalog, &self.lookup, id) {
+        let quote = |text, entry: Option<CurrencyRef<'_>>| {
+            let id = entry.map_or(text, |entry| entry.id);
+            if let Ok((_, _, rate, _)) =
+                rates.valuation_quote(self.catalog.as_ref(), self.catalog.as_ref(), id)
+            {
                 return Some(rate);
             }
-            let name = entry.map_or(text, |entry| entry.name.en.as_str());
+            let name = entry.map_or(text, |entry| entry.name.en);
             self.poe_ninja.cached_currency_rate(market, name)
         };
         Some(amount * (quote(from, from_entry)? / quote(to, to_entry)?))
@@ -972,12 +1000,27 @@ impl CoreService {
         &mut self,
         data: OfficialTradeData,
     ) -> Result<ImportReport, TradeClientError> {
-        let mut catalog = (*self.catalog).clone();
+        self.merge_and_save_official_trade_data(data, None)
+            .map(|(report, _)| report)
+    }
+
+    /// Imports an official snapshot and optionally persists the two catalog formats.
+    /// A persistence error is reported separately from an import error so the updated
+    /// catalog remains available to the current session.
+    ///
+    /// # Errors
+    /// Returns an error if the snapshot cannot be imported or compiled.
+    pub fn merge_and_save_official_trade_data(
+        &mut self,
+        data: OfficialTradeData,
+        path: Option<&Path>,
+    ) -> Result<(ImportReport, Option<std::io::Error>), TradeClientError> {
+        let mut catalog = self.catalog.to_catalog();
         let report = data.merge(&mut catalog)?;
-        self.lookup = Arc::new(CrossLocaleIndex::new(&catalog));
-        self.catalog = Arc::new(catalog);
-        self.trade.set_catalog(Arc::clone(&self.catalog));
-        Ok(report)
+        let (compiled, warning) =
+            CompiledCatalog::compile_and_save(catalog, path).map_err(TradeClientError::Catalog)?;
+        self.replace_catalog(compiled);
+        Ok((report, warning))
     }
 
     #[must_use]
