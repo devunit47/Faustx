@@ -17,7 +17,6 @@ use faustx_core::{
     AffixKind, CorruptedFilter, EquipmentMetrics, FracturedFilter, GameVersion, ItemRarity,
     ListedWithin, Locale, ParsedItem, ParsedModifier, ReferenceError, ReferencePrice,
     ReferencePriceResult, ReferenceSource, StatKind, TradeStatus, UnidentifiedCandidate,
-    danger_mod::{DangerMod, supports_danger_mods},
     stash_search::{stash_search, stash_search_limit},
     supports_reference_price,
     trade_client::{
@@ -767,34 +766,14 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
-        let registered = model.settings.danger_mods.for_game(selection.item.game);
-        let danger = danger_mods(&selection.item, registered);
-        let warning_count = danger
-            .iter()
-            .flatten()
-            .filter(|(_, marked)| *marked)
-            .count();
-        let danger_for_row = |row| match row {
-            ModRow::Modifier(index) => danger.as_ref()?.get(index),
-            _ => None,
-        };
         let total = selection.rows().count();
-        let mut section = section_card(palette)
-            .child(condition_toolbar(
-                selection,
-                self.roll_layout_check.as_ref(),
-                locale,
-                palette,
-                cx,
-            ))
-            .when(warning_count != 0, |section| {
-                section.child(div().px_2().py_1().text_color(rgb(palette.danger)).child(
-                    match locale {
-                        Locale::Ja => format!("危険 Mod: {warning_count} 件"),
-                        Locale::En => format!("Dangerous mods: {warning_count}"),
-                    },
-                ))
-            });
+        let mut section = section_card(palette).child(condition_toolbar(
+            selection,
+            self.roll_layout_check.as_ref(),
+            locale,
+            palette,
+            cx,
+        ));
         if selection.preset == AppraisalPreset::BaseItem {
             return section.child(
                 hint(
@@ -820,7 +799,7 @@ impl Overlay {
             );
         }
         let hidden_count = selection.hidden_filter_count();
-        if !selection.show_hidden_mods && hidden_count == total && warning_count == 0 {
+        if !selection.show_hidden_mods && hidden_count == total {
             let message = match locale {
                 Locale::Ja => format!("採用されにくい条件が {hidden_count} 件非表示です"),
                 Locale::En => format!("{hidden_count} low-priority filters hidden"),
@@ -848,19 +827,9 @@ impl Overlay {
                     .filter(|(_, modifier)| modifier.kind != StatKind::Implicit)
                     .map(|(index, _)| ModRow::Modifier(index)),
             )
-            .filter(|&row| {
-                selection.is_row_visible(row)
-                    || danger_for_row(row).is_some_and(|(_, marked)| *marked)
-            })
+            .filter(|&row| selection.is_row_visible(row))
         {
-            section = section.child(self.condition_row(
-                selection,
-                row,
-                danger_for_row(row),
-                locale,
-                palette,
-                cx,
-            ));
+            section = section.child(self.condition_row(selection, row, locale, palette, cx));
         }
         section
     }
@@ -869,7 +838,6 @@ impl Overlay {
         &self,
         selection: &ItemSelection,
         row: ModRow,
-        danger: Option<&(DangerMod, bool)>,
         locale: Locale,
         palette: Palette,
         cx: &Context<Self>,
@@ -937,13 +905,9 @@ impl Overlay {
                     model.update_trade_filters(|item| item.set_row_selected(row, *checked));
                 });
             }));
-        let marked = danger.is_some_and(|(_, marked)| *marked);
         table_row(cx)
             .when(selection.row_selected(row), |row| {
                 row.bg(rgb(tint(palette.panel, palette.accent, 11)))
-            })
-            .when(marked, |row| {
-                row.bg(rgb(tint(palette.panel, palette.danger, 24)))
             })
             .child(div().w(px(20.)).flex_shrink_0().child(check))
             .child(
@@ -955,14 +919,10 @@ impl Overlay {
             )
             .child(tier_cell(tier, palette, cx))
             .child(
-                text.when(marked, |text| text.text_color(rgb(palette.danger)))
-                    .flex_1()
+                text.flex_1()
                     .min_w_0()
                     .children(self.roll_slider(selection, row, locale, cx)),
             )
-            .children(danger.map(|(entry, marked)| {
-                danger_mod_button(id.1, selection.item.game, entry, *marked, locale, cx)
-            }))
             .child(self.mod_bounds_controls(row, matched, locale))
     }
 
@@ -3043,53 +3003,6 @@ fn condition_checkbox_label(
             selection.equipment[index].label(locale).to_owned(),
         ),
     }
-}
-
-fn danger_mods(item: &ParsedItem, registered: &[DangerMod]) -> Option<Vec<(DangerMod, bool)>> {
-    supports_danger_mods(item).then(|| {
-        item.modifiers
-            .iter()
-            .map(|modifier| {
-                let entry = DangerMod::from_modifier(modifier);
-                let marked = registered.iter().any(|saved| saved.matches(&entry));
-                (entry, marked)
-            })
-            .collect::<Vec<_>>()
-    })
-}
-
-fn danger_mod_button(
-    index: usize,
-    game: GameVersion,
-    entry: &DangerMod,
-    marked: bool,
-    locale: Locale,
-    cx: &Context<Overlay>,
-) -> Button {
-    let entry = entry.clone();
-    Button::new(("danger-mod", index))
-        .ghost()
-        .small()
-        .label(if marked { "⚠" } else { "!" })
-        .tooltip(if marked {
-            tr(
-                locale,
-                "危険 Mod の登録を解除",
-                "Remove from dangerous mods",
-            )
-        } else {
-            tr(locale, "危険 Mod に登録", "Mark as dangerous")
-        })
-        .on_click(cx.listener(move |overlay, _, _, cx| {
-            overlay.update_model(cx, |model| {
-                let entries = model.settings.danger_mods.for_game_mut(game);
-                if entries.iter().any(|saved| saved.matches(&entry)) {
-                    entries.retain(|saved| !saved.matches(&entry));
-                } else {
-                    entries.push(entry.clone());
-                }
-            });
-        }))
 }
 
 fn attach_listing_actions(

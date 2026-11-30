@@ -831,20 +831,17 @@ impl Overlay {
                     .tooltip(close_label)
                     .on_click(cx.listener(|overlay, _, _, _| overlay.close())),
             )
-            .when(
-                !self.info.tray_ready && self.info.surface == Surface::Main,
-                |bar| {
-                    bar.child(
-                        Button::new("quit")
-                            .small()
-                            .label(tr(locale, "終了", "Quit"))
-                            .tooltip(tr(locale, "Faustx を終了する", "Quit Faustx"))
-                            .on_click(cx.listener(|overlay, _, _, _| {
-                                drop(overlay.commands.unbounded_send(Command::Quit));
-                            })),
-                    )
-                },
-            )
+            .when(self.info.surface == Surface::Main, |bar| {
+                bar.child(
+                    Button::new("quit")
+                        .small()
+                        .label(tr(locale, "終了", "Quit"))
+                        .tooltip(tr(locale, "Faustx を終了する", "Quit Faustx"))
+                        .on_click(cx.listener(|overlay, _, _, _| {
+                            drop(overlay.commands.unbounded_send(Command::Quit));
+                        })),
+                )
+            })
     }
 
     fn pin_button(&self, locale: Locale, cx: &Context<Self>) -> Button {
