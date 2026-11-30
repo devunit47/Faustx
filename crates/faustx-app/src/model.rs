@@ -1796,6 +1796,10 @@ impl Model {
             .filter(|wait| !wait.is_zero())
     }
 
+    pub(crate) fn trade_retry_deadline(&self) -> Option<Instant> {
+        self.trade_retry_at
+    }
+
     fn trade_rate_limited(&self) -> bool {
         self.trade_retry_wait().is_some()
     }
@@ -1820,7 +1824,9 @@ impl Model {
     }
 
     fn defer_trade_searches(&mut self, seconds: u64) {
-        self.trade_retry_at = Instant::now().checked_add(Duration::from_secs(seconds));
+        self.trade_retry_at = self
+            .trade_retry_at
+            .max(Instant::now().checked_add(Duration::from_secs(seconds)));
         self.appraisal_requests.trade = false;
     }
 
@@ -5915,6 +5921,7 @@ mod tests {
         let check = |periodic| WorkflowUpdate::LiveChecked {
             notifications: vec![notice.clone()],
             periodic,
+            checking: false,
             error: None,
         };
         model.receive(Event::Complete(Ok(Output::Workflow(check(false)))));
@@ -5964,6 +5971,7 @@ mod tests {
                 checked_at_unix_secs: 0,
             }],
             periodic: false,
+            checking: false,
             error: Some(JobError::RateLimit(19)),
         }));
         assert!(!model.workflow.periodic);
@@ -5981,8 +5989,31 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .text(Locale::En)
-                .contains("19 s")
+                .contains("rate limit")
         );
+        assert!(model.trade_retry_wait().is_some());
+        assert!(!model.can_start_live());
+        model.check_live();
+        model.toggle_periodic_live();
+        assert!(jobs.try_recv().is_err());
+        model.workflow.periodic = true;
+        model.workflow.checking_live = true;
+        model.busy = true;
+        model.toggle_periodic_live();
+        model.check_live();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Workflow(WorkflowJob::Periodic(None)))
+        ));
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Workflow(WorkflowJob::CancelLiveCheck))
+        ));
+        model.busy = false;
+        model.workflow.periodic = false;
+        model.workflow.checking_live = false;
+        model.trade_retry_at = Some(Instant::now());
+        assert!(model.can_start_live());
         model.receive(Event::Complete(Ok(Output::Saved {
             saved: GameSavedTrades::default(),
             imported: None,

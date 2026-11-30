@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateLimitWindow {
@@ -21,7 +22,13 @@ impl RateLimitHeaders {
     pub fn parse(headers: &BTreeMap<String, String>) -> Self {
         let header = |name: &str| headers.get(name).map(String::as_str);
         let mut windows = Vec::new();
-        for scope in ["ip", "account", "client"] {
+        let rules = header("x-rate-limit-rules").unwrap_or("ip,account,client");
+        for scope in rules
+            .split(',')
+            .map(str::trim)
+            .filter(|rule| !rule.is_empty())
+        {
+            let scope = scope.to_ascii_lowercase();
             let prefix = format!("x-rate-limit-{scope}");
             let limits = triplets(header(&prefix));
             let mut states = triplets(header(&format!("{prefix}-state")));
@@ -39,6 +46,7 @@ impl RateLimitHeaders {
         }
         Self {
             policy: header("x-rate-limit-policy")
+                .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
             windows,
@@ -122,7 +130,7 @@ impl RateLimiter {
                 self.policies.insert(policy, (now, headers));
             }
         }
-        wait
+        wait.max(self.wait_time(endpoint, now))
     }
 
     /// Returns the remaining wait at a time on the same clock as `observe`.
@@ -141,6 +149,58 @@ impl RateLimiter {
                 .unwrap_or_default()
         };
         self.cooldown.saturating_sub(now).max(policy_wait)
+    }
+}
+
+/// Shared request state for GGG endpoints. Inject a fresh instance for isolated transports.
+#[derive(Clone, Debug, Default)]
+pub struct GggRateLimits(Arc<HostLimits>);
+
+#[derive(Debug)]
+struct HostLimits {
+    started: Instant,
+    trade_en: Mutex<RateLimiter>,
+    trade_ja: Mutex<RateLimiter>,
+    exchange: Mutex<RateLimiter>,
+}
+
+impl Default for HostLimits {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            trade_en: Mutex::default(),
+            trade_ja: Mutex::default(),
+            exchange: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GggHost {
+    TradeEn,
+    TradeJa,
+    Exchange,
+}
+
+impl GggRateLimits {
+    #[must_use]
+    pub fn process() -> Self {
+        static LIMITS: OnceLock<GggRateLimits> = OnceLock::new();
+        LIMITS.get_or_init(Self::default).clone()
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.0.started.elapsed()
+    }
+
+    // Keep the host locked through send and observation. Requests targeting
+    // different endpoints may turn out to share a policy.
+    pub(crate) fn lock(&self, host: GggHost) -> LockResult<MutexGuard<'_, RateLimiter>> {
+        match host {
+            GggHost::TradeEn => self.0.trade_en.lock(),
+            GggHost::TradeJa => self.0.trade_ja.lock(),
+            GggHost::Exchange => self.0.exchange.lock(),
+        }
     }
 }
 

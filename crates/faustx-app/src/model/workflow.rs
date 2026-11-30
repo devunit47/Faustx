@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     time::{Duration, Instant},
 };
@@ -92,7 +92,9 @@ pub struct WorkflowModel {
     pub purchases: VecDeque<PurchaseRow>,
     pub log_game: Option<GameVersion>,
     pub watched: HashSet<BookmarkKey>,
+    pub stopped_bookmarks: HashMap<BookmarkKey, Message>,
     pub periodic: bool,
+    pub checking_live: bool,
     pub notifications: VecDeque<LiveNotice>,
     pub live_status: Option<Message>,
     pub log_error: Option<Message>,
@@ -175,6 +177,7 @@ impl WorkflowModel {
     pub(super) fn stop_monitors(&mut self) {
         self.monitoring_log = false;
         self.periodic = false;
+        self.checking_live = false;
         self.present_players.clear();
         self.reset_chat_contacts();
     }
@@ -212,12 +215,17 @@ impl WorkflowModel {
         self.watched
             .retain(|(game, id)| ids.contains(&(*game, id.as_str())));
         let edited = edited.map(|(game, id)| (*game, id.as_str()));
+        self.stopped_bookmarks.retain(|(game, id), _| {
+            let key = (*game, id.as_str());
+            ids.contains(&key) && edited != Some(key)
+        });
         self.notifications.retain(|row| {
             let key = (row.notice.game, row.notice.bookmark_id.as_str());
             ids.contains(&key) && edited != Some(key)
         });
         if self.watched.is_empty() {
             self.periodic = false;
+            self.checking_live = false;
         }
     }
 
@@ -425,27 +433,60 @@ impl Model {
     }
 
     pub fn watch_bookmark(&mut self, id: BookmarkKey) {
-        let enabled = !self.workflow.watched.contains(&id);
+        if self.workflow.watched.contains(&id) {
+            self.send_live_stop(WorkflowJob::WatchBookmark(id, false));
+            return;
+        }
         self.submit(
-            Job::Workflow(WorkflowJob::WatchBookmark(id, enabled)),
+            Job::Workflow(WorkflowJob::WatchBookmark(id, true)),
             Message::new("監視対象を更新中…", "Updating watched searches…"),
         );
     }
 
     pub fn toggle_periodic_live(&mut self) {
+        if self.workflow.periodic {
+            self.send_live_stop(WorkflowJob::Periodic(None));
+            return;
+        }
+        if !self.can_start_live() {
+            return;
+        }
         self.submit(
-            Job::Workflow(WorkflowJob::Periodic(
-                (!self.workflow.periodic).then_some(self.locale),
-            )),
+            Job::Workflow(WorkflowJob::Periodic(Some(self.locale))),
             Message::new("定期チェックを設定中…", "Updating periodic checks…"),
         );
     }
 
     pub fn check_live(&mut self) {
+        if self.workflow.checking_live {
+            self.send_live_stop(WorkflowJob::CancelLiveCheck);
+            return;
+        }
+        if !self.can_start_live() {
+            return;
+        }
         self.submit(
             Job::Workflow(WorkflowJob::CheckLive(self.locale)),
             Message::new("監視対象をチェック中…", "Checking watched searches…"),
         );
+    }
+
+    pub fn can_start_live(&self) -> bool {
+        self.can_submit() && !self.workflow.watched.is_empty() && !self.trade_rate_limited()
+    }
+
+    pub fn can_stop_live(&self) -> bool {
+        self.jobs.is_some()
+    }
+
+    fn send_live_stop(&mut self, job: WorkflowJob) {
+        if self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(Job::Workflow(job)).is_err())
+        {
+            self.worker_stopped();
+        }
     }
 
     pub(super) fn apply_workflow(&mut self, update: WorkflowUpdate) -> Message {
@@ -487,11 +528,13 @@ impl Model {
             }
             WorkflowUpdate::WatchingBookmark(id, enabled) => {
                 if enabled {
+                    self.workflow.stopped_bookmarks.remove(&id);
                     self.workflow.watched.insert(id);
                 } else {
                     self.workflow.watched.remove(&id);
                     if self.workflow.watched.is_empty() {
                         self.workflow.periodic = false;
+                        self.workflow.checking_live = false;
                     }
                 }
                 Message::new("監視対象を更新しました", "Updated watched searches")
@@ -505,11 +548,43 @@ impl Model {
                     Message::new("定期チェックを停止しました", "Stopped periodic checks")
                 }
             }
+            WorkflowUpdate::ManualChecking(active) => {
+                self.workflow.checking_live = active;
+                let message = if active {
+                    Message::new("監視対象をチェック中…", "Checking watched searches…")
+                } else {
+                    Message::new("手動チェックを停止しました", "Stopped the manual check")
+                };
+                self.workflow.live_status = Some(message.clone());
+                message
+            }
+            WorkflowUpdate::BookmarkStopped {
+                id,
+                reason,
+                periodic,
+                checking,
+            } => {
+                self.workflow.watched.remove(&id);
+                self.workflow.periodic = periodic;
+                self.workflow.checking_live = checking;
+                self.workflow.stopped_bookmarks.insert(
+                    id,
+                    Message::new(
+                        format!("監視を停止しました · {reason}"),
+                        format!("Watch stopped · {reason}"),
+                    ),
+                );
+                Message::new("監視対象を停止しました", "Stopped a watched search")
+            }
             WorkflowUpdate::LiveChecked {
                 notifications,
                 periodic,
+                checking,
                 error,
-            } => self.apply_live_check(notifications, periodic, error),
+            } => {
+                self.workflow.checking_live = checking;
+                self.apply_live_check(notifications, periodic, error)
+            }
         }
     }
 
@@ -549,13 +624,9 @@ impl Model {
             self.defer_trade_searches(*seconds);
         }
         self.workflow.live_status = Some(match error {
-            Some(JobError::RateLimit(seconds)) => Message::new(
-                format!(
-                    "公式 Trade のレート制限（429）で定期チェックを停止しました。{seconds} 秒待って再試行してください"
-                ),
-                format!(
-                    "Official Trade rate limit (429). Periodic checks stopped. Retry in {seconds} s."
-                ),
+            Some(JobError::RateLimit(_)) => Message::new(
+                "公式 Trade のレート制限でチェックを停止しました",
+                "Checks stopped due to the Official Trade rate limit",
             ),
             Some(JobError::Detail(error)) => Message::new(
                 format!("チェックできない検索があります · {error}"),

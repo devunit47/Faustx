@@ -832,7 +832,8 @@ impl Overlay {
         let locale = model.locale;
         let state = &model.workflow;
         let count = state.watched.len();
-        let can_check = model.can_submit() && count > 0;
+        let can_start = model.can_start_live();
+        let can_stop = model.can_stop_live();
         let palette = active_palette(model);
         action_row()
             .child(pill_badge(
@@ -851,10 +852,20 @@ impl Overlay {
                 Self::model_button(
                     cx,
                     "check-live",
-                    tr(locale, "今すぐ確認", "Check now"),
+                    if state.checking_live {
+                        tr(locale, "確認を停止", "Stop check")
+                    } else {
+                        tr(locale, "今すぐ確認", "Check now")
+                    },
                     Model::check_live,
                 )
-                .disabled(!can_check),
+                .disabled(
+                    !(if state.checking_live {
+                        can_stop
+                    } else {
+                        can_start
+                    }),
+                ),
             )
             .child(
                 Self::model_button(
@@ -868,7 +879,7 @@ impl Overlay {
                     Model::toggle_periodic_live,
                 )
                 .highlight_selected(state.periodic)
-                .disabled(!can_check),
+                .disabled(!(if state.periodic { can_stop } else { can_start })),
             )
     }
 
@@ -901,18 +912,35 @@ impl Overlay {
                         ),
                     ),
             )
-            .children(state.live_status.as_ref().map(|message| {
-                let text = message.text(locale);
-                let color = if text.contains("429") {
-                    palette.warning
-                } else {
-                    palette.muted
-                };
-                section_body()
-                    .text_xs()
-                    .text_color(rgb(category_text(color, palette.panel)))
-                    .child(text.to_owned())
-            }))
+            .children(
+                model
+                    .trade_retry_wait()
+                    .map(|wait| {
+                        let seconds = wait
+                            .as_secs()
+                            .saturating_add(u64::from(wait.subsec_nanos() != 0));
+                        let text = match locale {
+                            Locale::Ja => format!(
+                                "公式 Trade のレート制限中 · {seconds} 秒後に再試行できます"
+                            ),
+                            Locale::En => {
+                                format!("Official Trade rate limit · retry in {seconds} s")
+                            }
+                        };
+                        section_body()
+                            .text_xs()
+                            .text_color(rgb(category_text(palette.warning, palette.panel)))
+                            .child(text)
+                    })
+                    .or_else(|| {
+                        state.live_status.as_ref().map(|message| {
+                            section_body()
+                                .text_xs()
+                                .text_color(rgb(category_text(palette.muted, palette.panel)))
+                                .child(message.text(locale).to_owned())
+                        })
+                    }),
+            )
             .children(
                 state
                     .notifications

@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     model::Model,
-    theme::{readable_text, tint},
+    theme::{category_text, readable_text, tint},
     worker::{SavedAction, Search},
 };
 
@@ -151,7 +151,10 @@ impl Overlay {
             .flex_col()
             .gap_2()
             .child(command_card(palette).child(controls));
-        if model.workflow.live_status.is_some() || !model.workflow.notifications.is_empty() {
+        if model.trade_retry_wait().is_some()
+            || model.workflow.live_status.is_some()
+            || !model.workflow.notifications.is_empty()
+        {
             panel = panel.child(Self::live_notifications(model, cx));
         }
         let normalized_query = normalize(query);
@@ -519,10 +522,8 @@ impl Overlay {
         let locale = model.locale;
         let palette = active_palette(model);
         let colors = palette.categories();
-        let watched = model
-            .workflow
-            .watched
-            .contains(&(bookmark.game, bookmark.id.clone()));
+        let key = (bookmark.game, bookmark.id.clone());
+        let watched = model.workflow.watched.contains(&key);
         let target_hit = model.workflow.notifications.iter().any(|entry| {
             entry.notice.game == bookmark.game
                 && entry.notice.bookmark_id == bookmark.id
@@ -599,6 +600,12 @@ impl Overlay {
                 (!bookmark.note.is_empty() || !bookmark.target_price_note.is_empty())
                     .then(|| Self::bookmark_notes(model, bookmark, background)),
             )
+            .children(model.workflow.stopped_bookmarks.get(&key).map(|message| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(category_text(palette.warning, background)))
+                    .child(message.text(locale).to_owned())
+            }))
             .children(
                 editing.then(|| sub_card(palette).child(self.bookmark_editor(model, bookmark, cx))),
             )
@@ -642,7 +649,13 @@ impl Overlay {
                     move |model| model.watch_bookmark(watch_id.clone()),
                 )
                 .when(watched, |button| button.success().outline())
-                .disabled(!model.can_submit()),
+                .disabled(
+                    !(if watched {
+                        model.can_stop_live()
+                    } else {
+                        model.can_submit()
+                    }),
+                ),
             )
             .child(
                 Self::replay_button(

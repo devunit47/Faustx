@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use faustx_data::{CatalogView, CurrencyRef, LookupIndex, LookupKind, LookupRequest, normalize};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use serde_json::Number;
 use crate::custom_rates::CustomRateStore;
 use crate::http::{HttpError, HttpTransport};
 use crate::model::GameVersion;
+use crate::rate_limit::{GggHost, GggRateLimits, RateLimitHeaders};
 use crate::statistics::median;
 
 const HOUR: u64 = 3600;
@@ -113,6 +115,8 @@ pub struct CurrencyConversion {
 pub enum ExchangeError {
     Http(HttpError),
     Status(u16),
+    RateLimited { retry_after: Duration },
+    StateUnavailable,
     Json(serde_json::Error),
     Cache(io::Error),
     NotSynchronized,
@@ -126,6 +130,14 @@ impl fmt::Display for ExchangeError {
         match self {
             Self::Http(error) => error.fmt(out),
             Self::Status(status) => write!(out, "exchange HTTP status {status}"),
+            Self::RateLimited { retry_after } => {
+                write!(
+                    out,
+                    "exchange rate limited; retry in {} seconds",
+                    retry_after.as_secs()
+                )
+            }
+            Self::StateUnavailable => out.write_str("exchange request state is unavailable"),
             Self::Json(error) => write!(out, "invalid exchange snapshot: {error}"),
             Self::Cache(error) => write!(out, "exchange cache: {error}"),
             Self::NotSynchronized => out.write_str("exchange market has not been synchronized"),
@@ -220,6 +232,8 @@ impl ExchangeDiskCache {
 pub struct ExchangeEngine {
     transport: Arc<dyn HttpTransport>,
     cache: Option<ExchangeDiskCache>,
+    unpublished_until: Mutex<HashMap<(GameVersion, u64), u64>>,
+    rate_limits: GggRateLimits,
 }
 
 impl fmt::Debug for ExchangeEngine {
@@ -236,7 +250,13 @@ impl ExchangeEngine {
         Self {
             transport,
             cache: cache_directory.map(ExchangeDiskCache::new),
+            unpublished_until: Mutex::default(),
+            rate_limits: GggRateLimits::default(),
         }
+    }
+
+    pub(crate) fn set_rate_limits(&mut self, rate_limits: GggRateLimits) {
+        self.rate_limits = rate_limits;
     }
 
     /// Loads up to 24 completed hourly digests. A missing or unpublished hour
@@ -254,8 +274,11 @@ impl ExchangeEngine {
         if let Some(cache) = &self.cache {
             cache.prune(now_unix_secs);
         }
+        let started = Instant::now();
         Self::collect_window(game, league, now_unix_secs, hours, |hour| {
-            self.load_hour(game, hour)
+            self.load_hour(game, hour, || {
+                now_unix_secs.saturating_add(started.elapsed().as_secs())
+            })
         })
     }
 
@@ -325,22 +348,50 @@ impl ExchangeEngine {
         &self,
         game: GameVersion,
         hour: u64,
+        now_unix_secs: impl Fn() -> u64,
     ) -> Result<Option<HourPayload>, ExchangeError> {
+        let mut unpublished_until = self
+            .unpublished_until
+            .lock()
+            .map_err(|_| ExchangeError::StateUnavailable)?;
         if let Some(cache) = &self.cache
             && let Some(payload) = cache.load(game, hour)?
         {
             return Ok(Some(payload));
         }
-        let realm = match game {
-            GameVersion::Poe1 => "",
-            GameVersion::Poe2 => "poe2/",
+        let now = now_unix_secs();
+        unpublished_until.retain(|_, until| *until > now);
+        if unpublished_until.contains_key(&(game, hour)) {
+            return Ok(None);
+        }
+        let (realm, endpoint) = match game {
+            GameVersion::Poe1 => ("", "poe1/currency-exchange"),
+            GameVersion::Poe2 => ("poe2/", "poe2/currency-exchange"),
         };
+        let mut limiter = self
+            .rate_limits
+            .lock(GggHost::Exchange)
+            .map_err(|_| ExchangeError::StateUnavailable)?;
+        let retry_after = limiter.wait_time(endpoint, self.rate_limits.elapsed());
+        if !retry_after.is_zero() {
+            return Err(ExchangeError::RateLimited { retry_after });
+        }
         let response = self
             .transport
             .get(&format!(
                 "https://web.poecdn.com/api/currency-exchange/{realm}{hour}"
             ))
             .map_err(ExchangeError::Http)?;
+        let retry_after = limiter.observe(
+            endpoint,
+            self.rate_limits.elapsed(),
+            response.status,
+            RateLimitHeaders::parse(&response.headers),
+        );
+        drop(limiter);
+        if response.status == 429 {
+            return Err(ExchangeError::RateLimited { retry_after });
+        }
         if response.status == 404 {
             return Ok(None);
         }
@@ -350,6 +401,10 @@ impl ExchangeEngine {
         let payload: HourPayload =
             serde_json::from_str(&response.body).map_err(ExchangeError::Json)?;
         if !payload.is_complete(hour) {
+            let next_hour = (now_unix_secs() / HOUR)
+                .saturating_add(1)
+                .saturating_mul(HOUR);
+            unpublished_until.insert((game, hour), next_hour);
             return Ok(None);
         }
         if let Some(cache) = &self.cache {
@@ -775,25 +830,14 @@ fn build_quotes<'a>(
     let mut quotes = BTreeMap::new();
     let mut hourly_prices = BTreeMap::new();
     for (currency, (direct, via_divine)) in estimates {
-        let via_estimate = via_divine
-            .as_ref()
-            .map_or_else(RouteEstimate::default, |leg| {
-                bridge_estimate(leg.estimate, divine.estimate)
-            });
-        let quote = make_quote(direct.estimate, via_estimate);
-        let mut bridged = BTreeMap::new();
-        for point in via_divine.into_iter().flat_map(|leg| leg.points) {
-            if let Some(reference) = divine
-                .points
-                .iter()
-                .find(|reference| reference.hour_unix_secs == point.hour_unix_secs)
-            {
-                let price = point.price * reference.price;
-                if positive(price) {
-                    bridged.insert(point.hour_unix_secs, PricePoint { price, ..point });
-                }
-            }
-        }
+        let via_divine =
+            via_divine.map_or_else(EstimatedLeg::default, |leg| bridge_leg(leg, &divine));
+        let quote = make_quote(direct.estimate, via_divine.estimate);
+        let mut bridged: BTreeMap<_, _> = via_divine
+            .points
+            .into_iter()
+            .map(|point| (point.hour_unix_secs, point))
+            .collect();
         let mut points: BTreeMap<_, _> = direct
             .points
             .into_iter()
@@ -849,15 +893,25 @@ fn make_quote(direct: RouteEstimate, via_divine: RouteEstimate) -> CurrencyQuote
     }
 }
 
-fn bridge_estimate(first: RouteEstimate, second: RouteEstimate) -> RouteEstimate {
-    RouteEstimate {
-        rate_in_base: first
-            .rate_in_base
-            .zip(second.rate_in_base)
-            .map(|(a, b)| a * b)
-            .filter(|rate| positive(*rate)),
-        samples: first.samples.min(second.samples),
-        rejected_order_book: first.rejected_order_book + second.rejected_order_book,
-        rejected_outliers: first.rejected_outliers + second.rejected_outliers,
+fn bridge_leg(leg: EstimatedLeg, divine: &EstimatedLeg) -> EstimatedLeg {
+    let points = leg
+        .points
+        .into_iter()
+        .filter_map(|point| {
+            let reference = divine
+                .points
+                .iter()
+                .find(|reference| reference.hour_unix_secs == point.hour_unix_secs)?;
+            let price = point.price * reference.price;
+            positive(price).then_some(PricePoint { price, ..point })
+        })
+        .collect();
+    let mut bridge = Samples {
+        points,
+        rejected_order_book: leg.estimate.rejected_order_book + divine.estimate.rejected_order_book,
     }
+    .estimate();
+    bridge.estimate.rejected_outliers +=
+        leg.estimate.rejected_outliers + divine.estimate.rejected_outliers;
+    bridge
 }

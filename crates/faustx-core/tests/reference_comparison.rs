@@ -351,8 +351,12 @@ fn prioritizes_custom_and_synchronized_exchange_over_poe_ninja() {
     assert_eq!(price.fetched_at_unix_secs, Some(3_600));
     near(Some(price.base_amount), 200.0);
     near(
-        core.convert_live_price(&market, 1.0, "divine", "chaos"),
+        core.convert_live_price_at(&market, 1.0, "divine", "chaos", 7_200),
         200.0,
+    );
+    near(
+        core.convert_live_price_at(&market, 1.0, "divine", "chaos", 7_200 + 86_400),
+        150.0,
     );
     core.set_custom_rate(CustomRateEntry {
         game: market.game,

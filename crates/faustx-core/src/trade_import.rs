@@ -86,7 +86,7 @@ pub fn parse_trade_import(
         payload = json!({"query": payload, "sort": {"price": "asc"}});
     }
     let query = &payload["query"];
-    if !valid_query_shape(query) {
+    if !crate::query::valid_raw_official_payload(&payload) {
         return Err(INVALID_JSON);
     }
     if !has_meaningful_criteria(query) {
@@ -146,24 +146,6 @@ pub fn parse_trade_import(
             name: None,
         },
     })
-}
-
-fn valid_query_shape(query: &Value) -> bool {
-    query.is_object()
-        && ["status", "filters"]
-            .into_iter()
-            .all(|key| query.get(key).is_none_or(Value::is_object))
-        && ["name", "type"].into_iter().all(|key| {
-            query
-                .get(key)
-                .is_none_or(|value| value.is_string() || value.is_object())
-        })
-        && query.get("term").is_none_or(Value::is_string)
-        && query.get("stats").is_none_or(|stats| {
-            stats
-                .as_array()
-                .is_some_and(|groups| groups.iter().all(Value::is_object))
-        })
 }
 
 fn has_meaningful_criteria(query: &Value) -> bool {
