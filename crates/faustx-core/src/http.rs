@@ -92,13 +92,12 @@ impl Default for UreqTransport {
 
 impl HttpTransport for UreqTransport {
     fn get(&self, url: &str) -> Result<HttpResponse, HttpError> {
-        read_response(self.agent.get(url).call().map_err(request_error)?)
+        read_response(self.get_request(url).call().map_err(request_error)?)
     }
 
     fn get_if_changed(&self, url: &str, etag: &str) -> Result<HttpResponse, HttpError> {
         read_response(
-            self.agent
-                .get(url)
+            self.get_request(url)
                 .header("If-None-Match", etag)
                 .call()
                 .map_err(request_error)?,
@@ -113,6 +112,37 @@ impl HttpTransport for UreqTransport {
                 .map_err(request_error)?,
         )
     }
+}
+
+impl UreqTransport {
+    fn get_request(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let request = self.agent.get(url);
+        if is_official_dictionary_url(url) {
+            without_redirects(request)
+        } else {
+            request
+        }
+    }
+}
+
+fn is_official_dictionary_url(url: &str) -> bool {
+    [
+        "https://www.pathofexile.com/",
+        "https://jp.pathofexile.com/",
+    ]
+    .into_iter()
+    .find_map(|host| url.strip_prefix(host))
+    .and_then(|path| {
+        path.strip_prefix("api/trade/data/")
+            .or_else(|| path.strip_prefix("api/trade2/data/"))
+    })
+    .is_some_and(|endpoint| matches!(endpoint, "items" | "stats" | "static"))
+}
+
+fn without_redirects(
+    request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    request.config().max_redirects(0).build()
 }
 
 fn request_error(error: ureq::Error) -> HttpError {
@@ -154,4 +184,62 @@ fn read_response(
         headers,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn redirect_policy_covers_both_official_dictionary_hosts_and_games() {
+        for host in ["www.pathofexile.com", "jp.pathofexile.com"] {
+            for game in ["trade", "trade2"] {
+                for endpoint in ["items", "stats", "static"] {
+                    assert!(is_official_dictionary_url(&format!(
+                        "https://{host}/api/{game}/data/{endpoint}"
+                    )));
+                }
+            }
+        }
+        assert!(!is_official_dictionary_url(
+            "https://www.pathofexile.com/api/trade/data/leagues"
+        ));
+        assert!(!is_official_dictionary_url(
+            "https://www.pathofexile.com.example.org/api/trade/data/items"
+        ));
+    }
+
+    #[test]
+    fn returns_redirect_response_without_contacting_destination() {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", origin.local_addr().unwrap());
+        let location = format!("http://{}", destination.local_addr().unwrap());
+        destination.set_nonblocking(true).unwrap();
+        let respond = std::thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            for line in BufReader::new(&stream).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(2)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let response = read_response(without_redirects(agent.get(&url)).call().unwrap()).unwrap();
+        respond.join().unwrap();
+        assert_eq!(response.status, 302);
+        assert_eq!(
+            destination.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }

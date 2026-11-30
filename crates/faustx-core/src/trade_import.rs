@@ -25,6 +25,7 @@ pub struct ImportedTrade {
 const INVALID_URL: &str = "公式 Trade URL を貼り付けてください / Paste an official Trade URL.";
 const MISSING_QUERY: &str = "検索 ID だけでは条件を取得できません。公式サイトで検索条件を開き、表示された URL をそのままコピーするか、検索 JSON を貼り付けてください / A search ID alone has no criteria. Open the search filters on the official site and copy the URL as shown, or paste search JSON.";
 const INVALID_JSON: &str = "公式検索 JSON が無効です / Invalid official search JSON.";
+const INPUT_TOO_LARGE: &str = "検索 JSON が 1 MiB を超えています / Search JSON exceeds 1 MiB.";
 const EMPTY_INPUT: &str = "入力が空です / The input is empty.";
 const SAVED_TRADES_JSON: &str = "保存トレードの JSON です。「バックアップを取込」を使用してください / This is a saved trades JSON. Use Merge Backup instead.";
 const EMPTY_QUERY: &str = "検索条件が空のため取り込めません。公式サイトで条件を設定した URL または検索 JSON をコピーしてください / Cannot import an empty search. Copy a URL or search JSON with at least one filter.";
@@ -33,6 +34,7 @@ const QUERY_KEYS: [&str; 7] = [
 ];
 const MAX_COMPRESSED_SEGMENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INFLATED_QUERY_BYTES: usize = 1024 * 1024;
+const MAX_ENCODED_QUERY_BYTES: usize = MAX_INFLATED_QUERY_BYTES * 3;
 const QUERY_BASE64: GeneralPurpose = GeneralPurpose::new(
     &alphabet::URL_SAFE,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
@@ -64,6 +66,9 @@ pub fn parse_trade_import(
         let (game, league, text) = parse_url(input)?;
         (Some(game), Some(league), text)
     } else {
+        if input.len() > MAX_INFLATED_QUERY_BYTES {
+            return Err(INPUT_TOO_LARGE);
+        }
         (None, None, input.to_owned())
     };
     let mut payload: Value = serde_json::from_str(&text).map_err(|_| INVALID_JSON)?;
@@ -216,7 +221,16 @@ pub fn official_trade_url_has_query(input: &str) -> Option<bool> {
 fn parse_url(input: &str) -> Result<(GameVersion, String, String), &'static str> {
     let (game, league, query) = url_parts(input)?;
     let text = match query.ok_or(MISSING_QUERY)? {
-        UrlQuery::Parameter(query) => decode_part(query, true),
+        UrlQuery::Parameter(query) => {
+            if query.len() > MAX_ENCODED_QUERY_BYTES {
+                return Err(INPUT_TOO_LARGE);
+            }
+            let decoded = decode_part(query, true).ok_or(INVALID_JSON)?;
+            if decoded.len() > MAX_INFLATED_QUERY_BYTES {
+                return Err(INPUT_TOO_LARGE);
+            }
+            Some(decoded)
+        }
         UrlQuery::Compressed(segment) => decode_compressed_query(segment),
     }
     .ok_or(INVALID_JSON)?;
@@ -368,6 +382,38 @@ mod tests {
     use crate::query::official_trade_query_url;
 
     const COVENS_SEGMENT: &str = "H4sIAAAAAAAACo2QSwrDMAxE7zJrU-jWVynFOLZMDf5hyaUh-O4lSTeFLrrSwBuekDawWBkMvaE2ibVAg8mNbpdEmOrgDH3bIGsjaNjioRBiEuoniB4ajWn4ejmHkSo2GUqUqeypE0cWWxxh3hV85N3voYNNTFNt_wndw1b-kqmf7TLyQt3UYCg3WU3rFOLL5Or52P85xdVRBApPmwbtL8ixQF_nvM83E7AIMBkBAAA";
+
+    #[test]
+    fn limits_raw_and_percent_encoded_json_by_bytes() {
+        let catalog = Catalog::builtin_seed();
+        let parse =
+            |input: &str| parse_trade_import(input, GameVersion::Poe1, Locale::En, &catalog);
+        let raw = format!(
+            r#"{{"type":"{}xx"}}"#,
+            "界".repeat((MAX_INFLATED_QUERY_BYTES - 13) / 3)
+        );
+        assert_eq!(raw.len(), MAX_INFLATED_QUERY_BYTES);
+        assert!(parse(&raw).is_ok());
+        let oversized = raw.replacen('x', "xx", 1);
+        assert_eq!(parse(&oversized), Err(INPUT_TOO_LARGE));
+        let prefix = "https://www.pathofexile.com/trade/search/Standard?q=";
+        for (query, pass) in [(&raw, true), (&oversized, false)] {
+            let encoded = crate::query::encode_segment(query);
+            let result = parse(&format!("{prefix}{encoded}"));
+            if pass {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result, Err(INPUT_TOO_LARGE));
+            }
+        }
+        assert_eq!(
+            parse(&format!(
+                "{prefix}{}",
+                "%41".repeat(MAX_INFLATED_QUERY_BYTES + 1)
+            )),
+            Err(INPUT_TOO_LARGE)
+        );
+    }
 
     #[test]
     fn imports_official_compressed_covens_search() {

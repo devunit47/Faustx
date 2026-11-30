@@ -169,7 +169,6 @@ fn negotiates_initialize_and_handles_ping_and_notifications() {
     assert_eq!(request(&mut server, "ping", json!({}))["result"], json!({}));
     for notification in [
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-        r#"{"jsonrpc":"2.0","method":"ping","id":null}"#,
         r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"save_trade_bookmark"}}"#,
     ] {
         assert!(server.handle_json_line(notification).is_none());
@@ -186,6 +185,8 @@ fn reports_json_rpc_and_tool_errors() {
         ("[]", -32600),
         (r#"{"jsonrpc":"1.0","method":"ping","id":7}"#, -32600),
         (r#"{"jsonrpc":"2.0","method":"ping","id":[]}"#, -32600),
+        (r#"{"jsonrpc":"2.0","method":"ping","id":null}"#, -32600),
+        (r#"{"jsonrpc":"2.0","method":"ping","id":1.5}"#, -32600),
         (r#"{"jsonrpc":"2.0","method":"invalid","id":7}"#, -32601),
         (
             r#"{"jsonrpc":"2.0","method":"ping","id":7,"params":[]}"#,
@@ -196,22 +197,23 @@ fn reports_json_rpc_and_tool_errors() {
     }
     for params in [
         json!({"name":"unknown"}),
-        json!({"name":"lookup_cross_locale","arguments":{"query":"x","game":"invalid"}}),
-        json!({"name":"assess_bulk_items","arguments":{"game":"poe1","league":"Standard","text":"x","items":[]}}),
-        json!({"name":"tools/list","arguments":false}),
+        json!({"name":"parse_item_text","arguments":false}),
     ] {
         assert_eq!(
             request(&mut server, "tools/call", params)["error"]["code"],
             -32602
         );
     }
-    let result = request(
-        &mut server,
-        "tools/call",
+    for params in [
         json!({"name":"parse_item_text","arguments":{"text":"invalid"}}),
-    );
-    assert_eq!(result["result"]["isError"], true);
-    assert!(result["result"]["content"][0]["text"].is_string());
+        json!({"name":"lookup_cross_locale","arguments":{"query":"x","game":"invalid"}}),
+        json!({"name":"assess_bulk_items","arguments":{"game":"poe1","league":"Standard","text":"x","items":[]}}),
+        json!({"name":"get_currency_rates","arguments":{"game":"poe1","league":"Standard","from":"chaos","amount":-1}}),
+    ] {
+        let result = request(&mut server, "tools/call", params);
+        assert_eq!(result["result"]["isError"], true);
+        assert!(result["result"]["content"][0]["text"].is_string());
+    }
 }
 
 #[test]
@@ -447,7 +449,25 @@ fn builds_official_queries_from_text_and_dictionary_hit() {
     assert_eq!(built["payload"]["query"]["name"], "Headhunter");
     let url = built["official_trade_url"].as_str().unwrap();
     assert!(url.starts_with("https://jp.pathofexile.com/trade/search/Standard?q=%7B"));
-    assert!(url.contains("%22name%22%3A%22Headhunter%22"));
+    assert!(url.contains(
+        "%22name%22%3A%22%E3%83%98%E3%83%83%E3%83%89%E3%83%8F%E3%83%B3%E3%82%BF%E3%83%BC%22"
+    ));
+    assert!(!url.contains("Headhunter"));
+    assert!(built.get("warnings").is_none());
+
+    let built = call(
+        &mut server,
+        "build_trade_query",
+        json!({
+            "text":"Item Class: Belts\nRarity: Normal\nUncatalogued Belt",
+            "game_hint":"poe1","league":"Standard","locale":"ja"
+        }),
+    );
+    assert_eq!(built["payload"]["query"]["type"], "Uncatalogued Belt");
+    let url = built["official_trade_url"].as_str().unwrap();
+    assert!(url.starts_with("https://www.pathofexile.com/"));
+    assert!(url.contains("Uncatalogued%20Belt"));
+    assert!(built.get("warnings").is_none());
 
     let built = call(
         &mut server,
@@ -463,6 +483,25 @@ fn builds_official_queries_from_text_and_dictionary_hit() {
     );
     assert!(url.contains("%22type%22%3A%22Chaos%20Orb%22"));
     assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn warns_when_exact_base_matching_cannot_be_applied() {
+    let dir = TestDirectory::new().unwrap();
+    let mut server = McpServer::new(&dir.0).unwrap();
+    for enabled in [true, false] {
+        let built = call(
+            &mut server,
+            "build_trade_query",
+            json!({
+                "text":"アイテムクラス: ベルト\nレアリティ: ノーマル\n未登録のベルト",
+                "game_hint":"poe1","league":"Standard",
+                "options":{"match_base_type":enabled}
+            }),
+        );
+        assert!(built["payload"]["query"].get("type").is_none());
+        assert_eq!(built.get("warnings").is_some(), enabled);
+    }
 }
 
 #[test]
@@ -818,16 +857,19 @@ fn runs_real_stdio_binary_with_one_response_line_per_request() {
     });
     let input = concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
-        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
     );
-    child
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let mut stdin = child.0.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    stdin.write_all(b"\xff\n").unwrap();
+    let ping = br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+    let remaining = 4 * 1024 * 1024 - ping.len();
+    for extra in [1, 0] {
+        stdin.write_all(ping).unwrap();
+        stdin.write_all(&vec![b' '; remaining + extra]).unwrap();
+        stdin.write_all(b"\n").unwrap();
+    }
+    drop(stdin);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let status = loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -854,8 +896,12 @@ fn runs_real_stdio_binary_with_one_response_line_per_request() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["id"], 1);
-    assert_eq!(messages[1]["id"], 2);
-    assert_eq!(messages[1]["result"], json!({}));
+    for message in &messages[1..3] {
+        assert_eq!(message["id"], Value::Null);
+        assert_eq!(message["error"]["code"], -32700);
+    }
+    assert_eq!(messages[3]["id"], 2);
+    assert_eq!(messages[3]["result"], json!({}));
 }

@@ -1,10 +1,12 @@
 use std::env;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use faustx_mcp::McpServer;
+
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 fn main() -> ExitCode {
     match run() {
@@ -34,9 +36,28 @@ fn run() -> io::Result<()> {
         }
     };
     let mut server = McpServer::new(directory)?;
+    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        if let Some(response) = server.handle_json_line(&line?) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut stdin)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        } else if line.len() > MAX_LINE_BYTES {
+            stdin.skip_until(b'\n')?;
+            line.clear();
+        }
+        // Empty, oversized and ill-formed UTF-8 lines are parse errors.
+        if let Some(response) =
+            server.handle_json_line(std::str::from_utf8(&line).unwrap_or_default())
+        {
             writeln!(stdout, "{response}")?;
             stdout.flush()?;
         }

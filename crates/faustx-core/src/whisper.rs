@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -323,6 +324,8 @@ const POLL_BYTES: usize = 256 * 1024;
 #[derive(Debug)]
 pub struct ClientLogTailer {
     path: PathBuf,
+    created: Option<SystemTime>,
+    missing: bool,
     offset: u64,
     anchor: Vec<u8>,
     pending: Vec<u8>,
@@ -337,11 +340,14 @@ impl ClientLogTailer {
     pub fn new(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let mut file = File::open(&path)?;
+        let created = file.metadata()?.created().ok();
         let offset = file.seek(SeekFrom::End(0))?;
         let anchor = read_anchor(&mut file, offset)?;
         let skip_partial_line = anchor.last().is_some_and(|byte| *byte != b'\n');
         Ok(Self {
             path,
+            created,
+            missing: false,
             offset,
             anchor,
             pending: Vec::new(),
@@ -349,16 +355,37 @@ impl ClientLogTailer {
         })
     }
 
-    /// Reads appended complete lines. A truncated or replaced log is read from byte zero.
+    /// Reads appended complete lines. After rotation, starts at the new end.
     ///
     /// # Errors
     /// Returns a filesystem error without advancing the cursor on failure.
     pub fn poll_events(&mut self) -> io::Result<Vec<ClientLogEvent>> {
-        let mut file = File::open(&self.path)?;
-        let length = file.metadata()?.len();
-        let reset = length < self.offset || read_anchor(&mut file, self.offset)? != self.anchor;
-        let offset = if reset { 0 } else { self.offset };
-        file.seek(SeekFrom::Start(offset))?;
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.missing = true;
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        let created = metadata.created().ok();
+        if self.missing
+            || self.created != created
+            || metadata.len() < self.offset
+            || read_anchor(&mut file, self.offset)? != self.anchor
+        {
+            let offset = file.seek(SeekFrom::End(0))?;
+            let anchor = read_anchor(&mut file, offset)?;
+            self.offset = offset;
+            self.skip_partial_line = anchor.last().is_some_and(|byte| *byte != b'\n');
+            self.anchor = anchor;
+            self.created = created;
+            self.missing = false;
+            self.pending.clear();
+            return Ok(Vec::new());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = Vec::new();
         (&mut file)
             .take(POLL_BYTES as u64)
@@ -366,10 +393,6 @@ impl ClientLogTailer {
         let new_offset = file.stream_position()?;
         let anchor = read_anchor(&mut file, new_offset)?;
 
-        if reset {
-            self.pending.clear();
-            self.skip_partial_line = false;
-        }
         self.offset = new_offset;
         self.anchor = anchor;
         self.pending.extend(bytes);

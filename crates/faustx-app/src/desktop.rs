@@ -423,6 +423,7 @@ struct OpenOverlay {
     view: Entity<Overlay>,
     native: OverlayWindow,
     previous: Option<ForegroundWindow>,
+    chat_origin: Option<(ForegroundWindow, GameVersion)>,
     remember_position: bool,
 }
 
@@ -467,7 +468,7 @@ impl Desktop {
                             Ok(command) => {
                                 self.handle_chat(
                                     command,
-                                    ChatTarget::Foreground(target),
+                                    Some(ChatTarget::Foreground(target)),
                                     false,
                                     false,
                                     cx,
@@ -484,8 +485,20 @@ impl Desktop {
                     copy_only,
                     toast,
                 } => {
-                    self.handle_chat(text, ChatTarget::Activate(game), copy_only, toast, cx)
+                    self.handle_chat(text, Some(ChatTarget::Activate(game)), copy_only, toast, cx)
                         .await;
+                }
+                Command::PriceChatAction { text, game } => {
+                    let target =
+                        self.open(Surface::Price)
+                            .and_then(|open| match open.chat_origin {
+                                Some((window, origin_game)) if origin_game == game => {
+                                    Some(ChatTarget::ActivateWindow(window))
+                                }
+                                Some(_) => None,
+                                None => Some(ChatTarget::Activate(Some(game))),
+                            });
+                    self.handle_chat(text, target, false, true, cx).await;
                 }
                 Command::SyncToast => self.sync_toast(cx),
                 _ => {
@@ -504,6 +517,7 @@ impl Desktop {
             Command::Hotkey(_)
             | Command::ChatHotkey(..)
             | Command::ChatAction { .. }
+            | Command::PriceChatAction { .. }
             | Command::SyncToast => {}
             Command::SyncChatShortcuts => self.model.update(cx, |model, cx| {
                 sync_chat_shortcuts(model, &self.resident);
@@ -586,21 +600,23 @@ impl Desktop {
                 self.save_hotkeys(result, cx);
             }
             Command::SetPoeOnly(value) => self.resident.set_poe_only(*value),
-            Command::Quit => {
-                cx.update(|cx| self.close_toast(cx));
-                self.hide(Surface::Price, true, cx);
-                self.hide(Surface::Main, true, cx);
-                cx.update(|cx| cx.quit());
-                return true;
-            }
+            Command::Quit => return self.quit(cx),
         }
         if self.windows.iter().all(Option::is_none)
             && !self.resident.tray_ready
             && self.resident.hotkey.is_none()
         {
-            return self.handle(&Command::Quit, cx);
+            return self.quit(cx);
         }
         false
+    }
+
+    fn quit(&mut self, cx: &mut AsyncApp) -> bool {
+        cx.update(|cx| self.close_toast(cx));
+        self.hide(Surface::Price, true, cx);
+        self.hide(Surface::Main, true, cx);
+        cx.update(|cx| cx.quit());
+        true
     }
 
     fn open(&self, surface: Surface) -> Option<&OpenOverlay> {
@@ -792,6 +808,7 @@ impl Desktop {
             HotkeyAction::SetPin => {
                 if let Some(open) = &mut self.windows[Surface::Price as usize] {
                     open.previous = press.previous;
+                    open.chat_origin = press.previous.zip(press.game);
                     open.view
                         .update(cx, |view, cx| view.set_pinned(press.pinned, cx));
                     let _activated = open.native.activate();
@@ -799,6 +816,13 @@ impl Desktop {
                 self.sync_outside_click_watch(cx);
             }
             HotkeyAction::Hide => self.hide(Surface::Price, true, cx),
+            HotkeyAction::NotifyCopyFailure => self.show_timed_feedback(
+                Message::new(
+                    "査定用アイテムを読み取れませんでした",
+                    "Could not read the item",
+                ),
+                cx,
+            ),
             HotkeyAction::Keep => {
                 if let Some(native) = resume_price {
                     let _activated = native.activate();
@@ -810,32 +834,39 @@ impl Desktop {
     async fn handle_chat(
         &mut self,
         command: String,
-        target: ChatTarget,
+        target: Option<ChatTarget>,
         copy_only: bool,
         toast: bool,
         cx: &mut AsyncApp,
     ) {
         let copy = copy_only
             || cx.update(|cx| self.model.read(cx).settings.chat_mode == ChatMode::CopyOnly);
-        let result = cx
+        let foreground_only = matches!(target, Some(ChatTarget::Foreground(_)));
+        let (result, copied) = cx
             .background_executor()
             .spawn(async move {
-                if copy {
-                    if let ChatTarget::Foreground(window) = target
-                        && ForegroundWindow::capture() != Some(window)
-                    {
-                        return Err(ChatError::Focus);
+                if !copy && let Some(target) = target {
+                    let result = send_chat_command(&command, target);
+                    // A missing or ambiguous destination is reported before any input.
+                    if foreground_only || !matches!(result, Err(ChatError::WindowMissing)) {
+                        return (result, false);
                     }
-                    write_clipboard_text(&command)
-                        .map_err(|error| ChatError::Clipboard(error.to_string()))
-                } else {
-                    send_chat_command(&command, target)
                 }
+                if let Some(ChatTarget::Foreground(window)) = target
+                    && ForegroundWindow::capture() != Some(window)
+                {
+                    return (Err(ChatError::Focus), true);
+                }
+                (
+                    write_clipboard_text(&command)
+                        .map_err(|error| ChatError::Clipboard(error.to_string())),
+                    true,
+                )
             })
             .await;
-        let notify = toast || (result.is_err() && matches!(target, ChatTarget::Foreground(_)));
+        let notify = toast || (result.is_err() && foreground_only);
         let message = match result {
-            Ok(()) if copy => Message::new(
+            Ok(()) if copied => Message::new(
                 "コピーしました。ゲーム内チャットへ手動で貼り付けて送信してください",
                 "Copied. Paste and send it manually in game chat.",
             ),
@@ -846,16 +877,24 @@ impl Desktop {
     }
 
     fn show_chat_feedback(&mut self, message: Message, toast: bool, cx: &mut AsyncApp) {
-        let notify = self.model.update(cx, |model, cx| {
-            let notify = toast && model.settings.toast_notifications;
-            if notify {
-                model.workflow.chat_feedback = Some(message.clone());
-            }
-            model.status = message;
+        self.model.update(cx, |model, cx| {
+            model.status = message.clone();
             cx.notify();
-            notify
         });
-        if notify {
+        if toast {
+            self.show_timed_feedback(message, cx);
+        }
+    }
+
+    fn show_timed_feedback(&mut self, message: Message, cx: &mut AsyncApp) {
+        if self.model.update(cx, |model, cx| {
+            if model.settings.toast_notifications {
+                model.workflow.chat_feedback = Some(message);
+                cx.notify();
+                return true;
+            }
+            false
+        }) {
             let model = self.model.clone();
             self.chat_feedback = cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
@@ -920,6 +959,9 @@ impl Desktop {
         if let Some(open) = &mut self.windows[Surface::Price as usize] {
             if !open.native.is_foreground() {
                 open.previous = previous;
+                if let Some(origin) = previous.zip(game) {
+                    open.chat_origin = Some(origin);
+                }
             }
             drop(open.window.update(cx, |_, window, cx| {
                 open.view.update(cx, |view, cx| {
@@ -1045,6 +1087,7 @@ impl Desktop {
                     view,
                     native,
                     previous,
+                    chat_origin: previous.zip(game),
                     remember_position,
                 });
                 self.sync_hook_windows(cx);
@@ -1301,6 +1344,7 @@ enum HotkeyAction {
     SetPin,
     Hide,
     Keep,
+    NotifyCopyFailure,
 }
 
 fn hotkey_action(
@@ -1310,7 +1354,7 @@ fn hotkey_action(
     requested_pinned: bool,
 ) -> HotkeyAction {
     match (current_pinned, loaded) {
-        (None, ClipboardLoad::Ignored) if in_game_auto_copy => HotkeyAction::Keep,
+        (None, ClipboardLoad::Ignored) if in_game_auto_copy => HotkeyAction::NotifyCopyFailure,
         (None, _) => HotkeyAction::Show,
         (Some(_), ClipboardLoad::New) => HotkeyAction::Refresh,
         (Some(current), ClipboardLoad::Same) if current != requested_pinned => HotkeyAction::SetPin,
@@ -2167,8 +2211,12 @@ mod tests {
     }
 
     #[test]
-    fn ignored_in_game_copy_keeps_price_window_in_its_current_state() {
-        for current in [None, Some(false), Some(true)] {
+    fn ignored_in_game_copy_uses_toast_when_price_window_is_closed() {
+        assert_eq!(
+            hotkey_action(None, ClipboardLoad::Ignored, true, true),
+            HotkeyAction::NotifyCopyFailure
+        );
+        for current in [Some(false), Some(true)] {
             assert_eq!(
                 hotkey_action(current, ClipboardLoad::Ignored, true, true),
                 HotkeyAction::Keep

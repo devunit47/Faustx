@@ -3141,11 +3141,9 @@ fn listing_whisper_button(
             ))
             .on_click(cx.listener(move |overlay, _, _, cx| {
                 cx.stop_propagation();
-                drop(overlay.commands.unbounded_send(Command::ChatAction {
+                drop(overlay.commands.unbounded_send(Command::PriceChatAction {
                     text: text.clone(),
-                    game: Some(game),
-                    copy_only: false,
-                    toast: true,
+                    game,
                 }));
             })),
     )

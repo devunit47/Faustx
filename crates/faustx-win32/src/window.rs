@@ -121,21 +121,17 @@ impl ForegroundWindow {
     }
 
     pub(crate) fn find_game(game: Option<GameVersion>) -> Option<Self> {
-        if let Some(current) = Self::current()
-            && current
-                .game_version()
-                .is_some_and(|version| game.is_none_or(|game| version == game))
-        {
-            return Some(current);
-        }
-        let mut search = (game, None);
+        let mut search = GameWindowSearch { game, target: None };
         // SAFETY: EnumWindows invokes the callback synchronously with this live search state.
-        drop(unsafe { EnumWindows(Some(find_game_window), LPARAM((&raw mut search) as isize)) });
-        search.1
+        unsafe { EnumWindows(Some(find_game_window), LPARAM((&raw mut search) as isize)) }.ok()?;
+        search.target
     }
 
     pub(crate) fn activate_game(self) -> bool {
         let hwnd = HWND(self.id() as _);
+        if window_process_id(hwnd) != Some(self.process_id) {
+            return false;
+        }
         // SAFETY: The query and asynchronous restore accept this captured HWND.
         unsafe {
             if IsIconic(hwnd).as_bool() {
@@ -176,21 +172,37 @@ impl ForegroundWindow {
     }
 }
 
+struct GameWindowSearch {
+    game: Option<GameVersion>,
+    target: Option<ForegroundWindow>,
+}
+
+impl GameWindowSearch {
+    fn record(&mut self, window: ForegroundWindow, game: GameVersion) -> bool {
+        if self.game.is_some_and(|expected| expected != game) {
+            return true;
+        }
+        if self.target.is_some() {
+            // Stop enumerating as soon as a second matching HWND makes the target ambiguous.
+            self.target = None;
+            return false;
+        }
+        self.target = Some(window);
+        true
+    }
+}
+
 unsafe extern "system" fn find_game_window(hwnd: HWND, data: LPARAM) -> BOOL {
     // SAFETY: The caller supplies a live search state until enumeration returns.
-    let (game, target) =
-        unsafe { &mut *(data.0 as *mut (Option<GameVersion>, Option<ForegroundWindow>)) };
+    let search = unsafe { &mut *(data.0 as *mut GameWindowSearch) };
     // SAFETY: These queries accept any top-level HWND from EnumWindows.
     if unsafe { !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok() } {
         return true.into();
     }
     if let Some(window) = ForegroundWindow::from_hwnd(hwnd)
-        && window
-            .game_version()
-            .is_some_and(|version| game.is_none_or(|game| version == game))
+        && let Some(game) = window.game_version()
     {
-        *target = Some(window);
-        return false.into();
+        return search.record(window, game).into();
     }
     true.into()
 }
@@ -745,6 +757,28 @@ pub fn process_cpu_time() -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_unique_game_window_is_eligible_without_a_captured_origin() {
+        let target = ForegroundWindow {
+            handle: NonZeroIsize::new(1).unwrap(),
+            process_id: 11,
+        };
+        let other = ForegroundWindow {
+            handle: NonZeroIsize::new(2).unwrap(),
+            process_id: 12,
+        };
+        let mut search = GameWindowSearch {
+            game: Some(GameVersion::Poe2),
+            target: None,
+        };
+        assert!(search.record(other, GameVersion::Poe1));
+        assert_eq!(search.target, None);
+        assert!(search.record(target, GameVersion::Poe2));
+        assert_eq!(search.target, Some(target));
+        assert!(!search.record(other, GameVersion::Poe2));
+        assert_eq!(search.target, None);
+    }
 
     #[test]
     fn creates_and_caches_native_icons_from_embedded_data() -> Result<()> {

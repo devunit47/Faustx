@@ -1255,13 +1255,14 @@ impl Overlay {
         }
         let composing = self.is_composing(Field::Lookup);
         let save_disabled = !model.can_submit() || composing;
+        let [kind, japanese, english, category, actions] = lookup_heading_labels(locale);
         card.child(lookup_columns(
             table_header_row(palette),
-            div().child(tr(locale, "種別", "Type")),
-            div().child(tr(locale, "日本語", "Japanese")),
-            div().child("English"),
-            div().child(tr(locale, "区分", "Category")),
-            div().text_right().child(tr(locale, "操作", "Actions")),
+            div().child(kind),
+            div().child(japanese),
+            div().child(english),
+            div().child(category),
+            div().text_right().child(actions),
         ))
         .children(hits.into_iter().enumerate().map(|(index, hit)| {
             let trade_hit = hit.clone();
@@ -1436,6 +1437,16 @@ fn lookup_color(kind: LookupKind, palette: theme::Palette) -> u32 {
         LookupKind::Stat => categories.dict_mod,
         LookupKind::Currency => categories.dict_currency,
     }
+}
+
+fn lookup_heading_labels(locale: Locale) -> [&'static str; 5] {
+    [
+        tr(locale, "種別", "Type"),
+        tr(locale, "日本語", "Japanese"),
+        tr(locale, "英語", "English"),
+        tr(locale, "区分", "Category"),
+        tr(locale, "操作", "Actions"),
+    ]
 }
 
 fn lookup_columns(row: Div, kind: Div, ja: Div, en: Div, detail: Div, actions: Div) -> Div {
@@ -1735,7 +1746,13 @@ fn should_hide_on_blur(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{partition_leagues, should_hide_on_blur};
+    use super::{Locale, lookup_heading_labels, partition_leagues, should_hide_on_blur};
+
+    #[test]
+    fn translates_the_dictionary_english_column() {
+        assert_eq!(lookup_heading_labels(Locale::Ja)[2], "英語");
+        assert_eq!(lookup_heading_labels(Locale::En)[2], "English");
+    }
 
     #[test]
     fn keeps_overlay_open_when_browser_launch_causes_blur() {
