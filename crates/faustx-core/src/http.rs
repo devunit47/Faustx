@@ -61,7 +61,7 @@ pub struct UreqTransport {
     ggg_agent: Option<ureq::Agent>,
 }
 
-const FAUSTX_USER_AGENT: &str = concat!("OAuth Faustx/", env!("CARGO_PKG_VERSION"));
+const FAUSTX_USER_AGENT: &str = concat!("Faustx/", env!("CARGO_PKG_VERSION"));
 
 impl UreqTransport {
     #[must_use]
@@ -287,7 +287,7 @@ mod tests {
     fn ggg_contact_is_optional_and_limited_to_valid_header_text_and_ggg_urls() {
         assert_eq!(
             FAUSTX_USER_AGENT,
-            format!("OAuth Faustx/{}", env!("CARGO_PKG_VERSION"))
+            format!("Faustx/{}", env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(
             ggg_user_agent("  https://example.invalid/contact  "),

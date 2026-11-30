@@ -1099,7 +1099,7 @@ fn ureq_returns_error_status_headers_and_body() {
                 .unwrap()
                 .lines()
                 .any(|line| line.eq_ignore_ascii_case(concat!(
-                    "user-agent: OAuth Faustx/",
+                    "user-agent: Faustx/",
                     env!("CARGO_PKG_VERSION")
                 )))
         );
