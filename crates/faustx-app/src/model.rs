@@ -7,6 +7,8 @@ mod equipment;
 #[cfg(test)]
 mod hidden_mod_tests;
 mod key_mods;
+#[cfg(test)]
+mod query_characterization;
 mod update_check;
 mod workflow;
 
