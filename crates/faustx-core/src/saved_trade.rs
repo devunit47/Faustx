@@ -85,6 +85,7 @@ pub struct SavedTradeBookmark {
     pub id: String,
     pub title: String,
     pub game: GameVersion,
+    /// League recorded at save time for export compatibility.
     pub league: String,
     pub query: TradeQuery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +96,7 @@ pub struct SavedTradeBookmark {
     pub note: String,
     #[serde(default)]
     pub target_price_note: String,
+    /// Legacy flag preserved when importing and exporting saved trades.
     #[serde(default)]
     pub follow_active_league: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +111,6 @@ pub struct BookmarkPatch {
     pub tags: Option<Vec<String>>,
     pub note: Option<String>,
     pub target_price_note: Option<String>,
-    pub follow_active_league: Option<bool>,
     // An omitted field leaves the target unchanged; explicit null clears it.
     #[serde(default, skip_serializing_if = "TargetPricePatch::is_unchanged")]
     pub target_price: TargetPricePatch,
@@ -335,9 +336,7 @@ impl SavedTradeStore {
             target_price_note: patch
                 .target_price_note
                 .unwrap_or_else(|| original.target_price_note.clone()),
-            follow_active_league: patch
-                .follow_active_league
-                .unwrap_or(original.follow_active_league),
+            follow_active_league: original.follow_active_league,
             target_price: match patch.target_price {
                 TargetPricePatch::Set(price) => Some(price),
                 TargetPricePatch::Clear => None,
@@ -374,19 +373,14 @@ impl SavedTradeStore {
     pub fn filter_bookmarks(
         &self,
         game: Option<GameVersion>,
-        league: Option<&str>,
         query: &str,
     ) -> Vec<(&SavedTradeFolder, &SavedTradeBookmark)> {
         let query = normalize(query);
-        let league = league.map(normalize);
         let mut matches = Vec::new();
         for folder in &self.folders {
             let folder_matches = normalize(&folder.title).contains(&query);
             for bookmark in &folder.bookmarks {
                 if game.is_none_or(|game| bookmark.game == game)
-                    && league
-                        .as_ref()
-                        .is_none_or(|league| normalize(&bookmark.league) == *league)
                     && (folder_matches
                         || [&bookmark.title, &bookmark.note]
                             .into_iter()
@@ -629,15 +623,6 @@ impl SavedTradeFolder {
 }
 
 impl SavedTradeBookmark {
-    #[must_use]
-    pub fn effective_league<'a>(&'a self, active_league: &'a str) -> &'a str {
-        if self.follow_active_league {
-            active_league
-        } else {
-            &self.league
-        }
-    }
-
     fn appraisal_after_query_edit(&self, query: Option<&TradeQuery>) -> Option<SavedAppraisal> {
         let appraisal = self.appraisal.as_ref()?;
         let Some(query) = query else {

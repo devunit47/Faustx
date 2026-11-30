@@ -54,7 +54,6 @@ impl Search {
             .flat_map(|folder| &folder.bookmarks)
             .any(|bookmark| {
                 bookmark.game == self.query.game
-                    && bookmark.league == self.league
                     && bookmark.query.raw_official_payload.as_ref().map_or_else(
                         || bookmark.query.to_official_payload(catalog)["query"] == payload["query"],
                         |saved| saved["query"] == payload["query"],
@@ -656,7 +655,7 @@ fn lookup_search(
     Ok(Search {
         query,
         league,
-        title: title.to_owned(),
+        title: crate::model::bilingual_name(Some(&hit.text), title, locale),
         appraisal: None,
     })
 }
@@ -1045,11 +1044,19 @@ mod tests {
         );
         assert!(model.clipboard_trade.notice.is_none());
 
-        // The worker re-checks the current on-disk store even if an older model offered Save.
+        // The worker re-checks the on-disk store, even for a URL from another league.
+        let other_league = Search {
+            league: "Covens".into(),
+            ..search
+        };
+        assert!(other_league.is_saved(
+            service.saved_trades_for(GameVersion::Poe1),
+            service.catalog()
+        ));
         saved(
             &mut service,
             Some(&directory.0),
-            SavedAction::ImportOfficial(search, OfficialImport::Clipboard),
+            SavedAction::ImportOfficial(other_league, OfficialImport::Clipboard),
         )
         .unwrap();
         let persisted = SavedTradeStore::load_from_path(&path).unwrap();
@@ -1057,7 +1064,9 @@ mod tests {
         assert!(persisted.folders[0].bookmarks.is_empty());
         assert_eq!(persisted.folders[1].title, IMPORTED_FOLDER_TITLE);
         assert_eq!(persisted.folders[1].bookmarks.len(), 1);
-        let other_host = URL.replace("www.pathofexile.com", "jp.pathofexile.com");
+        let other_host = URL
+            .replace("www.pathofexile.com", "jp.pathofexile.com")
+            .replace("/Standard?", "/Covens?");
         assert!(model.notice_copied_trade_url(6, &other_host));
         assert!(matches!(
             model.clipboard_trade.notice,
@@ -1790,6 +1799,7 @@ mod tests {
             })
             .remove(0);
         let search = lookup_search(&service, &hit, "Standard".into(), Locale::Ja).unwrap();
+        assert_eq!(search.title, format!("{} / {}", hit.text.ja, hit.text.en));
         let prices = PriceCheckResult {
             search_id: "test".into(),
             remaining_ids: Vec::new(),
@@ -1806,7 +1816,7 @@ mod tests {
         let mut reopened = CoreService::default();
         reopened.load_search_history(&history_path).unwrap();
         let entries = history(&reopened);
-        assert_eq!(entries[0].title, "神のオーブ");
+        assert_eq!(entries[0].title, "神のオーブ / Divine Orb");
         assert_eq!(entries[0].total_matches, Some(12));
         assert_eq!(
             entries[0].official_trade_url.as_deref(),

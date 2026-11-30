@@ -588,7 +588,7 @@ fn saves_lists_exports_and_reopens_bookmarks_without_lost_updates() {
     let list = call(
         &mut server,
         "list_saved_trades",
-        json!({"query":"Build","game":"poe1","league":"Standard"}),
+        json!({"query":"Build","game":"poe1","league":"Covens"}),
     );
     assert_eq!(list["folders"][0]["title"], "装備");
     assert_eq!(list["bookmarks"].as_array().unwrap().len(), 2);
@@ -742,7 +742,7 @@ fn migrates_legacy_records_and_exports_game_scoped_or_combined_data() {
         let exported = call(&mut server, "export_saved_trades", args);
         let store = SavedTradeStore::import_json(&exported.to_string()).unwrap();
         assert_eq!(store.folders.len(), 2);
-        assert_eq!(store.filter_bookmarks(None, None, "").len(), 3);
+        assert_eq!(store.filter_bookmarks(None, "").len(), 3);
     }
     assert_eq!(fs::read_to_string(legacy_path).unwrap(), legacy);
 }

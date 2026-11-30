@@ -44,7 +44,6 @@ const EDIT_FIELDS: [Field; 6] = [
 pub(super) struct BookmarkEdit {
     original_fields: [SharedString; EDIT_FIELDS.len()],
     folder: Option<String>,
-    follow_league: bool,
     alert_only_under_target: bool,
     pub(super) conditions: Option<ConditionDraft>,
     condition_error: Option<&'static str>,
@@ -159,7 +158,7 @@ impl Overlay {
         let mut rows = folders
             .iter()
             .filter_map(|folder| {
-                let bookmarks = folder_bookmarks(folder, &normalized_query, searching)?;
+                let bookmarks = folder_bookmarks(model, folder, &normalized_query, searching)?;
                 Some(self.folder_row(model, folder, &bookmarks, searching, cx))
             })
             .peekable();
@@ -518,7 +517,6 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let locale = model.locale;
-        let league = bookmark.effective_league(model.active_league(bookmark.game));
         let palette = active_palette(model);
         let colors = palette.categories();
         let watched = model
@@ -560,7 +558,7 @@ impl Overlay {
                     .min_w_0()
                     .font_semibold()
                     .truncate()
-                    .child(bookmark.title.clone()),
+                    .child(model.saved_bookmark_title(bookmark)),
             )
             .children(target_hit.then(|| {
                 pill_badge(
@@ -576,14 +574,7 @@ impl Overlay {
                     palette,
                 )
             }))
-            .children(bookmark.follow_active_league.then(|| {
-                pill_badge(
-                    tr(locale, "追従", "Follows league"),
-                    palette.highlight,
-                    palette,
-                )
-            }))
-            .child(Self::bookmark_metadata(model, bookmark, league, background));
+            .children((!bookmark.tags.is_empty()).then(|| Self::bookmark_tags(model, bookmark)));
         striped_row(palette, Some(game_color(bookmark.game, palette)))
             .id(SharedString::from(bookmark.id.clone()))
             .bg(rgb(background))
@@ -623,11 +614,10 @@ impl Overlay {
         let locale = model.locale;
         let game = bookmark.game;
         let delete_id = bookmark.id.clone();
-        let league = bookmark.effective_league(model.active_league(bookmark.game));
         let search = Search {
             query: bookmark.query.clone(),
-            league: league.to_owned(),
-            title: bookmark.title.clone(),
+            league: model.active_league(game).to_owned(),
+            title: model.saved_bookmark_title(bookmark),
             appraisal: bookmark.appraisal.clone(),
         };
         let watch_id = (game, bookmark.id.clone());
@@ -685,12 +675,7 @@ impl Overlay {
             )
     }
 
-    fn bookmark_metadata(
-        model: &Model,
-        bookmark: &SavedTradeBookmark,
-        league: &str,
-        background: u32,
-    ) -> Div {
+    fn bookmark_tags(model: &Model, bookmark: &SavedTradeBookmark) -> Div {
         let palette = active_palette(model);
         div()
             .flex()
@@ -698,8 +683,6 @@ impl Overlay {
             .items_center()
             .gap_1()
             .text_xs()
-            .text_color(rgb(readable_text(palette.secondary, background)))
-            .child(league.to_owned())
             .children(
                 bookmark.tags.iter().map(|tag| {
                     kind_tag(format!("#{tag}"), palette.categories().equipment, palette)
@@ -763,7 +746,6 @@ impl Overlay {
             self.preedit[field as usize] = None;
         }
         self.bookmark_edit.folder = Some(folder_id.to_owned());
-        self.bookmark_edit.follow_league = bookmark.follow_active_league;
         self.bookmark_edit.alert_only_under_target = bookmark.alert_only_under_target;
         self.bookmark_edit.conditions = if bookmark.query.raw_official_payload.is_some() {
             let catalog = self.model.read(cx).dictionary.clone();
@@ -802,24 +784,11 @@ impl Overlay {
             self.value(Field::BookmarkTargetCurrency),
         );
         let patch = self.bookmark_patch(price.clone());
-        let league = if self.bookmark_edit.follow_league {
-            model.active_league(bookmark.game)
-        } else {
-            &bookmark.league
-        };
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(game_tag(bookmark.game, active_palette(model)))
-                    .child(hint(cx, league.to_owned()).text_xs()),
-            )
+            .child(div().child(game_tag(bookmark.game, active_palette(model))))
             .children(
                 EDIT_FIELDS
                     .into_iter()
@@ -943,7 +912,6 @@ impl Overlay {
             } else {
                 TargetPricePatch::Unchanged
             },
-            follow_active_league: Some(self.bookmark_edit.follow_league),
             alert_only_under_target: Some(self.bookmark_edit.alert_only_under_target),
             folder_id: self.bookmark_edit.folder.clone(),
             ..BookmarkPatch::default()
@@ -961,13 +929,6 @@ impl Overlay {
                 "目標価格を設定するには正の数値と通貨を入力してください。両方を空にすると解除します。",
                 "Enter a positive amount and a currency. Clear both fields to remove the target."
             ))))
-            .child(Switch::new("follow-active-league").small()
-                .label(tr(locale, "現在のリーグに追従", "Follow active league"))
-                .checked(self.bookmark_edit.follow_league)
-                .on_change(cx.listener(|overlay, enabled, _, cx| {
-                    overlay.bookmark_edit.follow_league = *enabled;
-                    cx.notify();
-                })))
             .child(Switch::new("alert-only-under-target").small()
                 .label(tr(locale, "ライブサーチで目標価格以下のみ通知", "Live search alerts only at or below target"))
                 .checked(self.bookmark_edit.alert_only_under_target)
@@ -992,6 +953,7 @@ impl Overlay {
 }
 
 fn folder_bookmarks<'a>(
+    model: &Model,
     folder: &'a SavedTradeFolder,
     normalized_query: &str,
     searching: bool,
@@ -1006,6 +968,7 @@ fn folder_bookmarks<'a>(
                     .into_iter()
                     .chain(&bookmark.tags)
                     .any(|field| normalize(field).contains(normalized_query))
+                || model.saved_item_name_matches(&bookmark.query, normalized_query)
         })
         .collect();
     (!searching || !bookmarks.is_empty()).then_some(bookmarks)
@@ -1062,6 +1025,7 @@ mod tests {
 
     #[test]
     fn folder_filter_matches_the_saved_trade_store() {
+        let model = Model::new(None, None);
         let store = SavedTradeStore {
             folders: vec![folder()],
             ..SavedTradeStore::default()
@@ -1077,14 +1041,14 @@ mod tests {
             ("Mirage", vec![]),
         ] {
             let query = query.trim();
-            let visible = folder_bookmarks(folder, &normalize(query), !query.is_empty());
+            let visible = folder_bookmarks(&model, folder, &normalize(query), !query.is_empty());
             let actual: Vec<_> = visible
                 .into_iter()
                 .flatten()
                 .map(|bookmark| bookmark.id.as_str())
                 .collect();
             let store_matches: Vec<_> = store
-                .filter_bookmarks(None, None, query)
+                .filter_bookmarks(None, query)
                 .into_iter()
                 .map(|(_, bookmark)| bookmark.id.as_str())
                 .collect();
@@ -1094,12 +1058,52 @@ mod tests {
     }
 
     #[test]
-    fn tree_shows_empty_folders_only_without_a_filter() {
+    fn folder_filter_matches_lookup_item_names_in_both_languages() {
+        use faustx_core::CoreService;
+        use faustx_data::{LookupKind, LookupRequest};
+
+        let service = CoreService::default();
+        let hit = service
+            .lookup_cross_locale(&LookupRequest {
+                query: "Two-Stone Ring".into(),
+                game: Some(GameVersion::Poe1),
+                kind: Some(LookupKind::Item),
+                limit: Some(1),
+            })
+            .remove(0);
+        assert_eq!(hit.text.en, "Two-Stone Ring");
+        assert!(!hit.text.ja.is_empty());
+        let trade_query = service.query_from_lookup_hit(&hit).unwrap();
+        assert!(trade_query.item_identity.is_some());
+
+        let mut model = Model::new(None, None);
+        model.dictionary = Some(service.dictionary());
         let mut folder = folder();
-        assert!(folder_bookmarks(&folder, "missing", true).is_none());
+        folder.bookmarks[0].query = trade_query;
+        for (title, other_name) in [(&hit.text.ja, &hit.text.en), (&hit.text.en, &hit.text.ja)] {
+            let query = normalize(other_name);
+            assert!(!normalize(title).contains(&query));
+            folder.bookmarks[0].title = title.clone();
+            let visible = folder_bookmarks(&model, &folder, &query, true).unwrap();
+            assert_eq!(visible, vec![&folder.bookmarks[0]]);
+            assert_eq!(&visible[0].title, title);
+            assert_eq!(
+                model.saved_bookmark_title(visible[0]),
+                format!("{} / {}", hit.text.ja, hit.text.en)
+            );
+        }
+        folder.bookmarks[0].title = "My ring".into();
+        assert_eq!(model.saved_bookmark_title(&folder.bookmarks[0]), "My ring");
+    }
+
+    #[test]
+    fn tree_shows_empty_folders_only_without_a_filter() {
+        let model = Model::new(None, None);
+        let mut folder = folder();
+        assert!(folder_bookmarks(&model, &folder, "missing", true).is_none());
         folder.bookmarks.clear();
-        assert_eq!(folder_bookmarks(&folder, "", false), Some(vec![]));
-        assert!(folder_bookmarks(&folder, "gear", true).is_none());
+        assert_eq!(folder_bookmarks(&model, &folder, "", false), Some(vec![]));
+        assert!(folder_bookmarks(&model, &folder, "gear", true).is_none());
     }
 
     #[test]

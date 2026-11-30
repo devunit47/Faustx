@@ -250,7 +250,6 @@ fn saved_trade_crud_filters_and_persists_through_service() {
     for text in ["　ＭＡＧＥ　", "upgrade", "ベルト交換", "belt collection"] {
         let rows = service.filter_bookmarks(&BookmarkFilter {
             game: Some(POE1),
-            league: Some("ＨＡＲＤＣＯＲＥ".to_owned()),
             query: text.to_owned(),
         });
         assert_eq!(rows.len(), 1);
@@ -879,7 +878,7 @@ fn bookmark_v1_patch_updates_clears_and_rejects_targets_atomically() {
     let mut store = SavedTradeStore::import_json(&legacy.to_string()).unwrap();
     assert_eq!(store.schema_version, 1);
     let saved = &store.folders[0].bookmarks[0];
-    assert_eq!(saved.effective_league("Challenge"), saved.league);
+    assert!(!saved.follow_active_league);
     assert!(!saved.alert_only_under_target);
     assert!(saved.target_price.is_none());
 
@@ -892,7 +891,7 @@ fn bookmark_v1_patch_updates_clears_and_rejects_targets_atomically() {
     .unwrap();
     store.update_bookmark(&id, patch).unwrap();
     let saved = &store.folders[0].bookmarks[0];
-    assert_eq!(saved.effective_league("Challenge"), "Challenge");
+    assert!(!saved.follow_active_league);
     assert!(saved.alert_only_under_target);
     let previous = store.clone();
     for (max_amount, currency) in [(f64::INFINITY, "divine"), (0.0, "divine"), (2.0, " ")] {

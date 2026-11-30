@@ -169,16 +169,13 @@ impl McpServer {
                     folders.extend(store.folders.iter().map(
                         |folder| json!({"id": folder.id, "title": folder.title, "game": game}),
                     ));
-                    bookmarks.extend(
-                        store
-                            .filter_bookmarks(None, filter.league.as_deref(), &filter.query)
-                            .into_iter()
-                            .map(|(folder, bookmark)| faustx_core::BookmarkMatch {
-                                folder_id: &folder.id,
-                                folder_title: &folder.title,
-                                bookmark,
-                            }),
-                    );
+                    bookmarks.extend(store.filter_bookmarks(None, &filter.query).into_iter().map(
+                        |(folder, bookmark)| faustx_core::BookmarkMatch {
+                            folder_id: &folder.id,
+                            folder_title: &folder.title,
+                            bookmark,
+                        },
+                    ));
                 }
                 Ok(json!({"folders": folders, "bookmarks": bookmarks}))
             }
@@ -618,8 +615,8 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         tool(
             "list_saved_trades",
-            "List folders and filter bookmarks by game, league, or search text.",
-            json!({"game":game,"league":string,"query":string}),
+            "List folders and filter bookmarks by game or search text.",
+            json!({"game":game,"query":string}),
             &[],
         ),
         tool(
@@ -627,7 +624,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "Save a query to a folder. Provide folder_id or folder_title; the default folder is MCP.",
             json!({"folder_id":string,"folder_title":string,"title":string,"league":string,"query":query,
                 "tags":{"type":"array","items":string},"note":string,"target_price_note":string,
-                "follow_active_league":boolean,"target_price":target_price_schema(),
+                "target_price":target_price_schema(),
                 "alert_only_under_target":boolean}),
             &["title", "league", "query"],
         ),
@@ -655,7 +652,7 @@ fn import_trade_tool(game: &Value, string: &Value, boolean: &Value) -> Value {
         "Save an official Trade URL that includes search criteria or an official search JSON string.",
         json!({"input":string,"game":game,"league":string,"title":string,
         "folder_id":string,"folder_title":string,"tags":{"type":"array","items":string},"note":string,
-        "follow_active_league":boolean,"target_price":target_price_schema(),
+        "target_price":target_price_schema(),
         "alert_only_under_target":boolean}),
         &["input"],
     )

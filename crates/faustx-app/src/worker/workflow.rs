@@ -204,9 +204,7 @@ impl WorkflowWorker {
         let bookmark = bookmark(service.game_saved_trades(), id)?;
         let market = MarketScope {
             game: bookmark.game,
-            league: bookmark
-                .effective_league(self.active_leagues.get(bookmark.game))
-                .to_owned(),
+            league: self.active_leagues.get(bookmark.game).to_owned(),
         };
         let entry = LiveSearchEntry {
             bookmark_id: id.1.clone(),
@@ -354,7 +352,7 @@ mod tests {
         active.set(GameVersion::Poe1, "Other Game");
         active.set(game, "First League");
         let mut worker = WorkflowWorker::new(active);
-        for follow_active_league in [true, false] {
+        for follow_active_league in [false, true] {
             let id = service
                 .edit_game_saved_trades(&directory.0, game, |store| {
                     store.add_to_folder(
@@ -364,7 +362,7 @@ mod tests {
                             id: String::new(),
                             title: "Fixture".into(),
                             game,
-                            league: "Fixed".into(),
+                            league: "Covens".into(),
                             query: query.clone(),
                             appraisal: None,
                             tags: vec![],
@@ -402,7 +400,7 @@ mod tests {
             *requests.0.lock().unwrap(),
             [
                 "https://www.pathofexile.com/api/trade2/search/poe2/First%20League",
-                "https://www.pathofexile.com/api/trade2/search/poe2/Fixed",
+                "https://www.pathofexile.com/api/trade2/search/poe2/First%20League",
                 "https://www.pathofexile.com/api/trade2/search/poe2/Second%20League",
             ]
         );

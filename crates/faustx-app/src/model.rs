@@ -11,6 +11,7 @@ mod update_check;
 mod workflow;
 
 use std::{
+    cell::OnceCell,
     collections::{HashMap, HashSet},
     path::PathBuf,
     time::{Duration, Instant},
@@ -31,7 +32,7 @@ use faustx_core::{
 };
 #[cfg(test)]
 use faustx_core::{SavedTradeFolder, SavedTradeStore};
-use faustx_data::CatalogView;
+use faustx_data::{CatalogView, normalize};
 use faustx_win32::open_url_in_browser;
 use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
@@ -91,7 +92,7 @@ pub fn unknown_base_type(item: &ParsedItem) -> bool {
         && item.base_type == item.name
 }
 
-fn bilingual_name(
+pub(crate) fn bilingual_name(
     name: Option<&faustx_data::LocalizedText>,
     fallback: &str,
     locale: Locale,
@@ -1122,10 +1123,14 @@ struct AppraisalRequests {
     reference: bool,
 }
 
+type SavedItemNames =
+    HashMap<GameVersion, HashMap<String, (faustx_data::LocalizedText, [String; 2])>>;
+
 pub struct Model {
     pub market: MarketScope,
     pub locale: Locale,
     pub dictionary: Option<Dictionary>,
+    saved_item_names: OnceCell<SavedItemNames>,
     catalog_file_modified_at: Option<u64>,
     pub item: Option<ItemSelection>,
     pub item_revision: u64,
@@ -1203,6 +1208,7 @@ impl Model {
             },
             locale: settings.locale,
             dictionary: None,
+            saved_item_names: OnceCell::new(),
             catalog_file_modified_at: None,
             item: None,
             item_revision: 0,
@@ -2052,7 +2058,9 @@ impl Model {
         self.replay_search_from(search, None);
     }
 
-    pub fn replay_bookmark(&mut self, search: Search, id: String) {
+    pub fn replay_bookmark(&mut self, mut search: Search, id: String) {
+        self.active_league(search.query.game)
+            .clone_into(&mut search.league);
         self.replay_search_from(search, Some(id));
     }
 
@@ -2238,6 +2246,53 @@ impl Model {
         self.saved_folders[usize::from(game == GameVersion::Poe2)] = folder;
     }
 
+    fn saved_item_name(
+        &self,
+        query: &TradeQuery,
+    ) -> Option<&(faustx_data::LocalizedText, [String; 2])> {
+        let (Some(id), Some(catalog)) = (query.item_identity.as_deref(), &self.dictionary) else {
+            return None;
+        };
+        let names = self.saved_item_names.get_or_init(|| {
+            let mut names = HashMap::<_, HashMap<_, _>>::new();
+            let items = catalog
+                .items()
+                .map(|entry| (entry.game, entry.id, entry.name));
+            let currencies = catalog
+                .currencies()
+                .map(|entry| (entry.game, entry.id, entry.name));
+            for (game, id, name) in items.chain(currencies) {
+                names
+                    .entry(game)
+                    .or_default()
+                    .entry(id.to_owned())
+                    .or_insert_with(|| (name.to_owned(), [normalize(name.ja), normalize(name.en)]));
+            }
+            names
+        });
+        names.get(&query.game).and_then(|entries| entries.get(id))
+    }
+
+    pub fn saved_item_name_matches(&self, query: &TradeQuery, normalized_text: &str) -> bool {
+        self.saved_item_name(query)
+            .is_some_and(|(_, names)| names.iter().any(|name| name.contains(normalized_text)))
+    }
+
+    pub fn saved_bookmark_title(&self, bookmark: &SavedTradeBookmark) -> String {
+        if let Some((name, _)) = self.saved_item_name(&bookmark.query) {
+            let title = bookmark.title.trim();
+            if title == name.ja || title == name.en {
+                return bilingual_name(Some(name), &bookmark.title, self.locale);
+            }
+        }
+        bookmark.title.clone()
+    }
+
+    fn replace_dictionary(&mut self, dictionary: Dictionary) {
+        self.dictionary = Some(dictionary);
+        self.saved_item_names.take();
+    }
+
     #[cfg(test)]
     pub fn saved_bookmarks(
         &self,
@@ -2246,7 +2301,7 @@ impl Model {
         self.local
             .saved
             .get(self.market.game)
-            .filter_bookmarks(None, None, query)
+            .filter_bookmarks(None, query)
             .into_iter()
             .filter(|(folder, _)| {
                 self.saved_folder(self.market.game)
@@ -2368,7 +2423,7 @@ impl Model {
                 local,
                 warnings,
             } => {
-                self.dictionary = Some(dictionary);
+                self.replace_dictionary(dictionary);
                 self.catalog_file_modified_at = catalog_file_modified_at;
                 self.catalog_syncing.extend(catalog_syncing);
                 self.local = local;
@@ -2413,7 +2468,7 @@ impl Model {
             }
             Event::CatalogSynced(game, dictionary, report, warning) => {
                 self.catalog_syncing.remove(&game);
-                self.dictionary = Some(dictionary);
+                self.replace_dictionary(dictionary);
                 self.record_catalog_sync(game);
                 self.refresh_item_from_dictionary(game);
                 self.warnings
@@ -5252,7 +5307,7 @@ mod tests {
                     id: String::new(),
                     title: imported.title,
                     game: GameVersion::Poe1,
-                    league: "Standard".into(),
+                    league: "Covens".into(),
                     query: imported.query,
                     appraisal: None,
                     tags: vec![],
@@ -5624,14 +5679,15 @@ mod tests {
         assert!(model.workflow.watched.contains(&key));
         let bookmark = model.saved_bookmarks("").next().unwrap().1;
         assert_eq!(bookmark.target_price_note, "unchanged");
-        model.replay_search(Search {
-            league: bookmark
-                .effective_league(model.active_league(bookmark.game))
-                .to_owned(),
+        let search = Search {
+            league: bookmark.league.clone(),
             title: bookmark.title.clone(),
             query: bookmark.query.clone(),
             appraisal: bookmark.appraisal.clone(),
-        });
+        };
+        assert_eq!(search.league, "Covens");
+        assert!(!bookmark.follow_active_league);
+        model.replay_bookmark(search, bookmark.id.clone());
         let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected replay search job");
         };

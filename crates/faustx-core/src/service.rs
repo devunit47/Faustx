@@ -149,7 +149,6 @@ pub struct MarketCurrency {
 #[serde(default)]
 pub struct BookmarkFilter {
     pub game: Option<GameVersion>,
-    pub league: Option<String>,
     pub query: String,
 }
 
@@ -1340,7 +1339,7 @@ impl CoreService {
     #[must_use]
     pub fn filter_bookmarks(&self, filter: &BookmarkFilter) -> Vec<BookmarkMatch<'_>> {
         self.saved_trades
-            .filter_bookmarks(filter.game, filter.league.as_deref(), &filter.query)
+            .filter_bookmarks(filter.game, &filter.query)
             .into_iter()
             .map(|(folder, bookmark)| BookmarkMatch {
                 folder_id: &folder.id,
