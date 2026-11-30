@@ -297,11 +297,7 @@ impl SavedTradeStore {
                 .alert_only_under_target
                 .unwrap_or(original.alert_only_under_target),
             league: patch.league.unwrap_or_else(|| original.league.clone()),
-            appraisal: if patch.query.is_none() {
-                original.appraisal.clone()
-            } else {
-                None
-            },
+            appraisal: original.appraisal_after_query_edit(patch.query.as_ref()),
             query: patch.query.unwrap_or_else(|| original.query.clone()),
         };
         updated.validate()?;
@@ -520,6 +516,34 @@ impl SavedTradeBookmark {
         } else {
             &self.league
         }
+    }
+
+    fn appraisal_after_query_edit(&self, query: Option<&TradeQuery>) -> Option<SavedAppraisal> {
+        let appraisal = self.appraisal.as_ref()?;
+        let Some(query) = query else {
+            return Some(appraisal.clone());
+        };
+        if query.raw_official_payload.is_some() || *query == self.query {
+            return None;
+        }
+        let price_only = TradeQuery {
+            price_currency: query.price_currency.clone(),
+            price_range: query.price_range,
+            ..self.query.clone()
+        };
+        if *query != price_only {
+            return None;
+        }
+        let mut appraisal = appraisal.clone();
+        appraisal.price_currency.clone_from(&query.price_currency);
+        appraisal
+            .options
+            .price_currency
+            .clone_from(&query.price_currency);
+        appraisal.options.price_range = query.price_range;
+        appraisal.price_range_texts = [query.price_range.min, query.price_range.max]
+            .map(|bound| bound.map_or_else(String::new, |value| value.to_string()));
+        Some(appraisal)
     }
 
     fn validate(&self) -> Result<(), SavedTradeError> {

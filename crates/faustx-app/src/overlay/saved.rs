@@ -727,7 +727,7 @@ impl Overlay {
                 cx,
             )
         } else {
-            None
+            Some(ConditionDraft::for_query(&bookmark.query, window, cx))
         };
         self.bookmark_edit.condition_error = None;
         self.update_model(cx, |model| {
@@ -764,8 +764,8 @@ impl Overlay {
                         tr(locale, "タグ（カンマ区切り）", "Tags (comma-separated)"),
                         tr(locale, "メモ", "Note"),
                         tr(locale, "目標価格メモ", "Target price note"),
-                        tr(locale, "目標価格の上限", "Target amount"),
-                        tr(locale, "目標価格の通貨", "Target currency"),
+                        tr(locale, "通知の目標価格（上限）", "Alert target price (max)"),
+                        tr(locale, "通知の目標価格の通貨", "Alert target currency"),
                     ])
                     .map(|(field, label)| self.labeled_input(cx, field, label)),
             )
@@ -796,7 +796,7 @@ impl Overlay {
                 self.bookmark_edit
                     .conditions
                     .as_ref()
-                    .map(|draft| draft.render(ConditionEditor::Bookmark, model, cx)),
+                    .map(|draft| draft.render(ConditionEditor::Bookmark, bookmark.game, model, cx)),
             )
             .children(
                 self.bookmark_edit
@@ -892,6 +892,10 @@ impl Overlay {
     fn bookmark_options(&self, model: &Model, valid_price: bool, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         div().flex().flex_col().gap_2()
+            .child(hint(cx, tr(locale,
+                "通知の目標価格は検索条件には影響しません。",
+                "The alert target price does not affect the search query."
+            )))
             .children((!valid_price).then(|| hint(cx, tr(locale,
                 "目標価格を設定するには正の数値と通貨を入力してください。両方を空にすると解除します。",
                 "Enter a positive amount and a currency. Clear both fields to remove the target."
@@ -904,7 +908,7 @@ impl Overlay {
                     cx.notify();
                 })))
             .child(Switch::new("alert-only-under-target").small()
-                .label(tr(locale, "目標価格以下のみ通知", "Notify only at or below target"))
+                .label(tr(locale, "ライブサーチで目標価格以下のみ通知", "Live search alerts only at or below target"))
                 .checked(self.bookmark_edit.alert_only_under_target)
                 .on_change(cx.listener(|overlay, enabled, _, cx| {
                     overlay.bookmark_edit.alert_only_under_target = *enabled;

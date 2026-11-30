@@ -281,9 +281,7 @@ impl TradeQuery {
                     max: filter.max,
                 }
                 .is_valid()
-        }) && self.price_range.is_valid()
-            && self.price_range.min.is_none_or(|v| v >= 0.0)
-            && self.price_range.max.is_none_or(|v| v >= 0.0)
+        }) && self.price_range.is_valid_price()
             && self
                 .equipment
                 .ranges()
@@ -300,12 +298,7 @@ impl TradeQuery {
         }
         let item = self.catalog_item(catalog);
         let mut query = json!({
-            "status": { "option": match self.status {
-                TradeStatus::Instant => "securable",
-                TradeStatus::Available => "available",
-                TradeStatus::Online => "online",
-                TradeStatus::Any => "any",
-            }},
+            "status": { "option": self.status.official_option() },
             "stats": self.stat_groups()
         });
         if let Some(item) = item {

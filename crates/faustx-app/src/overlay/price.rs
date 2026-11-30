@@ -1980,13 +1980,7 @@ fn trade_filters(
                 tr(locale, "取引ステータスを選択", "Choose a trade status"),
             ),
             selection.options.status,
-            [
-                TradeStatus::Instant,
-                TradeStatus::Available,
-                TradeStatus::Online,
-                TradeStatus::Any,
-            ]
-            .map(|value| (value, trade_status_label(value, locale))),
+            TradeStatus::ALL.map(|value| (value, trade_status_label(value, locale))),
             false,
             Anchor::TopLeft,
             |item, value| item.options.status = value,
@@ -2072,7 +2066,7 @@ fn price_range_controls(
         .children(field(Bound::Max, tr(locale, "価格の最大", "Maximum price")))
 }
 
-fn trade_status_label(value: TradeStatus, locale: Locale) -> &'static str {
+pub(super) fn trade_status_label(value: TradeStatus, locale: Locale) -> &'static str {
     match value {
         TradeStatus::Instant => tr(locale, "インスタントバイアウトのみ", "Instant Buyout"),
         TradeStatus::Available => tr(
@@ -2085,7 +2079,7 @@ fn trade_status_label(value: TradeStatus, locale: Locale) -> &'static str {
     }
 }
 
-fn price_currency_choices(
+pub(super) fn price_currency_choices(
     game: GameVersion,
     locale: Locale,
 ) -> [(Option<String>, &'static str); 5] {
@@ -2135,6 +2129,30 @@ fn trade_choice<T: Clone + Eq + 'static, L: Into<SharedString>>(
     anchor: Anchor,
     apply: fn(&mut ItemSelection, T),
 ) -> AnyElement {
+    filter_choice(
+        cx,
+        (id, tooltip),
+        selected,
+        choices,
+        disabled,
+        anchor,
+        move |overlay, value, cx| {
+            overlay.update_model(cx, |model| {
+                model.update_trade_filters(|item| apply(item, value));
+            });
+        },
+    )
+}
+
+pub(super) fn filter_choice<T: Clone + Eq + 'static, L: Into<SharedString>>(
+    cx: &Context<Overlay>,
+    (id, tooltip): (&'static str, &'static str),
+    selected: T,
+    choices: impl IntoIterator<Item = (T, L)>,
+    disabled: bool,
+    anchor: Anchor,
+    apply: impl Fn(&mut Overlay, T, &mut Context<Overlay>) + Clone + 'static,
+) -> AnyElement {
     let choices: Vec<_> = choices
         .into_iter()
         .map(|(value, label)| (value, label.into()))
@@ -2158,17 +2176,14 @@ fn trade_choice<T: Clone + Eq + 'static, L: Into<SharedString>>(
             choices.iter().cloned().fold(menu, |menu, (value, label)| {
                 let current = value == selected;
                 let overlay = overlay.clone();
+                let apply = apply.clone();
                 menu.item(
                     PopupMenuItem::new(label)
                         .checked(current)
                         .on_click(move |_, _, cx| {
                             if !current {
                                 let _updated = overlay.update(cx, |overlay, cx| {
-                                    overlay.update_model(cx, |model| {
-                                        model.update_trade_filters(|item| {
-                                            apply(item, value.clone());
-                                        });
-                                    });
+                                    apply(overlay, value.clone(), cx);
                                 });
                             }
                         }),

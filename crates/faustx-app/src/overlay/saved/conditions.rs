@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use faustx_core::{
-    GameVersion, Locale, TradeQuery,
+    GameVersion, Locale, TradeQuery, TradeStatus,
     trade_conditions::{
         ConditionEdits, ConditionField, ConditionValues, FieldEdits, GroupEdits, StatEdits,
         TradeConditions, editable_group, group_has_range, read_conditions, weighted_group,
@@ -9,7 +9,7 @@ use faustx_core::{
 };
 use faustx_data::{CatalogView, LocalizedText};
 use gpui_kit::{
-    AppContext, Context, Div, Entity, EntityInputHandler, InteractiveElement,
+    Anchor, AppContext, Context, Div, Entity, EntityInputHandler, InteractiveElement,
     ParentElement, Styled, Window,
     base::StyledExt,
     component::{
@@ -23,6 +23,7 @@ use gpui_kit::{
 
 use super::{
     Overlay, active_palette, hint,
+    price::{filter_choice, price_currency_choices, trade_status_label},
     sub_card, tr,
 };
 use crate::model::Model;
@@ -30,6 +31,9 @@ use crate::model::Model;
 use ConditionField::{Max, Min, Option as Choice, Weight};
 
 pub(super) struct ConditionDraft {
+    status: Option<ChoiceDraft>,
+    currency: ChoiceDraft,
+    price: [Cell; 2],
     groups: Vec<GroupDraft>,
 }
 
@@ -44,6 +48,17 @@ impl ConditionEditor {
             Self::Bookmark => overlay.bookmark_edit.conditions.as_mut(),
         }
     }
+}
+
+struct ChoiceDraft {
+    original: Option<String>,
+    selected: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ChoiceField {
+    Status,
+    Currency,
 }
 
 struct GroupDraft {
@@ -103,6 +118,10 @@ impl ConditionDraft {
             }
         }
         Self {
+            status: Some(ChoiceDraft::new(conditions.status.option_text())),
+            currency: ChoiceDraft::new(conditions.price.option_text()),
+            price: [Min, Max]
+                .map(|field| Cell::new(field, conditions.price.text(field), true, window, cx)),
             groups: conditions
                 .groups
                 .iter()
@@ -142,6 +161,24 @@ impl ConditionDraft {
         }
     }
 
+    pub(super) fn for_query(
+        query: &TradeQuery,
+        window: &mut Window,
+        cx: &mut Context<Overlay>,
+    ) -> Self {
+        Self {
+            status: None,
+            currency: ChoiceDraft::new(query.price_currency.clone()),
+            price: [(Min, query.price_range.min), (Max, query.price_range.max)].map(
+                |(field, bound)| {
+                    let text = bound.map_or_else(String::new, |value| value.to_string());
+                    Cell::new(field, text, true, window, cx)
+                },
+            ),
+            groups: Vec::new(),
+        }
+    }
+
     pub(super) fn edits(
         &self,
         window: &mut Window,
@@ -161,7 +198,14 @@ impl ConditionDraft {
         &self,
         read: &mut impl FnMut(&Entity<InputState>) -> Option<gpui_kit::SharedString>,
     ) -> Option<ConditionEdits> {
-        let mut edits = ConditionEdits::default();
+        let mut edits = ConditionEdits {
+            price: field_edits(&self.price, read)?,
+            ..ConditionEdits::default()
+        };
+        if let Some(status) = &self.status {
+            status.write_edit(&mut edits.status);
+        }
+        self.currency.write_edit(&mut edits.price);
         for (index, group) in self.groups.iter().enumerate() {
             let mut group_edits = GroupEdits {
                 row: group.row.edits(read)?,
@@ -185,6 +229,7 @@ impl ConditionDraft {
     pub(super) fn render(
         &self,
         editor: ConditionEditor,
+        game: GameVersion,
         model: &Model,
         cx: &Context<Overlay>,
     ) -> Div {
@@ -193,15 +238,36 @@ impl ConditionDraft {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().font_semibold().child(tr(locale, "条件", "Conditions")))
-            .child(hint(
-                cx,
-                tr(
-                    locale,
-                    "数値欄を空にすると値を解除します。",
-                    "Clear a number field to remove its value.",
-                ),
-            ))
+            .children(self.status.as_ref().map(|status| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(matches!(editor, ConditionEditor::Bookmark).then(|| {
+                        div()
+                            .font_semibold()
+                            .child(tr(locale, "条件", "Conditions"))
+                    }))
+                    .child(hint(
+                        cx,
+                        tr(
+                            locale,
+                            "数値欄を空にすると値を解除します。",
+                            "Clear a number field to remove its value.",
+                        ),
+                    ))
+                    .child(status.render(editor, ChoiceField::Status, game, locale, cx))
+            }))
+            .child(
+                div()
+                    .font_semibold()
+                    .child(tr(locale, "検索価格", "Search price")),
+            )
+            .child(
+                self.currency
+                    .render(editor, ChoiceField::Currency, game, locale, cx),
+            )
+            .child(render_cells(&self.price, locale, cx))
             .children(
                 self.groups
                     .iter()
@@ -251,6 +317,110 @@ impl ConditionDraft {
                             )
                     }),
             )
+    }
+}
+
+impl ChoiceDraft {
+    fn new(original: Option<String>) -> Self {
+        Self {
+            selected: original.clone(),
+            original,
+        }
+    }
+
+    fn write_edit(&self, edits: &mut FieldEdits) {
+        if self.selected != self.original {
+            edits.insert(Choice, self.selected.clone());
+        }
+    }
+
+    fn render(
+        &self,
+        editor: ConditionEditor,
+        field: ChoiceField,
+        game: GameVersion,
+        locale: Locale,
+        cx: &Context<Overlay>,
+    ) -> Div {
+        let (id, label) = match field {
+            ChoiceField::Status => (
+                "bookmark-listing-status",
+                tr(locale, "出品状態", "Listing status"),
+            ),
+            ChoiceField::Currency => ("bookmark-search-currency", tr(locale, "通貨", "Currency")),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(hint(cx, label))
+            .child(filter_choice(
+                cx,
+                (id, label),
+                self.selected.clone(),
+                field.choices(game, locale, self.original.as_deref()),
+                false,
+                Anchor::TopLeft,
+                move |overlay, value, cx| {
+                    if let Some(draft) = editor.draft_mut(overlay) {
+                        let choice = match field {
+                            ChoiceField::Status => draft.status.as_mut(),
+                            ChoiceField::Currency => Some(&mut draft.currency),
+                        };
+                        if let Some(choice) = choice {
+                            choice.selected = value;
+                            cx.notify();
+                        }
+                    }
+                },
+            ))
+    }
+}
+
+impl ChoiceField {
+    fn choices(
+        self,
+        game: GameVersion,
+        locale: Locale,
+        original: Option<&str>,
+    ) -> Vec<(Option<String>, String)> {
+        let unspecified = tr(locale, "指定なし", "Not specified");
+        let mut choices: Vec<_> = match self {
+            Self::Status => {
+                // Both games use the status options shared with the appraisal search.
+                std::iter::once((None, unspecified))
+                    .chain(TradeStatus::ALL.map(|status| {
+                        let label = if status == TradeStatus::Any {
+                            tr(locale, "すべての出品", "Any listing")
+                        } else {
+                            trade_status_label(status, locale)
+                        };
+                        (Some(status.official_option().to_owned()), label)
+                    }))
+                    .map(|(id, label)| (id, label.to_owned()))
+                    .collect()
+            }
+            Self::Currency => price_currency_choices(game, locale)
+                .into_iter()
+                .map(|(id, label)| {
+                    let label = if id.is_none() { unspecified } else { label };
+                    (id, label.to_owned())
+                })
+                .collect(),
+        };
+        if let Some(original) = original
+            && !choices
+                .iter()
+                .any(|(id, _)| id.as_deref() == Some(original))
+        {
+            let label = if original.trim().is_empty() {
+                format!("{original:?}")
+            } else {
+                original.to_owned()
+            };
+            choices.push((Some(original.to_owned()), label));
+        }
+        choices
     }
 }
 
@@ -444,4 +614,75 @@ fn render_cells(cells: &[Cell], locale: Locale, cx: &Context<Overlay>) -> Div {
                 (!cell.original.is_empty()).then(|| hint(cx, format!("{label} {}", cell.original)))
             }
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use faustx_core::trade_conditions::{apply_edits, read_conditions};
+    use serde_json::json;
+
+    #[test]
+    fn imported_choices_keep_unknown_ids_until_explicitly_replaced_or_cleared() {
+        let price_path = "/query/filters/trade_filters/filters/price";
+        let payload = json!({
+            "query": {
+                "status": {"option": "future-status"},
+                "filters": {"trade_filters": {"filters": {"price": {
+                    "option": "future-currency", "max": 2
+                }}}}
+            }
+        });
+        let imported = read_conditions(&payload).unwrap();
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            let mut status = ChoiceDraft::new(imported.status.option_text());
+            let mut currency = ChoiceDraft::new(imported.price.option_text());
+            for (field, draft, unknown, known) in [
+                (ChoiceField::Status, &status, "future-status", "available"),
+                (
+                    ChoiceField::Currency,
+                    &currency,
+                    "future-currency",
+                    match game {
+                        GameVersion::Poe1 => "chaos_divine",
+                        GameVersion::Poe2 => "exalted_divine",
+                    },
+                ),
+            ] {
+                for (locale, unspecified) in
+                    [(Locale::Ja, "指定なし"), (Locale::En, "Not specified")]
+                {
+                    let choices = field.choices(game, locale, draft.original.as_deref());
+                    assert_eq!(choices.first(), Some(&(None, unspecified.into())));
+                    assert!(choices.iter().any(|(id, _)| id.as_deref() == Some(known)));
+                    assert!(choices.contains(&(Some(unknown.into()), unknown.into())));
+                    assert_eq!(draft.selected.as_deref(), Some(unknown));
+                }
+            }
+
+            let mut edits = ConditionEdits {
+                price: [(Max, Some("3".into()))].into(),
+                ..ConditionEdits::default()
+            };
+            status.write_edit(&mut edits.status);
+            currency.write_edit(&mut edits.price);
+            let edited = apply_edits(&payload, &edits).unwrap();
+            assert_eq!(edited["query"]["status"]["option"], "future-status");
+            assert_eq!(
+                edited.pointer(price_path),
+                Some(&json!({"option": "future-currency", "max": 3}))
+            );
+
+            status.selected = None;
+            currency.selected = Some("divine".into());
+            status.write_edit(&mut edits.status);
+            currency.write_edit(&mut edits.price);
+            let edited = apply_edits(&payload, &edits).unwrap();
+            assert!(edited["query"].get("status").is_none());
+            assert_eq!(
+                edited.pointer(price_path),
+                Some(&json!({"option": "divine", "max": 3}))
+            );
+        }
+    }
 }

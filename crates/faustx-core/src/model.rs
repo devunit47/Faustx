@@ -252,6 +252,20 @@ pub enum TradeStatus {
     Any,
 }
 
+impl TradeStatus {
+    pub const ALL: [Self; 4] = [Self::Instant, Self::Available, Self::Online, Self::Any];
+
+    #[must_use]
+    pub const fn official_option(self) -> &'static str {
+        match self {
+            Self::Instant => "securable",
+            Self::Available => "available",
+            Self::Online => "online",
+            Self::Any => "any",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListedWithin {
@@ -305,6 +319,13 @@ impl RangeFilter {
         self.min.is_none_or(f64::is_finite)
             && self.max.is_none_or(f64::is_finite)
             && self.min.zip(self.max).is_none_or(|(min, max)| min <= max)
+    }
+
+    #[must_use]
+    pub fn is_valid_price(self) -> bool {
+        self.is_valid()
+            && self.min.is_none_or(|value| value >= 0.0)
+            && self.max.is_none_or(|value| value >= 0.0)
     }
 
     #[must_use]

@@ -26,7 +26,7 @@ use faustx_core::{
     query::StatBounds,
     service::LookupHit,
     trade_client::{LISTINGS_PER_FETCH, PriceCheckResult, is_trade_league_name},
-    trade_conditions::{ConditionEdits, apply_edits},
+    trade_conditions::{ConditionEdits, ConditionField, apply_edits},
 };
 use faustx_data::CatalogView;
 use faustx_win32::open_url_in_browser;
@@ -378,6 +378,30 @@ fn parse_bound(text: &str) -> Result<Option<f64>, std::num::ParseFloatError> {
     }
 }
 
+fn edit_search_price(query: &mut TradeQuery, edits: &ConditionEdits) -> Result<(), &'static str> {
+    use ConditionField::{Max, Min, Option as Currency};
+
+    let parse = |field, current| match edits.price.get(&field) {
+        Some(text) => parse_bound(text.as_deref().unwrap_or_default())
+            .map_err(|_| "検索価格に有限の数値を入力してください / Enter a finite search price."),
+        None => Ok(current),
+    };
+    let range = RangeFilter {
+        min: parse(Min, query.price_range.min)?,
+        max: parse(Max, query.price_range.max)?,
+    };
+    if !range.is_valid_price() {
+        return Err(
+            "検索価格は 0 以上の有限値で、最小値は最大値以下にしてください / Enter finite nonnegative search prices with Min ≤ Max.",
+        );
+    }
+    query.price_range = range;
+    if let Some(currency) = edits.price.get(&Currency) {
+        query.price_currency.clone_from(currency);
+    }
+    Ok(())
+}
+
 impl ModBounds {
     pub fn effective_min(self, roll: Option<f64>, margin: u8, negated: bool) -> Option<f64> {
         if negated && self.max.is_some() {
@@ -692,8 +716,7 @@ impl ItemSelection {
         let min = parse_bound(min).ok()?;
         let max = parse_bound(max).ok()?;
         let range = RangeFilter { min, max };
-        (range.is_valid() && min.is_none_or(|v| v >= 0.0) && max.is_none_or(|v| v >= 0.0))
-            .then_some(range)
+        range.is_valid_price().then_some(range)
     }
 
     pub fn invalid_price_range(&self) -> bool {
@@ -2052,6 +2075,8 @@ impl Model {
             let mut updated = query.clone();
             if let Some(payload) = &query.raw_official_payload {
                 updated.raw_official_payload = Some(apply_edits(payload, edits)?);
+            } else {
+                edit_search_price(&mut updated, edits)?;
             }
             if updated != *query {
                 patch.query = Some(updated);
@@ -4741,6 +4766,132 @@ mod tests {
         assert_eq!(replayed.query.to_official_payload(&catalog), expected);
         assert_eq!(replayed.title, "Updated title");
         assert_eq!(replayed.league, "Standard");
+    }
+
+    fn assert_appraisal_price_edit(
+        bookmark: &SavedTradeBookmark,
+        original: Option<&faustx_core::SavedAppraisal>,
+        bound_texts: [&str; 2],
+    ) {
+        let expected = original.cloned().map(|mut appraisal| {
+            appraisal
+                .price_currency
+                .clone_from(&bookmark.query.price_currency);
+            appraisal
+                .options
+                .price_currency
+                .clone_from(&bookmark.query.price_currency);
+            appraisal.options.price_range = bookmark.query.price_range;
+            appraisal.price_range_texts = bound_texts.map(str::to_owned);
+            appraisal
+        });
+        assert_eq!(bookmark.appraisal, expected);
+    }
+
+    #[test]
+    fn edited_structured_bookmark_price_round_trips_through_storage_and_replay() {
+        use ConditionField::{Max, Min, Option as Currency};
+        use serde_json::json;
+
+        let catalog = Catalog::builtin_seed();
+        for with_snapshot in [false, true] {
+            let (mut model, jobs) = ready_model();
+            model.parse_clipboard(ITEM.to_owned(), None, false);
+            let item = model.item.as_mut().unwrap();
+            item.price_currency = Some("chaos".into());
+            assert!(item.edit_price_range("", "10"));
+            let search = model.current_search().unwrap();
+            let store = &mut model.local.saved;
+            let folder = store.create_folder("Appraisals").unwrap();
+            let original_snapshot = search.appraisal.filter(|_| with_snapshot);
+            let id = store
+                .add_bookmark(
+                    &folder,
+                    SavedTradeBookmark {
+                        id: String::new(),
+                        title: search.title,
+                        game: search.query.game,
+                        league: search.league,
+                        query: search.query,
+                        appraisal: original_snapshot.clone(),
+                        tags: vec![],
+                        note: String::new(),
+                        target_price_note: String::new(),
+                        follow_active_league: false,
+                        target_price: None,
+                        alert_only_under_target: false,
+                    },
+                )
+                .unwrap();
+            for invalid in ["invalid", "NaN", "inf", "-1", "11"] {
+                let edits = ConditionEdits {
+                    price: [(Min, Some(invalid.into()))].into(),
+                    ..ConditionEdits::default()
+                };
+                let error = model
+                    .save_bookmark_edit(&id, BookmarkPatch::default(), &edits)
+                    .unwrap_err();
+                assert!(error.contains("検索価格") && error.contains(" / Enter "));
+                assert!(jobs.try_recv().is_err());
+            }
+
+            let price_path = "/query/filters/trade_filters/filters/price";
+            for (expected, bound_texts, edits) in [
+                (
+                    Some(json!({"min": 0.0, "max": 2.0, "option": "divine"})),
+                    ["0", "2"],
+                    [
+                        (Min, Some("0".into())),
+                        (Max, Some("2".into())),
+                        (Currency, Some("divine".into())),
+                    ],
+                ),
+                (None, ["", ""], [(Min, None), (Max, None), (Currency, None)]),
+            ] {
+                model
+                    .save_bookmark_edit(
+                        &id,
+                        BookmarkPatch::default(),
+                        &ConditionEdits {
+                            price: edits.into(),
+                            ..ConditionEdits::default()
+                        },
+                    )
+                    .unwrap();
+                let Job::Saved(SavedAction::Edit(edited, patch)) = jobs.try_recv().unwrap() else {
+                    unreachable!("expected bookmark edit job");
+                };
+                assert_eq!(id, edited);
+                let mut store = model.local.saved.clone();
+                store.update_bookmark(&edited, patch).unwrap();
+                let store = SavedTradeStore::import_json(&store.export_json().unwrap()).unwrap();
+                assert_eq!(store.schema_version, 1);
+                model.receive(Event::Complete(Ok(Output::Saved {
+                    store,
+                    imported: None,
+                    edited_id: Some(edited),
+                })));
+                let bookmark = model.saved_bookmarks("").next().unwrap().1;
+                assert_appraisal_price_edit(bookmark, original_snapshot.as_ref(), bound_texts);
+                model.replay_search(Search {
+                    league: bookmark.league.clone(),
+                    title: bookmark.title.clone(),
+                    query: bookmark.query.clone(),
+                    appraisal: bookmark.appraisal.clone(),
+                });
+                for replay in [true, false] {
+                    if !replay {
+                        model.search_prices();
+                    }
+                    let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+                        unreachable!("expected price search job");
+                    };
+                    let payload = search.query.to_official_payload(&catalog);
+                    assert_eq!(payload.pointer(price_path), expected.as_ref());
+                    model.receive(Event::Complete(Err(JobError::Detail("fixture".into()))));
+                }
+            }
+        }
     }
 
     #[test]
