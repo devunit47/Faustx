@@ -705,19 +705,22 @@ impl TradeClient {
                 Err(TradeClientError::Api {
                     status: 400 | 403 | 404,
                     ..
-                }) => match game {
-                    GameVersion::Poe1 => self.get_json(
-                        "poe1/leagues-fallback",
-                        format!("{EN_HOST}/api/leagues?type=main&realm=pc"),
-                    )?,
-                    GameVersion::Poe2 => {
-                        self.get_json::<Envelope<LeagueEntry>>(
-                            "poe2/leagues-fallback",
-                            format!("{EN_HOST}/api/trade2/data/leagues"),
-                        )?
-                        .result
+                }) => {
+                    log::info!("HTTP retry endpoint={endpoint} reason=league_endpoint_fallback");
+                    match game {
+                        GameVersion::Poe1 => self.get_json(
+                            "poe1/leagues-fallback",
+                            format!("{EN_HOST}/api/leagues?type=main&realm=pc"),
+                        )?,
+                        GameVersion::Poe2 => {
+                            self.get_json::<Envelope<LeagueEntry>>(
+                                "poe2/leagues-fallback",
+                                format!("{EN_HOST}/api/trade2/data/leagues"),
+                            )?
+                            .result
+                        }
                     }
-                },
+                }
                 result => result?.result,
             };
         Ok(entries
@@ -1038,6 +1041,10 @@ impl TradeClient {
         options.check_cancelled()?;
         let retry_after = limiter.wait_time(endpoint, self.rate_limits.elapsed());
         if !retry_after.is_zero() {
+            log::debug!(
+                "HTTP deferred endpoint={endpoint} retry_after_s={}",
+                retry_after.as_secs()
+            );
             return Err(TradeClientError::RateLimited { retry_after });
         }
         options.check_cancelled()?;

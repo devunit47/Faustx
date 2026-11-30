@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+use crate::rate_limit::RateLimitHeaders;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpResponse {
@@ -132,26 +134,134 @@ impl Default for UreqTransport {
 
 impl HttpTransport for UreqTransport {
     fn get(&self, url: &str) -> Result<HttpResponse, HttpError> {
-        read_response(self.get_request(url).call().map_err(request_error)?)
+        perform("GET", url, || self.get_request(url).call())
     }
 
     fn get_if_changed(&self, url: &str, etag: &str) -> Result<HttpResponse, HttpError> {
-        read_response(
-            self.get_request(url)
-                .header("If-None-Match", etag)
-                .call()
-                .map_err(request_error)?,
-        )
+        perform("GET", url, || {
+            self.get_request(url).header("If-None-Match", etag).call()
+        })
     }
 
     fn post_json(&self, url: &str, body: &Value) -> Result<HttpResponse, HttpError> {
-        read_response(
-            self.agent_for(url)
-                .post(url)
-                .send_json(body)
-                .map_err(request_error)?,
-        )
+        perform("POST", url, || {
+            self.agent_for(url).post(url).send_json(body)
+        })
     }
+}
+
+fn perform(
+    method: &str,
+    url: &str,
+    request: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<HttpResponse, HttpError> {
+    let started = Instant::now();
+    let mut status = None;
+    let result = request().map_err(request_error).and_then(|response| {
+        status = Some(response.status().as_u16());
+        read_response(response)
+    });
+    if log::log_enabled!(log::Level::Warn) {
+        let elapsed = started.elapsed().as_millis();
+        let (host, path) = diagnostic_route(url);
+        match &result {
+            Ok(response) if log::log_enabled!(log::Level::Info) => {
+                let rate = RateLimitHeaders::parse(&response.headers);
+                let remaining = response
+                    .headers
+                    .get("x-ratelimit-remaining")
+                    .and_then(|value| value.parse::<u64>().ok());
+                log::info!(
+                    "HTTP {method} host={host} path={path} status={} elapsed_ms={elapsed} rate_windows={:?} remaining={remaining:?} retry_after_s={:?}",
+                    response.status,
+                    rate.windows,
+                    rate.retry_after.map(|wait| wait.as_secs()),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let reason = match error {
+                    HttpError::Transport(_) => "transport",
+                    HttpError::Timeout => "timeout",
+                    HttpError::Decode(_) => "decode",
+                };
+                log::warn!(
+                    "HTTP {method} host={host} path={path} status={status:?} elapsed_ms={elapsed} failed={reason}"
+                );
+            }
+        }
+    }
+    result
+}
+
+fn diagnostic_route(url: &str) -> (&str, String) {
+    // Only established hosts and endpoint segments may enter the log. Leagues, account and
+    // repository names, resource IDs, credentials, queries and fragments are omitted.
+    let Some((_, rest)) = url.split_once("://") else {
+        return ("[unknown]", "[redacted]".into());
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let segments = path.split('/').collect::<Vec<_>>();
+    let route = match (host, segments.as_slice()) {
+        ("api.github.com", ["repos", _, _, "releases", "latest"]) => {
+            "/repos/:owner/:repo/releases/latest".into()
+        }
+        (
+            "www.pathofexile.com" | "jp.pathofexile.com" | "api.pathofexile.com",
+            [
+                "api",
+                trade @ ("trade" | "trade2"),
+                endpoint @ ("search" | "fetch" | "exchange"),
+                ..,
+            ],
+        ) => {
+            format!("/api/{trade}/{endpoint}/:id")
+        }
+        (
+            "www.pathofexile.com" | "jp.pathofexile.com" | "api.pathofexile.com",
+            [
+                "api",
+                trade @ ("trade" | "trade2"),
+                "data",
+                data @ ("items" | "stats" | "static" | "leagues"),
+            ],
+        ) => {
+            format!("/api/{trade}/data/{data}")
+        }
+        (
+            "www.pathofexile.com" | "jp.pathofexile.com" | "api.pathofexile.com",
+            ["api", "leagues"],
+        )
+        | (
+            "poe.ninja",
+            ["api", "data", "currencyoverview" | "itemoverview"]
+            | [
+                "poe1" | "poe2",
+                "api",
+                "economy",
+                "stash" | "exchange",
+                "overview",
+            ],
+        ) => format!("/{path}"),
+        (
+            "web.poecdn.com",
+            ["api", "currency-exchange", hour] | ["api", "currency-exchange", "poe2", hour],
+        ) if !hour.is_empty() && hour.bytes().all(|byte| byte.is_ascii_digit()) => {
+            format!("/{path}")
+        }
+        _ => "/[redacted]".into(),
+    };
+    let host = match host {
+        "api.github.com"
+        | "www.pathofexile.com"
+        | "jp.pathofexile.com"
+        | "api.pathofexile.com"
+        | "web.poecdn.com"
+        | "poe.ninja" => host,
+        _ => "[redacted]",
+    };
+    (host, route)
 }
 
 impl UreqTransport {
@@ -230,6 +340,27 @@ fn read_response(
 mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::net::TcpListener;
+
+    #[test]
+    fn diagnostic_routes_omit_user_controlled_url_parts() {
+        assert_eq!(
+            diagnostic_route(
+                "https://www.pathofexile.com/api/trade/search/PrivateCharacter?q=secret#fragment"
+            ),
+            ("www.pathofexile.com", "/api/trade/search/:id".into()),
+        );
+        assert_eq!(
+            diagnostic_route("https://api.github.com/repos/private/secret/releases/latest"),
+            (
+                "api.github.com",
+                "/repos/:owner/:repo/releases/latest".into()
+            ),
+        );
+        assert_eq!(
+            diagnostic_route("https://secret@www.pathofexile.com/private"),
+            ("[redacted]", "/[redacted]".into()),
+        );
+    }
 
     use super::*;
 

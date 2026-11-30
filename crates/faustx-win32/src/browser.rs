@@ -104,6 +104,68 @@ impl Drop for ShellApartment {
     }
 }
 
+/// Opens a local directory in Explorer or selects a local file in its parent directory.
+///
+/// Call this off the UI thread because the shell can pump Windows messages.
+///
+/// # Errors
+/// Returns an error if the path cannot be resolved or Explorer cannot open it.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn open_in_explorer(path: &std::path::Path, select: bool) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::{
+        Win32::{
+            System::Com::{CoTaskMemFree, IBindCtx},
+            UI::{
+                Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW},
+                WindowsAndMessaging::SW_SHOWNORMAL,
+            },
+        },
+        core::{PCWSTR, w},
+    };
+
+    let path = std::path::absolute(path)?;
+    let _apartment = ShellApartment::initialize()?;
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    if select {
+        let mut item = std::ptr::null_mut();
+        // SAFETY: The absolute path is NUL-terminated. The returned PIDL remains live until freed.
+        unsafe {
+            SHParseDisplayName(
+                PCWSTR(wide.as_ptr()),
+                None::<&IBindCtx>,
+                &raw mut item,
+                0,
+                None,
+            )
+            .map_err(std::io::Error::other)?;
+            let result = SHOpenFolderAndSelectItems(item, None, 0);
+            CoTaskMemFree(Some(item.cast()));
+            result.map_err(std::io::Error::other)
+        }
+    } else {
+        // SAFETY: The absolute directory is a single NUL-terminated target, with no arguments.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result.0 as isize;
+        if code <= 32 {
+            return Err(std::io::Error::other(format!(
+                "ShellExecuteW failed ({code})"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Opens a validated absolute HTTP(S) URL in the Windows default browser.
 ///
 /// Call this off the UI thread because the shell can pump Windows messages.

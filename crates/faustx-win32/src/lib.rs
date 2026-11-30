@@ -8,6 +8,9 @@ mod clipboard;
 mod com;
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod diagnostics;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod file_dialog;
 #[cfg(windows)]
 mod icon;
@@ -23,11 +26,16 @@ mod sound;
 mod window;
 
 #[cfg(windows)]
-pub use browser::open_url_in_browser;
+pub use browser::{open_in_explorer, open_url_in_browser};
 #[cfg(windows)]
 pub use clipboard::{
     clipboard_sequence_number, read_changed_external_clipboard_text, read_clipboard_text,
     write_clipboard_text,
+};
+#[cfg(windows)]
+pub use diagnostics::{
+    NativeFrame, NativeStack, attach_parent_console, capture_native_stack, monitor_dpis,
+    utc_components, windows_version,
 };
 #[cfg(windows)]
 pub use input::{
@@ -62,6 +70,7 @@ pub fn app_data_directory() -> std::path::PathBuf {
 pub struct MemoryUsage {
     pub working_set_bytes: usize,
     pub private_bytes: usize,
+    pub peak_working_set_bytes: usize,
 }
 
 impl std::fmt::Display for MemoryUsage {
@@ -87,6 +96,7 @@ mod tests {
         let usage = MemoryUsage {
             working_set_bytes: 2_340_000,
             private_bytes: 1_280_000,
+            peak_working_set_bytes: 2_340_000,
         };
         assert_eq!(
             usage.to_string(),

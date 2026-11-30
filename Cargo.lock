@@ -1557,6 +1557,7 @@ dependencies = [
  "faustx-win32",
  "futures",
  "gpui-kit",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -1568,6 +1569,7 @@ dependencies = [
  "base64 0.22.1",
  "faustx-data",
  "flate2",
+ "log",
  "serde",
  "serde_json",
  "ureq",

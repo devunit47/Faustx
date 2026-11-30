@@ -8,6 +8,7 @@ license.workspace = true
 base64 = "0.22.1"
 faustx-data.workspace = true
 flate2 = "1.1.11"
+log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

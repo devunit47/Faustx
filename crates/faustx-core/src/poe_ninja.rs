@@ -1063,6 +1063,13 @@ impl PoeNinjaClient {
                     self.retry_at = received_at
                         .checked_add(delay)
                         .or_else(|| received_at.checked_add(TTL));
+                    let wait = self
+                        .retry_at
+                        .map_or(Duration::ZERO, |retry| retry - received_at);
+                    log::warn!(
+                        "HTTP 429 endpoint=poe.ninja/overview wait_s={}",
+                        wait.as_secs()
+                    );
                 }
                 return Err(ReferenceError::Status(response.status));
             }

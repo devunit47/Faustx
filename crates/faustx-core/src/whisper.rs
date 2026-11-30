@@ -375,6 +375,7 @@ impl ClientLogTailer {
             || metadata.len() < self.offset
             || read_anchor(&mut file, self.offset)? != self.anchor
         {
+            log::info!("Client.txt rotation, truncation or replacement detected");
             let offset = file.seek(SeekFrom::End(0))?;
             let anchor = read_anchor(&mut file, offset)?;
             self.offset = offset;
@@ -408,16 +409,21 @@ impl ClientLogTailer {
         let mut lines = self.pending.split_inclusive(|byte| *byte == b'\n');
         let mut events = Vec::new();
         let mut consumed = 0;
+        let mut processed = 0;
         for line in &mut lines {
             if !line.ends_with(b"\n") {
                 break;
             }
             consumed += line.len();
+            processed += 1;
             if self.skip_partial_line {
                 self.skip_partial_line = false;
             } else if let Some(event) = parse_client_log_line(&String::from_utf8_lossy(line)) {
                 events.push(event);
             }
+        }
+        if processed > 0 {
+            log::debug!("Client.txt processed_lines={processed}");
         }
         drop(self.pending.drain(..consumed));
         if self.pending.len() > POLL_BYTES {

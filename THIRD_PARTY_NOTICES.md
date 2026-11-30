@@ -7,6 +7,7 @@ Faustx is developed primarily as an original codebase. Whenever third-party crat
 Faustx relies on open-source Rust crates listed in [Cargo.toml](Cargo.toml) (including `gpui-kit` / `gpui-component` / GPUI, `tray-icon`, `global-hotkey`, `windows`, `serde`, `serde_json`, `futures`, and `raw-window-handle`). All direct dependencies are used under their respective open-source licenses (such as Apache-2.0 and MIT).
 
 - [ureq](https://crates.io/crates/ureq) (MIT OR Apache-2.0) provides synchronous HTTP and uses [native-tls](https://crates.io/crates/native-tls) (MIT OR Apache-2.0) and [schannel](https://crates.io/crates/schannel) (MIT) for TLS on Windows.
+- [log](https://crates.io/crates/log) (MIT OR Apache-2.0) provides the logging facade.
 
 ## Upstream Data Sources
 

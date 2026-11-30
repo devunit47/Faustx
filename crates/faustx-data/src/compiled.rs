@@ -83,6 +83,13 @@ pub struct CompiledCatalog {
     lengths: [usize; WIDTHS.len()],
 }
 
+/// Source selected by the compiled catalog loader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogSource {
+    Cache,
+    Bundled,
+}
+
 impl CompiledCatalog {
     /// Builds a flat catalog in memory for callers with an editable catalog.
     ///
@@ -118,19 +125,27 @@ impl CompiledCatalog {
     /// # Errors
     /// Returns an error if the available sources cannot be read or the cache cannot be rebuilt.
     pub fn load_or_build(dir: &Path) -> io::Result<Self> {
+        Self::load_or_build_with_source(dir).map(|(catalog, _)| catalog)
+    }
+
+    /// Loads the catalog and identifies the cache or bundled seed the loader selected.
+    ///
+    /// # Errors
+    /// Returns an error if the available sources cannot be read or the cache cannot be rebuilt.
+    pub fn load_or_build_with_source(dir: &Path) -> io::Result<(Self, CatalogSource)> {
         let json = dir.join("catalog.json");
         let binary = dir.join("catalog.bin");
         let json_time = modified(&json)?;
         match open_current(&binary, json_time) {
-            Ok(Some(catalog)) => return Ok(catalog),
-            Ok(None) if json_time.is_none() => return Self::from_catalog(&Catalog::builtin_seed()),
+            Ok(Some(catalog)) => return Ok((catalog, CatalogSource::Cache)),
+            Ok(None) if json_time.is_none() => return Self::bundled(),
             Err(error) if json_time.is_none() => return Err(error),
             _ => {}
         }
         let _lock = lock_updates(&binary)?;
         let json_time = modified(&json)?;
         if let Ok(Some(catalog)) = open_current(&binary, json_time) {
-            return Ok(catalog);
+            return Ok((catalog, CatalogSource::Cache));
         }
         {
             let CatalogCacheJson {
@@ -143,14 +158,19 @@ impl CompiledCatalog {
                 return Err(invalid("unsupported catalog schema version"));
             }
             if import_revision != IMPORT_REVISION {
-                return Self::from_catalog(&Catalog::builtin_seed());
+                return Self::bundled();
             }
             catalog.refresh_builtin_pseudos();
             // Preserve the source's timestamp so an editor replacing JSON during
             // compilation cannot leave a stale cache marked as current.
             crate::atomic_file::write_at(&binary, &encode(&catalog)?, json_time)?;
         }
-        Self::open_mapped(&binary)
+        Self::open_mapped(&binary).map(|catalog| (catalog, CatalogSource::Cache))
+    }
+
+    fn bundled() -> io::Result<(Self, CatalogSource)> {
+        Self::from_catalog(&Catalog::builtin_seed())
+            .map(|catalog| (catalog, CatalogSource::Bundled))
     }
 
     /// Saves compatible JSON and publishes a matching binary cache, then opens the mapping.

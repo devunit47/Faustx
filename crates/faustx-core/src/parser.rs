@@ -146,7 +146,50 @@ pub fn parse_item_text(
     }
     item.metrics = EquipmentMetrics::from_item(&item);
     item.pseudos = calculate_pseudos(&item, catalog);
+    if log::log_enabled!(log::Level::Info) {
+        let class = class_category.map_or("unknown", |_| item.item_class.as_str());
+        let unmatched = item
+            .modifiers
+            .iter()
+            .filter(|modifier| modifier.stat_id.is_none())
+            .count();
+        log::info!(
+            "item parsed game={game:?} rarity={rarity:?} class={class} unmatched_mods={unmatched}"
+        );
+    }
+    if log::log_enabled!(log::Level::Debug) {
+        log::debug!("item text: {}", item_text_for_log(text));
+    }
     Ok(item)
+}
+
+fn item_text_for_log(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let line = line
+                .trim_start()
+                .trim_start_matches('\u{feff}')
+                .to_ascii_lowercase();
+            !line.contains('@')
+                && ![
+                    "note:",
+                    "ノート:",
+                    "メモ:",
+                    "注記:",
+                    "crafted by",
+                    "created by",
+                    "inscribed by",
+                    "mirrored by",
+                    "owned by",
+                    "作成者",
+                    "銘刻者",
+                    "所有者",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn parse_header(header: &[&str]) -> Result<(String, ItemRarity, String, String), ParseError> {

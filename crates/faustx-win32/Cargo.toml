@@ -14,9 +14,14 @@ tray-icon.workspace = true
 raw-window-handle.workspace = true
 futures.workspace = true
 windows = { workspace = true, features = [
+    "Wdk_System_SystemServices",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Time",
     "Win32_UI_Shell_Common",
 ] }
 

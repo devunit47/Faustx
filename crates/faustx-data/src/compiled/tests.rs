@@ -99,8 +99,12 @@ fn binary_is_reused_and_rebuilt_while_the_old_mapping_is_live() -> io::Result<()
     let json = dir.0.join("catalog.json");
     let binary = dir.0.join("catalog.bin");
     let mut catalog = Catalog::builtin_seed();
+    let (bundled, source) = CompiledCatalog::load_or_build_with_source(&dir.0)?;
+    assert_eq!(source, CatalogSource::Bundled);
+    assert_eq!(bundled.to_catalog(), catalog);
     write_current_json(&catalog, File::create(&json)?)?;
-    let first = CompiledCatalog::load_or_build(&dir.0)?;
+    let (first, source) = CompiledCatalog::load_or_build_with_source(&dir.0)?;
+    assert_eq!(source, CatalogSource::Cache);
     let built_at = modified(&binary)?;
     assert_eq!(
         first.to_catalog(),
@@ -167,7 +171,9 @@ fn ignores_legacy_binary_and_json_with_obsolete_translations() -> io::Result<()>
     let mut encoded = encode(&legacy)?;
     encoded[4..8].copy_from_slice(&1_u32.to_le_bytes());
     fs::write(&binary, &encoded)?;
-    assert_eq!(CompiledCatalog::load_or_build(&dir.0)?.to_catalog(), seed);
+    let (loaded, source) = CompiledCatalog::load_or_build_with_source(&dir.0)?;
+    assert_eq!(source, CatalogSource::Bundled);
+    assert_eq!(loaded.to_catalog(), seed);
     assert_eq!(fs::read(&binary)?, encoded);
     assert_eq!(Catalog::read_json(File::open(&json)?)?, legacy);
     Ok(())

@@ -130,7 +130,11 @@ impl RateLimiter {
                 self.policies.insert(policy, (now, headers));
             }
         }
-        wait.max(self.wait_time(endpoint, now))
+        let wait = wait.max(self.wait_time(endpoint, now));
+        if status == 429 {
+            log::warn!("HTTP 429 endpoint={endpoint} wait_s={}", wait.as_secs());
+        }
+        wait
     }
 
     /// Returns the remaining wait at a time on the same clock as `observe`.

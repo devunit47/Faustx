@@ -170,6 +170,32 @@ impl ForegroundWindow {
         // Some clients use an unversioned executable name for a PoE 2 window.
         Some(game_from_title(&String::from_utf16_lossy(title)).unwrap_or(executable_game))
     }
+
+    /// Returns a recognized stock client executable basename for diagnostics.
+    #[must_use]
+    pub fn game_executable_for_log(self) -> String {
+        process_image_name(self.process_id)
+            .filter(|name| {
+                let lower = name.to_ascii_lowercase();
+                let variant = lower
+                    .strip_prefix("pathofexile")
+                    .and_then(|name| name.strip_suffix(".exe"))
+                    .map(|name| name.strip_prefix('2').unwrap_or(name));
+                matches!(
+                    variant,
+                    Some(
+                        "" | "_x64"
+                            | "steam"
+                            | "_x64steam"
+                            | "epic"
+                            | "_x64epic"
+                            | "kakao"
+                            | "_x64kakao"
+                    )
+                )
+            })
+            .unwrap_or_else(|| "unavailable".into())
+    }
 }
 
 struct GameWindowSearch {
@@ -208,6 +234,10 @@ unsafe extern "system" fn find_game_window(hwnd: HWND, data: LPARAM) -> BOOL {
 }
 
 fn game_from_process(process_id: u32) -> Option<GameVersion> {
+    game_executable_name(&process_image_name(process_id)?)
+}
+
+fn process_image_name(process_id: u32) -> Option<String> {
     // SAFETY: The query opens a process handle with limited metadata access.
     let process =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
@@ -226,7 +256,11 @@ fn game_from_process(process_id: u32) -> Option<GameVersion> {
     drop(unsafe { CloseHandle(process) });
     result.ok()?;
     let path = path.get(..usize::try_from(units).ok()?)?;
-    game_executable_name(&String::from_utf16_lossy(path))
+    let path = String::from_utf16_lossy(path);
+    std::path::Path::new(&path)
+        .file_name()?
+        .to_str()
+        .map(str::to_owned)
 }
 
 fn game_executable_name(path: &str) -> Option<GameVersion> {
@@ -726,6 +760,7 @@ pub fn process_memory() -> Result<MemoryUsage> {
     Ok(MemoryUsage {
         working_set_bytes: counters.WorkingSetSize,
         private_bytes: counters.PrivateUsage,
+        peak_working_set_bytes: counters.PeakWorkingSetSize,
     })
 }
 

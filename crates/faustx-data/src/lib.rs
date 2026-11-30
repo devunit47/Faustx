@@ -13,5 +13,5 @@ pub mod atomic_file;
 mod compiled;
 mod view;
 
-pub use compiled::CompiledCatalog;
+pub use compiled::{CatalogSource, CompiledCatalog};
 pub use view::{CatalogView, ComponentRef, CurrencyRef, ItemRef, PseudoRef, StatRef, TextRef};
