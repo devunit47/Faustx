@@ -86,6 +86,8 @@ try {
                 "--remap-path-prefix=$form=$($entry.Value)"
             }
         }
+        # Keep the ZIP runnable without installing the Visual C++ Redistributable.
+        '-Ctarget-feature=+crt-static'
         '-Clink-arg=/PDBALTPATH:%_PDB%'
     )
     # Cargo's plain RUSTFLAGS uses spaces as separators. The encoded form
@@ -131,6 +133,7 @@ try {
         "$($hash.Hash.ToLowerInvariant())  $archive"
     }
     $hashLines | Set-Content -LiteralPath $sums -Encoding ascii
+    Assert-NoBuildPaths $sums $forbidden
 
     [void][IO.Directory]::CreateDirectory($output)
     foreach ($name in ($archives + 'SHA256SUMS.txt')) {
