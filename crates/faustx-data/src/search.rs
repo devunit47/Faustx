@@ -1,6 +1,8 @@
+use std::collections::{HashMap, hash_map::Entry};
+
 use serde::{Deserialize, Serialize};
 
-use crate::{Catalog, GameVersion, LocalizedText, TextRef};
+use crate::{Catalog, GameVersion, ItemKind, LocalizedText, TextRef};
 
 /// Folds ASCII case, width variants, Japanese kana voicing and whitespace.
 #[must_use]
@@ -81,6 +83,22 @@ pub struct LookupHit {
 struct IndexedEntry {
     result: LookupHit,
     keys: Vec<String>,
+    item: Option<IndexedItem>,
+}
+
+#[derive(Debug)]
+struct IndexedItem {
+    kind: ItemKind,
+    category: String,
+    has_discriminator: bool,
+}
+
+pub(crate) struct ItemLookupMetadata<'a> {
+    pub(crate) game: GameVersion,
+    pub(crate) kind: ItemKind,
+    pub(crate) category: &'a str,
+    pub(crate) name: TextRef<'a>,
+    pub(crate) has_discriminator: bool,
 }
 
 /// Owns pre-normalized search keys and bilingual result labels.
@@ -114,13 +132,19 @@ impl CrossLocaleIndex {
                 .base_type
                 .iter()
                 .flat_map(|base| [base.en.as_str(), base.ja.as_str()]);
-            indexed(
+            let mut entry = indexed(
                 item.game,
                 LookupKind::Item,
                 &item.id,
                 &item.name,
                 item.aliases.iter().map(String::as_str).chain(base),
-            )
+            );
+            entry.item = Some(IndexedItem {
+                kind: item.kind,
+                category: item.category.clone(),
+                has_discriminator: item.discriminator.is_some(),
+            });
+            entry
         });
         let stats = catalog.stats.iter().map(|stat| {
             indexed(
@@ -154,7 +178,7 @@ impl CrossLocaleIndex {
         self.lookup_with_count(request).0
     }
 
-    /// Returns the ranked results and the total number of matches before the display limit.
+    /// Returns ranked results and the deduplicated match count before the display limit.
     #[must_use]
     pub fn lookup_with_count(&self, request: &LookupRequest) -> (Vec<LookupHit>, usize) {
         let entries = self
@@ -162,17 +186,31 @@ impl CrossLocaleIndex {
             .iter()
             .filter(|entry| request.game.is_none_or(|game| entry.result.game == game))
             .filter(|entry| request.kind.is_none_or(|kind| entry.result.kind == kind))
-            .map(|entry| (&entry.result, entry.keys.iter().map(String::as_str)));
-        lookup_ranked(request, entries, |score, result| LookupHit {
-            score,
-            ..result.clone()
-        })
+            .map(|entry| (entry, entry.keys.iter().map(String::as_str)));
+        lookup_ranked(
+            request,
+            entries,
+            |entry| {
+                entry.item.as_ref().map(|item| ItemLookupMetadata {
+                    game: entry.result.game,
+                    kind: item.kind,
+                    category: &item.category,
+                    name: (&entry.result.text).into(),
+                    has_discriminator: item.has_discriminator,
+                })
+            },
+            |score, entry| LookupHit {
+                score,
+                ..entry.result.clone()
+            },
+        )
     }
 }
 
 pub(crate) fn lookup_ranked<'a, T, K>(
     request: &LookupRequest,
     entries: impl Iterator<Item = (T, K)>,
+    item_metadata: impl Fn(&T) -> Option<ItemLookupMetadata<'a>>,
     hit: impl Fn(u16, T) -> LookupHit,
 ) -> (Vec<LookupHit>, usize)
 where
@@ -183,19 +221,54 @@ where
         return (Vec::new(), 0);
     }
     let terms: Vec<_> = query.split_whitespace().collect();
-    let mut hits: Vec<_> = entries
-        .filter_map(|(entry, keys)| {
-            let score = score(&keys, &query, &terms);
-            (score > 0).then_some((score, entry))
-        })
-        .collect();
+    let mut groups = HashMap::new();
+    let mut hits: Vec<(u16, T, _)> = Vec::new();
+    for (entry, keys) in entries {
+        let entry_score = score(&keys, &query, &terms);
+        if entry_score == 0 {
+            continue;
+        }
+        let mut priority = None;
+        if let Some(item) = item_metadata(&entry) {
+            let name = normalize(if item.name.en.is_empty() {
+                item.name.ja
+            } else {
+                item.name.en
+            });
+            if !name.is_empty() {
+                let root_category = item.category.split('.').next().unwrap_or(item.category);
+                priority = Some((
+                    !item.has_discriminator,
+                    !item.name.ja.is_empty(),
+                    item.category.contains('.'),
+                    entry_score,
+                ));
+                match groups.entry((item.game, item.kind, root_category, name)) {
+                    Entry::Vacant(group) => {
+                        group.insert(hits.len());
+                    }
+                    Entry::Occupied(group) => {
+                        let (group_score, representative, best_priority) = &mut hits[*group.get()];
+                        // The best match score can come from a different variant than the display label.
+                        *group_score = (*group_score).max(entry_score);
+                        if priority > *best_priority {
+                            *representative = entry;
+                            *best_priority = priority;
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        hits.push((entry_score, entry, priority));
+    }
     // Stable ordering preserves catalog order for equal scores.
-    hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    hits.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
     let total = hits.len();
     let results = hits
         .into_iter()
         .take(request.limit.unwrap_or(20))
-        .map(|(score, entry)| hit(score, entry))
+        .map(|(score, entry, _)| hit(score, entry))
         .collect();
     (results, total)
 }
@@ -217,6 +290,7 @@ fn indexed<'a>(
             score: 0,
         },
         keys,
+        item: None,
     }
 }
 
@@ -265,6 +339,222 @@ fn score<'a>(keys: &(impl Iterator<Item = &'a str> + Clone), query: &str, terms:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique(id: &str, name: &str, base: &str) -> crate::ItemEntry {
+        crate::ItemEntry {
+            game: GameVersion::Poe1,
+            id: id.into(),
+            kind: ItemKind::Unique,
+            category: "accessory.belt".into(),
+            name: LocalizedText::new("", name),
+            base_type: Some(LocalizedText::new("", base)),
+            aliases: Vec::new(),
+            discriminator: None,
+            trade_type: None,
+        }
+    }
+
+    fn lookup_both(catalog: &Catalog, request: &LookupRequest) -> (Vec<LookupHit>, usize) {
+        let editable = CrossLocaleIndex::new(catalog).lookup_with_count(request);
+        let compiled = crate::CompiledCatalog::from_catalog(catalog).unwrap();
+        assert_eq!(compiled.lookup_with_count(request), editable);
+        assert_eq!(compiled.to_catalog(), *catalog);
+        editable
+    }
+
+    #[test]
+    fn deduplicates_unique_base_variants_before_count_and_limit() {
+        let catalog = Catalog {
+            items: vec![
+                unique("craghead-first", "Craghead", "Test Quiver"),
+                unique("craghead-second", "ＣＲＡＧＨＥＡＤ", "Test Heavy Quiver"),
+                unique("craghead-third", "Craghead", "Test Light Quiver"),
+                unique("steelworm-first", "Steelworm", "Test Broad Quiver"),
+                unique("steelworm-second", "Steelworm", "Test Drillneck Quiver"),
+                unique("third-unique", "Another Unique", "Test Belt"),
+            ],
+            ..Catalog::default()
+        };
+        let mut request = LookupRequest {
+            query: "test".into(),
+            game: Some(GameVersion::Poe1),
+            kind: Some(LookupKind::Item),
+            limit: Some(2),
+        };
+        let (hits, count) = lookup_both(&catalog, &request);
+        assert_eq!(count, 3);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "craghead-first");
+        assert_eq!(hits[1].id, "steelworm-first");
+        request.limit = Some(0);
+        assert_eq!(lookup_both(&catalog, &request), (Vec::new(), 3));
+    }
+
+    #[test]
+    fn prefers_current_item_and_keeps_the_best_score_and_first_group_position() {
+        let mut legacy = unique("legacy", "Steelworm", "Quiver");
+        legacy.discriminator = Some("legacy".into());
+        legacy.name.ja = "旧スチールワーム".into();
+        let mut current = unique("current", "Steelworm", "New Quiver");
+        current.category = "accessory".into();
+        let catalog = Catalog {
+            items: vec![legacy, unique("other", "Another Unique", "Quiver"), current],
+            ..Catalog::default()
+        };
+        let mut request = LookupRequest {
+            query: "quiver".into(),
+            ..LookupRequest::default()
+        };
+        let (hits, count) = lookup_both(&catalog, &request);
+        assert_eq!(count, 2);
+        assert_eq!(hits[0].id, "current");
+        assert_eq!(hits[0].text, LocalizedText::new("", "Steelworm"));
+        assert_eq!(hits[0].score, 100);
+        assert_eq!(hits[1].id, "other");
+
+        request.query = "旧スチールワーム".into();
+        let (hits, count) = lookup_both(&catalog, &request);
+        assert_eq!(count, 1);
+        assert_eq!(hits[0].id, "legacy");
+    }
+
+    #[test]
+    fn prefers_translation_then_subcategory_then_entry_score() {
+        let untranslated = unique("untranslated", "Test Unique", "Belt");
+        let mut parent = unique("parent", "Test Unique", "Belt");
+        parent.name.ja = "翻訳あり".into();
+        parent.category = "accessory".into();
+        let mut child = unique("child", "Test Unique", "New Belt");
+        child.name.ja = "翻訳あり".into();
+        let mut better_score = child.clone();
+        better_score.id = "better-score".into();
+        better_score.base_type = Some(LocalizedText::new("", "Belt"));
+        let mut catalog = Catalog::default();
+        let request = LookupRequest {
+            query: "belt".into(),
+            ..LookupRequest::default()
+        };
+        for entry in [untranslated, parent, child, better_score] {
+            let expected_id = entry.id.clone();
+            catalog.items.push(entry);
+            let (hits, count) = lookup_both(&catalog, &request);
+            assert_eq!(count, 1);
+            assert_eq!(hits[0].id, expected_id);
+            assert_eq!(hits[0].score, 100);
+        }
+    }
+
+    #[test]
+    fn keeps_distinct_keys_and_does_not_merge_empty_names() {
+        let original = unique("original", "Same Name", "Search Alias");
+        let distinct_kind = crate::ItemEntry {
+            id: "distinct-kind".into(),
+            kind: ItemKind::BaseType,
+            ..original.clone()
+        };
+        let distinct_category = crate::ItemEntry {
+            id: "distinct-category".into(),
+            category: "weapon.bow".into(),
+            ..original.clone()
+        };
+        let distinct_game = crate::ItemEntry {
+            id: "distinct-game".into(),
+            game: GameVersion::Poe2,
+            ..original.clone()
+        };
+        let blighted = crate::ItemEntry {
+            kind: ItemKind::Map,
+            category: "map".into(),
+            trade_type: Some("100".into()),
+            ..unique("blighted", "Blighted Map (Strand)", "Search Alias")
+        };
+        let ravaged = crate::ItemEntry {
+            id: "ravaged".into(),
+            name: LocalizedText::new("", "Blight-ravaged Map (Strand)"),
+            trade_type: Some("101".into()),
+            ..blighted.clone()
+        };
+        let mut ja_only = unique("ja-only", "", "Search Alias");
+        ja_only.name.ja = "ベルト".into();
+        let mut ja_only_duplicate = ja_only.clone();
+        ja_only_duplicate.id = "ja-only-duplicate".into();
+        ja_only_duplicate.name.ja = "ﾍﾞﾙﾄ".into();
+        let mut blank_en = ja_only.clone();
+        blank_en.id = "blank-en".into();
+        blank_en.name.en = " ".into();
+        let catalog = Catalog {
+            items: vec![
+                original,
+                distinct_kind,
+                distinct_category,
+                distinct_game,
+                blighted,
+                ravaged,
+                unique("empty", "", "Search Alias"),
+                unique("whitespace", " ", "Search Alias"),
+                ja_only,
+                ja_only_duplicate,
+                blank_en,
+            ],
+            ..Catalog::default()
+        };
+        let (hits, count) = lookup_both(
+            &catalog,
+            &LookupRequest {
+                query: "search alias".into(),
+                ..LookupRequest::default()
+            },
+        );
+        assert_eq!(count, 10);
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            [
+                "original",
+                "distinct-kind",
+                "distinct-category",
+                "distinct-game",
+                "blighted",
+                "ravaged",
+                "empty",
+                "whitespace",
+                "ja-only",
+                "blank-en",
+            ]
+        );
+    }
+
+    #[test]
+    fn preserves_duplicate_stat_and_currency_hits() {
+        let mut catalog = Catalog::builtin_seed();
+        catalog.stats.push(catalog.stats[0].clone());
+        catalog.currencies.push(catalog.currencies[0].clone());
+        for (kind, query, id, game) in [
+            (
+                LookupKind::Stat,
+                &catalog.stats[0].template.en,
+                &catalog.stats[0].stat_id,
+                catalog.stats[0].game,
+            ),
+            (
+                LookupKind::Currency,
+                &catalog.currencies[0].name.en,
+                &catalog.currencies[0].id,
+                catalog.currencies[0].game,
+            ),
+        ] {
+            let (hits, count) = lookup_both(
+                &catalog,
+                &LookupRequest {
+                    query: query.clone(),
+                    game: Some(game),
+                    kind: Some(kind),
+                    limit: Some(usize::MAX),
+                },
+            );
+            assert_eq!(count, hits.len());
+            assert_eq!(hits.iter().filter(|hit| &hit.id == id).count(), 2);
+        }
+    }
 
     #[test]
     fn finds_bilingual_exact_prefix_substring_and_mixed_terms() {

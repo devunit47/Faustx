@@ -14,7 +14,7 @@ use crate::{
     Catalog, CatalogView, ComponentRef, CurrencyEntry, CurrencyRef, GameVersion, ItemEntry,
     ItemKind, ItemRef, LookupHit, LookupKind, LookupRequest, PseudoComponent, PseudoRef,
     PseudoRule, StatEntry, StatKind, StatRef, TextRef,
-    search::{lookup_ranked, normalized_keys},
+    search::{ItemLookupMetadata, lookup_ranked, normalized_keys},
     view::{ComponentRefs, Components, StringRefs, Strings},
 };
 
@@ -201,7 +201,7 @@ impl CompiledCatalog {
         self.lookup_with_count(request).0
     }
 
-    /// Returns ranked hits and the match count before applying the display limit.
+    /// Returns ranked hits and the deduplicated match count before the display limit.
     #[must_use]
     pub fn lookup_with_count(&self, request: &LookupRequest) -> (Vec<LookupHit>, usize) {
         let tables = self.tables();
@@ -219,20 +219,33 @@ impl CompiledCatalog {
                 && request.kind.is_none_or(|filter| kind == filter))
             .then(|| ((record, game, kind), tables.refs(keys, 0).iter()))
         });
-        lookup_ranked(request, entries, |score, (record, game, kind)| {
-            let (id, name) = match kind {
-                LookupKind::Item => (2, 4),
-                LookupKind::Stat => (2, 3),
-                LookupKind::Currency => (1, 6),
-            };
-            LookupHit {
-                id: tables.pool().text(word(record, id)).to_owned(),
-                game,
-                kind,
-                text: tables.label(record, name).to_owned(),
-                score,
-            }
-        })
+        lookup_ranked(
+            request,
+            entries,
+            |&(record, game, kind)| {
+                (kind == LookupKind::Item).then(|| ItemLookupMetadata {
+                    game,
+                    kind: ITEM_KINDS[word(record, 1) as usize],
+                    category: tables.pool().text(word(record, 3)),
+                    name: tables.label(record, 4),
+                    has_discriminator: word(record, 10) != ABSENT,
+                })
+            },
+            |score, (record, game, kind)| {
+                let (id, name) = match kind {
+                    LookupKind::Item => (2, 4),
+                    LookupKind::Stat => (2, 3),
+                    LookupKind::Currency => (1, 6),
+                };
+                LookupHit {
+                    id: tables.pool().text(word(record, id)).to_owned(),
+                    game,
+                    kind,
+                    text: tables.label(record, name).to_owned(),
+                    score,
+                }
+            },
+        )
     }
 
     #[must_use]
