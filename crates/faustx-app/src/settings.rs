@@ -42,6 +42,8 @@ pub struct Settings {
     pub hotkey: Option<String>,
     #[serde(default)]
     pub unpinned_hotkey: Option<String>,
+    #[serde(default)]
+    pub main_window_hotkey: Option<String>,
     pub window_bounds: Option<SavedWindowBounds>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price_window_bounds: Option<SavedWindowBounds>,
@@ -433,6 +435,7 @@ impl Default for Settings {
             client_log_path: None,
             hotkey: None,
             unpinned_hotkey: None,
+            main_window_hotkey: None,
             window_bounds: None,
             price_window_bounds: None,
             window_size: None,
@@ -1062,6 +1065,7 @@ pub(crate) mod tests {
             client_log_path: Some("logs/Client.txt".into()),
             hotkey: Some("Ctrl+Alt+D".into()),
             unpinned_hotkey: Some("Alt+D".into()),
+            main_window_hotkey: Some("Ctrl+Alt+F8".into()),
             hide_seller_names: true,
             poe_only_hotkey: false,
             copy_mode: CopyMode::ManualOnly,
@@ -1088,6 +1092,7 @@ pub(crate) mod tests {
         settings.hide_seller_names = false;
         settings.client_log_path = None;
         settings.hotkey = None;
+        settings.main_window_hotkey = None;
         settings.save(&directory.0)?;
         assert_eq!(Settings::load(Some(&directory.0)), (settings, None));
         assert_eq!(fs::read_dir(&directory.0)?.count(), 1);
@@ -1108,6 +1113,7 @@ pub(crate) mod tests {
         assert!(settings.league_lists.is_empty());
         assert_eq!(settings.hotkey.as_deref(), Some("Ctrl+Alt+D"));
         assert!(settings.unpinned_hotkey.is_none());
+        assert!(settings.main_window_hotkey.is_none());
         assert!(settings.poe_only_hotkey);
         assert!(settings.auto_search_on_hotkey);
         assert!(settings.auto_select_key_mods);

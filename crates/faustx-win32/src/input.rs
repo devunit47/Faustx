@@ -564,6 +564,7 @@ fn virtual_key(code: Code, modifiers: Modifiers) -> Option<u16> {
 struct HookConfig {
     // Publish both shortcuts together so reconfiguration cannot mix the old and new pair.
     shortcuts: AtomicU64,
+    main_window_shortcut: AtomicU64,
     chat_shortcuts: RwLock<Vec<(HookShortcut, Arc<str>)>>,
     poe_only: AtomicBool,
     overlays: [AtomicIsize; 2],
@@ -630,6 +631,13 @@ impl KeyboardHook {
 
     pub(crate) fn set_poe_only(&self, value: bool) {
         self.config.poe_only.store(value, Relaxed);
+    }
+
+    pub(crate) fn set_main_window_shortcut(&self, shortcut: Option<HookShortcut>) {
+        self.config.main_window_shortcut.store(
+            shortcut.map_or(0, |key| HookShortcut::encode(key.vk, key.modifiers)),
+            Relaxed,
+        );
     }
 
     pub(crate) fn set_chat_shortcuts(&self, shortcuts: Vec<(HookShortcut, Arc<str>)>) {
@@ -808,7 +816,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, message: WPARAM, data: LPARAM
         let event = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
         let up = event.flags.contains(LLKHF_UP);
         let suppress = if event.flags.contains(LLKHF_INJECTED) {
-            // Injected events never trigger appraisal. Also drop our copy key
+            // Injected events never trigger shortcuts. Also drop our copy key
             // downs if focus moved since SendInput queued the event, allowing
             // releases through so no injected key can remain held.
             !up && event.dwExtraInfo == copy_marker()
@@ -862,6 +870,11 @@ impl HookState {
     }
 
     fn capture_press(&mut self, trigger: u16, modifiers: Modifiers) -> bool {
+        let main_window = self.config.main_window_shortcut.load(Relaxed);
+        if main_window != 0 && main_window == HookShortcut::encode(trigger, modifiers) {
+            self.capture_command(trigger, Command::ShowOverlay);
+            return true;
+        }
         let Some(pinned) = self.config.match_pin_mode(trigger, modifiers) else {
             return self.capture_chat(trigger, modifiers);
         };
@@ -883,13 +896,17 @@ impl HookState {
             pinned,
             trigger,
         };
+        self.capture_command(trigger, Command::Hotkey(press));
+        true
+    }
+
+    fn capture_command(&mut self, trigger: u16, command: Command) {
         if has_keyup(trigger) {
-            self.captured = Some((trigger, Command::Hotkey(press)));
+            self.captured = Some((trigger, command));
         } else {
             // Pause/Break can arrive without a separate release event.
-            drop(self.sender.unbounded_send(Command::Hotkey(press)));
+            drop(self.sender.unbounded_send(command));
         }
-        true
     }
 
     fn capture_chat(&mut self, trigger: u16, modifiers: Modifiers) -> bool {
@@ -1015,6 +1032,29 @@ mod tests {
         assert!(allowed_foreground(true, None, true));
         assert!(!allowed_foreground(true, None, false));
         assert!(allowed_foreground(false, None, false));
+    }
+
+    #[test]
+    fn captures_only_the_assigned_main_window_key_with_poe_only_enabled() {
+        let (sender, mut commands) = futures::channel::mpsc::unbounded();
+        let mut state = HookState {
+            config: Arc::new(HookConfig::default()),
+            sender,
+            captured: None,
+        };
+        state.config.poe_only.store(true, Relaxed);
+        let trigger = u16::from(b'F');
+        let modifiers = Modifiers::CONTROL;
+        assert!(!state.capture_press(trigger, modifiers));
+        state
+            .config
+            .main_window_shortcut
+            .store(HookShortcut::encode(trigger, modifiers), Relaxed);
+        assert!(!state.capture_press(trigger, modifiers | Modifiers::SHIFT));
+        assert!(state.capture_press(trigger, modifiers));
+        assert!(commands.try_recv().is_err());
+        assert!(state.handle(u32::from(trigger), true));
+        assert!(matches!(commands.try_recv(), Ok(Command::ShowOverlay)));
     }
 
     #[test]

@@ -186,22 +186,20 @@ pub fn run(
             }
             let pinned = state.settings.hotkey.as_deref();
             let unpinned = state.settings.unpinned_hotkey.as_deref();
-            let (resident, commands, events) = if self_test {
+            let (mut resident, commands, events) = if self_test {
                 Resident::start_for_self_test()
             } else {
                 Resident::start_with_hotkeys(pinned, unpinned, state.settings.poe_only_hotkey)
             };
-            report_resident(&resident);
-
             if !self_test {
-                state.hotkey_status = startup_hotkey_status(&state.settings, &resident);
-                if state.hotkey_status.is_some() {
-                    log::warn!("startup hotkeys differ from saved assignments");
-                }
-                sync_chat_shortcuts(&mut state, &resident);
+                configure_startup_hotkeys(&mut state, &mut resident);
             }
+            report_resident(&resident);
             state.active_hotkey.clone_from(&resident.hotkey);
             state.unpinned_hotkey.clone_from(&resident.unpinned_hotkey);
+            state
+                .main_window_hotkey
+                .clone_from(&resident.main_window_hotkey);
             let model = cx.new(|_| state);
             if !self_test {
                 model.update(cx, |model, cx| model.check_for_update(false, cx));
@@ -259,12 +257,32 @@ pub(crate) fn ensure_font_names(entity: &Entity<Model>, cx: &mut App) {
     }
 }
 
+fn configure_startup_hotkeys(state: &mut Model, resident: &mut Resident) {
+    if let Some(spec) = state.settings.main_window_hotkey.as_deref()
+        && let Err(error) =
+            resident.set_main_window_hotkey(Some(spec), chat_hotkey_specs(&state.settings))
+    {
+        resident
+            .warnings
+            .push(format!("{spec} を設定できませんでした ({error})"));
+    }
+    state.hotkey_status = startup_hotkey_status(&state.settings, resident);
+    if state.hotkey_status.is_some() {
+        log::warn!("startup hotkeys differ from saved assignments");
+    }
+    sync_chat_shortcuts(state, resident);
+}
+
 fn startup_hotkey_status(settings: &Settings, resident: &Resident) -> Option<Message> {
     [
         (settings.hotkey.as_deref(), &resident.hotkey),
         (
             settings.unpinned_hotkey.as_deref(),
             &resident.unpinned_hotkey,
+        ),
+        (
+            settings.main_window_hotkey.as_deref(),
+            &resident.main_window_hotkey,
         ),
     ]
     .into_iter()
@@ -283,10 +301,11 @@ fn startup_hotkey_status(settings: &Settings, resident: &Resident) -> Option<Mes
 
 fn report_resident(resident: &Resident) {
     log::info!(
-        "resident tray={} hotkey_pinned={} hotkey_unpinned={}",
+        "resident tray={} hotkey_pinned={} hotkey_unpinned={} hotkey_main_window={}",
         resident.tray_ready,
         resident.hotkey.is_some(),
         resident.unpinned_hotkey.is_some(),
+        resident.main_window_hotkey.is_some(),
     );
     if !resident.warnings.is_empty() {
         log::warn!("resident startup warnings={}", resident.warnings.len());
@@ -468,6 +487,7 @@ impl Desktop {
         if self.windows.iter().all(Option::is_none)
             && !self.resident.tray_ready
             && self.resident.hotkey.is_none()
+            && self.resident.main_window_hotkey.is_none()
         {
             cx.update(|cx| cx.quit());
             return;
@@ -551,17 +571,7 @@ impl Desktop {
                 sync_chat_shortcuts(model, &self.resident);
                 cx.notify();
             }),
-            Command::ShowOverlay => {
-                if let Some(open) = self.open(Surface::Main) {
-                    let _activated = if open.native.is_minimized() {
-                        open.native.restore_and_activate()
-                    } else {
-                        open.native.activate()
-                    };
-                } else {
-                    self.show(Surface::Main, ForegroundWindow::capture(), true, None, cx);
-                }
-            }
+            Command::ShowOverlay => self.show_main(cx),
             Command::ShowPriceCheck => self.show_price_check(ForegroundWindow::capture(), None, cx),
             Command::Toggle(previous) => match self.open(Surface::Main) {
                 Some(open) if open.native.is_minimized() => {
@@ -625,11 +635,20 @@ impl Desktop {
             Command::SetHotkey(spec) | Command::SetUnpinnedHotkey(spec) => {
                 let pinned = matches!(command, Command::SetHotkey(_));
                 let result = self.resident.set_hotkey(pinned, spec.as_deref());
-                self.save_hotkeys(result, cx);
+                self.save_hotkeys(result, false, cx);
+            }
+            Command::SetMainWindowHotkey(spec) => {
+                let result = cx.update(|cx| {
+                    self.resident.set_main_window_hotkey(
+                        spec.as_deref(),
+                        chat_hotkey_specs(&self.model.read(cx).settings),
+                    )
+                });
+                self.save_hotkeys(result, true, cx);
             }
             Command::SwapHotkeys => {
                 let result = self.resident.swap_hotkeys();
-                self.save_hotkeys(result, cx);
+                self.save_hotkeys(result, false, cx);
             }
             Command::SetPoeOnly(value) => self.resident.set_poe_only(*value),
             Command::Quit => return self.quit(cx),
@@ -637,6 +656,7 @@ impl Desktop {
         if self.windows.iter().all(Option::is_none)
             && !self.resident.tray_ready
             && self.resident.hotkey.is_none()
+            && self.resident.main_window_hotkey.is_none()
         {
             return self.quit(cx);
         }
@@ -979,7 +999,7 @@ impl Desktop {
         }
     }
 
-    fn save_hotkeys(&self, result: Result<(), String>, cx: &mut AsyncApp) {
+    fn save_hotkeys(&self, result: Result<(), String>, main_window: bool, cx: &mut AsyncApp) {
         if result.is_ok() {
             log::info!("hotkey registration changed");
         } else {
@@ -988,15 +1008,25 @@ impl Desktop {
         self.model.update(cx, |model, cx| {
             let message = match result {
                 Ok(()) => {
-                    model.active_hotkey.clone_from(&self.resident.hotkey);
-                    model
-                        .unpinned_hotkey
-                        .clone_from(&self.resident.unpinned_hotkey);
-                    model.settings.hotkey.clone_from(&model.active_hotkey);
-                    model
-                        .settings
-                        .unpinned_hotkey
-                        .clone_from(&model.unpinned_hotkey);
+                    if main_window {
+                        model
+                            .main_window_hotkey
+                            .clone_from(&self.resident.main_window_hotkey);
+                        model
+                            .settings
+                            .main_window_hotkey
+                            .clone_from(&model.main_window_hotkey);
+                    } else {
+                        model.active_hotkey.clone_from(&self.resident.hotkey);
+                        model
+                            .unpinned_hotkey
+                            .clone_from(&self.resident.unpinned_hotkey);
+                        model.settings.hotkey.clone_from(&model.active_hotkey);
+                        model
+                            .settings
+                            .unpinned_hotkey
+                            .clone_from(&model.unpinned_hotkey);
+                    }
                     sync_chat_shortcuts(model, &self.resident);
                     model.persist_settings();
                     let pinned = model.active_hotkey.as_deref().unwrap_or_default();
@@ -1006,6 +1036,18 @@ impl Desktop {
                             format!("ホットキーを変更しました · 保存に失敗しました ({warning})"),
                             format!("Hotkey changed · could not save ({warning})"),
                         )
+                    } else if main_window {
+                        if let Some(key) = &model.main_window_hotkey {
+                            Message::new(
+                                format!("メイン画面のホットキーを設定しました · {key}"),
+                                format!("Main window hotkey set · {key}"),
+                            )
+                        } else {
+                            Message::new(
+                                "メイン画面のホットキーを解除しました",
+                                "Main window hotkey cleared",
+                            )
+                        }
                     } else {
                         Message::new(
                             format!("ピン留め {pinned} · ピン留めなし {unpinned}"),
@@ -1022,6 +1064,18 @@ impl Desktop {
             model.status = message;
             cx.notify();
         });
+    }
+
+    fn show_main(&mut self, cx: &mut AsyncApp) {
+        if let Some(open) = self.open(Surface::Main) {
+            if !open.native.is_visible() {
+                let _activated = open.native.restore_and_activate();
+            } else if !open.native.is_foreground() {
+                let _activated = open.native.activate();
+            }
+        } else {
+            self.show(Surface::Main, ForegroundWindow::capture(), true, None, cx);
+        }
     }
 
     fn show_price_check(
@@ -1418,6 +1472,13 @@ fn toast_height(model: &Model) -> Option<u16> {
     .then(|| toast::height(whispers, live, copied_trade, model.resolved_font_size()))
 }
 
+fn chat_hotkey_specs(settings: &Settings) -> impl Iterator<Item = &str> {
+    settings
+        .chat_shortcuts
+        .iter()
+        .filter_map(|entry| entry.hotkey.as_deref())
+}
+
 fn sync_chat_shortcuts(model: &mut Model, resident: &Resident) {
     model.workflow.chat_shortcut_warnings = resident.set_chat_shortcuts(
         model
@@ -1800,8 +1861,18 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let tray_hides = !same_main(desktop);
     let bounds_preserved =
         minimized && cx.update(|cx| desktop.model.read(cx).settings.window_bounds == saved);
+    desktop.handle(&Command::ShowOverlay, cx);
+    let reopened = desktop.open(Surface::Main).map(|open| open.native);
+    desktop.handle(&Command::ShowOverlay, cx);
+    let show_reopens = reopened.is_some_and(|reopened| {
+        reopened.is_visible()
+            && desktop
+                .open(Surface::Main)
+                .is_some_and(|open| open.native == reopened)
+    });
+    desktop.hide(Surface::Main, false, cx);
     println!(
-        "main blur keeps window: {blur_keeps_main}, pin toggle: {pin_ok}, taskbar minimize: {taskbar_ok}, tray click restores: {tray_restores}, no-tray fallback: {fallback_ok}, show restores: {show_restores}, tray minimizes: {tray_hides}, saved bounds preserved: {bounds_preserved}"
+        "main blur keeps window: {blur_keeps_main}, pin toggle: {pin_ok}, taskbar minimize: {taskbar_ok}, tray menu toggle restores: {tray_restores}, no-tray fallback: {fallback_ok}, show restores: {show_restores}, tray minimizes: {tray_hides}, saved bounds preserved: {bounds_preserved}, show reopens without toggling: {show_reopens}"
     );
     blur_keeps_main
         && pin_ok
@@ -1811,6 +1882,7 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && show_restores
         && tray_hides
         && bounds_preserved
+        && show_reopens
 }
 
 async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {

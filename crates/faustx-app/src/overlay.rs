@@ -165,6 +165,7 @@ enum Field {
     ClientLogPath,
     Hotkey,
     UnpinnedHotkey,
+    MainWindowHotkey,
     FontFamily,
     ChatShortcutName,
     ChatShortcutCommand,
@@ -191,7 +192,7 @@ pub struct Overlay {
     inputs: [Entity<InputState>; FIELDS],
     values: [SharedString; FIELDS],
     preedit: [Option<String>; FIELDS],
-    synced_hotkeys: [Option<String>; 2],
+    synced_hotkeys: [Option<String>; 3],
     chat_shortcut_edit: Option<usize>,
     show_sent_whispers: bool,
     purchase_expiry: Option<(Instant, gpui_kit::Task<()>)>,
@@ -298,7 +299,7 @@ impl Overlay {
             inputs,
             values,
             preedit: Default::default(),
-            synced_hotkeys: [None, None],
+            synced_hotkeys: [None, None, None],
             chat_shortcut_edit: None,
             show_sent_whispers: false,
             purchase_expiry: None,
@@ -409,6 +410,7 @@ impl Overlay {
             "",
             faustx_win32::DEFAULT_PINNED_HOTKEY,
             faustx_win32::DEFAULT_UNPINNED_HOTKEY,
+            "",
             theme::DEFAULT_FONT_FAMILY,
             "",
             "",
@@ -486,12 +488,20 @@ impl Overlay {
     ) {
         let hotkeys = {
             let model = model.read(cx);
-            [model.active_hotkey.clone(), model.unpinned_hotkey.clone()]
+            [
+                model.active_hotkey.clone(),
+                model.unpinned_hotkey.clone(),
+                model.main_window_hotkey.clone(),
+            ]
         };
-        for (slot, (field, active)) in [Field::Hotkey, Field::UnpinnedHotkey]
-            .into_iter()
-            .zip(hotkeys)
-            .enumerate()
+        for (slot, (field, active)) in [
+            Field::Hotkey,
+            Field::UnpinnedHotkey,
+            Field::MainWindowHotkey,
+        ]
+        .into_iter()
+        .zip(hotkeys)
+        .enumerate()
         {
             if self.synced_hotkeys[slot] == active {
                 continue;
