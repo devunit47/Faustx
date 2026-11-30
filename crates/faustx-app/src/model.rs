@@ -114,7 +114,7 @@ pub(crate) fn bilingual_name(
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     ja: String,
     en: String,
@@ -843,7 +843,6 @@ pub enum ClipboardLoad {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PendingResult {
-    Price,
     ReferencePrice { automatic: bool },
     WatchedRates,
 }
@@ -852,6 +851,12 @@ enum PendingResult {
 struct AppraisalRequests {
     trade: bool,
     reference: bool,
+}
+
+struct InFlightTradeRequest {
+    id: u64,
+    results_revision: u64,
+    loading_message: Message,
 }
 
 type SavedItemNames =
@@ -899,6 +904,8 @@ pub struct Model {
     clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
     pub clipboard_trade: ClipboardTrade,
     appraisal_requests: AppraisalRequests,
+    last_trade_request_id: u64,
+    in_flight_trade: Option<InFlightTradeRequest>,
     trade_retry_at: Option<Instant>,
     pending_result: Option<PendingResult>,
 }
@@ -975,6 +982,8 @@ impl Model {
             clipboard_pending: None,
             clipboard_trade: ClipboardTrade::default(),
             appraisal_requests: AppraisalRequests::default(),
+            last_trade_request_id: 0,
+            in_flight_trade: None,
             trade_retry_at: None,
             pending_result: None,
         }
@@ -1215,11 +1224,14 @@ impl Model {
     }
 
     pub fn clear_prices(&mut self) {
+        if self.in_flight_trade.as_ref().is_some_and(|request| {
+            request.results_revision == self.price_results_revision
+                && self.status == request.loading_message
+        }) {
+            self.status = conditions_changed();
+        }
         self.replace_prices(None);
         self.appraisal_requests.trade = false;
-        if self.pending_result == Some(PendingResult::Price) {
-            self.pending_result = None;
-        }
     }
 
     pub fn replace_prices(&mut self, prices: Option<PriceCheckResult>) {
@@ -1583,6 +1595,7 @@ impl Model {
             return;
         }
         let prices = matches!(job, Job::Prices(..));
+        let trade_request_id = job.trade_request_id();
         if self
             .jobs
             .as_ref()
@@ -1593,8 +1606,15 @@ impl Model {
             if prices {
                 self.price_filters_dirty = false;
                 self.replace_prices(None);
-                self.pending_result = Some(PendingResult::Price);
             }
+            self.in_flight_trade = trade_request_id.map(|id| {
+                self.last_trade_request_id = id;
+                InFlightTradeRequest {
+                    id,
+                    results_revision: self.price_results_revision,
+                    loading_message: self.status.clone(),
+                }
+            });
         } else {
             self.worker_stopped();
         }
@@ -1604,8 +1624,13 @@ impl Model {
         if !self.has_uncommitted_price_filters()
             && let Some(search) = self.current_search()
         {
-            self.submit(Job::Prices(search, self.locale), searching());
+            self.submit_price_search(search);
         }
+    }
+
+    fn submit_price_search(&mut self, search: Search) {
+        let id = self.last_trade_request_id.wrapping_add(1);
+        self.submit(Job::Prices(search, self.locale, id), searching());
     }
 
     pub fn official_external_search(&self) -> Option<&Search> {
@@ -1633,7 +1658,7 @@ impl Model {
         if self.can_submit()
             && let Some(search) = self.edited_external_search(edits)?
         {
-            self.submit(Job::Prices(search.clone(), self.locale), searching());
+            self.submit_price_search(search.clone());
             if self.busy {
                 self.external_search = Some(search);
                 if !edits.is_empty() {
@@ -1660,6 +1685,7 @@ impl Model {
         {
             self.submit(
                 Job::FetchMorePrices {
+                    request_id: self.last_trade_request_id.wrapping_add(1),
                     game: self
                         .external_search
                         .as_ref()
@@ -1804,7 +1830,7 @@ impl Model {
         }
         // The first request uses the saved query, even if the snapshot includes
         // an uncommitted input. Subsequent searches use the current controls.
-        self.submit(Job::Prices(search, self.locale), searching());
+        self.submit_price_search(search);
     }
 
     pub fn lookup_browser_url(&self, hit: &LookupHit) -> Option<String> {
@@ -2109,6 +2135,7 @@ impl Model {
         self.jobs = None;
         self.catalog_syncing.clear();
         self.busy = false;
+        self.in_flight_trade = None;
         self.appraisal_requests.trade = false;
         self.appraisal_requests.reference = false;
         self.workflow.stop_monitors();
@@ -2135,34 +2162,8 @@ impl Model {
                     self.parse_clipboard(text, game, automatic);
                 }
             }
-            Event::Complete(result) => {
-                self.busy = false;
-                let copied_trade_result = match &result {
-                    Ok(Output::Saved { saved_game, .. }) => Some(saved_game.is_some()),
-                    _ => None,
-                };
-                if result.is_err() && self.pending_result == Some(PendingResult::WatchedRates) {
-                    self.pending_result = None;
-                }
-                self.status = match result {
-                    Ok(output) => self.apply(output),
-                    Err(JobError::RateLimit(seconds)) => {
-                        self.defer_trade_searches(seconds);
-                        Message::new(
-                            format!(
-                                "公式 Trade のレート制限（429） · {seconds} 秒待って再試行してください"
-                            ),
-                            format!("Official Trade rate limit (429) · retry in {seconds} s"),
-                        )
-                    }
-                    Err(JobError::Detail(detail)) => Message::new(
-                        format!("処理に失敗しました · {detail}"),
-                        format!("Operation failed · {detail}"),
-                    ),
-                };
-                self.finish_copied_trade_save(copied_trade_result);
-                self.run_pending_appraisal();
-            }
+            Event::Complete(result) => self.finish_job(result),
+            Event::TradeComplete(id, result) => self.finish_trade_request(id, result),
             Event::LeaguesSynced(game, leagues) => {
                 if !self.manual_league_updates.contains(&game) {
                     self.apply_league_list(game, leagues, false);
@@ -2215,6 +2216,57 @@ impl Model {
             }
         }
         self.run_pending_watched_rates();
+    }
+
+    fn finish_job(&mut self, result: Result<Output, JobError>) {
+        self.in_flight_trade = None;
+        self.busy = false;
+        let copied_trade_result = match &result {
+            Ok(Output::Saved { saved_game, .. }) => Some(saved_game.is_some()),
+            _ => None,
+        };
+        if result.is_err() && self.pending_result == Some(PendingResult::WatchedRates) {
+            self.pending_result = None;
+        }
+        self.status = match result {
+            Ok(output) => self.apply(output),
+            Err(JobError::RateLimit(seconds)) => {
+                self.defer_trade_searches(seconds);
+                Message::new(
+                    format!(
+                        "公式 Trade のレート制限（429） · {seconds} 秒待って再試行してください"
+                    ),
+                    format!("Official Trade rate limit (429) · retry in {seconds} s"),
+                )
+            }
+            Err(JobError::Detail(detail)) => Message::new(
+                format!("処理に失敗しました · {detail}"),
+                format!("Operation failed · {detail}"),
+            ),
+        };
+        self.finish_copied_trade_save(copied_trade_result);
+        self.run_pending_appraisal();
+    }
+
+    fn finish_trade_request(&mut self, id: u64, result: Result<Output, JobError>) {
+        let Some(request) = self.in_flight_trade.take_if(|request| request.id == id) else {
+            return;
+        };
+        if request.results_revision == self.price_results_revision {
+            self.finish_job(result);
+            return;
+        }
+
+        self.busy = false;
+        match result {
+            Ok(Output::Prices(output)) => {
+                self.apply_price_history(output.history, output.history_warning);
+            }
+            // The server limit applies to subsequent requests even if the view changed.
+            Err(JobError::RateLimit(seconds)) => self.defer_trade_searches(seconds),
+            _ => {}
+        }
+        self.run_pending_appraisal();
     }
 
     fn apply(&mut self, output: Output) -> Message {
@@ -2303,15 +2355,20 @@ impl Model {
         }
     }
 
-    fn apply_prices(&mut self, output: PricesOutput) -> Message {
-        self.local.history = output.history;
+    fn apply_price_history(
+        &mut self,
+        history: Vec<faustx_core::SearchHistoryEntry>,
+        warning: Option<String>,
+    ) {
+        self.local.history = history;
         self.clear_warning(HISTORY_FILE);
-        if let Some(error) = output.history_warning {
+        if let Some(error) = warning {
             self.warnings.push(format!("{HISTORY_FILE} · {error}"));
         }
-        if self.pending_result != Some(PendingResult::Price) {
-            return conditions_changed();
-        }
+    }
+
+    fn apply_prices(&mut self, output: PricesOutput) -> Message {
+        self.apply_price_history(output.history, output.history_warning);
         let count = output.prices.summary.count;
         self.price_search_status = output.search.query.status;
         if self.item.is_none() {
@@ -3595,7 +3652,7 @@ mod tests {
         selection.scope_base = false;
         selection.price_currency = Some("divine".into());
         model.search_prices();
-        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected a price search");
         };
         assert!(search.query.stats.is_empty());
@@ -3701,7 +3758,7 @@ mod tests {
         );
         assert!(item.edit_price_range("0", "5.5"));
         model.search_prices();
-        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected a price search");
         };
         assert_eq!(
@@ -3886,7 +3943,7 @@ mod tests {
                 model.apply_hotkey_copy(Ok(Some(copy.into())), Some(game)),
                 ClipboardLoad::New
             );
-            let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+            let Job::Prices(search, _, id) = jobs.try_recv().unwrap() else {
                 unreachable!("expected Trade before a reference lookup");
             };
             assert_eq!(search.query.game, game);
@@ -3906,14 +3963,15 @@ mod tests {
                 ClipboardLoad::Same
             );
             assert!(jobs.try_recv().is_err());
-            model.receive(Event::Complete(Ok(Output::Prices(Box::new(
-                PricesOutput {
+            model.receive(Event::TradeComplete(
+                id,
+                Ok(Output::Prices(Box::new(PricesOutput {
                     search,
                     prices: empty_result(),
                     history: vec![],
                     history_warning: None,
-                },
-            )))));
+                }))),
+            ));
             assert!(model.prices.is_some());
             if expects_reference {
                 assert!(
@@ -3958,7 +4016,7 @@ mod tests {
             assert!(model.reference_price.is_none());
             model.trade_retry_at = None;
             model.search_prices();
-            assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _))
+            assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _, _))
                 if search.title == "カオスオーブ / Chaos Orb"));
         }
     }
@@ -3995,7 +4053,7 @@ mod tests {
             model.apply_hotkey_copy(Ok(Some(text.into())), Some(GameVersion::Poe1)),
             ClipboardLoad::New
         );
-        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected prices");
         };
         assert_eq!(search.query.rarity, Some(ItemRarity::Normal));
@@ -4023,7 +4081,7 @@ mod tests {
         );
         assert!(matches!(
             jobs.try_recv(),
-            Ok(Job::Prices(search, _)) if search.query.base_type.as_deref() == Some("Uncatalogued Ring")
+            Ok(Job::Prices(search, _, _)) if search.query.base_type.as_deref() == Some("Uncatalogued Ring")
         ));
 
         let (mut model, jobs) = ready_model();
@@ -4044,7 +4102,7 @@ mod tests {
             model.apply_hotkey_copy(Ok(Some(ITEM.into())), Some(GameVersion::Poe1)),
             ClipboardLoad::New
         );
-        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected a price search");
         };
         assert_eq!(search.query.stats.len(), 1);
@@ -4114,7 +4172,7 @@ mod tests {
             ClipboardLoad::New
         );
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if search.query.stats.is_empty()
+            matches!(jobs.try_recv(), Ok(Job::Prices(search, _, _)) if search.query.stats.is_empty()
             && (search.query.item_identity.is_some() || search.query.base_type.is_some()))
         );
     }
@@ -4128,7 +4186,7 @@ mod tests {
             model.apply_hotkey_copy(Ok(Some(text.into())), None),
             ClipboardLoad::New
         );
-        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _)) if
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _, _)) if
             search.query.rarity == Some(ItemRarity::Magic) && search.query.item_identity.is_none()
             && search.query.stats.first().is_some_and(|stat| stat.stat_id == "pseudo.pseudo_total_life")));
     }
@@ -4140,7 +4198,7 @@ mod tests {
             model.apply_hotkey_copy(Ok(Some(ITEM.into())), None),
             ClipboardLoad::New
         );
-        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(search, _, id) = jobs.try_recv().unwrap() else {
             unreachable!("hotkey dispatched a different job");
         };
         model.prices = Some(empty_result());
@@ -4157,14 +4215,15 @@ mod tests {
         assert!(model.external_search.is_none());
         assert!(model.reference_price.is_none());
         assert!(jobs.try_recv().is_err());
-        model.receive(Event::Complete(Ok(Output::Prices(Box::new(
-            PricesOutput {
+        model.receive(Event::TradeComplete(
+            id,
+            Ok(Output::Prices(Box::new(PricesOutput {
                 search,
                 prices: empty_result(),
                 history: vec![],
                 history_warning: None,
-            },
-        )))));
+            }))),
+        ));
         assert!(model.prices.is_none());
         assert!(
             matches!(jobs.try_recv(), Ok(Job::ReferencePrice { item, force_refresh: false, .. }) if item.name == "Exalted Orb")
@@ -4173,9 +4232,11 @@ mod tests {
         model.receive(Event::Complete(Ok(Output::ReferencePrice(Err(
             ReferenceError::Unavailable,
         )))));
-        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+        let Job::Prices(_, _, id) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a new price search");
+        };
         model.apply_hotkey_copy(Ok(Some(ITEM.replace("Storm Coil", "Storm Ring"))), None);
-        model.receive(Event::Complete(Err(JobError::RateLimit(60))));
+        model.receive(Event::TradeComplete(id, Err(JobError::RateLimit(60))));
         model.apply_hotkey_copy(Ok(Some(ITEM.into())), None);
         assert!(jobs.try_recv().is_err());
         assert!(!model.appraisal_requests.trade);
@@ -4285,7 +4346,7 @@ mod tests {
 
     #[test]
     fn leagues_preserve_order_and_selection() {
-        let (mut model, _) = ready_model();
+        let (mut model, _jobs) = ready_model();
         let game = model.market.game;
         assert_eq!(model.available_leagues(), ["Standard"]);
         model.update_leagues(
@@ -4293,14 +4354,16 @@ mod tests {
             ["Current", "Current", "", "HC SSF Current"].map(str::to_owned),
         );
         assert_eq!(model.available_leagues(), ["Current", "Standard"]);
-        model.pending_result = Some(PendingResult::Price);
+        model.parse_clipboard(ITEM.into(), None, false);
+        model.search_prices();
+        let revision = model.in_flight_trade.as_ref().unwrap().results_revision;
         model.select_league("Standard".into());
         model.select_league("HC SSF Current".into());
         assert_eq!(model.market.league, "Standard");
-        assert!(model.pending_result == Some(PendingResult::Price));
+        assert_eq!(model.price_results_revision, revision);
         model.select_league("Current".into());
         assert_eq!(model.market.league, "Current");
-        assert!(model.pending_result.is_none());
+        assert_ne!(model.price_results_revision, revision);
     }
 
     #[test]
@@ -4728,7 +4791,7 @@ mod tests {
             ClipboardLoad::Ignored
         );
         model.search_prices();
-        let Job::Prices(request, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(request, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("search dispatched a different job");
         };
         assert_eq!(request.query.stats.len(), 1);
@@ -4742,7 +4805,7 @@ mod tests {
             model.parse_clipboard(ITEM.to_owned(), None, true),
             ClipboardLoad::Ignored
         );
-        let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(search, _, id) = jobs.try_recv().unwrap() else {
             unreachable!("search dispatched a different job");
         };
         model.switch_game(GameVersion::Poe2);
@@ -4759,17 +4822,56 @@ mod tests {
             summary_label: None,
             official_trade_url: None,
         };
-        model.receive(Event::Complete(Ok(Output::Prices(Box::new(
-            PricesOutput {
+        model.receive(Event::TradeComplete(
+            id,
+            Ok(Output::Prices(Box::new(PricesOutput {
                 search,
                 prices: empty_result(),
                 history: vec![entry],
                 history_warning: None,
-            },
-        )))));
+            }))),
+        ));
         assert!(model.prices.is_none());
         assert_eq!(model.local.history[0].game, GameVersion::Poe1);
         assert!(!model.busy);
+    }
+
+    #[test]
+    fn obsolete_trade_errors_do_not_replace_current_status_or_finish_a_new_request() {
+        let (mut model, jobs) = ready_model();
+        model.parse_clipboard(ITEM.into(), None, true);
+        let Job::Prices(_, _, old_id) = jobs.try_recv().unwrap() else {
+            unreachable!("expected the original search");
+        };
+        model.switch_game(GameVersion::Poe2);
+        let switched_status = model.status.clone();
+        model.receive(Event::TradeComplete(
+            old_id,
+            Err(JobError::Detail("old failure".into())),
+        ));
+        assert!(model.status == switched_status);
+        assert!(!model.busy);
+
+        model.parse_clipboard(ITEM.into(), Some(GameVersion::Poe2), false);
+        model.search_prices();
+        let Job::Prices(_, _, current_id) = jobs.try_recv().unwrap() else {
+            unreachable!("expected the current search");
+        };
+        assert_ne!(current_id, old_id);
+        let searching_status = model.status.clone();
+        model.receive(Event::TradeComplete(
+            old_id,
+            Err(JobError::Detail("old failure".into())),
+        ));
+        assert!(model.busy);
+        assert!(model.status == searching_status);
+
+        model.receive(Event::TradeComplete(
+            current_id,
+            Err(JobError::Detail("current failure".into())),
+        ));
+        assert!(!model.busy);
+        assert!(model.status.text(Locale::En).contains("current failure"));
     }
 
     #[test]
@@ -4783,7 +4885,7 @@ mod tests {
         search.league = "Saved League".into();
         model.switch_game(GameVersion::Poe2);
         model.replay_search(search.clone());
-        let Job::Prices(request, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(request, _, id) = jobs.try_recv().unwrap() else {
             unreachable!("replay dispatched a different job");
         };
         assert_eq!(model.market.game, search.query.game);
@@ -4792,14 +4894,15 @@ mod tests {
         let item = model.item.as_ref().unwrap();
         assert!(item.mod_selection_source == ModSelectionSource::Edited);
         assert_eq!(item.query(), search.query);
-        model.receive(Event::Complete(Ok(Output::Prices(Box::new(
-            PricesOutput {
+        model.receive(Event::TradeComplete(
+            id,
+            Ok(Output::Prices(Box::new(PricesOutput {
                 search,
                 prices: empty_result(),
                 history: Vec::new(),
                 history_warning: Some("disk full".into()),
-            },
-        )))));
+            }))),
+        ));
         assert!(model.prices.is_some());
         assert_eq!(model.warnings, ["search-history.json · disk full"]);
         model.save_prices();
@@ -4873,7 +4976,7 @@ mod tests {
         for (source, exact) in [(search, true), (category_search, false)] {
             let original = source.query.clone();
             model.replay_search(source);
-            let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+            let Job::Prices(replayed, _, _) = jobs.try_recv().unwrap() else {
                 unreachable!("expected a legacy replay job");
             };
             assert_eq!(replayed.query, original);
@@ -4903,7 +5006,7 @@ mod tests {
                 item.set_row_selected(ModRow::Equipment(0), false);
             });
             model.search_prices();
-            let Job::Prices(edited, _) = jobs.try_recv().unwrap() else {
+            let Job::Prices(edited, _, _) = jobs.try_recv().unwrap() else {
                 unreachable!("expected an edited search job");
             };
             let mut expected = original;
@@ -4936,7 +5039,7 @@ mod tests {
             title: hit.text.en,
             appraisal: None,
         });
-        let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(replayed, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected a replay job");
         };
         assert_eq!(replayed.query, expected);
@@ -4963,7 +5066,7 @@ mod tests {
         }));
         let query = search.query.clone();
         model.replay_search(search);
-        let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(replayed, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected a replay job");
         };
         assert!(model.item.is_none());
@@ -5142,7 +5245,7 @@ mod tests {
             },
         );
         model.search_external_prices(&edits).unwrap();
-        let Job::Prices(request, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(request, _, id) = jobs.try_recv().unwrap() else {
             unreachable!("expected edited search job");
         };
         let mut expected = search.query.raw_official_payload.unwrap();
@@ -5172,20 +5275,21 @@ mod tests {
             Some(&expected)
         );
 
-        model.receive(Event::Complete(Ok(Output::Prices(Box::new(
-            PricesOutput {
+        model.receive(Event::TradeComplete(
+            id,
+            Ok(Output::Prices(Box::new(PricesOutput {
                 search: request.clone(),
                 prices: empty_result(),
                 history: Vec::new(),
                 history_warning: None,
-            },
-        )))));
+            }))),
+        ));
         let revision = model.item_revision;
         model
             .search_external_prices(&ConditionEdits::default())
             .unwrap();
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::Prices(repeated, _)) if repeated.query == request.query)
+            matches!(jobs.try_recv(), Ok(Job::Prices(repeated, _, _)) if repeated.query == request.query)
         );
         assert_eq!(model.item_revision, revision);
         model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
@@ -5373,7 +5477,7 @@ mod tests {
         assert_eq!(search.league, "Covens");
         assert!(!bookmark.follow_active_league);
         model.replay_bookmark(search, bookmark.id.clone());
-        let Job::Prices(replayed, _) = jobs.try_recv().unwrap() else {
+        let Job::Prices(replayed, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected replay search job");
         };
         let mut expected = payload;
@@ -5499,7 +5603,7 @@ mod tests {
                     if !replay {
                         model.search_prices();
                     }
-                    let Job::Prices(search, _) = jobs.try_recv().unwrap() else {
+                    let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
                         unreachable!("expected price search job");
                     };
                     let payload = search.query.to_official_payload(&catalog);
@@ -5878,6 +5982,7 @@ mod tests {
 
         model.fetch_more_prices();
         let Job::FetchMorePrices {
+            request_id,
             game,
             search_id,
             ids,
@@ -5893,7 +5998,10 @@ mod tests {
         model.fetch_more_prices();
         assert!(jobs.try_recv().is_err());
 
-        model.receive(Event::Complete(Err(JobError::RateLimit(30))));
+        model.receive(Event::TradeComplete(
+            request_id,
+            Err(JobError::RateLimit(30)),
+        ));
         assert_eq!(model.prices.as_ref(), Some(&first));
         model.fetch_more_prices();
         assert!(jobs.try_recv().is_err());
@@ -5901,34 +6009,49 @@ mod tests {
         model.trade_retry_at = Some(Instant::now());
         model.locale = Locale::En;
         model.fetch_more_prices();
-        assert!(matches!(
-            jobs.try_recv(),
-            Ok(Job::FetchMorePrices {
-                locale: Locale::En,
-                ..
-            })
-        ));
+        let Job::FetchMorePrices {
+            request_id,
+            locale: Locale::En,
+            ..
+        } = jobs.try_recv().unwrap()
+        else {
+            unreachable!("additional fetch retry");
+        };
         assert_ne!(
             model.parse_clipboard(ITEM.into(), None, false),
             ClipboardLoad::Ignored
         );
         assert!(model.prices.is_none());
         let mut replacement = empty_result();
-        replacement.search_id = "other-search".into();
         replacement.remaining_ids = vec!["other-listing".into()];
-        model.prices = Some(replacement.clone());
-        model.receive(Event::Complete(Ok(Output::MorePrices {
-            search_id,
-            listings: Vec::new(),
-            consumed: 10,
-        })));
+        model.replace_prices(Some(replacement.clone()));
+        model.receive(Event::TradeComplete(
+            request_id,
+            Ok(Output::MorePrices {
+                search_id,
+                listings: Vec::new(),
+                consumed: 10,
+            }),
+        ));
         assert_eq!(model.prices.as_ref(), Some(&replacement));
 
-        model.receive(Event::Complete(Ok(Output::MorePrices {
-            search_id: replacement.search_id,
-            listings: Vec::new(),
-            consumed: 1,
-        })));
+        model.fetch_more_prices();
+        let Job::FetchMorePrices {
+            request_id,
+            search_id,
+            ..
+        } = jobs.try_recv().unwrap()
+        else {
+            unreachable!("additional fetch for replacement");
+        };
+        model.receive(Event::TradeComplete(
+            request_id,
+            Ok(Output::MorePrices {
+                search_id,
+                listings: Vec::new(),
+                consumed: 1,
+            }),
+        ));
         assert!(model.prices.as_ref().unwrap().remaining_ids.is_empty());
     }
 
