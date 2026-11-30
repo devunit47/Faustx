@@ -6,9 +6,14 @@ use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     component::tooltip::Tooltip, div, rgb,
 };
+use gpui_kit::{Div, base::Disableable, component::button::ButtonVariants};
 
 use super::{Overlay, Tab, hint, tr};
-use crate::theme::{Palette, readable_text};
+use crate::{
+    model::Model,
+    settings::{CATALOG_STALE_SECS, SECONDS_PER_DAY},
+    theme::{Palette, readable_text},
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Stage {
@@ -95,7 +100,10 @@ pub(super) fn observe_age(cx: &mut Context<Overlay>) {
                 .await;
             if overlay
                 .update(cx, |overlay, cx| {
-                    if matches!(overlay.tab, Tab::Price | Tab::Exchange) {
+                    if matches!(
+                        overlay.tab,
+                        Tab::Price | Tab::Exchange | Tab::Lookup | Tab::Settings
+                    ) {
                         cx.notify();
                     }
                 })
@@ -111,6 +119,131 @@ pub(super) fn observe_age(cx: &mut Context<Overlay>) {
 const HOUR_SECS: u64 = 3600;
 const NINJA_TTL_SECS: u64 = 600;
 const EXCHANGE_PUBLISH_GRACE_SECS: u64 = 600;
+
+impl Overlay {
+    pub(super) fn dictionary_sync(model: &Model, id: &'static str, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let game = model.market.game;
+        let age = model.catalog_synced_at(game).map(|synced| {
+            catalog_freshness(synced, crate::worker::now().unwrap_or(synced), locale)
+        });
+        let can_sync = model.can_sync_catalog(game);
+        let (label, tooltip) = if model.catalog_syncing(game) {
+            (
+                tr(locale, "同期中…", "Syncing…"),
+                tr(
+                    locale,
+                    "公式辞書を同期中です",
+                    "Syncing the official dictionary.",
+                )
+                .into(),
+            )
+        } else {
+            let label = match age.as_ref().map(|age| age.stage) {
+                None => tr(locale, "辞書を同期", "Sync dictionary"),
+                Some(Stage::Fresh) => tr(locale, "更新不要", "Up to date"),
+                Some(_) => tr(locale, "辞書を更新", "Update dictionary"),
+            };
+            let tooltip = if !can_sync {
+                tr(
+                    locale,
+                    "現在は辞書を同期できません",
+                    "Dictionary sync is currently unavailable.",
+                )
+                .into()
+            } else if let Some(age) = &age {
+                age.tooltip.clone()
+            } else {
+                tr(
+                    locale,
+                    "公式の日英辞書を取得します",
+                    "Download the official bilingual dictionary.",
+                )
+                .into()
+            };
+            (label, tooltip)
+        };
+        let button = Self::model_button(cx, id, label, move |model| model.sync_catalog(game))
+            .disabled(!can_sync || age.as_ref().is_some_and(|age| !age.can_refresh()));
+        let button = if age.as_ref().is_none_or(|age| age.stage == Stage::Stale) {
+            button.primary()
+        } else {
+            button
+        };
+        div()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .children(
+                age.as_ref()
+                    .map(|age| age.label("dictionary-age", super::active_palette(model), cx)),
+            )
+            .child(
+                div()
+                    .id((id, 0_u32))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .child(button),
+            )
+    }
+}
+
+fn catalog_freshness(synced: u64, now: u64, locale: Locale) -> Freshness {
+    let age_secs = now.saturating_sub(synced);
+    let days = age_secs / SECONDS_PER_DAY;
+    let hours = age_secs / HOUR_SECS;
+    let minutes = age_secs / 60;
+    let label = match (locale, days, hours, minutes) {
+        (Locale::Ja, 0, 0, 0) => "たった今".into(),
+        (Locale::En, 0, 0, 0) => "Just now".into(),
+        (Locale::Ja, 0, 0, _) => format!("{minutes}分前"),
+        (Locale::En, 0, 0, _) => format!("{minutes}m ago"),
+        (Locale::Ja, 0, _, _) => format!("{hours}時間前"),
+        (Locale::En, 0, _, _) => format!("{hours}h ago"),
+        (Locale::Ja, _, _, _) => format!("{days}日前"),
+        (Locale::En, _, _, _) => format!("{days}d ago"),
+    };
+    let (stage, label, tooltip) = if age_secs < SECONDS_PER_DAY {
+        let remaining = SECONDS_PER_DAY - age_secs;
+        let wait = match (locale, remaining >= HOUR_SECS) {
+            (Locale::Ja, true) => format!("{}時間", remaining.div_ceil(HOUR_SECS)),
+            (Locale::En, true) => format!("{}h", remaining.div_ceil(HOUR_SECS)),
+            (Locale::Ja, false) => format!("{}分", remaining.div_ceil(60)),
+            (Locale::En, false) => format!("{}m", remaining.div_ceil(60)),
+        };
+        let tooltip = match locale {
+            Locale::Ja => format!("最新の辞書のため更新不要です（あと約{wait}後に更新できます）"),
+            Locale::En => format!("The dictionary is up to date (update available in ~{wait})."),
+        };
+        (Stage::Fresh, label, tooltip)
+    } else if age_secs < CATALOG_STALE_SECS {
+        let tooltip = tr(
+            locale,
+            "最終同期から24時間が経過しました。必要に応じて辞書を更新できます",
+            "The last sync was at least 24 hours ago. Update the dictionary as needed.",
+        );
+        (Stage::Aging, label, tooltip.into())
+    } else {
+        let recommendation = tr(locale, "更新推奨", "Refresh recommended");
+        let tooltip = tr(
+            locale,
+            "最終同期から7日以上経過しています。辞書の更新をおすすめします",
+            "The last sync was at least 7 days ago. Updating the dictionary is recommended.",
+        );
+        (
+            Stage::Stale,
+            format!("{label} · {recommendation}"),
+            tooltip.into(),
+        )
+    };
+    Freshness {
+        stage,
+        age_secs,
+        label,
+        tooltip,
+    }
+}
 
 pub(super) fn freshness(
     fetched: u64,
@@ -228,6 +361,29 @@ fn exchange_freshness(hour_start: u64, now: u64, locale: Locale) -> Freshness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictionary_cooldown_and_recommendation_boundaries() {
+        let at = |age: u64, locale| catalog_freshness(100, 100 + age, locale);
+        let fresh = at(SECONDS_PER_DAY - 1, Locale::Ja);
+        assert!(!fresh.can_refresh());
+        assert_eq!(fresh.label, "23時間前");
+        assert!(fresh.tooltip.contains("あと約1分後"));
+        assert!(at(0, Locale::En).tooltip.contains("~24h"));
+        let aging = at(SECONDS_PER_DAY, Locale::En);
+        assert!(aging.can_refresh());
+        assert_eq!(
+            (aging.stage, aging.label.as_str()),
+            (Stage::Aging, "1d ago")
+        );
+        assert_eq!(at(CATALOG_STALE_SECS - 1, Locale::Ja).stage, Stage::Aging);
+        let stale = at(CATALOG_STALE_SECS, Locale::En);
+        assert!(stale.can_refresh());
+        assert_eq!(
+            (stale.stage, stale.label.as_str()),
+            (Stage::Stale, "7d ago · Refresh recommended")
+        );
+    }
 
     #[test]
     fn freshness_boundaries_provide_localized_labels_and_guidance() {

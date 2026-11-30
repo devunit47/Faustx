@@ -1,0 +1,138 @@
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+use faustx_data::Locale;
+use gpui_kit::{
+    AnyWindowHandle, AsyncApp, Entity, IntoElement, Pixels, PlatformInput, Point, ScrollDelta,
+    ScrollEvent, Styled, canvas, point, px,
+};
+
+use super::{Overlay, Tab};
+use crate::theme;
+
+#[derive(Default)]
+pub(super) struct MainLayout {
+    first_tab: Cell<Option<Point<Pixels>>>,
+    lookup_fits: Cell<bool>,
+}
+
+impl MainLayout {
+    pub(super) fn tab_probe(self: &Rc<Self>) -> impl IntoElement {
+        let fixture = self.clone();
+        canvas(
+            move |bounds, _, _| fixture.first_tab.set(Some(bounds.center())),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub(super) fn lookup_probe(self: &Rc<Self>) -> impl IntoElement {
+        let fixture = self.clone();
+        canvas(
+            move |bounds, window, _| {
+                let clip = window.content_mask().bounds;
+                fixture.lookup_fits.set(
+                    window.rem_size() == px(f32::from(theme::MAX_FONT_SIZE))
+                        && bounds.left() >= clip.left()
+                        && bounds.top() >= clip.top()
+                        && bounds.right() <= clip.right()
+                        && bounds.bottom() <= clip.bottom(),
+                );
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
+impl Overlay {
+    pub(crate) async fn verify_main_tabs(
+        view: &Entity<Self>,
+        window: AnyWindowHandle,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        let layout = Rc::new(MainLayout::default());
+        let (initial, original_locale, original_font_size) = cx.update(|cx| {
+            let overlay = view.read(cx);
+            let model = overlay.model.read(cx);
+            (
+                overlay.tab == Tab::Exchange
+                    && model.currency_rates_visible()
+                    && model.watched_rates().is_empty(),
+                model.locale,
+                model.settings.font_size,
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.main_fixture = Some(layout.clone());
+            view.update_model(cx, |model| {
+                model.select_font_size(Some(theme::MAX_FONT_SIZE));
+            });
+            cx.notify();
+        });
+
+        let scroll = |lines, expected, cx: &mut AsyncApp| {
+            let Some(position) = layout.first_tab.get() else {
+                return false;
+            };
+            window
+                .update(cx, |_, window, cx| {
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position,
+                            delta: ScrollDelta::Lines(point(0., lines)),
+                            ..ScrollEvent::default()
+                        }),
+                        cx,
+                    );
+                    let overlay = view.read(cx);
+                    overlay.tab == expected
+                        && overlay.model.read(cx).currency_rates_visible()
+                            == (expected == Tab::Exchange)
+                })
+                .unwrap_or(false)
+        };
+        wait_for_frame(cx).await;
+        let navigation = scroll(1., Tab::Whispers, cx)
+            && scroll(-1., Tab::Exchange, cx)
+            && scroll(-1., Tab::Saved, cx)
+            && scroll(-1., Tab::Lookup, cx);
+        let mut fits = true;
+        for locale in [Locale::Ja, Locale::En] {
+            layout.lookup_fits.set(false);
+            view.update(cx, |view, cx| {
+                view.update_model(cx, |model| model.select_locale(locale));
+            });
+            wait_for_frame(cx).await;
+            let locale_fits = layout.lookup_fits.get();
+            println!("compact dictionary controls at 24px ({locale:?}): {locale_fits}");
+            fits &= locale_fits;
+        }
+        let settings_opened = window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.change_tab(Tab::Settings, window, cx));
+            })
+            .is_ok();
+        wait_for_frame(cx).await;
+        let returned = settings_opened && scroll(1., Tab::Saved, cx);
+        drop(window.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.main_fixture = None;
+                view.change_tab(Tab::Exchange, window, cx);
+                view.update_model(cx, |model| {
+                    model.select_locale(original_locale);
+                    model.select_font_size(original_font_size);
+                });
+            });
+        }));
+        println!("main initial {initial}, wheel {navigation}, fit {fits}, returned {returned}");
+        initial && navigation && fits && returned
+    }
+}
+
+async fn wait_for_frame(cx: &AsyncApp) {
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+}

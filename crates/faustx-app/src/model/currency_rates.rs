@@ -100,6 +100,10 @@ impl Model {
         self.save_settings();
     }
 
+    pub(crate) fn currency_rates_visible(&self) -> bool {
+        self.currency_rates.visible
+    }
+
     pub fn set_currency_rates_visible(&mut self, visible: bool) {
         self.currency_rates.visible = visible;
         if visible

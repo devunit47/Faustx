@@ -227,8 +227,8 @@ pub fn run(
                 chat_feedback: Task::ready(()),
                 startup_crashes,
                 last_display: [None, None],
-                last_game: None,
                 idle_memory: process_memory().ok(),
+                memory_timer: None,
                 model,
             };
             log::info!("idle: {}", memory_label(desktop.idle_memory));
@@ -435,8 +435,8 @@ struct Desktop {
     chat_feedback: Task<()>,
     startup_crashes: Vec<std::path::PathBuf>,
     last_display: [Option<DisplayId>; 2],
-    last_game: Option<GameVersion>,
     idle_memory: Option<MemoryUsage>,
+    memory_timer: Option<Task<()>>,
     model: Entity<Model>,
 }
 
@@ -616,7 +616,11 @@ impl Desktop {
                     self.hide(Surface::Price, false, cx);
                 }
             }
-            Command::RefreshMemory => cx.update(|cx| self.refresh_memory(cx)),
+            Command::OverlayVisibilityChanged(native) => {
+                if self.surface_for(*native).is_some() {
+                    self.sync_memory_sampling(cx);
+                }
+            }
             Command::ResetOverlayPosition => self.reset_position(cx),
             Command::SetHotkey(spec) | Command::SetUnpinnedHotkey(spec) => {
                 let pinned = matches!(command, Command::SetHotkey(_));
@@ -640,7 +644,7 @@ impl Desktop {
     }
 
     fn quit(&mut self, cx: &mut AsyncApp) -> bool {
-        cx.update(|cx| self.close_toast(cx));
+        self.close_toast(cx);
         self.hide(Surface::Price, true, cx);
         self.hide(Surface::Main, true, cx);
         cx.update(|cx| cx.quit());
@@ -687,7 +691,7 @@ impl Desktop {
                 palette.window_border,
             ))
         }) else {
-            cx.update(|cx| self.close_toast(cx));
+            self.close_toast(cx);
             return;
         };
         let Some((area, dpi)) =
@@ -708,7 +712,7 @@ impl Desktop {
         if open.bounds != Some(bounds) {
             if let Err(error) = open.native.show_toast_at(bounds) {
                 log::warn!("ミニ通知バーを配置できませんでした ({error})");
-                cx.update(|cx| self.close_toast(cx));
+                self.close_toast(cx);
                 return;
             }
             open.bounds = Some(bounds);
@@ -794,12 +798,17 @@ impl Desktop {
         }
     }
 
-    fn close_toast(&mut self, cx: &mut App) {
+    fn close_toast(&mut self, cx: &mut AsyncApp) {
         if let Some(open) = self.toast.take() {
+            open.native.hide();
             drop(
                 open.window
                     .update(cx, |_, window, _| window.remove_window()),
             );
+            drop(open);
+            if !self.has_visible_overlay() {
+                self.sync_memory_sampling(cx);
+            }
         }
     }
 
@@ -1022,9 +1031,6 @@ impl Desktop {
         cx: &mut AsyncApp,
     ) {
         let game = previous.and_then(ForegroundWindow::game_version);
-        if game.is_some() {
-            self.last_game = game;
-        }
         if let Some(open) = &mut self.windows[Surface::Price as usize] {
             if !open.native.is_foreground() {
                 open.previous = previous;
@@ -1037,7 +1043,7 @@ impl Desktop {
                     if let Some(pinned) = pinned {
                         view.set_pinned(pinned, cx);
                     }
-                    view.refresh_appraisal(self.last_game, window, cx);
+                    view.show_appraisal(window, cx);
                 });
             }));
             let _activated = open.native.activate();
@@ -1063,7 +1069,6 @@ impl Desktop {
         pinned: Option<bool>,
         cx: &mut AsyncApp,
     ) {
-        self.idle_memory = process_memory().ok();
         self.validate_configured_fonts(cx);
         let (window_bounds, display_id, remember_position) =
             cx.update(|cx| self.placement(surface, cx));
@@ -1085,21 +1090,15 @@ impl Desktop {
         };
 
         let game = previous.and_then(ForegroundWindow::game_version);
-        if game.is_some() {
-            self.last_game = game;
-        }
         let info = self.overlay_info(surface, pinned, cx);
         let model = self.model.clone();
-        model.update(cx, |model, cx| {
-            if surface == Surface::Main {
-                model.set_currency_rates_visible(false);
-            }
-            if let Some(game) = game {
+        if let Some(game) = game {
+            model.update(cx, |model, cx| {
                 model.switch_game(game);
                 model.persist_settings();
-            }
-            cx.notify();
-        });
+                cx.notify();
+            });
+        }
         let commands = self.commands.clone();
         let mut native = None;
         let result = cx.update(|cx| {
@@ -1147,6 +1146,7 @@ impl Desktop {
                 if focus && !native.activate() {
                     log::warn!("Windows がオーバーレイのフォーカス移動を許可しませんでした。");
                 }
+                view.update(cx, Overlay::show_initial_currency_rates);
                 self.windows[surface as usize] = Some(OpenOverlay {
                     window,
                     view,
@@ -1156,7 +1156,7 @@ impl Desktop {
                     remember_position,
                 });
                 self.sync_hook_windows(cx);
-                cx.update(|cx| self.refresh_memory(cx));
+                self.sync_memory_sampling(cx);
             }
             (Ok((window, _)), None) => {
                 log::warn!("オーバーレイの HWND を取得できませんでした。");
@@ -1178,7 +1178,6 @@ impl Desktop {
                 && cx.update(|cx| self.model.read(cx).settings.initial_price_pin(pinned)),
             tray_ready: self.resident.tray_ready,
             idle_memory: self.idle_memory,
-            game: self.last_game,
         }
     }
 
@@ -1264,6 +1263,8 @@ impl Desktop {
             }
         }
         let remember_position = open.remember_position && !open.native.is_minimized();
+        // GPUI destroys the HWND asynchronously. Hide it before taking an idle sample.
+        open.native.hide();
         // A window already removed by GPUI needs no further cleanup.
         drop(open.window.update(cx, |_, window, cx| {
             open.view.update(cx, |view, _| view.clear_listing_hover());
@@ -1287,12 +1288,8 @@ impl Desktop {
             }
             window.remove_window();
         }));
-        // Defer sampling until GPUI releases the window and its renderer.
-        cx.update(|cx| {
-            cx.defer(move |_| {
-                log::debug!("idle after hide: {}", memory_label(process_memory().ok()));
-            });
-        });
+        drop(open);
+        self.sync_memory_sampling(cx);
     }
 
     fn reset_position(&mut self, cx: &mut AsyncApp) {
@@ -1317,18 +1314,59 @@ impl Desktop {
         });
     }
 
-    fn refresh_memory(&mut self, cx: &mut App) {
-        let usage = process_memory().ok();
-        if self.windows.iter().all(Option::is_none) {
-            self.idle_memory = usage;
-            log::debug!("idle: {}", memory_label(usage));
-        } else {
-            log::debug!("visible: {}", memory_label(usage));
-            for open in self.windows.iter().flatten() {
-                open.view
-                    .update(cx, |overlay, cx| overlay.set_visible_memory(usage, cx));
+    fn has_visible_overlay(&self) -> bool {
+        self.windows
+            .iter()
+            .flatten()
+            .any(|open| open.native.is_visible())
+    }
+
+    fn sync_memory_sampling(&mut self, cx: &mut AsyncApp) {
+        self.memory_timer = None;
+        if !self.has_visible_overlay() {
+            if self.toast.is_none() {
+                self.idle_memory = process_memory().ok();
+                log::debug!("idle: {}", memory_label(self.idle_memory));
+                for open in self.windows.iter().flatten() {
+                    open.view.update(cx, |view, cx| {
+                        view.set_idle_memory(self.idle_memory, cx);
+                    });
+                }
             }
+            return;
         }
+
+        let overlays = self
+            .windows
+            .each_ref()
+            .map(|open| open.as_ref().map(|open| (open.native, open.view.downgrade())));
+        let sample = move |cx: &mut AsyncApp| {
+            if !overlays
+                .iter()
+                .flatten()
+                .any(|(native, _)| native.is_visible())
+            {
+                return false;
+            }
+            let usage = process_memory().ok();
+            cx.update(|cx| {
+                for (_, view) in overlays.iter().flatten() {
+                    drop(view.update(cx, |view, cx| view.set_visible_memory(usage, cx)));
+                }
+            });
+            true
+        };
+        if !sample(cx) {
+            return;
+        }
+        self.memory_timer = Some(cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if !sample(cx) {
+                    break;
+                }
+            }
+        }));
     }
 }
 
@@ -1561,6 +1599,8 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let style_ok = native
         .is_some_and(|native| native.is_visible_borderless_app_window() && !native.is_topmost());
     println!("main HWND is borderless, taskbar eligible and initially unpinned: {style_ok}");
+    let tabs_ok = verify_main_tabs(desktop, cx).await;
+    println!("main tabs, initial watched rates and compact dictionary layout: {tabs_ok}");
     let typography_ok = verify_typography(desktop, cx).await;
     println!("font and rem size update and restore in the main window: {typography_ok}");
     let presets_ok = verify_window_presets(desktop, cx);
@@ -1585,7 +1625,8 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let visible_ok = sample("visible", cx).await;
 
     let price_ok = verify_price_window(desktop, cx).await;
-    let main_ok = verify_main_window(desktop, cx);
+    let main_ok = verify_main_window(desktop, cx)
+        && cx.update(|cx| !desktop.model.read(cx).currency_rates_visible());
     let hidden_ok = sample("idle after hide", cx).await;
     let destroyed = native.is_some_and(|native| !native.exists());
     println!("overlay HWND destroyed: {destroyed}");
@@ -1599,6 +1640,7 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && idle_ok
         && style_ok
         && presets_ok
+        && tabs_ok
         && typography_ok
         && reset_ok
         && browser_error_ok
@@ -1609,6 +1651,25 @@ async fn run_self_test(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
         && main_ok
         && toast_ok
         && isolation_ok
+}
+
+async fn verify_main_tabs(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    let Some(open) = desktop.open(Surface::Main) else {
+        return false;
+    };
+    let original = cx.update(|cx| {
+        desktop
+            .model
+            .read(cx)
+            .settings
+            .window_size
+            .unwrap_or_default()
+    });
+    resize_overlay(&desktop.model, open.native, WindowSizePreset::Compact, cx);
+    let compact = viewport_matches(open, WindowSizePreset::Compact.size(), cx);
+    let checked = Overlay::verify_main_tabs(&open.view, open.window, cx).await;
+    resize_overlay(&desktop.model, open.native, original, cx);
+    compact && checked
 }
 
 async fn verify_typography(desktop: &Desktop, cx: &mut AsyncApp) -> bool {

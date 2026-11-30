@@ -2,6 +2,7 @@ mod conditions;
 mod exchange;
 mod freshness;
 mod history;
+mod main_fixture;
 mod preferences;
 mod price;
 mod saved;
@@ -59,7 +60,7 @@ impl SelectionButton for Button {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Tab {
     Price,
     Lookup,
@@ -67,6 +68,74 @@ enum Tab {
     Exchange,
     Whispers,
     Settings,
+}
+
+#[derive(Clone, Copy)]
+struct MainTab {
+    tab: Tab,
+    id: &'static str,
+    ja: &'static str,
+    en: &'static str,
+    tooltip_ja: &'static str,
+    tooltip_en: &'static str,
+}
+
+const MAIN_TABS: [MainTab; 4] = [
+    MainTab {
+        tab: Tab::Exchange,
+        id: "exchange-tab",
+        ja: "通貨相場",
+        en: "Currency rates",
+        tooltip_ja: "登録した通貨のレートと推移を確認",
+        tooltip_en: "Check rates and trends for watched currencies",
+    },
+    MainTab {
+        tab: Tab::Saved,
+        id: "saved-tab",
+        ja: "保存トレード",
+        en: "Saved trades",
+        tooltip_ja: "保存した検索条件と査定履歴を管理・ライブ監視",
+        tooltip_en: "Manage saved trade searches, history, and live alerts",
+    },
+    MainTab {
+        tab: Tab::Lookup,
+        id: "lookup-tab",
+        ja: "辞書検索",
+        en: "Dictionary",
+        tooltip_ja: "アイテム・Mod・通貨を日英で検索",
+        tooltip_en: "Search items, mods, and currencies in English or Japanese",
+    },
+    MainTab {
+        tab: Tab::Whispers,
+        id: "whispers-tab",
+        ja: "ウィスパー",
+        en: "Whispers",
+        tooltip_ja: "Client.txt の取引ウィスパーを監視・返信",
+        tooltip_en: "Monitor and reply to trade whispers from Client.txt",
+    },
+];
+
+fn main_tab_after_scroll(
+    tab: Tab,
+    return_tab: Tab,
+    delta: gpui_kit::Point<gpui_kit::Pixels>,
+) -> Option<Tab> {
+    let axis = if delta.y == px(0.) { delta.x } else { delta.y };
+    if axis == px(0.) {
+        return None;
+    }
+    let base = if tab == Tab::Settings {
+        return_tab
+    } else {
+        tab
+    };
+    let index = MAIN_TABS.iter().position(|entry| entry.tab == base)?;
+    let next = if axis < px(0.) {
+        (index + 1) % MAIN_TABS.len()
+    } else {
+        (index + MAIN_TABS.len() - 1) % MAIN_TABS.len()
+    };
+    Some(MAIN_TABS[next].tab)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -108,7 +177,6 @@ pub struct OverlayInfo {
     pub surface: Surface,
     pub initial_pinned: bool,
     pub tray_ready: bool,
-    pub game: Option<GameVersion>,
     pub idle_memory: Option<MemoryUsage>,
 }
 
@@ -149,6 +217,7 @@ pub struct Overlay {
     bound_inputs: price::bounds::BoundInputs,
     roll_drag: Option<(u64, usize)>,
     roll_layout_check: Option<Rc<price::roll::LayoutCheck>>,
+    main_fixture: Option<Rc<main_fixture::MainLayout>>,
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     browsing_client_log: bool,
@@ -171,7 +240,7 @@ impl Overlay {
         let initial_tab = if info.surface == Surface::Price {
             Tab::Price
         } else {
-            Tab::Lookup
+            MAIN_TABS[0].tab
         };
         if info.surface == Surface::Main {
             model.update(cx, |model, _| model.editing_bookmark = None);
@@ -183,6 +252,17 @@ impl Overlay {
             vec![cx.observe_in(&model, window, |overlay, model, window, cx| {
                 overlay.model_changed(&model, window, cx);
             })];
+        if let Some(native) = native {
+            subscriptions.push(
+                cx.observe_window_visibility(window, move |overlay, _, _, _| {
+                    drop(
+                        overlay
+                            .commands
+                            .unbounded_send(Command::OverlayVisibilityChanged(native)),
+                    );
+                }),
+            );
+        }
         if info.surface == Surface::Price
             && let Some(native) = native
         {
@@ -244,6 +324,7 @@ impl Overlay {
             bound_inputs: price::bounds::BoundInputs::default(),
             roll_drag: None,
             roll_layout_check: None,
+            main_fixture: None,
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
             browsing_client_log: false,
@@ -476,6 +557,15 @@ impl Overlay {
         }
     }
 
+    pub(crate) fn show_initial_currency_rates(&mut self, cx: &mut Context<Self>) {
+        if self.tab == Tab::Exchange {
+            self.model.update(cx, |model, cx| {
+                model.set_currency_rates_visible(true);
+                cx.notify();
+            });
+        }
+    }
+
     fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_listing_hover();
         self.focus_overlay(window, cx);
@@ -501,7 +591,7 @@ impl Overlay {
         cx.notify();
     }
 
-    fn show_appraisal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_appraisal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.info.surface == Surface::Price {
             self.price_view = PriceView::Appraisal;
             self.change_tab(Tab::Price, window, cx);
@@ -532,16 +622,6 @@ impl Overlay {
 
     pub fn preserve_on_next_blur(&mut self) {
         self.ignore_blur_until = Instant::now().checked_add(Duration::from_secs(3));
-    }
-
-    pub fn refresh_appraisal(
-        &mut self,
-        game: Option<GameVersion>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.info.game = game;
-        self.show_appraisal(window, cx);
     }
 
     fn scroll_to_top(&self) {
@@ -598,9 +678,24 @@ impl Overlay {
         }
     }
 
+    pub fn set_idle_memory(&mut self, usage: Option<MemoryUsage>, cx: &mut Context<Self>) {
+        if self.info.idle_memory.map(|usage| usage.to_string())
+            != usage.map(|usage| usage.to_string())
+        {
+            self.info.idle_memory = usage;
+            cx.notify();
+        }
+    }
+
     pub fn set_visible_memory(&mut self, usage: Option<MemoryUsage>, cx: &mut Context<Self>) {
-        self.visible_memory = usage;
-        cx.notify();
+        // Settings rounds to one decimal place, while the footer truncates to whole MB.
+        let displayed = |usage: Option<MemoryUsage>| {
+            usage.map(|usage| (usage.to_string(), working_set_mb(usage)))
+        };
+        if displayed(self.visible_memory) != displayed(usage) {
+            self.visible_memory = usage;
+            cx.notify();
+        }
     }
 
     fn model_button(
@@ -997,39 +1092,46 @@ impl Overlay {
             .py_1()
             .border_b_1()
             .border_color(rgb(palette.border_strong))
-            .bg(rgb(palette.panel));
-        for (tab, id, label) in [
-            (
-                Tab::Lookup,
-                "lookup-tab",
-                tr(locale, "辞書検索", "Dictionary"),
-            ),
-            (
-                Tab::Saved,
-                "saved-tab",
-                tr(locale, "保存トレード", "Saved trades"),
-            ),
-            (
-                Tab::Exchange,
-                "exchange-tab",
-                tr(locale, "通貨相場", "Currency rates"),
-            ),
-            (
-                Tab::Whispers,
-                "whispers-tab",
-                tr(locale, "ウィスパー", "Whispers"),
-            ),
-        ] {
+            .bg(rgb(palette.panel))
+            .on_scroll(
+                cx.listener(|overlay, event: &gpui_kit::ScrollEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    if let Some(tab) = main_tab_after_scroll(overlay.tab, overlay.return_tab, delta)
+                    {
+                        cx.stop_propagation();
+                        if tab != overlay.tab {
+                            overlay.change_tab(tab, window, cx);
+                        }
+                    }
+                }),
+            );
+        for MainTab {
+            tab,
+            id,
+            ja,
+            en,
+            tooltip_ja,
+            tooltip_en,
+        } in MAIN_TABS
+        {
+            let label = tr(locale, ja, en);
             let button = Button::new(id)
                 .small()
                 .label(label)
-                .tooltip(label)
+                .tooltip(tr(locale, tooltip_ja, tooltip_en))
                 .on_click(cx.listener(move |overlay, _, window, cx| {
                     overlay.change_tab(tab, window, cx);
                 }));
             let selected = self.tab == tab;
             tabs = tabs.child(
                 div()
+                    .relative()
+                    .children(
+                        self.main_fixture
+                            .as_ref()
+                            .filter(|_| tab == MAIN_TABS[0].tab)
+                            .map(main_fixture::MainLayout::tab_probe),
+                    )
                     .border_b_2()
                     .border_color(if selected {
                         cx.theme().button_primary
@@ -1116,7 +1218,7 @@ impl Overlay {
             .when(self.info.surface == Surface::Main, |row| {
                 let memory = self.visible_memory.map_or_else(
                     || "WS —".to_owned(),
-                    |usage| format!("WS {} MB", usage.working_set_bytes / 1_000_000),
+                    |usage| format!("WS {} MB", working_set_mb(usage)),
                 );
                 row.child(div().flex_shrink_0().child(memory))
             })
@@ -1174,55 +1276,64 @@ impl Overlay {
             });
             (catalog, hits, count)
         });
-        let controls = command_card(palette).child(
-            section_body()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(self.input(Field::Lookup))
-                                    .small()
-                                    .bg(rgb(palette.surface))
-                                    .aria_label(tr(
-                                        locale,
-                                        "日英辞書を検索",
-                                        "Search English/Japanese dictionary",
-                                    )),
-                            ),
-                        )
-                        .children(results.as_ref().map(|(_, hits, count)| {
-                            let shown = hits.len();
-                            pill_badge(
-                                match locale {
-                                    Locale::Ja if shown < *count => {
-                                        format!("表示 {shown} / 一致 {count}件")
-                                    }
-                                    Locale::En if shown < *count => {
-                                        format!("Showing {shown} of {count} matches")
-                                    }
-                                    Locale::Ja => format!("一致 {count}件"),
-                                    Locale::En => format!("{count} matches"),
-                                },
-                                palette.accent,
-                                palette,
+        let controls = command_card(palette)
+            .relative()
+            .children(
+                self.main_fixture
+                    .as_ref()
+                    .map(main_fixture::MainLayout::lookup_probe),
+            )
+            .child(
+                section_body()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_32().child(
+                                    Input::new(self.input(Field::Lookup))
+                                        .small()
+                                        .bg(rgb(palette.surface))
+                                        .aria_label(tr(
+                                            locale,
+                                            "日英辞書を検索",
+                                            "Search English/Japanese dictionary",
+                                        )),
+                                ),
                             )
-                        }))
-                        .child(
-                            Button::new("dictionary-settings")
-                                .small()
-                                .ghost()
-                                .label(tr(locale, "辞書同期…", "Dictionary sync…"))
-                                .on_click(cx.listener(|overlay, _, window, cx| {
-                                    overlay.change_tab(Tab::Settings, window, cx);
-                                })),
-                        ),
-                )
-                .child(self.lookup_filters(locale, palette, cx)),
-        );
+                            .children(results.as_ref().map(|(_, hits, count)| {
+                                let shown = hits.len();
+                                pill_badge(
+                                    match locale {
+                                        Locale::Ja if shown < *count => {
+                                            format!("表示 {shown} / 一致 {count}件")
+                                        }
+                                        Locale::En if shown < *count => {
+                                            format!("Showing {shown} of {count} matches")
+                                        }
+                                        Locale::Ja => format!("一致 {count}件"),
+                                        Locale::En => format!("{count} matches"),
+                                    },
+                                    palette.accent,
+                                    palette,
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(self.lookup_filters(locale, palette, cx))
+                            .child(
+                                Self::dictionary_sync(model, "lookup-sync-catalog", cx).ml_auto(),
+                            ),
+                    ),
+            );
         div().flex().flex_col().gap_2().child(controls).children(
             results
                 .map(|(catalog, hits, count)| self.lookup_results(catalog, hits, count, model, cx)),
@@ -1678,6 +1789,10 @@ pub(crate) fn game_label(game: GameVersion) -> &'static str {
     }
 }
 
+fn working_set_mb(usage: MemoryUsage) -> usize {
+    usage.working_set_bytes / 1_000_000
+}
+
 fn localized_memory(usage: Option<MemoryUsage>, locale: Locale) -> String {
     if usage.is_some() {
         memory_label(usage)
@@ -1744,6 +1859,44 @@ fn should_hide_on_blur(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn main_tab_tooltips_describe_each_tab_in_both_languages() {
+        for tab in super::MAIN_TABS {
+            for (label, tooltip) in [(tab.ja, tab.tooltip_ja), (tab.en, tab.tooltip_en)] {
+                assert!(!tooltip.trim().is_empty());
+                assert_ne!(label, tooltip);
+            }
+        }
+    }
+
+    #[test]
+    fn main_tab_scroll_uses_vertical_then_horizontal_and_wraps() {
+        use super::{Tab, main_tab_after_scroll, point, px};
+        let scroll =
+            |tab, return_tab, x, y| main_tab_after_scroll(tab, return_tab, point(px(x), px(y)));
+        for (tab, x, y, expected) in [
+            (Tab::Exchange, 1., -1., Some(Tab::Saved)),
+            (Tab::Saved, -1., 1., Some(Tab::Exchange)),
+            (Tab::Saved, -1., 0., Some(Tab::Lookup)),
+            (Tab::Lookup, -1., 0., Some(Tab::Whispers)),
+            (Tab::Whispers, 1., 0., Some(Tab::Lookup)),
+            (Tab::Whispers, 0., -1., Some(Tab::Exchange)),
+            (Tab::Exchange, 0., 1., Some(Tab::Whispers)),
+            (Tab::Exchange, 0., 0., None),
+        ] {
+            assert_eq!(scroll(tab, Tab::Exchange, x, y), expected);
+        }
+        assert_eq!(
+            scroll(Tab::Settings, Tab::Saved, 0., -1.),
+            Some(Tab::Lookup)
+        );
+        assert_eq!(
+            scroll(Tab::Settings, Tab::Exchange, 0., 1.),
+            Some(Tab::Whispers)
+        );
+        assert_eq!(scroll(Tab::Settings, Tab::Whispers, 0., 0.), None);
+    }
+
     use std::time::{Duration, Instant};
 
     use super::{Locale, lookup_heading_labels, partition_leagues, should_hide_on_blur};

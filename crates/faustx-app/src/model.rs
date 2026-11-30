@@ -43,7 +43,7 @@ use crate::worker::{
     PricesOutput, SavedAction, SavedImportSummary, Search, catalog_needs_sync, now,
 };
 use crate::{
-    settings::{SECONDS_PER_DAY, Settings, game_key, trade_leagues},
+    settings::{CATALOG_STALE_SECS, Settings, game_key, trade_leagues},
     theme::{self, Themes},
 };
 use clipboard_trade::ClipboardTrade;
@@ -1036,7 +1036,7 @@ impl Model {
 
     pub fn catalog_update_recommended(&self, game: GameVersion, now_unix_secs: u64) -> bool {
         self.catalog_synced_at(game)
-            .is_some_and(|synced_at| now_unix_secs.saturating_sub(synced_at) >= 7 * SECONDS_PER_DAY)
+            .is_some_and(|synced_at| now_unix_secs.saturating_sub(synced_at) >= CATALOG_STALE_SECS)
     }
 
     fn record_catalog_sync(&mut self, game: GameVersion) {

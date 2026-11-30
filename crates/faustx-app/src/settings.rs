@@ -14,6 +14,7 @@ use crate::theme::{DEFAULT_ID, MAX_FONT_SIZE, MIN_FONT_SIZE};
 const FILE: &str = "settings.json";
 const SCHEMA_VERSION: u32 = 1;
 pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
+pub(crate) const CATALOG_STALE_SECS: u64 = 7 * SECONDS_PER_DAY;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
