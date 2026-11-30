@@ -168,3 +168,6 @@ Faustx は Grinding Gear Games と提携しておらず、同社の承認・推�
 ## ライセンス
 
 本プロジェクトは [MIT License](LICENSE-MIT) または [Apache License, Version 2.0](LICENSE-APACHE) のいずれか（`MIT OR Apache-2.0`）のデュアルライセンスで提供されます。利用しているサードパーティクレートおよび公開データ出典については [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+
+開発用の検証と成果物の掃除は `pwsh -File scripts/verify.ps1` で実行します。掃除には `cargo install cargo-sweep` が必要です。掃除を省く場合は `-NoSweep` を指定します。
+マージ済みで変更のない worktree は `pwsh -File scripts/prune-worktrees.ps1` で候補を確認でき、`-Apply` で削除します。ブランチは削除しません。
