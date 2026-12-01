@@ -1,0 +1,240 @@
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::{Value, json};
+
+use crate::appraisal::AppraisalRows;
+use crate::model::{AutoBoundMode, ItemRarity, ParsedItem, RangeFilter, StatFilter, TradeQuery};
+
+use super::QueryOptions;
+
+/// Combines selected rows that share the same set of trade stat IDs.
+#[derive(Debug, Default)]
+pub struct StatBounds {
+    min: f64,
+    max: f64,
+    has_min: bool,
+    has_max: bool,
+}
+
+impl StatBounds {
+    /// Converts a row to API bounds before adding its contribution.
+    pub fn add(&mut self, min: Option<f64>, max: Option<f64>, roll: Option<f64>, negated: bool) {
+        let (min, max, roll) = if negated {
+            (
+                max.map(|value| -value),
+                min.map(|value| -value),
+                roll.map(|value| -value),
+            )
+        } else {
+            (min, max, roll)
+        };
+        // When another row supplies a bound, this row contributes its copied roll
+        // to that side. Clamp the fallback to any bound supplied by this row.
+        let roll = roll.map(|roll| {
+            let roll = min.map_or(roll, |min| roll.max(min));
+            max.map_or(roll, |max| roll.min(max))
+        });
+        self.min += min.or(roll).or(max).unwrap_or_default();
+        self.max += max.or(roll).or(min).unwrap_or_default();
+        self.has_min |= min.is_some();
+        self.has_max |= max.is_some();
+    }
+
+    #[must_use]
+    pub fn into_filter(self, stat_id: String) -> StatFilter {
+        let range = self.range();
+        StatFilter {
+            stat_id,
+            alternate_stat_ids: Vec::new(),
+            min: range.min,
+            max: range.max,
+        }
+    }
+
+    #[must_use]
+    pub fn range(self) -> RangeFilter {
+        RangeFilter {
+            min: (self.has_min && self.min.is_finite()).then_some(self.min),
+            max: (self.has_max && self.max.is_finite()).then_some(self.max),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StatGroup {
+    automatic: StatBounds,
+    with_overrides: StatBounds,
+    has_override: bool,
+}
+
+impl StatGroup {
+    fn add_override(
+        &mut self,
+        bounds: RangeFilter,
+        roll: Option<f64>,
+        margin: f64,
+        negated: bool,
+        mode: AutoBoundMode,
+    ) {
+        self.has_override |= !bounds.is_empty();
+        self.with_overrides.add(
+            bounds.effective_min(roll, margin, negated, mode),
+            bounds.effective_max(roll, margin, mode),
+            roll,
+            negated,
+        );
+    }
+}
+
+pub(crate) fn collect_stats(
+    item: &ParsedItem,
+    options: &QueryOptions,
+    rows: Option<&AppraisalRows>,
+) -> Vec<StatFilter> {
+    let margin = if options.min_margin.is_finite() {
+        options.min_margin.clamp(0.0, 1.0)
+    } else {
+        QueryOptions::default().min_margin
+    };
+    let mut selected: BTreeMap<Vec<&str>, StatGroup> = BTreeMap::new();
+    let mut selected_ids = HashSet::new();
+    let has_overrides = rows.is_some_and(|rows| {
+        rows.modifiers
+            .iter()
+            .chain(&rows.pseudos)
+            .flatten()
+            .any(|bounds| !bounds.is_empty())
+    });
+    for (index, modifier) in item.modifiers.iter().enumerate() {
+        let bounds = rows.and_then(|rows| rows.modifier(index));
+        if rows.is_some() && bounds.is_none() {
+            continue;
+        }
+        let matched_ids = modifier.matched_stat_ids();
+        if matched_ids.is_empty()
+            || (rows.is_none()
+                && !options.selected_stat_ids.as_ref().map_or_else(
+                    || matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare),
+                    |ids| {
+                        ids.iter()
+                            .any(|selected| matched_ids.contains(&selected.as_str()))
+                    },
+                ))
+        {
+            continue;
+        }
+        if rows.is_some()
+            && !item.pseudos.is_empty()
+            && let Some(id) = modifier
+                .stat_id
+                .as_ref()
+                .or(modifier.ambiguous_stat_ids.first())
+        {
+            selected_ids.insert(id.as_str());
+        }
+        let roll = modifier.trade_value();
+        let mode = modifier.auto_bound_mode();
+        let group = selected.entry(matched_ids).or_default();
+        group.automatic.add(
+            roll.and_then(|value| mode.automatic_min(value, margin)),
+            roll.and_then(|value| mode.automatic_max(value, margin)),
+            roll,
+            modifier.negated,
+        );
+        if has_overrides && let Some(bounds) = bounds {
+            group.add_override(bounds, roll, options.min_margin, modifier.negated, mode);
+        }
+    }
+    for (index, pseudo) in item.pseudos.iter().enumerate() {
+        if rows.is_some_and(|rows| rows.pseudo(index).is_some()) {
+            selected_ids.insert(pseudo.stat_id.as_str());
+        }
+    }
+    for (index, pseudo) in item.pseudos.iter().enumerate() {
+        let id = pseudo.stat_id.as_str();
+        let enabled = if rows.is_some() {
+            selected_ids.contains(id)
+        } else {
+            options
+                .selected_stat_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&pseudo.stat_id))
+        };
+        if !enabled {
+            continue;
+        }
+        let group = selected.entry(vec![id]).or_default();
+        let mode = AutoBoundMode::MinWithMargin;
+        let roll = Some(pseudo.value);
+        // For an unedited filter the last pseudo with the same ID takes precedence.
+        group.automatic = StatBounds::default();
+        group
+            .automatic
+            .add(mode.automatic_min(pseudo.value, margin), None, roll, false);
+        if has_overrides && let Some(bounds) = rows.and_then(|rows| rows.pseudo(index)) {
+            group.add_override(bounds, roll, options.min_margin, false, mode);
+        }
+    }
+    selected
+        .into_iter()
+        .filter_map(|(ids, group)| {
+            let (first, rest) = ids.split_first()?;
+            let bounds = if group.has_override {
+                group.with_overrides
+            } else {
+                group.automatic
+            };
+            let mut filter = bounds.into_filter((*first).to_owned());
+            filter.alternate_stat_ids = rest.iter().copied().map(str::to_owned).collect();
+            Some(filter)
+        })
+        .collect()
+}
+
+impl TradeQuery {
+    pub(super) fn stat_groups(&self) -> Vec<Value> {
+        let mut and_filters = Vec::new();
+        let mut groups = vec![Value::Null];
+        for stat in &self.stats {
+            if stat.alternate_stat_ids.is_empty() {
+                and_filters.push(stat_payload(&stat.stat_id, stat));
+            } else {
+                let mut ids = vec![stat.stat_id.as_str()];
+                ids.extend(stat.alternate_stat_ids.iter().map(String::as_str));
+                ids.sort_unstable();
+                ids.dedup();
+                let filters: Vec<_> = ids.into_iter().map(|id| stat_payload(id, stat)).collect();
+                groups.push(json!({ "type": "count", "value": { "min": 1 }, "filters": filters }));
+            }
+        }
+        for (id, min) in [
+            (
+                "pseudo.pseudo_number_of_empty_prefix_mods",
+                self.min_empty_prefixes,
+            ),
+            (
+                "pseudo.pseudo_number_of_empty_suffix_mods",
+                self.min_empty_suffixes,
+            ),
+        ] {
+            if let Some(min) = min
+                && !self.stats.iter().any(|stat| stat.stat_id == id)
+            {
+                and_filters.push(json!({ "id": id, "value": { "min": min } }));
+            }
+        }
+        groups[0] = json!({ "type": "and", "filters": and_filters });
+        groups
+    }
+}
+
+fn stat_payload(id: &str, stat: &StatFilter) -> Value {
+    let mut filter = json!({ "id": id });
+    if let Some(min) = stat.min.filter(|value| value.is_finite()) {
+        filter["value"]["min"] = json!(min);
+    }
+    if let Some(max) = stat.max.filter(|value| value.is_finite()) {
+        filter["value"]["max"] = json!(max);
+    }
+    filter
+}
