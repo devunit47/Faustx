@@ -1,0 +1,509 @@
+use std::rc::Rc;
+
+use faustx_core::{AffixKind, Locale, ParsedModifier, StatKind};
+use gpui_kit::{
+    Anchor, Context, Div, ParentElement, Styled,
+    assets::IconName,
+    base::{Disableable, StyledExt},
+    component::{
+        Sizable, button::ButtonVariants, checkbox::Checkbox, input::Input, theme::ActiveTheme,
+    },
+    div,
+    prelude::FluentBuilder,
+    px, rgb,
+};
+
+use super::{
+    bounds::Bound,
+    condition_text::{
+        condition_checkbox_label, condition_value, format_equipment_label, format_modifier_label,
+        format_pseudo_label,
+    },
+    filters::trade_choice,
+    roll, table_row,
+};
+use crate::{
+    model::{AppraisalPreset, HiddenModReason, ItemSelection, ModRow, Model},
+    overlay::{Overlay, heading, hint, kind_tag, pill_badge, section_card, section_header, tr},
+    theme::{Palette, category_text, readable_text, tint},
+};
+
+const BOUND_WIDTH: f32 = 56.;
+const KIND_WIDTH: f32 = 80.;
+const TIER_WIDTH: f32 = 32.;
+
+impl Overlay {
+    pub(super) fn modifiers(
+        &self,
+        selection: &ItemSelection,
+        model: &Model,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
+        let total = selection.rows().count();
+        let mut section = section_card(palette).child(condition_toolbar(
+            selection,
+            self.roll_layout_check.as_ref(),
+            locale,
+            palette,
+            cx,
+        ));
+        if selection.preset == AppraisalPreset::BaseItem {
+            return section.child(
+                hint(
+                    cx,
+                    tr(
+                        locale,
+                        "ベースアイテム検索モード（装備性能・Mod 条件は適用されません）",
+                        "Base item search · Equipment metrics and modifier filters are paused",
+                    ),
+                )
+                .px_2()
+                .py_1p5(),
+            );
+        }
+        if selection.conditions_collapsed {
+            return section;
+        }
+        if total == 0 {
+            return section.child(
+                hint(cx, tr(locale, "Mod がありません。", "No modifiers."))
+                    .px_2()
+                    .py_1p5(),
+            );
+        }
+        let hidden_count = selection.hidden_filter_count();
+        if !selection.show_hidden_mods && hidden_count == total {
+            let message = match locale {
+                Locale::Ja => format!("採用されにくい条件が {hidden_count} 件非表示です"),
+                Locale::En => format!("{hidden_count} low-priority filters hidden"),
+            };
+            return section.child(hint(cx, message).text_xs().px_2().py_1p5());
+        }
+        section = section.child(condition_header(
+            selection,
+            self.roll_layout_check.as_ref(),
+            locale,
+            cx,
+        ));
+        let modifiers = selection.item.modifiers.iter().enumerate();
+        for row in (0..selection.equipment.len())
+            .map(ModRow::Equipment)
+            .chain(
+                modifiers
+                    .clone()
+                    .filter(|(_, modifier)| modifier.kind == StatKind::Implicit)
+                    .map(|(index, _)| ModRow::Modifier(index)),
+            )
+            .chain((0..selection.pseudos.len()).map(ModRow::Pseudo))
+            .chain(
+                modifiers
+                    .filter(|(_, modifier)| modifier.kind != StatKind::Implicit)
+                    .map(|(index, _)| ModRow::Modifier(index)),
+            )
+            .filter(|&row| selection.is_row_visible(row))
+        {
+            section = section.child(self.condition_row(selection, row, locale, palette, cx));
+        }
+        section
+    }
+
+    fn condition_row(
+        &self,
+        selection: &ItemSelection,
+        row: ModRow,
+        locale: Locale,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        let reason = selection
+            .hidden_reason(row)
+            .filter(|_| selection.show_hidden_mods)
+            .map(|reason| hidden_reason_text(reason, locale));
+        let selected = selection.row_selected(row);
+        let row_bg = if selected {
+            tint(palette.panel, palette.accent, 11)
+        } else {
+            palette.panel
+        };
+        let source = selection.item.source_locale;
+        let (matched, kind, tier, text, details) = match row {
+            ModRow::Modifier(index) => {
+                let modifier = &selection.item.modifiers[index];
+                (
+                    modifier.is_matched(),
+                    mod_kind(modifier, locale, palette),
+                    modifier.tier,
+                    format_modifier_label(modifier, source, selection.roll_range(row).is_some()),
+                    mod_details(modifier, source, locale, reason),
+                )
+            }
+            ModRow::Pseudo(index) => {
+                let pseudo = &selection.item.pseudos[index];
+                (
+                    true,
+                    kind_tag(
+                        tr(locale, "疑似", "Pseudo"),
+                        palette.categories().pseudo,
+                        palette,
+                    ),
+                    None,
+                    format_pseudo_label(pseudo.label.get(locale), selection.row_roll(row).0),
+                    reason.unwrap_or_default().to_owned(),
+                )
+            }
+            ModRow::Equipment(index) => {
+                let metric = &selection.equipment[index];
+                let kind = if metric.weapon {
+                    tr(locale, "武器", "Weapon")
+                } else {
+                    tr(locale, "防具", "Armour")
+                };
+                (
+                    true,
+                    kind_tag(kind, palette.categories().equipment, palette),
+                    None,
+                    format_equipment_label(metric.label(locale), metric.value),
+                    reason.unwrap_or_default().to_owned(),
+                )
+            }
+        };
+        let (id, name) = condition_checkbox_label(row, &text.label);
+        let check = Checkbox::new(id)
+            .tooltip(tr(locale, "この条件を検索に使う", "Use this search filter"))
+            .accessibility_label(name)
+            .checked(selected)
+            .disabled(!matched)
+            .on_click(cx.listener(move |overlay, checked, _, cx| {
+                overlay.update_model(cx, |model| {
+                    model.update_trade_filters(|item| item.set_row_selected(row, *checked));
+                });
+            }));
+        table_row(cx)
+            .when(selected, |row| row.bg(rgb(row_bg)))
+            .child(div().w(px(20.)).flex_shrink_0().child(check))
+            .child(
+                div()
+                    .flex()
+                    .w(px(KIND_WIDTH))
+                    .flex_shrink_0()
+                    .child(kind.max_w_full().px_1()),
+            )
+            .child(tier_cell(tier, palette, cx))
+            .child(
+                condition_value(text, details, category_text(palette.highlight, row_bg), cx)
+                    .flex_1()
+                    .min_w_0()
+                    .children(self.roll_slider(selection, row, locale, cx)),
+            )
+            .child(self.mod_bounds_controls(row, matched, locale))
+    }
+
+    fn mod_bounds_controls(&self, row: ModRow, matched: bool, locale: Locale) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .children([Bound::Min, Bound::Max].map(|bound| {
+                div()
+                    .w(px(BOUND_WIDTH))
+                    .children(self.bound_inputs.state(row, bound).map(|input| {
+                        Input::new(input)
+                            .small()
+                            .disabled(!matched)
+                            .aria_label(bound.caption(locale))
+                    }))
+            }))
+    }
+}
+
+fn mod_kind(modifier: &ParsedModifier, locale: Locale, palette: Palette) -> Div {
+    let colors = palette.categories();
+    let (label, color) = match (modifier.kind, modifier.affix_kind) {
+        (StatKind::Implicit, _) => (tr(locale, "暗黙", "Implicit"), colors.implicit),
+        (StatKind::Crafted, _) => (tr(locale, "クラフト", "Crafted"), colors.crafted),
+        (StatKind::Fractured, _) => (tr(locale, "フラクチャー", "Fractured"), colors.fractured),
+        (StatKind::Enchant, _) => (tr(locale, "エンチャント", "Enchant"), colors.enchant),
+        (StatKind::Rune, _) => (tr(locale, "ルーン", "Rune"), colors.rune),
+        (_, Some(AffixKind::Prefix)) => ("P", colors.prefix),
+        (_, Some(AffixKind::Suffix)) => ("S", colors.suffix),
+        _ => ("Mod", colors.equipment),
+    };
+    kind_tag(label, color, palette).when(modifier.kind == StatKind::Crafted, |tag| {
+        tag.border_1()
+            .border_color(rgb(tint(palette.panel, color, 50)))
+    })
+}
+
+fn mod_details(
+    modifier: &ParsedModifier,
+    source: Locale,
+    locale: Locale,
+    reason: Option<&str>,
+) -> String {
+    let translation = modifier
+        .matched_template
+        .as_ref()
+        .map(|template| template.get(locale))
+        .filter(|text| source != locale && !text.is_empty());
+    [
+        translation,
+        modifier.is_local.then_some("Local"),
+        (!modifier.is_matched()).then_some(tr(locale, "辞書未照合", "Unmatched")),
+        (!modifier.ambiguous_stat_ids.is_empty()).then_some(tr(
+            locale,
+            "複数候補（OR 検索）",
+            "Multiple matches (OR search)",
+        )),
+        reason,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+fn hidden_reason_text(reason: HiddenModReason, locale: Locale) -> &'static str {
+    match reason {
+        HiddenModReason::UniqueFixed => tr(locale, "ユニーク固定値", "Fixed unique"),
+        HiddenModReason::AggregatedByPseudo => tr(locale, "疑似に集約済み", "In pseudo"),
+        HiddenModReason::FlaskUtilityEnchant => {
+            tr(locale, "自動発動エンチャント", "Utility enchant")
+        }
+        HiddenModReason::MapRoll => tr(locale, "マップ通常Mod", "Map mod"),
+        HiddenModReason::ReflectedInEquipment => {
+            tr(locale, "装備性能に反映済み", "In equipment stats")
+        }
+        HiddenModReason::RedundantMetric => tr(locale, "合計 DPS と同じ", "Same as Total DPS"),
+    }
+}
+
+fn tier_cell(tier: Option<u32>, palette: Palette, cx: &Context<Overlay>) -> Div {
+    div()
+        .w(px(TIER_WIDTH))
+        .flex_shrink_0()
+        .children(tier.map(|tier| {
+            let label = format!("T{tier}");
+            if tier == 1 {
+                div()
+                    .w(px(29.))
+                    .text_center()
+                    .rounded_full()
+                    .text_xs()
+                    .font_semibold()
+                    .bg(rgb(palette.warning))
+                    .text_color(rgb(readable_text(palette.canvas, palette.warning)))
+                    .child(label)
+            } else {
+                hint(cx, label).text_xs()
+            }
+        }))
+}
+
+pub(super) const MOD_MARGINS: [u8; 5] = [0, 5, 10, 15, 20];
+
+pub(super) fn margin_label(margin: u8, locale: Locale) -> String {
+    let caption = tr(locale, "下限", "Min");
+    if margin == 0 {
+        format!("{caption} ±0%")
+    } else {
+        format!("{caption} −{margin}%")
+    }
+}
+
+fn condition_toolbar(
+    selection: &ItemSelection,
+    layout_check: Option<&Rc<roll::LayoutCheck>>,
+    locale: Locale,
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Div {
+    let active = selection
+        .rows()
+        .filter(|&row| selection.row_selected(row))
+        .count();
+    let low_priority_count = selection.hidden_filter_count();
+    // Existing settings may have a selected value outside the offered presets.
+    let margin = selection.margin;
+    let choices = MOD_MARGINS
+        .into_iter()
+        .chain((!MOD_MARGINS.contains(&margin)).then_some(margin))
+        .map(|value| (value, margin_label(value, locale)));
+    // Match the horizontal padding of table_row for the select-all column.
+    section_header(palette)
+        .py_0p5()
+        .min_w_0()
+        .child(
+            heading(tr(locale, "検索条件一覧", "Search conditions"))
+                .flex_shrink_0()
+                .relative()
+                .children(layout_check.map(|check| check.probe(|check| &check.heading))),
+        )
+        .child(pill_badge(
+            format!("{active} / {}", selection.rows().count()),
+            palette.highlight,
+            palette,
+        ))
+        .child(div().ml_auto().child(trade_choice(
+            cx,
+            (
+                "mod-margin",
+                tr(
+                    locale,
+                    "自動下限のマージンを選択",
+                    "Choose a margin for automatic minimums",
+                ),
+            ),
+            margin,
+            choices,
+            selection.preset == AppraisalPreset::BaseItem,
+            Anchor::TopRight,
+            |item, value| item.margin = value,
+        )))
+        .children((low_priority_count > 0).then(|| {
+            let label = match (locale, selection.show_hidden_mods) {
+                (Locale::Ja, false) => format!("他 {low_priority_count} 件を表示"),
+                (Locale::Ja, true) => format!("他 {low_priority_count} 件を隠す"),
+                (Locale::En, false) => format!("Show {low_priority_count} hidden"),
+                (Locale::En, true) => format!("Hide {low_priority_count} low-priority"),
+            };
+            Overlay::model_button(cx, "toggle-hidden-conditions", label, |model| {
+                if let Some(item) = &mut model.item {
+                    item.show_hidden_mods = !item.show_hidden_mods;
+                }
+            })
+            .ghost()
+            .tooltip(if selection.show_hidden_mods {
+                tr(
+                    locale,
+                    "未選択の低優先条件を隠す",
+                    "Hide unchecked low-priority filters",
+                )
+            } else {
+                tr(locale, "低優先条件を表示", "Show low-priority filters")
+            })
+        }))
+        .child(
+            Overlay::model_button(
+                cx,
+                "collapse-conditions",
+                if selection.conditions_collapsed {
+                    tr(locale, "条件を開く", "Expand conditions")
+                } else {
+                    tr(locale, "条件をたたむ", "Collapse conditions")
+                },
+                |model| {
+                    if let Some(item) = &mut model.item {
+                        item.conditions_collapsed = !item.conditions_collapsed;
+                    }
+                },
+            )
+            .tooltip(if selection.conditions_collapsed {
+                tr(locale, "検索条件一覧を表示", "Show the modifier filters")
+            } else {
+                tr(
+                    locale,
+                    "検索条件一覧をたたむ",
+                    "Collapse the modifier filters",
+                )
+            })
+            .icon(if selection.conditions_collapsed {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronUp
+            }),
+        )
+}
+
+fn condition_header(
+    selection: &ItemSelection,
+    layout_check: Option<&Rc<roll::LayoutCheck>>,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Div {
+    let tooltip = tr(
+        locale,
+        "表示中の条件を一括で選択／すべて解除",
+        "Select visible filters or clear all filters",
+    );
+    let toggle = Checkbox::new("all-conditions")
+        .accessibility_label(tooltip)
+        .tooltip(tooltip)
+        .checked(selection.all_filters_selected())
+        .disabled(selection.selectable_filter_count() == 0)
+        .on_click(cx.listener(|overlay, checked, _, cx| {
+            overlay.update_model(cx, |model| {
+                model.update_trade_filters(|item| item.set_all_filters(*checked));
+            });
+        }));
+    table_row(cx)
+        .bg(cx.theme().secondary)
+        .text_xs()
+        .child(
+            div()
+                .w(px(20.))
+                .flex_shrink_0()
+                .relative()
+                .child(toggle)
+                .children(layout_check.map(|check| check.probe(|check| &check.checkbox))),
+        )
+        .child(
+            hint(cx, tr(locale, "種別", "Type"))
+                .w(px(KIND_WIDTH))
+                .flex_shrink_0(),
+        )
+        .child(hint(cx, "Tier").w(px(TIER_WIDTH)).flex_shrink_0())
+        .child(hint(cx, tr(locale, "条件", "Filter")).flex_1().min_w_0())
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .children([Bound::Min, Bound::Max].map(|bound| {
+                    hint(cx, bound.caption(locale))
+                        .w(px(BOUND_WIDTH))
+                        .text_center()
+                        .flex_shrink_0()
+                })),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use faustx_core::GameVersion;
+    use faustx_data::{Catalog, LocalizedText};
+
+    use super::{Locale, mod_details};
+
+    #[test]
+    fn modifier_details_hide_the_affix_and_keep_other_annotations() {
+        let item = faustx_core::parse_item_text(
+            "レアリティ: レア\n嵐の弓\n弓\n--------\n{ プレフィックスモッド「雷の」 }\n10から20の雷ダメージを追加する",
+            &Catalog::default(),
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        let mut modifier = item.modifiers[0].clone();
+        assert_eq!(modifier.affix.as_deref(), Some("雷の"));
+        assert_eq!(
+            mod_details(&modifier, Locale::Ja, Locale::Ja, None),
+            "辞書未照合"
+        );
+
+        modifier.stat_id = Some("explicit.test_lightning".into());
+        modifier.is_local = true;
+        modifier.matched_template = Some(LocalizedText::new(
+            "雷ダメージを追加する",
+            "Adds Lightning Damage",
+        ));
+        assert_eq!(
+            mod_details(&modifier, Locale::Ja, Locale::Ja, None),
+            "Local"
+        );
+        assert_eq!(
+            mod_details(&modifier, Locale::Ja, Locale::En, None),
+            "Adds Lightning Damage · Local"
+        );
+    }
+}

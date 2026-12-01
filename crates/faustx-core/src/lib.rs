@@ -32,6 +32,7 @@ pub use appraisal::{
 pub use equipment::EquipmentMetrics;
 pub use history::{SearchHistoryEntry, SearchHistoryError, SearchHistoryStore};
 pub use model::*;
+pub use modifier::split_modifier_number;
 pub use parser::{ParseError, detect_game_version, detect_locale, parse_item_text};
 pub use poe_ninja::{
     ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceSource, ReferenceTarget,

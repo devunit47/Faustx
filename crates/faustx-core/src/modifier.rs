@@ -593,6 +593,15 @@ pub(super) fn after_number(text: &str) -> Option<&str> {
     take_number(text).map(|(_, remainder)| remainder)
 }
 
+/// Splits off the leading decimal as written and returns the text after its optional roll range.
+#[must_use]
+pub fn split_modifier_number(text: &str) -> Option<(&str, &str)> {
+    let (_, remainder) = take_decimal(text)?;
+    let number = &text[..text.len() - remainder.len()];
+    let tail = parse_range(remainder).map_or(remainder, |(_, _, tail)| tail);
+    Some((number, tail))
+}
+
 fn parse_range(text: &str) -> Option<(f64, f64, &str)> {
     let (min, rest) = take_decimal(text.trim_start().strip_prefix('(')?.trim_start())?;
     let rest = rest
