@@ -1,4 +1,4 @@
-use faustx_core::{SavedAppraisal, SavedEquipmentFilter};
+use faustx_core::{SavedAppraisal, SavedAppraisalPreset, SavedEquipmentFilter};
 use faustx_data::CatalogView;
 
 use super::{ItemSelection, MinimumFilter, ModSelectionSource, equipment::equipment_rows_with};
@@ -27,7 +27,7 @@ impl ItemSelection {
             margin: self.margin,
             options: self.options.clone(),
             scope_base: self.scope_base,
-            preset: self.preset,
+            preset: SavedAppraisalPreset::Finished,
             influences: self.influences.clone(),
             price_currency: self.price_currency.clone(),
             price_range_texts: self.price_range_texts.clone(),
@@ -84,7 +84,6 @@ impl ItemSelection {
         selection.margin = snapshot.margin;
         selection.options = snapshot.options;
         selection.scope_base = snapshot.scope_base;
-        selection.preset = snapshot.preset;
         selection.price_currency = snapshot.price_currency;
         selection.price_range_texts = snapshot.price_range_texts;
         selection.minimum_texts =
@@ -93,6 +92,16 @@ impl ItemSelection {
         selection.conditions_collapsed = snapshot.conditions_collapsed;
         selection.mod_selection_source = ModSelectionSource::Edited;
         selection.query_shape = snapshot.query_shape;
+        if snapshot.preset == SavedAppraisalPreset::BaseItem {
+            // The legacy preset ignored checked rows. Restore them unchecked so
+            // the user can edit the conditions directly in the current UI.
+            selection.set_all_filters(false);
+            if let Some(shape) = &mut selection.query_shape
+                && shape.preset == SavedAppraisalPreset::BaseItem
+            {
+                shape.preset = SavedAppraisalPreset::Finished;
+            }
+        }
         selection
     }
 }

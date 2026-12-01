@@ -1,5 +1,6 @@
 use faustx_core::{
     CoreService, GameVersion, ItemRarity, Locale, ReferenceError, ReferencePriceResult, StatKind,
+    TradeRarity,
 };
 use faustx_data::Catalog;
 
@@ -167,7 +168,7 @@ fn normal_hotkey_searches_only_with_usable_filters() {
     let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
         unreachable!("expected prices");
     };
-    assert_eq!(search.query.rarity, Some(ItemRarity::Normal));
+    assert_eq!(search.query.rarity, Some(TradeRarity::NonUnique));
     assert_eq!(
         search.query.item_identity.as_deref(),
         Some("Medium Cluster Jewel")
@@ -298,7 +299,7 @@ fn magic_hotkey_can_search_an_unresolved_base_by_key_mods() {
         ClipboardLoad::New
     );
     assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _, _)) if
-            search.query.rarity == Some(ItemRarity::Magic) && search.query.item_identity.is_none()
+            search.query.rarity == Some(TradeRarity::NonUnique) && search.query.item_identity.is_none()
             && search.query.stats.first().is_some_and(|stat| stat.stat_id == "pseudo.pseudo_total_life")));
 }
 

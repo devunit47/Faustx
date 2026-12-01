@@ -36,7 +36,7 @@ use gpui_kit::{
 
 use super::{Overlay, PriceView, heading, hint, section_body, section_card, section_header, tr};
 use crate::{
-    model::{AppraisalPreset, ItemSelection, Message, ModRow, Model},
+    model::{ItemSelection, Message, ModRow, Model},
     theme::Palette,
 };
 use filters::property_controls;
@@ -133,11 +133,9 @@ impl Overlay {
         };
         panel
             .child(self.modifiers(selection, model, palette, cx))
-            .when(
-                selection.preset == AppraisalPreset::Finished
-                    && !selection.item.modifiers.is_empty(),
-                |panel| panel.child(Self::stash_search_controls(selection, locale, palette, cx)),
-            )
+            .when(!selection.item.modifiers.is_empty(), |panel| {
+                panel.child(Self::stash_search_controls(selection, locale, palette, cx))
+            })
             .child(self.search_bar(model, cx))
             .children(
                 model

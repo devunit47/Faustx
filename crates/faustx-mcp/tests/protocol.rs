@@ -120,7 +120,12 @@ fn appraisal_query_matches_the_app_golden_cases() {
         "../../faustx-app/src/model/query_characterization.json"
     ))
     .unwrap();
-    for name in ["poe1_rare_automatic_en", "poe2_gem_en", "poe2_unique_ja"] {
+    for name in [
+        "poe1_rare_automatic_en",
+        "poe1_rare_unchecked_en",
+        "poe2_gem_en",
+        "poe2_unique_ja",
+    ] {
         let case = &cases[name];
         let actual = call(&mut server, "build_trade_query", case["mcp"].clone());
         assert_eq!(actual, case["output"], "{name}");
@@ -436,10 +441,17 @@ fn builds_official_queries_from_text_and_dictionary_hit() {
         "build_trade_query",
         json!({
             "text":"Item Class: Belts\nRarity: Normal\nUncatalogued Belt",
-            "game_hint":"poe1","league":"Standard","locale":"ja"
+            "game_hint":"poe1","league":"Standard","locale":"ja",
+            "options":{"listed_within":"one_week"}
         }),
     );
     assert_eq!(built["payload"]["query"]["type"], "Uncatalogued Belt");
+    assert!(built["query"].get("listed_within").is_none());
+    assert!(
+        built["payload"]["query"]["filters"]["trade_filters"]["filters"]
+            .get("indexed")
+            .is_none()
+    );
     let url = built["official_trade_url"].as_str().unwrap();
     assert!(url.starts_with("https://www.pathofexile.com/"));
     assert!(url.contains("Uncatalogued%20Belt"));

@@ -18,9 +18,10 @@ use super::{
 fn every_used_icon_is_available() -> gpui_kit::Result<()> {
     use gpui_kit::assets::IconName;
 
-    // Includes component-provided clear and loading controls.
+    // Includes component-provided check marks, clear controls, and spinners.
     let icons = [
         IconName::Pin,
+        IconName::Check,
         IconName::Minus,
         IconName::ClipboardPaste,
         IconName::BookmarkPlus,

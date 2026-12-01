@@ -6,14 +6,14 @@ use std::{
 };
 
 use faustx_core::{
-    CoreService, CorruptedFilter, FracturedFilter, GameVersion, ListedWithin, SavedTradeStore,
+    CoreService, CorruptedFilter, FracturedFilter, GameVersion, SavedTradeStore,
     SearchHistoryStore, TradeStatus,
     trade_client::{PriceCheckResult, PriceSummary},
 };
 use faustx_data::{Locale, LookupKind, LookupRequest};
 
 use crate::{
-    model::{AppraisalPreset, ItemSelection, MinimumFilter, ModRow, Model},
+    model::{ItemSelection, MinimumFilter, ModRow, Model},
     worker::{
         Event, HISTORY_FILE, HistoryAction, Job, JobError, LocalData, SavedAction, Search,
         storage::{edit_history, history, lookup_search, record_search, saved},
@@ -176,13 +176,12 @@ fn edit_appraisal_fixture(item: &mut ItemSelection) {
     item.set_minimum_enabled(MinimumFilter::Quality, false);
     assert!(item.edit_minimum(MinimumFilter::EmptyPrefixes, "2"));
     item.options.status = TradeStatus::Online;
-    item.options.listed_within = ListedWithin::ThreeDays;
     item.options.corrupted = CorruptedFilter::No;
     item.options.fractured = FracturedFilter::Yes;
     item.price_currency = Some("divine".into());
     assert!(item.edit_price_range(" 1.50 ", "20"));
     item.scope_base = false;
-    item.preset = AppraisalPreset::BaseItem;
+    item.set_all_filters(false);
     item.show_hidden_mods = true;
     item.influences.fill(true);
 }
@@ -257,7 +256,6 @@ fn bookmark_and_history_replay_restore_the_edited_appraisal() {
     ] {
         model.receive(Event::Complete(Err(JobError::Detail("fixture".into()))));
         model.switch_game(GameVersion::Poe2);
-        model.settings.remember_trade_filters = true;
         model.settings.saved_trade_status = TradeStatus::Any;
         model.settings.saved_mod_margin = 99;
         model.settings.auto_select_key_mods = true;
@@ -272,7 +270,7 @@ fn bookmark_and_history_replay_restore_the_edited_appraisal() {
         assert_eq!(restored.appraisal, expected.appraisal);
         assert_eq!(model.item.as_ref().unwrap().query(), expected.query);
         model.receive(Event::Complete(Err(JobError::Detail("fixture".into()))));
-        model.update_trade_filters(|item| item.preset = AppraisalPreset::Finished);
+        model.update_trade_filters(|item| item.set_all_filters(true));
         model.search_prices();
         let Job::Prices(edited, _, _) = jobs.try_recv().unwrap() else {
             unreachable!("expected an edited search job");

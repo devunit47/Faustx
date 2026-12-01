@@ -2,8 +2,8 @@ use faustx_data::{CatalogView, CurrencyRef, ItemKind, ItemRef};
 use serde_json::{Value, json};
 
 use crate::model::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, ItemRarity,
-    ListedWithin, RangeFilter, TradeQuery,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, RangeFilter,
+    TradeQuery, TradeRarity,
 };
 
 pub(crate) fn valid_raw_official_payload(payload: &Value) -> bool {
@@ -131,14 +131,14 @@ impl TradeQuery {
         {
             query["filters"]["type_filters"]["filters"]["category"] = json!({ "option": category });
         }
-        let rarity = match self.rarity {
-            Some(ItemRarity::Normal) => Some("normal"),
-            Some(ItemRarity::Magic) => Some("magic"),
-            Some(ItemRarity::Rare) => Some("rare"),
-            Some(ItemRarity::Unique) => Some("unique"),
-            _ => None,
-        };
-        if let Some(rarity) = rarity {
+        if let Some(rarity) = self.rarity {
+            let rarity = match rarity {
+                TradeRarity::Normal => "normal",
+                TradeRarity::Magic => "magic",
+                TradeRarity::Rare => "rare",
+                TradeRarity::Unique => "unique",
+                TradeRarity::NonUnique => "nonunique",
+            };
             query["filters"]["type_filters"]["filters"]["rarity"] = json!({ "option": rarity });
         }
         self.apply_trade_filters(&mut query);
@@ -189,16 +189,6 @@ impl TradeQuery {
             if let Some(min) = min {
                 query["filters"][group]["filters"][key] = json!({ "min": min });
             }
-        }
-        let indexed = match self.listed_within {
-            ListedWithin::Any => None,
-            ListedWithin::OneDay => Some("1day"),
-            ListedWithin::ThreeDays => Some("3days"),
-            ListedWithin::OneWeek => Some("1week"),
-            ListedWithin::TwoWeeks => Some("2weeks"),
-        };
-        if let Some(indexed) = indexed {
-            query["filters"]["trade_filters"]["filters"]["indexed"] = json!({ "option": indexed });
         }
         if self.price_currency.is_some()
             || (!self.price_range.is_empty() && self.price_range.is_valid())

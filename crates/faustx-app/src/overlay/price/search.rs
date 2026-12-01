@@ -4,16 +4,15 @@ use gpui_kit::{
     Context, Div, Entity, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Subscription, Window,
     assets::IconName,
-    base::Disableable,
+    base::{Disableable, StyledExt},
     component::{
         Icon, Sizable,
         button::{Button, ButtonVariants},
-        checkbox::Checkbox,
         tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder,
-    rgb,
+    px, rgb,
 };
 
 use super::{
@@ -21,7 +20,7 @@ use super::{
     reference::reference_price_button_state,
 };
 use crate::{
-    model::{AppraisalPreset, ItemSelection, Model},
+    model::{ItemSelection, Model},
     overlay::{
         Overlay, active_palette, command_card,
         conditions::{ConditionDraft, ConditionEditor},
@@ -103,10 +102,10 @@ impl Overlay {
     }
 
     fn pending_search_inputs(&self, model: &Model) -> [bool; 3] {
-        let pending_bounds = model.item.as_ref().is_some_and(|item| {
-            item.preset == AppraisalPreset::Finished
-                && self.bound_inputs.has_uncommitted_bounds(item)
-        });
+        let pending_bounds = model
+            .item
+            .as_ref()
+            .is_some_and(|item| self.bound_inputs.has_uncommitted_bounds(item));
         let pending_minimum = model
             .item
             .as_ref()
@@ -128,8 +127,9 @@ impl Overlay {
         let hover_ready = model.can_hover_search(input_pending, self.roll_drag.is_some());
         let palette = active_palette(model);
         let button = Button::new("search-prices")
-            .small()
             .primary()
+            .min_w(px(110.))
+            .font_semibold()
             .when(hover_ready, |button| {
                 button
                     .border_1()
@@ -200,8 +200,9 @@ impl Overlay {
             .gap_2()
             .child(
                 Button::new("search-external-prices")
-                    .small()
                     .primary()
+                    .min_w(px(110.))
+                    .font_semibold()
                     .label(tr(locale, "検索", "Search"))
                     .disabled(!model.can_submit())
                     .on_click(cx.listener(|overlay, _, window, cx| {
@@ -253,81 +254,75 @@ impl Overlay {
         let palette = active_palette(model);
         let external = model.official_external_search();
         command_card(palette)
-            .child(section_header(palette).child(heading(tr(locale, "出品条件", "Listing filters"))))
-            .child(section_body()
+            .child(section_header(palette).child(heading(tr(
+                locale,
+                "出品条件",
+                "Listing filters",
+            ))))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .when(external.is_none(), |row| row.child(self.search_button(model, cx)))
-                    .when(external.is_some(), |row| row.child(self.external_search_actions(model, cx)))
+                section_body()
                     .children(
-                        model
-                            .item
-                            .iter()
-                            .flat_map(|selection| trade_filters(selection, &self.bound_inputs, locale, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .when(model.item.is_some(), |row| {
-                        row.child(
-                            Checkbox::new("remember-trade-filters")
-                                .label(tr(locale, "出品条件を記憶", "Remember listing filters"))
-                                .tooltip(tr(
-                                    locale,
-                                    "出品条件と Mod マージンを次回も使用",
-                                    "Reuse listing filters and the modifier margin for the next item",
-                                ))
-                                .checked(model.settings.remember_trade_filters)
-                                .on_click(cx.listener(|overlay, checked, _, cx| {
-                                    overlay.update_model(cx, |model| {
-                                        model.remember_trade_filters(*checked);
-                                    });
-                                })),
-                        )
-                    })
+                        model.item.as_ref().map(|selection| {
+                            trade_filters(selection, &self.bound_inputs, locale, cx)
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .justify_end()
                             .gap_2()
-                            .ml_auto()
+                            .when(external.is_none(), |row| {
+                                row.child(self.search_button(model, cx))
+                            })
+                            .when(external.is_some(), |row| {
+                                row.child(self.external_search_actions(model, cx))
+                            })
                             .child(
                                 div()
-                                    .id("reference-price-tooltip")
-                                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .ml_auto()
                                     .child(
-                                        Button::new("reference-price")
-                                            .small()
-                                            .label(label)
-                                            .disabled(disabled)
-                                            .on_click(cx.listener(|overlay, _, window, cx| {
-                                                overlay.update_model(cx, Model::search_reference_price);
-                                                overlay.show_appraisal(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(official_trade_button(locale, cx)),
-                    ),
+                                        div()
+                                            .id("reference-price-tooltip")
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tooltip.clone()).build(window, cx)
+                                            })
+                                            .child(
+                                                Button::new("reference-price")
+                                                    .small()
+                                                    .label(label)
+                                                    .disabled(disabled)
+                                                    .on_click(cx.listener(
+                                                        |overlay, _, window, cx| {
+                                                            overlay.update_model(
+                                                                cx,
+                                                                Model::search_reference_price,
+                                                            );
+                                                            overlay.show_appraisal(window, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(official_trade_button(locale, cx)),
+                            ),
+                    )
+                    .children(self.external_conditions.error.map(|error| {
+                        let text = error
+                            .split_once(" / ")
+                            .map_or(error, |(ja, en)| tr(locale, ja, en));
+                        hint(cx, text)
+                    }))
+                    .children(external.and_then(|search| {
+                        self.external_conditions.draft.as_ref().map(|draft| {
+                            draft.render(ConditionEditor::Price, search.query.game, model, cx)
+                        })
+                    })),
             )
-            .children(self.external_conditions.error.map(|error| {
-                let text = error.split_once(" / ")
-                    .map_or(error, |(ja, en)| tr(locale, ja, en));
-                hint(cx, text)
-            }))
-            .children(external.and_then(|search| {
-                self.external_conditions.draft.as_ref()
-                    .map(|draft| draft.render(ConditionEditor::Price, search.query.game, model, cx))
-            })))
     }
 }
 

@@ -313,7 +313,6 @@ fn settings_json(settings: &Settings, mask: &PathMask) -> serde_json::Result<Str
                     | "position_mode"
                     | "toast_corner"
                     | "saved_trade_status"
-                    | "saved_listed_within"
                     | "saved_corrupted"
                     | "chat_mode"
                     | "diagnostics",

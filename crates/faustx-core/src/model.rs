@@ -335,17 +335,6 @@ impl TradeStatus {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ListedWithin {
-    #[default]
-    Any,
-    OneDay,
-    ThreeDays,
-    OneWeek,
-    TwoWeeks,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub enum CorruptedFilter {
     #[default]
     Any,
@@ -432,6 +421,17 @@ pub struct EquipmentFilters {
     pub min_rune_sockets: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TradeRarity {
+    Normal,
+    Magic,
+    Rare,
+    Unique,
+    #[serde(alias = "non_unique")]
+    NonUnique,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TradeQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,10 +439,8 @@ pub struct TradeQuery {
     pub game: GameVersion,
     pub item_identity: Option<String>,
     pub category: Option<String>,
-    pub rarity: Option<ItemRarity>,
+    pub rarity: Option<TradeRarity>,
     pub status: TradeStatus,
-    #[serde(default)]
-    pub listed_within: ListedWithin,
     #[serde(default)]
     pub corrupted: CorruptedFilter,
     #[serde(default)]

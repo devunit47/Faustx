@@ -190,6 +190,7 @@ pub struct Overlay {
     bookmark_edit: saved::BookmarkEdit,
     external_conditions: price::ExternalConditions,
     confirming_folder: Option<(GameVersion, String)>,
+    confirming_theme_template: Option<theme::ThemeTemplate>,
     collapsed_folders: HashSet<(GameVersion, String)>,
     collapsible: CollapsibleControls,
     currency_registration: exchange::CurrencyRegistration,
@@ -275,10 +276,7 @@ impl Overlay {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let state = model.read(cx);
-        let frame_border = state
-            .themes
-            .palette(state.selected_theme_id())
-            .window_border;
+        let frame_border = active_palette(state).window_border;
         let volume = state.settings.alert_sound_volume;
         let game = state.market.game;
         let sound_controls = (info.surface == Surface::Main).then(|| {
@@ -297,6 +295,7 @@ impl Overlay {
             bookmark_edit: saved::BookmarkEdit::default(),
             external_conditions: price::ExternalConditions::default(),
             confirming_folder: None,
+            confirming_theme_template: None,
             collapsed_folders: HashSet::new(),
             collapsible: CollapsibleControls::default(),
             currency_registration: exchange::CurrencyRegistration::new(game),
@@ -411,6 +410,7 @@ impl Overlay {
         self.league_picker_open = false;
         self.scroll_to_top();
         self.confirming_folder = None;
+        self.confirming_theme_template = None;
         self.collapsible.folder_manager_open = false;
         cx.notify();
     }

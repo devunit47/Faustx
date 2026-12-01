@@ -12,7 +12,9 @@ use gpui_kit::{
     px, rgb,
 };
 
-use super::{Model, Overlay, setting_group, setting_hint, setting_row, tr};
+use super::{
+    Model, Overlay, active_palette, setting_group, setting_hint, setting_row, sub_card, tr,
+};
 use crate::{
     model::Message,
     overlay::{Field, SelectionButton},
@@ -20,10 +22,16 @@ use crate::{
 };
 
 impl Overlay {
-    pub(super) fn theme_controls(model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn theme_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let data_dir = model.data_dir.as_deref();
         setting_group(tr(locale, "配色テーマ", "Color theme"))
             .child(Self::theme_cards(model, cx))
+            .children(data_dir.map(|directory| {
+                let path = theme::themes_directory(directory);
+                let label = tr(locale, "保存先", "Save location");
+                setting_hint(cx, format!("{label} · {}", path.display()))
+            }))
             .child(
                 div()
                     .flex()
@@ -33,8 +41,9 @@ impl Overlay {
                         Button::new("reload-themes")
                             .label(tr(locale, "テーマ再読込", "Reload themes"))
                             .small()
-                            .disabled(model.data_dir.is_none())
+                            .disabled(data_dir.is_none())
                             .on_click(cx.listener(|overlay, _, _, cx| {
+                                overlay.confirming_theme_template = None;
                                 overlay.update_model(cx, |model| {
                                     model.reload_themes();
                                     model.status =
@@ -43,44 +52,112 @@ impl Overlay {
                             })),
                     )
                     .child(
-                        Self::model_button(
-                            cx,
-                            "write-theme",
-                            tr(
+                        Button::new("open-themes")
+                            .label(tr(locale, "テーマフォルダを開く", "Open themes folder"))
+                            .small()
+                            .disabled(data_dir.is_none())
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                overlay
+                                    .model
+                                    .update(cx, |model, cx| model.open_themes_directory(cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("write-theme")
+                            .label(tr(
                                 locale,
                                 "カスタムテーマのひな形を作成",
                                 "Create custom theme template",
+                            ))
+                            .small()
+                            .disabled(
+                                data_dir.is_none() || self.confirming_theme_template.is_some(),
+                            )
+                            .on_click(
+                                cx.listener(|overlay, _, _, cx| overlay.plan_theme_template(cx)),
                             ),
-                            |model| {
-                                if let Some(directory) = &model.data_dir {
-                                    model.status = match theme::write_template(directory) {
-                                        Ok(()) => {
-                                            model.reload_themes();
-                                            Message::new(
-                                                "themes/custom-example.json を作成しました",
-                                                "Created themes/custom-example.json",
-                                            )
-                                        }
-                                        Err(error)
-                                            if error.kind()
-                                                == std::io::ErrorKind::AlreadyExists =>
-                                        {
-                                            Message::new(
-                                                "themes/custom-example.json は作成済みです",
-                                                "themes/custom-example.json already exists",
-                                            )
-                                        }
-                                        Err(error) => Message::new(
-                                            format!("テンプレートを書き出せませんでした · {error}"),
-                                            format!("Could not write theme template · {error}"),
-                                        ),
-                                    };
-                                }
-                            },
-                        )
-                        .disabled(model.data_dir.is_none()),
                     ),
             )
+            .children(self.confirming_theme_template.as_ref().map(|template| {
+                let name = &template.name;
+                let message = match locale {
+                    faustx_core::Locale::Ja => format!("テーマ「{name}」のひな形を作成します。"),
+                    faustx_core::Locale::En => format!("Create a template for the theme “{name}”?"),
+                };
+                sub_card(active_palette(model))
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(div().text_sm().child(message))
+                    .child(setting_hint(cx, template.path().display().to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                Button::new("confirm-theme-template")
+                                    .label(tr(locale, "作成する", "Create"))
+                                    .small()
+                                    .primary()
+                                    .on_click(cx.listener(|overlay, _, _, cx| {
+                                        overlay.create_theme_template(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cancel-theme-template")
+                                    .label(tr(locale, "キャンセル", "Cancel"))
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(|overlay, _, _, cx| {
+                                        overlay.confirming_theme_template = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+            }))
+    }
+
+    fn plan_theme_template(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let Some(directory) = model.data_dir.as_deref() else {
+            return;
+        };
+        match theme::ThemeTemplate::next(directory, &model.themes) {
+            Ok(template) => {
+                self.confirming_theme_template = Some(template);
+                cx.notify();
+            }
+            Err(error) => self.update_model(cx, |model| {
+                model.status = Message::new(
+                    format!("ひな形の保存先を確認できませんでした · {error}"),
+                    format!("Could not check the template location · {error}"),
+                );
+            }),
+        }
+    }
+
+    fn create_theme_template(&mut self, cx: &mut Context<Self>) {
+        let Some(template) = self.confirming_theme_template.take() else {
+            return;
+        };
+        let filename = template.filename();
+        self.update_model(cx, |model| {
+            model.status = match template.write() {
+                Ok(()) => {
+                    model.reload_themes();
+                    Message::new(
+                        format!("{filename} を作成しました"),
+                        format!("Created {filename}"),
+                    )
+                }
+                Err(error) => Message::new(
+                    format!("{filename} を作成できませんでした · {error}"),
+                    format!("Could not create {filename} · {error}"),
+                ),
+            };
+        });
     }
 
     pub(super) fn font_size_controls(model: &Model, cx: &Context<Self>) -> Div {

@@ -2,7 +2,7 @@ use faustx_core::service::LookupRequest;
 use faustx_core::{
     CoreService, GameVersion, Influence, ItemRarity, Locale, ParseError, ParseItemRequest,
     QueryOptions, SavedTradeBookmark, SavedTradeError, SavedTradeFolder, SavedTradeStore, StatKind,
-    TradeQuery, TradeStatus, detect_game_version, detect_locale, official_trade_url,
+    TradeQuery, TradeRarity, TradeStatus, detect_game_version, detect_locale, official_trade_url,
     parse_item_text,
 };
 use faustx_data::{Catalog, LocalizedText, LookupKind, StatEntry};
@@ -82,6 +82,68 @@ fn legacy_trade_queries_and_options_keep_their_defaults() {
 }
 
 #[test]
+fn trade_rarity_round_trips_in_saved_queries_and_official_payloads() {
+    let catalog = Catalog::builtin_seed();
+    for (wire, rarity) in [
+        ("normal", TradeRarity::Normal),
+        ("magic", TradeRarity::Magic),
+        ("rare", TradeRarity::Rare),
+        ("unique", TradeRarity::Unique),
+        ("nonunique", TradeRarity::NonUnique),
+    ] {
+        let query: TradeQuery = serde_json::from_value(json!({
+            "game": "poe1", "status": "available", "stats": [], "rarity": wire,
+        }))
+        .unwrap();
+        assert_eq!(query.rarity, Some(rarity));
+        assert_eq!(serde_json::to_value(&query).unwrap()["rarity"], wire);
+        assert_eq!(
+            query.to_official_payload(&catalog)["query"]["filters"]["type_filters"]["filters"]["rarity"]
+                ["option"],
+            wire
+        );
+    }
+}
+
+#[test]
+fn clipboard_appraisal_maps_item_rarity_independently_of_selected_mods() {
+    let catalog = Catalog::builtin_seed();
+    let mut item = parse_item_text(
+        "Item Class: Belts\nRarity: Unique\nHeadhunter\nLeather Belt",
+        &catalog,
+        Some(GameVersion::Poe1),
+    )
+    .unwrap();
+    let options = QueryOptions {
+        selected_stat_ids: Some(Vec::new()),
+        ..QueryOptions::default()
+    };
+    for rarity in [ItemRarity::Normal, ItemRarity::Magic, ItemRarity::Rare] {
+        item.rarity = rarity;
+        let query = faustx_core::build_trade_query(&item, &options);
+        assert_eq!(query.rarity, Some(TradeRarity::NonUnique));
+        assert!(query.stats.is_empty());
+    }
+    for rarity in [
+        ItemRarity::Currency,
+        ItemRarity::Gem,
+        ItemRarity::DivinationCard,
+        ItemRarity::Quest,
+        ItemRarity::Unknown,
+    ] {
+        item.rarity = rarity;
+        assert_eq!(faustx_core::build_trade_query(&item, &options).rarity, None);
+    }
+    item.rarity = ItemRarity::Unique;
+    let query = faustx_core::build_trade_query(&item, &options);
+    assert_eq!(query.rarity, Some(TradeRarity::Unique));
+    assert_eq!(
+        query.to_official_payload(&catalog)["query"]["name"],
+        "Headhunter"
+    );
+}
+
+#[test]
 fn detects_locale_and_preserves_shared_game_ambiguity() {
     assert_eq!(
         detect_locale("Item Class: Rings\r\nRarity: Rare"),
@@ -145,7 +207,7 @@ fn parses_poe1_english_and_japanese_rare_items_to_the_same_trade_payload() {
     assert_eq!(
         payload["query"]["filters"]["type_filters"]["filters"],
         json!({
-            "rarity": { "option": "rare" }, "category": { "option": "accessory.ring" }
+            "rarity": { "option": "nonunique" }, "category": { "option": "accessory.ring" }
         })
     );
     assert!(

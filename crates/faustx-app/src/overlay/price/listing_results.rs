@@ -33,8 +33,8 @@ use super::{
 use crate::{
     model::{Message, Model},
     overlay::{
-        Overlay, SelectionButton, badge, heading, hint, section_body, section_card, section_header,
-        segment, tr,
+        Overlay, SelectionButton, badge, heading, hint, pill_badge, section_body, section_card,
+        section_header, segment, tr,
     },
     settings::ListingCardSize,
     theme::{Palette, category_text, readable_text},
@@ -77,8 +77,8 @@ impl Overlay {
             .ok()
             .and_then(|time| i64::try_from(time.as_secs()).ok())
             .unwrap_or_default();
-        let mut section = section_card(palette)
-            .child(Self::results_heading(prices, excluded, model, palette, cx));
+        let mut section =
+            section_card(palette).child(Self::results_heading(prices, model, palette, cx));
         if listings.is_empty() {
             return section.child(
                 section_body()
@@ -127,37 +127,48 @@ impl Overlay {
                 .bg(rgb(palette.surface))
                 .gap_1()
                 .child(listing_summary(&summary, currency_name, locale, cx))
+                .when(excluded > 0, |body| {
+                    body.child(
+                        hint(
+                            cx,
+                            match locale {
+                                Locale::Ja => format!("重複 {excluded} 件を除外"),
+                                Locale::En => format!("{excluded} duplicates hidden"),
+                            },
+                        )
+                        .text_xs(),
+                    )
+                })
                 .children(load_more_listings(prices, model, cx)),
         )
     }
 
     fn results_heading(
         prices: &PriceCheckResult,
-        excluded: usize,
         model: &Model,
         palette: Palette,
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
         let grouped = model.settings.grouped_listings;
-        let total = prices
-            .total
-            .map_or_else(|| "—".to_owned(), |total| total.to_string());
-        let league = &model.market.league;
-        let count = prices.listings.len();
-        let summary = match locale {
-            Locale::Ja => format!("{league}: 候補 {total} 件 / 取得 {count} 件"),
-            Locale::En => format!("{league}: {total} matches / {count} fetched"),
-        };
+        let total = prices.total.map_or_else(
+            || "—".to_owned(),
+            |total| match locale {
+                Locale::Ja => format!("{total}件"),
+                Locale::En => total.to_string(),
+            },
+        );
         section_header(palette)
-            .child(heading(tr(locale, "価格一覧", "Price listings")))
-            .child(hint(cx, summary).text_xs())
+            .py_0p5()
+            .gap_1p5()
+            .child(heading(tr(locale, "価格一覧", "Listings")))
+            .child(pill_badge(total, palette.highlight, palette))
             .when(!prices.listings.is_empty(), |row| {
                 row.child(
                     segment(cx).ml_auto().children(
                         [
-                            (true, "grouped-prices", tr(locale, "まとめ", "Grouped")),
-                            (false, "individual-prices", tr(locale, "個別", "Individual")),
+                            (true, "grouped-prices", tr(locale, "まとめ", "Group")),
+                            (false, "individual-prices", tr(locale, "個別", "List")),
                         ]
                         .map(|(value, id, label)| {
                             Button::new(id)
@@ -182,7 +193,7 @@ impl Overlay {
                 )
                 .child(
                     Checkbox::new("unique-sellers")
-                        .label(tr(locale, "1人1件", "Unique sellers"))
+                        .label(tr(locale, "1人1件", "Unique"))
                         .tooltip(tr(
                             locale,
                             "同じ出品者は先頭の1件のみ表示",
@@ -198,18 +209,6 @@ impl Overlay {
                 )
                 .when(!grouped, |row| {
                     row.child(Self::listing_card_size_controls(model, cx))
-                })
-                .when(excluded > 0, |row| {
-                    row.child(
-                        hint(
-                            cx,
-                            match locale {
-                                Locale::Ja => format!("重複 {excluded} 件を除外"),
-                                Locale::En => format!("{excluded} duplicates hidden"),
-                            },
-                        )
-                        .text_xs(),
-                    )
                 })
             })
     }

@@ -181,7 +181,6 @@ fn individual_mod_and_pseudo_bounds_reach_the_trade_query() {
     let selection = model.item.as_mut().unwrap();
     let id = selection.item.modifiers[0].stat_id.clone().unwrap();
     let pseudo_id = selection.item.pseudos[0].stat_id.clone();
-    selection.options.listed_within = faustx_core::ListedWithin::OneWeek;
     assert!(selection.set_bounds(
         ModRow::Modifier(0),
         ModBounds {
@@ -198,7 +197,6 @@ fn individual_mod_and_pseudo_bounds_reach_the_trade_query() {
     ));
     selection.mods[1] = true;
     let query = selection.query();
-    assert_eq!(query.listed_within, faustx_core::ListedWithin::OneWeek);
     assert!(query.stats.contains(&faustx_core::StatFilter {
         stat_id: id.clone(),
         alternate_stat_ids: Vec::new(),

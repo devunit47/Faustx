@@ -6,7 +6,7 @@ use crate::{
     EquipmentFilters, ItemFlags, ItemRarity, Locale, ParsedItem, ParsedModifier, PseudoStat,
     QueryOptions, RangeFilter, SavedAppraisal, SavedAppraisalPreset, SavedAppraisalQueryShape,
     SavedAppraisalStatRow, SavedEquipmentFilter, SavedEquipmentMetric, StatFilter, StatKind,
-    TradeQuery, trade_category_names,
+    TradeQuery, TradeRarity, trade_category_names,
 };
 
 use super::AppraisalMinimum;
@@ -55,16 +55,6 @@ impl SavedAppraisal {
             || query.item_identity.is_some()
             || query.base_type.is_some()
             || query.name.is_some();
-        let preset = if query.rarity.is_none()
-            && matches!(item.rarity, ItemRarity::Normal | ItemRarity::Unknown)
-            && item.category.is_some()
-            && query.stats.is_empty()
-            && equipment_rows.is_empty()
-        {
-            SavedAppraisalPreset::BaseItem
-        } else {
-            SavedAppraisalPreset::Finished
-        };
         let options = query_options(query, equipment, scope_base);
         Self {
             mods: vec![true; item.modifiers.len()],
@@ -74,7 +64,7 @@ impl SavedAppraisal {
             equipment: equipment_rows,
             margin: 0,
             scope_base,
-            preset,
+            preset: SavedAppraisalPreset::Finished,
             influences: vec![true; item.flags.influences.len()],
             price_currency: query.price_currency.clone(),
             price_range_texts: [query.price_range.min, query.price_range.max]
@@ -84,7 +74,7 @@ impl SavedAppraisal {
             conditions_collapsed: false,
             query_shape: Some(SavedAppraisalQueryShape {
                 scope_base,
-                preset,
+                preset: SavedAppraisalPreset::Finished,
                 item_identity: query.item_identity.clone(),
                 category: query.category.clone(),
                 rarity: query.rarity,
@@ -132,7 +122,6 @@ fn query_options(
 ) -> QueryOptions {
     QueryOptions {
         status: query.status,
-        listed_within: query.listed_within,
         corrupted: query.corrupted,
         fractured: query.fractured,
         min_item_level: query.min_item_level,
@@ -174,11 +163,9 @@ fn catalog_item<'a>(
             .as_ref()
             .is_none_or(|category| category == entry.category)
             && match query.rarity {
-                Some(ItemRarity::Unique) => entry.kind == ItemKind::Unique,
-                Some(ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare) => {
-                    entry.kind != ItemKind::Unique
-                }
-                _ => true,
+                Some(TradeRarity::Unique) => entry.kind == ItemKind::Unique,
+                Some(_) => entry.kind != ItemKind::Unique,
+                None => true,
             }
             && [entry.name.en, entry.name.ja]
                 .into_iter()
@@ -194,9 +181,12 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
             .currencies()
             .find(|entry| entry.game == query.game && entry.id == id)
     });
-    let rarity = query
-        .rarity
-        .unwrap_or_else(|| match (entry.map(|entry| entry.kind), currency) {
+    let rarity = match query.rarity {
+        Some(TradeRarity::Normal | TradeRarity::NonUnique) => ItemRarity::Normal,
+        Some(TradeRarity::Magic) => ItemRarity::Magic,
+        Some(TradeRarity::Rare) => ItemRarity::Rare,
+        Some(TradeRarity::Unique) => ItemRarity::Unique,
+        None => match (entry.map(|entry| entry.kind), currency) {
             (Some(ItemKind::Unique), _) => ItemRarity::Unique,
             (Some(ItemKind::BaseType | ItemKind::Map), _) => ItemRarity::Normal,
             (Some(ItemKind::Gem), _) => ItemRarity::Gem,
@@ -204,7 +194,8 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
             (Some(ItemKind::Currency), _) | (_, Some(_)) => ItemRarity::Currency,
             _ if query.name.is_some() => ItemRarity::Unique,
             _ => ItemRarity::Unknown,
-        });
+        },
+    };
     let localized_name = entry
         .map(|entry| entry.name.to_owned())
         .or_else(|| currency.map(|entry| entry.name.to_owned()));

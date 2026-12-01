@@ -9,6 +9,35 @@ use crate::{
 };
 
 #[test]
+fn reloading_a_deleted_theme_removes_it_and_restores_the_default_appearance() -> std::io::Result<()>
+{
+    let directory = crate::settings::tests::TestDirectory::new()?;
+    let mut model = Model::new(None, Some(directory.0.clone()));
+    let themes_dir = theme::themes_directory(&directory.0);
+    std::fs::create_dir(&themes_dir)?;
+    let path = themes_dir.join("custom-1.json");
+    std::fs::write(
+        &path,
+        r#"{"id":"custom-1","name":"Custom 1","base":"tokyo-night","colors":{}}"#,
+    )?;
+    model.reload_themes();
+    model.select_theme("custom-1");
+    assert_eq!(model.selected_theme_id(), "custom-1");
+    let custom = model.appearance().palette;
+
+    std::fs::remove_file(path)?;
+    model.reload_themes();
+    assert!(model.themes.find("custom-1").is_none());
+    assert_eq!(model.selected_theme_id(), theme::DEFAULT_ID);
+    assert_ne!(model.appearance().palette, custom);
+    assert_eq!(
+        model.appearance().palette,
+        model.themes.palette(theme::DEFAULT_ID)
+    );
+    Ok(())
+}
+
+#[test]
 fn caches_installed_fonts_on_first_use_even_if_empty() {
     let mut model = Model::new(None, None);
     let calls = std::cell::Cell::new(0);

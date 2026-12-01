@@ -17,10 +17,7 @@ use gpui_kit::{
 
 use super::{filters::segment_button, reference::reference_chip};
 use crate::{
-    model::{
-        AppraisalPreset, ItemSelection, Model, display_base_type, display_item_name,
-        unknown_base_type,
-    },
+    model::{ItemSelection, Model, display_base_type, display_item_name, unknown_base_type},
     overlay::{Overlay, PriceView, SelectionButton, badge, heading, hint, pill_badge, segment, tr},
     settings::SECONDS_PER_DAY,
     theme::Palette,
@@ -198,12 +195,11 @@ pub(super) fn item_heading(
         ItemRarity::DivinationCard => categories.divination,
         _ => categories.equipment,
     };
-    let exact_label =
-        if item.rarity == ItemRarity::Unique && selection.preset == AppraisalPreset::Finished {
-            display_item_name(item, locale)
-        } else {
-            display_base_type(item, locale)
-        };
+    let exact_label = if item.rarity == ItemRarity::Unique {
+        display_item_name(item, locale)
+    } else {
+        display_base_type(item, locale)
+    };
     let name = if let Some(category) = item.category.as_deref() {
         let category = category_label(item.game, category, locale);
         let exact_hint = tr(

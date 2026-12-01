@@ -1,14 +1,14 @@
 use faustx_core::{
     CoreService, FracturedFilter, GameSavedTrades, GameVersion, LEGACY_SAVED_TRADES_FILE, Locale,
-    MarketScope, RangeFilter, TradeStatus,
+    MarketScope, RangeFilter, SavedAppraisal, TradeRarity, TradeStatus, parse_item_text,
 };
-use faustx_data::CatalogView;
+use faustx_data::{Catalog, CatalogView};
 
 use super::{ITEM, empty_result, ready_model};
 use crate::{
     model::{
-        AppraisalPreset, ClipboardLoad, ItemSelection, MinimumFilter, ModRow, ModSelectionSource,
-        Model, price::searching,
+        ClipboardLoad, ItemSelection, MinimumFilter, ModRow, ModSelectionSource, Model,
+        price::searching,
     },
     settings::game_key,
     worker::{
@@ -149,7 +149,7 @@ fn replay_restores_the_saved_market_and_keeps_the_query_available() {
 
 #[test]
 fn legacy_replay_preserves_selectors_and_stat_groups_while_allowing_edits() {
-    use faustx_core::{CorruptedFilter, Influence, ListedWithin, StatFilter};
+    use faustx_core::{CorruptedFilter, Influence, StatFilter};
 
     let (mut model, jobs) = ready_model();
     model.load_manual_clipboard(Ok(Some(ITEM.into())));
@@ -157,7 +157,6 @@ fn legacy_replay_preserves_selectors_and_stat_groups_while_allowing_edits() {
     search.appraisal = None;
     let query = &mut search.query;
     query.status = TradeStatus::Online;
-    query.listed_within = ListedWithin::TwoWeeks;
     query.corrupted = CorruptedFilter::No;
     query.fractured = FracturedFilter::Yes;
     query.min_item_level = Some(83);
@@ -280,13 +279,59 @@ fn dictionary_base_replay_uses_catalog_category_without_adding_a_selector() {
     assert_eq!(replayed.query, expected);
     let item = model.item.as_mut().unwrap();
     assert!(item.item.category.is_some());
-    assert_eq!(item.preset, AppraisalPreset::BaseItem);
     assert_eq!(item.query(), expected);
     item.scope_base = false;
     let broad = item.query();
     assert!(broad.item_identity.is_none());
     assert_eq!(broad.category, item.item.category);
     assert_eq!(broad.rarity, None);
+}
+
+#[test]
+fn legacy_base_appraisal_deserializes_with_modifier_and_equipment_rows_unchecked() {
+    let catalog = Catalog::builtin_seed();
+    let item = parse_item_text(
+        "Item Class: Bows\nRarity: Rare\nStorm Volley\nBow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 2\n--------\n+80 to maximum Life",
+        &catalog,
+        Some(GameVersion::Poe1),
+    )
+    .unwrap();
+    let mut selection = ItemSelection::new(item, Some(&catalog));
+    let modifier = ModRow::Modifier(0);
+    let equipment = ModRow::Equipment(0);
+    assert!(selection.edit_bounds(modifier, "55", "90"));
+    assert!(selection.edit_bounds(equipment, "250", "350"));
+    let mut json = serde_json::to_value(selection.snapshot()).unwrap();
+    assert_eq!(json["preset"], "finished");
+    json["preset"] = "base_item".into();
+    json["options"]["listed_within"] = "two_weeks".into();
+    let saved: SavedAppraisal = serde_json::from_value(json).unwrap();
+    let legacy_query = saved.build_query();
+    let conditions: faustx_core::AppraisalConditions =
+        serde_json::from_value(serde_json::to_value(saved.conditions()).unwrap()).unwrap();
+    assert_eq!(conditions.build_query(&saved.item), legacy_query);
+    assert_eq!(legacy_query.rarity, None);
+    assert!(legacy_query.stats.is_empty());
+    assert!(legacy_query.equipment.dps.is_empty());
+
+    let mut restored = ItemSelection::from_snapshot(saved, Some(&catalog));
+    assert!(restored.rows().all(|row| !restored.row_selected(row)));
+    assert_eq!(restored.query().rarity, Some(TradeRarity::NonUnique));
+    assert!(restored.query().stats.is_empty());
+    assert!(restored.query().equipment.dps.is_empty());
+    restored.set_row_selected(modifier, true);
+    restored.set_row_selected(equipment, true);
+    assert_eq!(restored.query().stats[0].min, Some(55.));
+    assert_eq!(restored.query().equipment.dps.min, Some(250.));
+
+    let reconstructed =
+        SavedAppraisal::restore(&legacy_query, "Bow", None, Some(&catalog)).unwrap();
+    let mut json = serde_json::to_value(reconstructed).unwrap();
+    json["preset"] = "base_item".into();
+    json["query_shape"]["preset"] = "base_item".into();
+    let saved = serde_json::from_value(json).unwrap();
+    let restored = ItemSelection::from_snapshot(saved, Some(&catalog));
+    assert_eq!(restored.query(), legacy_query);
 }
 
 #[test]

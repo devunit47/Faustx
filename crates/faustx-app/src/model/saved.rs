@@ -8,8 +8,8 @@ use faustx_core::service::LookupHit;
 use faustx_core::trade_conditions::{ConditionEdits, apply_edits};
 use faustx_core::trade_import::ImportedTrade;
 use faustx_core::{
-    BookmarkPatch, GameSavedTrades, GameVersion, ItemRarity, LEGACY_SAVED_TRADES_FILE, MarketScope,
-    SavedAppraisal, SavedTradeBookmark, TradeQuery,
+    BookmarkPatch, GameSavedTrades, GameVersion, LEGACY_SAVED_TRADES_FILE, MarketScope,
+    SavedAppraisal, SavedTradeBookmark, TradeQuery, TradeRarity,
 };
 use faustx_data::{CatalogView, normalize};
 use std::collections::HashMap;
@@ -19,7 +19,12 @@ impl Model {
         let query = &entry.query;
         if matches!(
             query.rarity,
-            Some(ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare)
+            Some(
+                TradeRarity::Normal
+                    | TradeRarity::Magic
+                    | TradeRarity::Rare
+                    | TradeRarity::NonUnique
+            )
         ) {
             if let Some(id) = &query.item_identity
                 && let Some(catalog) = &self.dictionary

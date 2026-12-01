@@ -1,9 +1,6 @@
 use faustx_core::{AutoBoundMode, RangeFilter};
 
-use super::{
-    super::RollRange, AppraisalPreset, ItemSelection, ModBounds, ModRow, ModSelectionSource,
-    parse_bound,
-};
+use super::{super::RollRange, ItemSelection, ModBounds, ModRow, ModSelectionSource, parse_bound};
 
 impl RollRange {
     pub fn ratio(self, value: f64) -> f64 {
@@ -100,10 +97,7 @@ impl ItemSelection {
         let Some(range) = self.roll_range(row) else {
             return false;
         };
-        if self.preset != AppraisalPreset::Finished
-            || self.conditions_collapsed
-            || !self.is_row_visible(row)
-        {
+        if self.conditions_collapsed || !self.is_row_visible(row) {
             return false;
         }
         let mut bounds = self.bounds(row);

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AutoBoundMode, EquipmentFilters, EquipmentMetrics, GameVersion, ItemRarity, Locale, ParsedItem,
-    QueryOptions, RangeFilter, StatFilter, TradeQuery,
+    QueryOptions, RangeFilter, StatFilter, TradeQuery, TradeRarity,
     query::{build_item_query, collect_stats},
 };
 
@@ -308,6 +308,7 @@ impl SavedAppraisal {
 pub enum SavedAppraisalPreset {
     #[default]
     Finished,
+    /// Retained for v1 appraisals written before the preset toggle was removed.
     BaseItem,
 }
 
@@ -387,7 +388,7 @@ pub struct SavedAppraisalQueryShape {
     pub preset: SavedAppraisalPreset,
     pub item_identity: Option<String>,
     pub category: Option<String>,
-    pub rarity: Option<ItemRarity>,
+    pub rarity: Option<TradeRarity>,
     pub base_type: Option<String>,
     pub name: Option<String>,
     pub stat_rows: Vec<SavedAppraisalStatRow>,

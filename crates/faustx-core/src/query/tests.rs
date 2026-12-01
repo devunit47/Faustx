@@ -3,13 +3,14 @@ use serde_json::{Value, json};
 
 use super::{QueryOptions, build_trade_query};
 use crate::model::{
-    AutoBoundMode, CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, ListedWithin,
-    RangeFilter, StatFilter, TradeQuery, TradeStatus,
+    AutoBoundMode, CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, RangeFilter,
+    StatFilter, TradeQuery, TradeStatus,
 };
 
 mod browser;
 
-const OLD_QUERY: &str = r#"{"game":"poe1","rarity":"rare","status":"available","stats":[]}"#;
+const OLD_QUERY: &str =
+    r#"{"game":"poe1","rarity":"rare","status":"available","stats":[],"listed_within":"one_week"}"#;
 
 #[test]
 fn smaller_rolls_use_automatic_maximum_in_trade_queries() {
@@ -229,9 +230,15 @@ fn invalid_equipment_bounds_fail_saved_query_validation() {
 }
 
 #[test]
-fn legacy_query_omits_new_filters() -> serde_json::Result<()> {
+fn legacy_query_ignores_removed_filter_and_defaults_optional_fields() -> serde_json::Result<()> {
     let query: TradeQuery = serde_json::from_str(OLD_QUERY)?;
-    assert_eq!(query.listed_within, ListedWithin::Any);
+    assert!(serde_json::to_value(&query)?.get("listed_within").is_none());
+    let payload = query.to_official_payload(&Catalog::default());
+    assert!(
+        payload["query"]["filters"]["trade_filters"]["filters"]
+            .get("indexed")
+            .is_none()
+    );
     assert_eq!(query.corrupted, CorruptedFilter::Any);
     assert_eq!(query.fractured, FracturedFilter::Any);
     assert!(query.price_range.is_empty());
@@ -424,50 +431,27 @@ fn emits_trade_filters_in_the_correct_groups_for_each_game() -> serde_json::Resu
         (GameVersion::Poe2, "type_filters"),
     ] {
         query.game = game;
-        for (status, status_option, listed, indexed, corrupted, corrupted_option) in [
+        for (status, status_option, corrupted, corrupted_option) in [
             (
                 TradeStatus::Instant,
                 "securable",
-                ListedWithin::OneDay,
-                "1day",
                 CorruptedFilter::No,
                 "false",
             ),
-            (
-                TradeStatus::Online,
-                "online",
-                ListedWithin::ThreeDays,
-                "3days",
-                CorruptedFilter::Yes,
-                "true",
-            ),
+            (TradeStatus::Online, "online", CorruptedFilter::Yes, "true"),
             (
                 TradeStatus::Available,
                 "available",
-                ListedWithin::OneWeek,
-                "1week",
                 CorruptedFilter::No,
                 "false",
             ),
-            (
-                TradeStatus::Any,
-                "any",
-                ListedWithin::TwoWeeks,
-                "2weeks",
-                CorruptedFilter::Yes,
-                "true",
-            ),
+            (TradeStatus::Any, "any", CorruptedFilter::Yes, "true"),
         ] {
             query.status = status;
-            query.listed_within = listed;
             query.corrupted = corrupted;
             let payload = query.to_official_payload(&Catalog::default());
             let filters = &payload["query"]["filters"];
             assert_eq!(payload["query"]["status"]["option"], status_option);
-            assert_eq!(
-                filters["trade_filters"]["filters"]["indexed"]["option"],
-                indexed
-            );
             assert_eq!(
                 filters["misc_filters"]["filters"]["corrupted"]["option"],
                 corrupted_option

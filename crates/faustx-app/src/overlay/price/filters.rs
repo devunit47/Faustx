@@ -1,6 +1,4 @@
-use faustx_core::{
-    CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, ListedWithin, Locale, TradeStatus,
-};
+use faustx_core::{CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, TradeStatus};
 use gpui_kit::{
     Anchor, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
@@ -16,13 +14,13 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder,
-    px,
+    px, rems,
 };
 
 use super::bounds::{Bound, BoundInputs, FilterInput};
 use crate::{
-    model::{AppraisalPreset, ItemSelection, MinimumFilter, Model},
-    overlay::{Overlay, SelectionButton, hint, segment, tr},
+    model::{ItemSelection, MinimumFilter, Model},
+    overlay::{Overlay, SelectionButton, hint, tr},
 };
 
 #[cfg(test)]
@@ -149,7 +147,6 @@ pub(super) fn property_controls(
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(preset_controls(selection, locale, cx))
         .children(MinimumFilter::ALL.into_iter().filter_map(|filter| {
             let input = inputs.minimum(filter)?;
             Some(minimum_controls(selection, filter, input, locale, cx))
@@ -253,40 +250,6 @@ fn fractured_label(value: FracturedFilter, locale: Locale) -> &'static str {
     }
 }
 
-fn preset_controls(selection: &ItemSelection, locale: Locale, cx: &Context<Overlay>) -> Div {
-    segment(cx).children(
-        [
-            (
-                AppraisalPreset::Finished,
-                "preset-finished",
-                tr(locale, "完成品", "Finished"),
-            ),
-            (
-                AppraisalPreset::BaseItem,
-                "preset-base",
-                tr(locale, "ベース", "Base"),
-            ),
-        ]
-        .map(|(preset, id, label)| {
-            segment_button(cx, id, label, selection.preset == preset, move |model| {
-                model.update_trade_filters(|item| item.preset = preset);
-            })
-            .tooltip(match preset {
-                AppraisalPreset::Finished => tr(
-                    locale,
-                    "選択中の Mod 条件で完成品を検索",
-                    "Search finished items using selected modifiers",
-                ),
-                AppraisalPreset::BaseItem => tr(
-                    locale,
-                    "Mod 条件を外してベースアイテムを検索",
-                    "Search base items without modifier filters",
-                ),
-            })
-        }),
-    )
-}
-
 pub(super) fn segment_button(
     cx: &Context<Overlay>,
     id: &'static str,
@@ -308,56 +271,45 @@ pub(super) fn trade_filters(
     inputs: &BoundInputs,
     locale: Locale,
     cx: &Context<Overlay>,
-) -> [AnyElement; 4] {
-    [
-        trade_choice(
-            cx,
-            (
-                "trade-status",
-                tr(locale, "取引ステータスを選択", "Choose a trade status"),
-            ),
-            selection.options.status,
-            TradeStatus::ALL.map(|value| (value, trade_status_label(value, locale))),
-            false,
-            Anchor::TopLeft,
-            |item, value| item.options.status = value,
+) -> Div {
+    let status = trade_choice(
+        cx,
+        (
+            "trade-status",
+            tr(locale, "取引ステータスを選択", "Choose a trade status"),
         ),
-        trade_choice(
-            cx,
-            (
-                "price-currency",
-                tr(locale, "出品価格の通貨を選択", "Choose a listing currency"),
-            ),
-            selection.price_currency.clone(),
-            price_currency_choices(selection.item.game, locale),
-            false,
-            Anchor::TopLeft,
-            |item, value| item.price_currency = value,
+        selection.options.status,
+        TradeStatus::ALL.map(|value| (value, trade_status_label(value, locale))),
+        false,
+        Anchor::TopLeft,
+        |item, value| item.options.status = value,
+    );
+    let currency = trade_choice(
+        cx,
+        (
+            "price-currency",
+            tr(locale, "出品価格の通貨を選択", "Choose a listing currency"),
         ),
-        price_range_controls(selection, inputs, locale, cx).into_any_element(),
-        trade_choice(
-            cx,
-            (
-                "listed-within",
-                tr(
-                    locale,
-                    "出品期間を選択",
-                    "Choose how recently listings were posted",
-                ),
-            ),
-            selection.options.listed_within,
-            [
-                (ListedWithin::Any, tr(locale, "期間指定なし", "Any date")),
-                (ListedWithin::OneDay, tr(locale, "1日", "1 day")),
-                (ListedWithin::ThreeDays, tr(locale, "3日", "3 days")),
-                (ListedWithin::OneWeek, tr(locale, "1週", "1 week")),
-                (ListedWithin::TwoWeeks, tr(locale, "2週", "2 weeks")),
-            ],
-            false,
-            Anchor::TopLeft,
-            |item, value| item.options.listed_within = value,
-        ),
-    ]
+        selection.price_currency.clone(),
+        price_currency_choices(selection.item.game, locale),
+        false,
+        Anchor::TopLeft,
+        |item, value| item.price_currency = value,
+    );
+    div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap_1p5()
+        .child(status)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(currency)
+                .child(price_range_controls(selection, inputs, locale, cx)),
+        )
 }
 
 pub(super) fn price_range_hint(locale: Locale) -> &'static str {
@@ -380,7 +332,8 @@ fn price_range_controls(
         Some(
             div()
                 .id(("price-bound", bound as usize))
-                .w(px(54.))
+                .w(rems(2.75))
+                .min_w(px(54.))
                 .when(invalid, |field| {
                     field.tooltip(move |window, cx| {
                         Tooltip::new(price_range_hint(locale)).build(window, cx)

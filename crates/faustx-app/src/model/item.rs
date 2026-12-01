@@ -52,18 +52,11 @@ impl Model {
             if self.settings.auto_select_key_mods {
                 selection.select_key_mods(catalog);
             }
-            if self.settings.remember_trade_filters {
-                selection.restore_trade_filters(&self.settings);
-            }
+            selection.restore_trade_filters(&self.settings);
             selection
         });
         self.item_revision = self.item_revision.wrapping_add(1);
         self.clear_reference_price();
-    }
-
-    pub fn remember_trade_filters(&mut self, enabled: bool) {
-        self.settings.remember_trade_filters = enabled;
-        self.capture_trade_filters();
     }
 
     pub fn update_trade_filters(&mut self, update: impl FnOnce(&mut ItemSelection)) {
@@ -109,9 +102,7 @@ impl Model {
     }
 
     fn capture_trade_filters(&mut self) {
-        if self.settings.remember_trade_filters
-            && let Some(selection) = &self.item
-        {
+        if let Some(selection) = &self.item {
             selection.save_trade_filters(&mut self.settings);
         }
     }

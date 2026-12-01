@@ -9,8 +9,8 @@ use flate2::bufread::GzDecoder;
 use serde_json::{Value, json};
 
 use crate::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, ListedWithin, Locale,
-    RangeFilter, TradeQuery, TradeStatus, trade_category_names,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Locale, RangeFilter,
+    TradeQuery, TradeStatus, trade_category_names,
 };
 
 pub const IMPORTED_FOLDER_TITLE: &str = "取込 / Imported";
@@ -133,7 +133,6 @@ pub fn parse_trade_import(
             category: None,
             rarity: None,
             status: TradeStatus::default(),
-            listed_within: ListedWithin::default(),
             corrupted: CorruptedFilter::default(),
             fractured: FracturedFilter::default(),
             min_item_level: None,
@@ -471,7 +470,8 @@ mod tests {
             "query":{"type":{"option":"神のオーブ","discriminator":"fixture"},
                 "stats":[{"type":"weight","value":{"min":9},"filters":[{"id":"a","value":{"weight":2}}]},
                     {"type":"count","value":{"min":1},"filters":[{"id":"b"}]},
-                    {"type":"not","filters":[{"id":"c"}]}]},
+                    {"type":"not","filters":[{"id":"c"}]}],
+                "filters":{"trade_filters":{"filters":{"indexed":{"option":"1week"}}}}},
             "sort":{"price":"desc"}, "fixture_extension":true
         });
         let league = "League + 特別";

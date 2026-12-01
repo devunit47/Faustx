@@ -131,7 +131,7 @@ impl Overlay {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(Self::theme_controls(model, cx))
+                    .child(self.theme_controls(model, cx))
                     .child(
                         setting_group(tr(locale, "文字", "Text"))
                             .child(Self::font_size_controls(model, cx))

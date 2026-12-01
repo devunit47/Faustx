@@ -1,15 +1,14 @@
 use std::sync::mpsc;
 
 use faustx_core::{
-    FracturedFilter, GameVersion, ItemRarity, QueryOptions, RangeFilter, parse_item_text,
+    FracturedFilter, GameVersion, ItemRarity, RangeFilter, TradeRarity, parse_item_text,
 };
 use faustx_data::Catalog;
 
 use super::{ITEM, ready_model};
 use crate::{
     model::{
-        AppraisalPreset, ClipboardLoad, HiddenModReason, ItemSelection, MinimumFilter, ModBounds,
-        ModRow, Model,
+        ClipboardLoad, HiddenModReason, ItemSelection, MinimumFilter, ModBounds, ModRow, Model,
     },
     worker::Job,
 };
@@ -47,29 +46,26 @@ fn item_level_edit_enables_minimum_and_retains_text_when_disabled() {
     let mut item =
         parse_item_text(ITEM, &Catalog::builtin_seed(), Some(GameVersion::Poe1)).unwrap();
     item.item_level = Some(85);
-    for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
-        let mut selection = ItemSelection::new(item.clone(), None);
-        selection.preset = preset;
-        assert_eq!(selection.minimum_text(filter), Some("85"));
-        assert_eq!(selection.query().min_item_level, None);
-        assert!(selection.edit_minimum(filter, "84"));
+    let mut selection = ItemSelection::new(item.clone(), None);
+    assert_eq!(selection.minimum_text(filter), Some("85"));
+    assert_eq!(selection.query().min_item_level, None);
+    assert!(selection.edit_minimum(filter, "84"));
+    assert_eq!(selection.query().min_item_level, Some(84));
+    selection.set_minimum_enabled(filter, false);
+    assert_eq!(selection.query().min_item_level, None);
+    assert_eq!(selection.minimum_text(filter), Some("84"));
+    selection.set_minimum_enabled(filter, true);
+    assert_eq!(selection.query().min_item_level, Some(84));
+    for invalid in ["8x", "84.5", "-84", "4294967296"] {
+        assert!(!selection.edit_minimum(filter, invalid));
+        assert!(selection.has_uncommitted_minimum());
         assert_eq!(selection.query().min_item_level, Some(84));
-        selection.set_minimum_enabled(filter, false);
-        assert_eq!(selection.query().min_item_level, None);
-        assert_eq!(selection.minimum_text(filter), Some("84"));
-        selection.set_minimum_enabled(filter, true);
-        assert_eq!(selection.query().min_item_level, Some(84));
-        for invalid in ["8x", "84.5", "-84", "4294967296"] {
-            assert!(!selection.edit_minimum(filter, invalid));
-            assert!(selection.has_uncommitted_minimum());
-            assert_eq!(selection.query().min_item_level, Some(84));
-        }
-        assert!(selection.edit_minimum(filter, ""));
-        assert!(!selection.has_uncommitted_minimum());
-        assert_eq!(selection.query().min_item_level, None);
-        selection.set_minimum_enabled(filter, true);
-        assert_eq!(selection.query().min_item_level, Some(85));
     }
+    assert!(selection.edit_minimum(filter, ""));
+    assert!(!selection.has_uncommitted_minimum());
+    assert_eq!(selection.query().min_item_level, None);
+    selection.set_minimum_enabled(filter, true);
+    assert_eq!(selection.query().min_item_level, Some(85));
     item.item_level = None;
     let mut selection = ItemSelection::new(item, None);
     assert_eq!(selection.minimum_text(filter), Some(""));
@@ -78,7 +74,7 @@ fn item_level_edit_enables_minimum_and_retains_text_when_disabled() {
 }
 
 #[test]
-fn memory_strands_edit_updates_poe1_payload_for_both_presets() {
+fn memory_strands_edit_updates_poe1_payload() {
     let filter = MinimumFilter::MemoryStrands;
     let catalog = Catalog::builtin_seed();
     let mut item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
@@ -88,29 +84,26 @@ fn memory_strands_edit_updates_poe1_payload_for_both_presets() {
     );
     item.memory_strands = Some(78);
 
-    for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
-        let mut selection = ItemSelection::new(item.clone(), None);
-        selection.preset = preset;
-        assert_eq!(selection.minimum_text(filter), Some("78"));
-        assert_eq!(selection.query().min_memory_strands, None);
-        assert!(selection.edit_minimum(filter, "56"));
-        assert_eq!(selection.query().min_memory_strands, Some(56));
-        selection.set_minimum_enabled(filter, false);
-        assert_eq!(selection.query().min_memory_strands, None);
-        assert_eq!(selection.minimum_text(filter), Some("56"));
-        selection.set_minimum_enabled(filter, true);
-        assert_eq!(selection.query().min_memory_strands, Some(56));
-        assert!(!selection.edit_minimum(filter, "-1"));
-        assert!(selection.has_uncommitted_minimum());
-        assert!(selection.edit_minimum(filter, "56"));
-        assert!(!selection.has_uncommitted_minimum());
+    let mut selection = ItemSelection::new(item.clone(), None);
+    assert_eq!(selection.minimum_text(filter), Some("78"));
+    assert_eq!(selection.query().min_memory_strands, None);
+    assert!(selection.edit_minimum(filter, "56"));
+    assert_eq!(selection.query().min_memory_strands, Some(56));
+    selection.set_minimum_enabled(filter, false);
+    assert_eq!(selection.query().min_memory_strands, None);
+    assert_eq!(selection.minimum_text(filter), Some("56"));
+    selection.set_minimum_enabled(filter, true);
+    assert_eq!(selection.query().min_memory_strands, Some(56));
+    assert!(!selection.edit_minimum(filter, "-1"));
+    assert!(selection.has_uncommitted_minimum());
+    assert!(selection.edit_minimum(filter, "56"));
+    assert!(!selection.has_uncommitted_minimum());
 
-        let payload = selection.query().to_official_payload(&catalog);
-        assert_eq!(
-            payload["query"]["filters"]["misc_filters"]["filters"]["memory_level"]["min"],
-            56
-        );
-    }
+    let payload = selection.query().to_official_payload(&catalog);
+    assert_eq!(
+        payload["query"]["filters"]["misc_filters"]["filters"]["memory_level"]["min"],
+        56
+    );
 
     item.game = GameVersion::Poe2;
     let mut selection = ItemSelection::new(item, None);
@@ -159,7 +152,7 @@ fn gem_and_equipment_quality_minimums_start_with_expected_selection() {
 }
 
 #[test]
-fn socket_minimum_edits_apply_in_both_presets() {
+fn socket_minimum_edits_apply() {
     let catalog = Catalog::builtin_seed();
     for (game, property, cases) in [
         (
@@ -178,43 +171,40 @@ fn socket_minimum_edits_apply_in_both_presets() {
     ] {
         let text = format!("Item Class: Bows\nRarity: Normal\nBow\n--------\n{property}");
         let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
-        for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
-            let mut selection = ItemSelection::new(item.clone(), Some(&catalog));
-            selection.preset = preset;
-            for &(filter, initial, edited) in cases {
-                let query_minimum = |selection: &ItemSelection| {
-                    let filters = selection.query().equipment;
-                    match filter {
-                        MinimumFilter::Sockets => filters.min_sockets,
-                        MinimumFilter::Links => filters.min_links,
-                        MinimumFilter::RuneSockets => filters.min_rune_sockets,
-                        MinimumFilter::ItemLevel
-                        | MinimumFilter::GemLevel
-                        | MinimumFilter::Quality
-                        | MinimumFilter::MemoryStrands
-                        | MinimumFilter::EmptyPrefixes
-                        | MinimumFilter::EmptySuffixes => unreachable!(),
-                    }
-                };
-                assert_eq!(selection.minimum_text(filter), Some(initial));
-                assert_eq!(query_minimum(&selection), None);
-                selection.set_minimum_enabled(filter, true);
-                assert_eq!(query_minimum(&selection), initial.parse().ok());
-                assert!(selection.edit_minimum(filter, &edited.to_string()));
-                assert_eq!(query_minimum(&selection), Some(edited));
-                assert!(!selection.edit_minimum(filter, "2.5"));
-                assert!(selection.has_uncommitted_minimum());
-                assert_eq!(query_minimum(&selection), Some(edited));
-                assert!(selection.edit_minimum(filter, ""));
-                assert!(!selection.has_uncommitted_minimum());
-                assert_eq!(query_minimum(&selection), None);
-            }
+        let mut selection = ItemSelection::new(item.clone(), Some(&catalog));
+        for &(filter, initial, edited) in cases {
+            let query_minimum = |selection: &ItemSelection| {
+                let filters = selection.query().equipment;
+                match filter {
+                    MinimumFilter::Sockets => filters.min_sockets,
+                    MinimumFilter::Links => filters.min_links,
+                    MinimumFilter::RuneSockets => filters.min_rune_sockets,
+                    MinimumFilter::ItemLevel
+                    | MinimumFilter::GemLevel
+                    | MinimumFilter::Quality
+                    | MinimumFilter::MemoryStrands
+                    | MinimumFilter::EmptyPrefixes
+                    | MinimumFilter::EmptySuffixes => unreachable!(),
+                }
+            };
+            assert_eq!(selection.minimum_text(filter), Some(initial));
+            assert_eq!(query_minimum(&selection), None);
+            selection.set_minimum_enabled(filter, true);
+            assert_eq!(query_minimum(&selection), initial.parse().ok());
+            assert!(selection.edit_minimum(filter, &edited.to_string()));
+            assert_eq!(query_minimum(&selection), Some(edited));
+            assert!(!selection.edit_minimum(filter, "2.5"));
+            assert!(selection.has_uncommitted_minimum());
+            assert_eq!(query_minimum(&selection), Some(edited));
+            assert!(selection.edit_minimum(filter, ""));
+            assert!(!selection.has_uncommitted_minimum());
+            assert_eq!(query_minimum(&selection), None);
         }
     }
 }
 
 #[test]
-fn equipment_bounds_auto_select_and_pause_in_base_preset() {
+fn equipment_bounds_are_retained_when_deselected() {
     let catalog = Catalog::builtin_seed();
     let item = parse_item_text(
             "Item Class: Bows\nRarity: Rare\nStorm Volley\nBow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 2\n--------\n{ Prefix Modifier \"Tyrannical\" (Tier: 1) }\n100% increased Physical Damage",
@@ -261,9 +251,9 @@ fn equipment_bounds_auto_select_and_pause_in_base_preset() {
     selection.set_row_selected(physical, true);
     selection.show_hidden_mods = false;
     assert!(selection.is_row_visible(physical));
-    selection.preset = AppraisalPreset::BaseItem;
+    selection.set_row_selected(total, false);
     assert!(selection.query().equipment.dps.is_empty());
-    selection.preset = AppraisalPreset::Finished;
+    selection.set_row_selected(total, true);
     assert_eq!(selection.query().equipment.dps, bounds);
 }
 
@@ -327,7 +317,7 @@ fn direct_bound_edits_apply_to_each_row_and_empty_text_clears_overrides() {
 }
 
 #[test]
-fn appraisal_presets_preserve_mod_bounds_and_apply_scope_and_influence() {
+fn unchecking_mods_keeps_nonunique_scope_and_other_filters() {
     let (mut model, jobs) = ready_model();
     let text = format!("{ITEM}\n--------\nShaper Item\nElder Item");
     assert_eq!(model.parse_clipboard(text, None, false), ClipboardLoad::New);
@@ -349,7 +339,7 @@ fn appraisal_presets_preserve_mod_bounds_and_apply_scope_and_influence() {
     assert_eq!(finished.influences, [faustx_core::Influence::Elder]);
     assert_eq!(finished.stats.len(), 2);
 
-    selection.preset = AppraisalPreset::BaseItem;
+    selection.set_all_filters(false);
     selection.scope_base = false;
     selection.price_currency = Some("divine".into());
     model.search_prices();
@@ -357,7 +347,7 @@ fn appraisal_presets_preserve_mod_bounds_and_apply_scope_and_influence() {
         unreachable!("expected a price search");
     };
     assert!(search.query.stats.is_empty());
-    assert!(search.query.rarity.is_none());
+    assert_eq!(search.query.rarity, Some(TradeRarity::NonUnique));
     assert_eq!(search.query.min_item_level, Some(84));
     assert_eq!(search.query.influences, [faustx_core::Influence::Elder]);
     let payload = search.query.to_official_payload(&catalog);
@@ -372,13 +362,14 @@ fn appraisal_presets_preserve_mod_bounds_and_apply_scope_and_influence() {
     );
 
     let selection = model.item.as_mut().unwrap();
-    selection.preset = AppraisalPreset::Finished;
+    selection.set_row_selected(ModRow::Modifier(0), true);
+    selection.set_row_selected(ModRow::Pseudo(0), true);
     assert_eq!(selection.bounds(ModRow::Modifier(0)), bounds);
     assert_eq!(selection.query().stats, finished.stats);
 }
 
 #[test]
-fn base_item_preset_uses_english_base_instead_of_the_unique_name() {
+fn unchecking_mods_preserves_the_unique_name_and_rarity() {
     let catalog = Catalog::builtin_seed();
     let item = parse_item_text(
         "アイテムクラス: ベルト\nレアリティ：ユニーク\nヘッドハンター\n革のベルト",
@@ -387,18 +378,15 @@ fn base_item_preset_uses_english_base_instead_of_the_unique_name() {
     )
     .unwrap();
     let mut selection = ItemSelection::new(item, Some(&catalog));
+    selection.set_all_filters(false);
+    let query = selection.query();
+    assert!(query.stats.is_empty());
+    assert_eq!(query.rarity, Some(TradeRarity::Unique));
+    let payload = query.to_official_payload(&catalog);
+    assert_eq!(payload["query"]["name"], "Headhunter");
     assert_eq!(
-        selection.query().to_official_payload(&catalog)["query"]["name"],
-        "Headhunter"
-    );
-    selection.preset = AppraisalPreset::BaseItem;
-    let query = selection.query().to_official_payload(&catalog);
-    assert_eq!(query["query"]["type"], "Leather Belt");
-    assert!(query["query"].get("name").is_none());
-    assert!(
-        query["query"]["filters"]["type_filters"]["filters"]
-            .get("rarity")
-            .is_none()
+        payload["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"],
+        "unique"
     );
 }
 
@@ -431,7 +419,6 @@ fn price_range_blocks_invalid_searches_and_resets_for_new_items() {
         model.parse_clipboard(ITEM.into(), None, false),
         ClipboardLoad::New
     );
-    assert!(model.settings.remember_trade_filters);
     model.update_trade_filters(|item| {
         item.price_currency = Some("divine".into());
         assert!(item.edit_price_range("0", "5.5"));
@@ -481,7 +468,7 @@ fn price_range_blocks_invalid_searches_and_resets_for_new_items() {
 }
 
 #[test]
-fn fractured_state_defaults_to_the_item_and_can_be_changed_in_either_preset() {
+fn fractured_state_defaults_to_the_item_and_can_be_changed() {
     let catalog = Catalog::builtin_seed();
     let item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
     assert_eq!(
@@ -492,21 +479,18 @@ fn fractured_state_defaults_to_the_item_and_can_be_changed_in_either_preset() {
     item.flags.fractured = true;
     let mut selection = ItemSelection::new(item, None);
     assert_eq!(selection.query().fractured, FracturedFilter::Yes);
-    for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
-        selection.preset = preset;
-        for value in [
-            FracturedFilter::No,
-            FracturedFilter::Any,
-            FracturedFilter::Yes,
-        ] {
-            selection.options.fractured = value;
-            assert_eq!(selection.query().fractured, value);
-        }
+    for value in [
+        FracturedFilter::No,
+        FracturedFilter::Any,
+        FracturedFilter::Yes,
+    ] {
+        selection.options.fractured = value;
+        assert_eq!(selection.query().fractured, value);
     }
 }
 
 #[test]
-fn empty_affix_minimums_are_optional_for_magic_and_rare_items_in_either_preset() {
+fn empty_affix_minimums_are_optional_for_magic_and_rare_items() {
     let catalog = Catalog::builtin_seed();
     let mut item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
     for rarity in [ItemRarity::Normal, ItemRarity::Magic, ItemRarity::Rare] {
@@ -520,25 +504,22 @@ fn empty_affix_minimums_are_optional_for_magic_and_rare_items_in_either_preset()
         if !available {
             continue;
         }
-        for preset in [AppraisalPreset::Finished, AppraisalPreset::BaseItem] {
-            selection.preset = preset;
-            selection.set_minimum_enabled(MinimumFilter::EmptyPrefixes, true);
-            selection.set_minimum_enabled(MinimumFilter::EmptySuffixes, true);
-            let query = selection.query();
-            assert_eq!(query.min_empty_prefixes, Some(1));
-            assert_eq!(query.min_empty_suffixes, Some(1));
-            selection.set_minimum_enabled(MinimumFilter::EmptyPrefixes, false);
-            selection.set_minimum_enabled(MinimumFilter::EmptySuffixes, false);
-            let query = selection.query();
-            assert_eq!(query.min_empty_prefixes, None);
-            assert_eq!(query.min_empty_suffixes, None);
-        }
+        selection.set_minimum_enabled(MinimumFilter::EmptyPrefixes, true);
+        selection.set_minimum_enabled(MinimumFilter::EmptySuffixes, true);
+        let query = selection.query();
+        assert_eq!(query.min_empty_prefixes, Some(1));
+        assert_eq!(query.min_empty_suffixes, Some(1));
+        selection.set_minimum_enabled(MinimumFilter::EmptyPrefixes, false);
+        selection.set_minimum_enabled(MinimumFilter::EmptySuffixes, false);
+        let query = selection.query();
+        assert_eq!(query.min_empty_prefixes, None);
+        assert_eq!(query.min_empty_suffixes, None);
     }
 }
 
 #[test]
-fn listing_filters_persist_across_items_and_restarts_only_when_enabled() -> std::io::Result<()> {
-    use faustx_core::{CorruptedFilter, ListedWithin, TradeStatus};
+fn listing_filters_persist_across_items_and_restarts() -> std::io::Result<()> {
+    use faustx_core::{CorruptedFilter, TradeStatus};
 
     let directory = crate::settings::tests::TestDirectory::new()?;
     let (mut model, _) = ready_model();
@@ -549,7 +530,6 @@ fn listing_filters_persist_across_items_and_restarts_only_when_enabled() -> std:
     );
     model.update_trade_filters(|item| {
         item.options.status = TradeStatus::Instant;
-        item.options.listed_within = ListedWithin::TwoWeeks;
         item.options.corrupted = CorruptedFilter::No;
         item.options.min_item_level = Some(84);
         item.price_currency = Some("exalted".into());
@@ -567,21 +547,8 @@ fn listing_filters_persist_across_items_and_restarts_only_when_enabled() -> std:
     restored.set_item(Some(selection.item.clone()));
     let item = restored.item.as_ref().unwrap();
     assert_eq!(item.options.status, TradeStatus::Instant);
-    assert_eq!(item.options.listed_within, ListedWithin::TwoWeeks);
     assert_eq!(item.options.corrupted, CorruptedFilter::Any);
     assert_eq!(item.price_currency.as_deref(), Some("exalted"));
     assert_eq!(item.margin, 15);
-
-    restored.remember_trade_filters(false);
-    restored.update_trade_filters(|item| item.margin = 20);
-    restored.persist_settings();
-    let mut disabled = Model::new(None, Some(directory.0.clone()));
-    disabled.set_item(Some(selection.item));
-    let item = disabled.item.unwrap();
-    assert!(!disabled.settings.remember_trade_filters);
-    assert_eq!(disabled.settings.saved_mod_margin, 15);
-    assert_eq!(item.options, QueryOptions::default());
-    assert_eq!(item.price_currency, None);
-    assert_eq!(item.margin, 10);
     Ok(())
 }

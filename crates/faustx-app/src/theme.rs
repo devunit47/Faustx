@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use gpui_kit::{
@@ -302,7 +302,7 @@ impl Themes {
             warnings: Vec::new(),
         };
         if let Some(data_dir) = data_dir {
-            themes.scan(&data_dir.join("themes"));
+            themes.scan(&themes_directory(data_dir));
         }
         themes
     }
@@ -435,14 +435,59 @@ fn parse(json: &str) -> Result<ThemeChoice, String> {
     })
 }
 
-pub fn write_template(data_dir: &Path) -> io::Result<()> {
-    let directory = data_dir.join("themes");
-    fs::create_dir_all(&directory)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(directory.join("custom-example.json"))?;
-    file.write_all(TEMPLATE.as_bytes())
+pub fn themes_directory(data_dir: &Path) -> PathBuf {
+    data_dir.join("themes")
+}
+
+pub struct ThemeTemplate {
+    directory: PathBuf,
+    pub name: String,
+    id: String,
+}
+
+impl ThemeTemplate {
+    pub fn next(data_dir: &Path, themes: &Themes) -> io::Result<Self> {
+        let directory = themes_directory(data_dir);
+        let filenames = match fs::read_dir(&directory) {
+            Ok(entries) => entries
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().to_ascii_lowercase()))
+                .collect::<io::Result<BTreeSet<_>>>()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(error) => return Err(error),
+        };
+        for number in 1..=u64::MAX {
+            let id = format!("custom-{number}");
+            let filename = format!("{id}.json");
+            if !filenames.contains(&filename) && themes.find(&id).is_none() {
+                return Ok(Self {
+                    directory,
+                    name: format!("Custom {number}"),
+                    id,
+                });
+            }
+        }
+        Err(io::Error::other("No custom theme number available"))
+    }
+
+    pub fn filename(&self) -> String {
+        format!("{}.json", self.id)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.directory.join(self.filename())
+    }
+
+    pub fn write(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.directory)?;
+        let json = TEMPLATE
+            .replace("custom-example", &self.id)
+            .replace("Custom Example", &self.name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path())?;
+        file.write_all(json.as_bytes())
+    }
 }
 
 const TEMPLATE: &str = r##"{
@@ -496,7 +541,7 @@ pub fn apply(appearance: &Appearance, cx: &mut App) {
         let highlight = rgb(palette.highlight).into();
         let accent = rgb(palette.accent).into();
         let hover = rgb(palette.accent_hover).into();
-        let accent_text = rgb(palette.accent_text).into();
+        let accent_text = rgb(readable_text(palette.accent_text, palette.accent)).into();
         let colors = &mut theme.colors;
 
         colors.background = rgb(palette.panel).into();
@@ -615,7 +660,7 @@ mod tests {
                     c.dict_currency,
                 ],
             ] {
-                let mut text_colors = std::collections::BTreeSet::new();
+                let mut text_colors = BTreeSet::new();
                 for &color in group {
                     assert_ne!(color, palette.warning);
                     assert_ne!(color, palette.danger);
@@ -701,11 +746,8 @@ mod tests {
     #[test]
     fn scans_custom_themes_and_skips_corruption_and_duplicate_ids() -> io::Result<()> {
         let directory = TestDirectory::new()?;
-        write_template(&directory.0)?;
-        assert_eq!(
-            write_template(&directory.0).err().map(|error| error.kind()),
-            Some(io::ErrorKind::AlreadyExists)
-        );
+        fs::create_dir(themes_directory(&directory.0))?;
+        fs::write(directory.0.join("themes/custom-example.json"), TEMPLATE)?;
         fs::write(directory.0.join("themes/broken.json"), "{")?;
         fs::write(
             directory.0.join("themes/duplicate.json"),
@@ -721,6 +763,59 @@ mod tests {
             Some("Custom Example")
         );
         assert_eq!(themes.palette("not-installed"), VS_DARK);
+        Ok(())
+    }
+
+    #[test]
+    fn plans_multiple_templates_without_overwriting_existing_filenames_or_ids() -> io::Result<()> {
+        let directory = TestDirectory::new()?;
+        let root = &directory.0;
+        let themes_dir = themes_directory(root);
+        let first = ThemeTemplate::next(root, &Themes::load(Some(root)))?;
+        assert_eq!(first.filename(), "custom-1.json");
+        assert!(!themes_dir.exists());
+        first.write()?;
+        assert_eq!(
+            first.write().err().map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        let second = ThemeTemplate::next(root, &Themes::load(Some(root)))?;
+        assert_eq!(second.filename(), "custom-2.json");
+        second.write()?;
+
+        fs::write(themes_dir.join("custom-example.json"), TEMPLATE)?;
+        fs::write(themes_dir.join("custom-3.json"), "occupied filename")?;
+        fs::write(
+            themes_dir.join("renamed.json"),
+            TEMPLATE.replace("custom-example", "custom-4"),
+        )?;
+        let third = ThemeTemplate::next(root, &Themes::load(Some(root)))?;
+        assert_eq!(third.filename(), "custom-5.json");
+        third.write()?;
+
+        let themes = Themes::load(Some(root));
+        assert!(themes.find("custom-example").is_some());
+        assert!(themes.find("custom-4").is_some());
+        for (template, id, name) in [
+            (first, "custom-1", "Custom 1"),
+            (second, "custom-2", "Custom 2"),
+            (third, "custom-5", "Custom 5"),
+        ] {
+            let json = fs::read_to_string(template.path())?;
+            assert_eq!(
+                json,
+                TEMPLATE
+                    .replace("custom-example", id)
+                    .replace("Custom Example", name)
+            );
+            let theme = themes.find(id);
+            assert_eq!(theme.map(|choice| choice.name.as_str()), Some(name));
+            assert_eq!(theme.map(|choice| choice.palette), Some(VS_DARK));
+        }
+        assert_eq!(
+            fs::read_to_string(themes_dir.join("custom-3.json"))?,
+            "occupied filename"
+        );
         Ok(())
     }
 }

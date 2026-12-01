@@ -4,9 +4,7 @@ use gpui_kit::{
 };
 
 use super::{Overlay, compact_number, tr};
-use crate::model::{
-    AppraisalPreset, ItemSelection, Message, MinimumFilter, ModBounds, ModRow, Model,
-};
+use crate::model::{ItemSelection, Message, MinimumFilter, ModBounds, ModRow, Model};
 use faustx_core::Locale;
 
 #[derive(Clone, Copy)]
@@ -498,8 +496,7 @@ impl Overlay {
                 .each_ref()
                 .map(|text| SharedString::from(text.as_str()))
         });
-        let visible =
-            !selection.conditions_collapsed && selection.preset == AppraisalPreset::Finished;
+        let visible = !selection.conditions_collapsed;
         let mod_count = selection.mods.len();
         let pseudo_count = selection.pseudos.len();
         let desired: Vec<_> = selection

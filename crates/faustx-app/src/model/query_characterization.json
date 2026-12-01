@@ -14,7 +14,6 @@
             "category": "jewel.abyss",
             "rarity": "rare",
             "status": "available",
-            "listed_within": "any",
             "corrupted": "any",
             "fractured": "any",
             "min_item_level": null,
@@ -234,7 +233,6 @@
       "margin": 0,
       "options": {
         "status": "available",
-        "listed_within": "any",
         "corrupted": "any",
         "fractured": "any",
         "min_item_level": null,
@@ -309,7 +307,6 @@
         "category": "jewel.abyss",
         "rarity": "rare",
         "status": "available",
-        "listed_within": "any",
         "corrupted": "any",
         "fractured": "any",
         "min_item_level": null,
@@ -479,7 +476,6 @@
       "category": "gem",
       "rarity": null,
       "status": "available",
-      "listed_within": "any",
       "corrupted": "any",
       "fractured": "any",
       "min_item_level": null,
@@ -534,9 +530,8 @@
       "game": "poe1",
       "item_identity": "jewel:19:Murderous Eye Jewel:0::",
       "category": "jewel.abyss",
-      "rarity": "rare",
+      "rarity": "nonunique",
       "status": "available",
-      "listed_within": "any",
       "corrupted": "any",
       "fractured": "any",
       "min_item_level": null,
@@ -630,7 +625,7 @@
                 "option": "jewel.abyss"
               },
               "rarity": {
-                "option": "rare"
+                "option": "nonunique"
               }
             }
           }
@@ -640,16 +635,15 @@
         "price": "asc"
       }
     },
-    "official_trade_url": "https://jp.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1032614900%22%2C%22value%22%3A%7B%22min%22%3A-2.2%7D%7D%2C%7B%22id%22%3A%22explicit.stat_1582068183%22%2C%22value%22%3A%7B%22min%22%3A9.45%7D%7D%2C%7B%22id%22%3A%22explicit.stat_587431675%22%2C%22value%22%3A%7B%22min%22%3A9.0%7D%7D%5D%7D%2C%7B%22type%22%3A%22count%22%2C%22value%22%3A%7B%22min%22%3A1%7D%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1330109706%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%2C%7B%22id%22%3A%22explicit.stat_2561836520%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%5D%7D%5D%2C%22type%22%3A%22%E5%87%B6%E6%9A%B4%E3%81%AA%E7%9C%BC%E3%81%AE%E3%82%B8%E3%83%A5%E3%82%A8%E3%83%AB%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22jewel.abyss%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22rare%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+    "official_trade_url": "https://jp.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1032614900%22%2C%22value%22%3A%7B%22min%22%3A-2.2%7D%7D%2C%7B%22id%22%3A%22explicit.stat_1582068183%22%2C%22value%22%3A%7B%22min%22%3A9.45%7D%7D%2C%7B%22id%22%3A%22explicit.stat_587431675%22%2C%22value%22%3A%7B%22min%22%3A9.0%7D%7D%5D%7D%2C%7B%22type%22%3A%22count%22%2C%22value%22%3A%7B%22min%22%3A1%7D%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1330109706%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%2C%7B%22id%22%3A%22explicit.stat_2561836520%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%5D%7D%5D%2C%22type%22%3A%22%E5%87%B6%E6%9A%B4%E3%81%AA%E7%9C%BC%E3%81%AE%E3%82%B8%E3%83%A5%E3%82%A8%E3%83%AB%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22jewel.abyss%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
   },
   "poe1_magic_flask_ja": {
     "query": {
       "game": "poe1",
       "item_identity": "flask:17:Divine Life Flask:0::",
       "category": "flask",
-      "rarity": "magic",
+      "rarity": "nonunique",
       "status": "available",
-      "listed_within": "any",
       "corrupted": "any",
       "fractured": "any",
       "min_item_level": null,
@@ -713,7 +707,7 @@
                 "option": "flask"
               },
               "rarity": {
-                "option": "magic"
+                "option": "nonunique"
               }
             }
           }
@@ -723,7 +717,7 @@
         "price": "asc"
       }
     },
-    "official_trade_url": "https://jp.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_173226756%22%2C%22value%22%3A%7B%22min%22%3A-35.0%7D%7D%2C%7B%22id%22%3A%22explicit.stat_182714578%22%2C%22value%22%3A%7B%22min%22%3A5.4%7D%7D%2C%7B%22id%22%3A%22explicit.stat_700317374%22%2C%22value%22%3A%7B%22min%22%3A49.5%7D%7D%5D%7D%5D%2C%22type%22%3A%22%E7%A5%9E%E3%80%85%E3%81%97%E3%81%84%E3%83%A9%E3%82%A4%E3%83%95%E3%83%95%E3%83%A9%E3%82%B9%E3%82%B3%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22flask%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22magic%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+    "official_trade_url": "https://jp.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_173226756%22%2C%22value%22%3A%7B%22min%22%3A-35.0%7D%7D%2C%7B%22id%22%3A%22explicit.stat_182714578%22%2C%22value%22%3A%7B%22min%22%3A5.4%7D%7D%2C%7B%22id%22%3A%22explicit.stat_700317374%22%2C%22value%22%3A%7B%22min%22%3A49.5%7D%7D%5D%7D%5D%2C%22type%22%3A%22%E7%A5%9E%E3%80%85%E3%81%97%E3%81%84%E3%83%A9%E3%82%A4%E3%83%95%E3%83%95%E3%83%A9%E3%82%B9%E3%82%B3%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22flask%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
   },
   "poe1_rare_automatic_en": {
     "mcp": {
@@ -734,7 +728,6 @@
       "options": {
         "match_base_type": false,
         "status": "instant",
-        "listed_within": "one_week",
         "min_item_level": 84,
         "min_quality": 20,
         "min_memory_strands": 3,
@@ -764,9 +757,8 @@
         "game": "poe1",
         "item_identity": null,
         "category": "accessory.ring",
-        "rarity": "rare",
+        "rarity": "nonunique",
         "status": "instant",
-        "listed_within": "one_week",
         "corrupted": "any",
         "fractured": "yes",
         "min_item_level": 84,
@@ -844,7 +836,7 @@
                   "option": "accessory.ring"
                 },
                 "rarity": {
-                  "option": "rare"
+                  "option": "nonunique"
                 }
               }
             },
@@ -860,9 +852,6 @@
             },
             "trade_filters": {
               "filters": {
-                "indexed": {
-                  "option": "1week"
-                },
                 "price": {
                   "min": 1.5,
                   "max": 9.0,
@@ -895,7 +884,7 @@
           "price": "asc"
         }
       },
-      "official_trade_url": "https://www.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22securable%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_3299347043%22%2C%22value%22%3A%7B%22min%22%3A90.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_total_life%22%2C%22value%22%3A%7B%22min%22%3A90.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_prefix_mods%22%2C%22value%22%3A%7B%22min%22%3A1%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_suffix_mods%22%2C%22value%22%3A%7B%22min%22%3A2%7D%7D%5D%7D%5D%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22accessory.ring%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22rare%22%7D%7D%7D%2C%22socket_filters%22%3A%7B%22filters%22%3A%7B%22sockets%22%3A%7B%22min%22%3A6%7D%2C%22links%22%3A%7B%22min%22%3A5%7D%7D%7D%2C%22trade_filters%22%3A%7B%22filters%22%3A%7B%22indexed%22%3A%7B%22option%22%3A%221week%22%7D%2C%22price%22%3A%7B%22min%22%3A1.5%2C%22max%22%3A9.0%2C%22option%22%3A%22divine%22%7D%7D%7D%2C%22misc_filters%22%3A%7B%22filters%22%3A%7B%22memory_level%22%3A%7B%22min%22%3A3%7D%2C%22elder_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22fractured_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22ilvl%22%3A%7B%22min%22%3A84%7D%2C%22quality%22%3A%7B%22min%22%3A20%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+      "official_trade_url": "https://www.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22securable%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_3299347043%22%2C%22value%22%3A%7B%22min%22%3A90.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_total_life%22%2C%22value%22%3A%7B%22min%22%3A90.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_prefix_mods%22%2C%22value%22%3A%7B%22min%22%3A1%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_suffix_mods%22%2C%22value%22%3A%7B%22min%22%3A2%7D%7D%5D%7D%5D%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22accessory.ring%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%2C%22socket_filters%22%3A%7B%22filters%22%3A%7B%22sockets%22%3A%7B%22min%22%3A6%7D%2C%22links%22%3A%7B%22min%22%3A5%7D%7D%7D%2C%22trade_filters%22%3A%7B%22filters%22%3A%7B%22price%22%3A%7B%22min%22%3A1.5%2C%22max%22%3A9.0%2C%22option%22%3A%22divine%22%7D%7D%7D%2C%22misc_filters%22%3A%7B%22filters%22%3A%7B%22memory_level%22%3A%7B%22min%22%3A3%7D%2C%22elder_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22fractured_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22ilvl%22%3A%7B%22min%22%3A84%7D%2C%22quality%22%3A%7B%22min%22%3A20%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
     }
   },
   "poe1_rare_category_en": {
@@ -903,9 +892,8 @@
       "game": "poe1",
       "item_identity": null,
       "category": "accessory.ring",
-      "rarity": "rare",
+      "rarity": "nonunique",
       "status": "instant",
-      "listed_within": "one_week",
       "corrupted": "any",
       "fractured": "yes",
       "min_item_level": 84,
@@ -985,7 +973,7 @@
                 "option": "accessory.ring"
               },
               "rarity": {
-                "option": "rare"
+                "option": "nonunique"
               }
             }
           },
@@ -1001,9 +989,6 @@
           },
           "trade_filters": {
             "filters": {
-              "indexed": {
-                "option": "1week"
-              },
               "price": {
                 "min": 1.5,
                 "max": 9.0,
@@ -1036,16 +1021,73 @@
         "price": "asc"
       }
     },
-    "official_trade_url": "https://www.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22securable%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_3299347043%22%2C%22value%22%3A%7B%22min%22%3A88.0%2C%22max%22%3A110.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_total_life%22%2C%22value%22%3A%7B%22min%22%3A95.0%2C%22max%22%3A120.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_prefix_mods%22%2C%22value%22%3A%7B%22min%22%3A1%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_suffix_mods%22%2C%22value%22%3A%7B%22min%22%3A2%7D%7D%5D%7D%5D%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22accessory.ring%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22rare%22%7D%7D%7D%2C%22socket_filters%22%3A%7B%22filters%22%3A%7B%22sockets%22%3A%7B%22min%22%3A6%7D%2C%22links%22%3A%7B%22min%22%3A5%7D%7D%7D%2C%22trade_filters%22%3A%7B%22filters%22%3A%7B%22indexed%22%3A%7B%22option%22%3A%221week%22%7D%2C%22price%22%3A%7B%22min%22%3A1.5%2C%22max%22%3A9.0%2C%22option%22%3A%22divine%22%7D%7D%7D%2C%22misc_filters%22%3A%7B%22filters%22%3A%7B%22memory_level%22%3A%7B%22min%22%3A3%7D%2C%22elder_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22fractured_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22ilvl%22%3A%7B%22min%22%3A84%7D%2C%22quality%22%3A%7B%22min%22%3A20%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+    "official_trade_url": "https://www.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22securable%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_3299347043%22%2C%22value%22%3A%7B%22min%22%3A88.0%2C%22max%22%3A110.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_total_life%22%2C%22value%22%3A%7B%22min%22%3A95.0%2C%22max%22%3A120.0%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_prefix_mods%22%2C%22value%22%3A%7B%22min%22%3A1%7D%7D%2C%7B%22id%22%3A%22pseudo.pseudo_number_of_empty_suffix_mods%22%2C%22value%22%3A%7B%22min%22%3A2%7D%7D%5D%7D%5D%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22accessory.ring%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%2C%22socket_filters%22%3A%7B%22filters%22%3A%7B%22sockets%22%3A%7B%22min%22%3A6%7D%2C%22links%22%3A%7B%22min%22%3A5%7D%7D%7D%2C%22trade_filters%22%3A%7B%22filters%22%3A%7B%22price%22%3A%7B%22min%22%3A1.5%2C%22max%22%3A9.0%2C%22option%22%3A%22divine%22%7D%7D%7D%2C%22misc_filters%22%3A%7B%22filters%22%3A%7B%22memory_level%22%3A%7B%22min%22%3A3%7D%2C%22elder_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22fractured_item%22%3A%7B%22option%22%3A%22true%22%7D%2C%22ilvl%22%3A%7B%22min%22%3A84%7D%2C%22quality%22%3A%7B%22min%22%3A20%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+  },
+  "poe1_rare_unchecked_en": {
+    "mcp": {
+      "text": "Item Class: Rings\nRarity: Rare\nStorm Coil\nTwo-Stone Ring\n--------\nItem Level: 84\n--------\n+80 to maximum Life\n+20 to maximum Life\n--------\nShaper Item\nElder Item",
+      "game_hint": "poe1",
+      "league": "Standard",
+      "locale": "en",
+      "options": {
+        "selected_stat_ids": []
+      }
+    },
+    "output": {
+      "query": {
+        "game": "poe1",
+        "item_identity": "accessory:14:Two-Stone Ring:0::",
+        "category": "accessory.ring",
+        "rarity": "nonunique",
+        "status": "available",
+        "corrupted": "any",
+        "fractured": "any",
+        "min_item_level": null,
+        "min_memory_strands": null,
+        "equipment": {},
+        "stats": [],
+        "base_type": null,
+        "name": null
+      },
+      "payload": {
+        "query": {
+          "status": {
+            "option": "available"
+          },
+          "stats": [
+            {
+              "type": "and",
+              "filters": []
+            }
+          ],
+          "type": "Two-Stone Ring",
+          "filters": {
+            "type_filters": {
+              "filters": {
+                "category": {
+                  "option": "accessory.ring"
+                },
+                "rarity": {
+                  "option": "nonunique"
+                }
+              }
+            }
+          }
+        },
+        "sort": {
+          "price": "asc"
+        }
+      },
+      "official_trade_url": "https://www.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%5D%7D%5D%2C%22type%22%3A%22Two-Stone%20Ring%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22accessory.ring%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+    }
   },
   "poe2_equipment_en": {
     "query": {
       "game": "poe2",
       "item_identity": null,
       "category": "weapon.bow",
-      "rarity": "rare",
+      "rarity": "nonunique",
       "status": "available",
-      "listed_within": "any",
       "corrupted": "any",
       "fractured": "any",
       "min_item_level": null,
@@ -1082,7 +1124,7 @@
                 "option": "weapon.bow"
               },
               "rarity": {
-                "option": "rare"
+                "option": "nonunique"
               }
             }
           },
@@ -1103,7 +1145,7 @@
         "price": "asc"
       }
     },
-    "official_trade_url": "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%5D%7D%5D%2C%22type%22%3A%22Bow%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22weapon.bow%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22rare%22%7D%7D%7D%2C%22equipment_filters%22%3A%7B%22filters%22%3A%7B%22dps%22%3A%7B%22min%22%3A270.0%2C%22max%22%3A310.0%7D%2C%22aps%22%3A%7B%22min%22%3A1.8%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+    "official_trade_url": "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%5D%7D%5D%2C%22type%22%3A%22Bow%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22weapon.bow%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%2C%22equipment_filters%22%3A%7B%22filters%22%3A%7B%22dps%22%3A%7B%22min%22%3A270.0%2C%22max%22%3A310.0%7D%2C%22aps%22%3A%7B%22min%22%3A1.8%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
   },
   "poe2_gem_en": {
     "mcp": {
@@ -1127,7 +1169,6 @@
         "category": "gem",
         "rarity": null,
         "status": "available",
-        "listed_within": "any",
         "corrupted": "no",
         "fractured": "any",
         "min_item_level": null,
@@ -1190,57 +1231,15 @@
       "official_trade_url": "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%5D%7D%5D%2C%22type%22%3A%22Fireball%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22gem%22%7D%2C%22quality%22%3A%7B%22min%22%3A23%7D%7D%7D%2C%22equipment_filters%22%3A%7B%22filters%22%3A%7B%22rune_sockets%22%3A%7B%22min%22%3A2%7D%7D%7D%2C%22misc_filters%22%3A%7B%22filters%22%3A%7B%22corrupted%22%3A%7B%22option%22%3A%22false%22%7D%2C%22gem_level%22%3A%7B%22min%22%3A20%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
     }
   },
-  "poe2_unique_base": {
-    "query": {
-      "game": "poe2",
-      "item_identity": null,
-      "category": "accessory.belt",
-      "rarity": null,
-      "status": "available",
-      "listed_within": "any",
-      "corrupted": "any",
-      "fractured": "any",
-      "min_item_level": null,
-      "min_memory_strands": null,
-      "equipment": {},
-      "stats": [],
-      "base_type": "Heavy Belt",
-      "name": null
-    },
-    "payload": {
-      "query": {
-        "status": {
-          "option": "available"
-        },
-        "stats": [
-          {
-            "type": "and",
-            "filters": []
-          }
-        ],
-        "type": "Heavy Belt",
-        "filters": {
-          "type_filters": {
-            "filters": {
-              "category": {
-                "option": "accessory.belt"
-              }
-            }
-          }
-        }
-      },
-      "sort": {
-        "price": "asc"
-      }
-    },
-    "official_trade_url": "https://jp.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%5D%7D%5D%2C%22type%22%3A%22%E3%83%98%E3%83%93%E3%83%BC%E3%83%99%E3%83%AB%E3%83%88%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22accessory.belt%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
-  },
   "poe2_unique_ja": {
     "mcp": {
       "text": "アイテムクラス: ベルト\nレアリティ: ユニーク\nヘッドハンター\nヘビーベルト",
       "game_hint": "poe2",
       "league": "Standard",
-      "locale": "ja"
+      "locale": "ja",
+      "options": {
+        "selected_stat_ids": []
+      }
     },
     "output": {
       "query": {
@@ -1249,7 +1248,6 @@
         "category": "accessory.belt",
         "rarity": "unique",
         "status": "available",
-        "listed_within": "any",
         "corrupted": "any",
         "fractured": "any",
         "min_item_level": null,
@@ -1308,9 +1306,8 @@
               "game": "poe1",
               "item_identity": null,
               "category": "accessory.ring",
-              "rarity": "rare",
+              "rarity": "nonunique",
               "status": "instant",
-              "listed_within": "one_week",
               "corrupted": "any",
               "fractured": "yes",
               "min_item_level": 84,
@@ -1455,7 +1452,6 @@
               "margin": 10,
               "options": {
                 "status": "instant",
-                "listed_within": "one_week",
                 "corrupted": "any",
                 "fractured": "yes",
                 "min_item_level": 84,

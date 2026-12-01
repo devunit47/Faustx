@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::BTreeMap, fs, io, path::Path};
 
-use faustx_core::{CorruptedFilter, ListedWithin, TradeStatus, trade_client::is_trade_league_name};
+use faustx_core::{CorruptedFilter, TradeStatus, trade_client::is_trade_league_name};
 use faustx_data::{GameVersion, Locale};
 use faustx_win32::CopyMode;
 use serde::{Deserialize, Serialize};
@@ -80,13 +80,11 @@ pub struct Settings {
     #[serde(skip_serializing_if = "AlertSoundPaths::is_empty")]
     pub alert_sounds: AlertSoundPaths,
     pub toast_corner: ToastCorner,
-    pub remember_trade_filters: bool,
     pub grouped_listings: bool,
     pub unique_seller_listings: bool,
     pub hide_seller_names: bool,
     pub saved_trade_status: TradeStatus,
     pub saved_price_currency: Option<String>,
-    pub saved_listed_within: ListedWithin,
     // Retained for schema v1 compatibility. Corruption is now set per item.
     pub saved_corrupted: CorruptedFilter,
     pub saved_mod_margin: u8,
@@ -141,13 +139,11 @@ impl Default for Settings {
             alert_sound_volume: DEFAULT_ALERT_VOLUME,
             alert_sounds: AlertSoundPaths::default(),
             toast_corner: ToastCorner::default(),
-            remember_trade_filters: true,
             grouped_listings: true,
             unique_seller_listings: true,
             hide_seller_names: false,
             saved_trade_status: TradeStatus::default(),
             saved_price_currency: None,
-            saved_listed_within: ListedWithin::default(),
             saved_corrupted: CorruptedFilter::default(),
             saved_mod_margin: 10,
             danger_mods: DangerMods::default(),

@@ -320,7 +320,6 @@ fn entry() -> LiveSearchEntry {
             item_identity: None,
             rarity: None,
             status: TradeStatus::Available,
-            listed_within: faustx_core::ListedWithin::Any,
             corrupted: faustx_core::CorruptedFilter::Any,
             fractured: faustx_core::FracturedFilter::Any,
             min_item_level: None,

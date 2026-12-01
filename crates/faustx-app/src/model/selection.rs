@@ -7,7 +7,7 @@ use faustx_core::{
 use faustx_data::CatalogView;
 
 use super::{
-    AppraisalPreset, MinimumFilter, ModBounds,
+    MinimumFilter, ModBounds,
     equipment::{EquipmentRow, equipment_rows},
 };
 use crate::settings::Settings;
@@ -20,7 +20,6 @@ pub struct ItemSelection {
     pub margin: u8,
     pub options: QueryOptions,
     pub scope_base: bool,
-    pub preset: AppraisalPreset,
     pub influences: Vec<bool>,
     pub price_currency: Option<String>,
     pub price_range_texts: [String; 2],
@@ -200,7 +199,6 @@ impl ItemSelection {
                 ..QueryOptions::default()
             },
             scope_base: true,
-            preset: AppraisalPreset::Finished,
             influences: vec![false; item.flags.influences.len()],
             price_currency: None,
             price_range_texts: [String::new(), String::new()],
@@ -300,7 +298,6 @@ impl ItemSelection {
             (GameVersion::Poe2, Some("chaos_divine")) => Some("exalted_divine".into()),
             (_, currency) => currency.map(str::to_owned),
         };
-        self.options.listed_within = settings.saved_listed_within;
         self.margin = settings.saved_mod_margin.min(100);
     }
 
@@ -309,7 +306,6 @@ impl ItemSelection {
         settings
             .saved_price_currency
             .clone_from(&self.price_currency);
-        settings.saved_listed_within = self.options.listed_within;
         settings.saved_mod_margin = self.margin;
     }
     pub fn edit_price_range(&mut self, min: &str, max: &str) -> bool {

@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::appraisal::AppraisalConditions;
 use crate::model::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, Influence, ItemRarity, ListedWithin,
-    Locale, ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeStatus,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, Influence, ItemRarity, Locale, ParsedItem,
+    RangeFilter, StatFilter, TradeQuery, TradeRarity, TradeStatus,
 };
 
 mod browser;
@@ -23,7 +23,6 @@ pub(crate) use stats::collect_stats;
 #[serde(default)]
 pub struct QueryOptions {
     pub status: TradeStatus,
-    pub listed_within: ListedWithin,
     pub corrupted: CorruptedFilter,
     #[serde(default)]
     pub fractured: FracturedFilter,
@@ -54,7 +53,6 @@ impl Default for QueryOptions {
     fn default() -> Self {
         Self {
             status: TradeStatus::Available,
-            listed_within: ListedWithin::Any,
             corrupted: CorruptedFilter::Any,
             fractured: FracturedFilter::Any,
             min_item_level: None,
@@ -92,13 +90,13 @@ pub(crate) fn build_item_query(
         item_identity: item.item_identity.clone().filter(|_| exact),
         category: item.category.clone(),
         rarity: match item.rarity {
-            ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare | ItemRarity::Unique => {
-                Some(item.rarity)
+            ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare => {
+                Some(TradeRarity::NonUnique)
             }
+            ItemRarity::Unique => Some(TradeRarity::Unique),
             _ => None,
         },
         status: options.status,
-        listed_within: options.listed_within,
         corrupted: options.corrupted,
         fractured: options.fractured,
         min_item_level: options.min_item_level,
@@ -129,7 +127,6 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &dyn CatalogView) -> Opti
         category: None,
         rarity: None,
         status: TradeStatus::default(),
-        listed_within: ListedWithin::default(),
         corrupted: CorruptedFilter::default(),
         fractured: FracturedFilter::default(),
         min_item_level: None,
@@ -152,7 +149,7 @@ pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &dyn CatalogView) -> Opti
                 entry.game == hit.game && entry.id == hit.id && !entry.name.en.trim().is_empty()
             })?;
             query.item_identity = Some(item.id.to_owned());
-            query.rarity = (item.kind == ItemKind::Unique).then_some(ItemRarity::Unique);
+            query.rarity = (item.kind == ItemKind::Unique).then_some(TradeRarity::Unique);
         }
         LookupKind::Currency => {
             let currency = catalog.currencies().find(|entry| {

@@ -1,3 +1,7 @@
+use std::{fs, io};
+
+use gpui_kit::{AppContext, Context};
+
 use super::{Message, Model};
 use crate::{
     settings::game_key,
@@ -114,6 +118,31 @@ impl Model {
                 self.themes.warnings.len()
             );
         }
+    }
+
+    pub fn open_themes_directory(&self, cx: &mut Context<Self>) {
+        let Some(directory) = self.data_dir.as_deref().map(theme::themes_directory) else {
+            return;
+        };
+        let task = cx.background_spawn(async move {
+            fs::create_dir_all(&directory)?;
+            faustx_win32::open_in_explorer(&directory, false)?;
+            Ok::<(), io::Error>(())
+        });
+        cx.spawn(async move |model, cx| {
+            let status = match task.await {
+                Ok(()) => Message::new("テーマフォルダを開きました", "Themes folder opened"),
+                Err(error) => Message::new(
+                    format!("テーマフォルダを開けませんでした · {error}"),
+                    format!("Could not open the themes folder · {error}"),
+                ),
+            };
+            drop(model.update(cx, |model, cx| {
+                model.status = status;
+                cx.notify();
+            }));
+        })
+        .detach();
     }
 
     pub fn selected_theme_id(&self) -> &str {

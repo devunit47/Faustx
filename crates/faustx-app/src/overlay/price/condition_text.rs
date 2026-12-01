@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{fmt::Write as _, ops::Range};
 
 use faustx_core::{Locale, ParsedModifier, split_modifier_number};
 use gpui_kit::{
@@ -101,6 +101,80 @@ fn fallback_value_spans(raw: &str) -> Vec<ModifierValueSpan> {
         }
     }
     spans
+}
+
+pub(super) fn localized_modifier_label(
+    modifier: &ParsedModifier,
+    source: Locale,
+    locale: Locale,
+    hide_roll_ranges: bool,
+) -> Option<ConditionText> {
+    let templates = modifier.matched_template.as_ref()?;
+    let template = templates.get(locale).trim();
+    if source == locale || template.is_empty() {
+        return None;
+    }
+    let mut fragments = template.split('#');
+    let mut fragment = fragments.next()?;
+    if fragments.clone().count() != modifier.values.len() {
+        return None;
+    }
+
+    let raw = &modifier.raw_text;
+    let spans = if modifier.values.is_empty() {
+        Vec::new()
+    } else {
+        template_value_spans(raw, templates.get(source))
+            .unwrap_or_else(|| fallback_value_spans(raw))
+    };
+    let raw_spans = (spans.len() == modifier.values.len()).then_some(spans);
+    let mut label = String::with_capacity(template.len());
+    let mut values = Vec::with_capacity(modifier.values.len());
+    for (index, (next, &value)) in fragments.zip(&modifier.values).enumerate() {
+        let span = raw_spans.as_ref().and_then(|spans| spans.get(index));
+        // A literal minus in the source template is consumed before the parser reads the number.
+        let value = if span.is_some_and(|span| raw[span.start..span.end].starts_with(['-', '−']))
+        {
+            -value.abs()
+        } else {
+            value
+        };
+        // Inverse matches keep the clipboard value but use the opposite wording in the template.
+        let value = if modifier.negated { -value } else { value };
+        let unsigned = fragment.strip_suffix(VALUE_SIGNS).unwrap_or(fragment);
+        label.push_str(unsigned);
+        let start = label.len();
+        if value < 0. {
+            label.push(if fragment.ends_with('−') {
+                '−'
+            } else {
+                '-'
+            });
+        } else {
+            label.push_str(&fragment[unsigned.len()..]);
+        }
+        label.push_str(&value.abs().to_string());
+        let number_end = label.len();
+        if !hide_roll_ranges {
+            let raw_roll = span.map_or("", |span| &raw[span.end..span.roll_end]);
+            let roll = modifier.roll_ranges.get(index).copied().flatten();
+            if !raw_roll.is_empty() && (!modifier.negated || roll.is_none()) {
+                label.push_str(raw_roll);
+            } else if let Some((min, max)) = roll {
+                let (min, max) = if modifier.negated {
+                    (-max, -min)
+                } else {
+                    (min, max)
+                };
+                write!(label, "({min}-{max})").ok()?;
+            }
+        }
+        let percent = usize::from(label.len() == number_end && next.starts_with('%'));
+        values.push(start..number_end + percent);
+        fragment = next;
+    }
+    label.push_str(fragment);
+    Some(ConditionText { label, values })
 }
 
 pub(super) fn format_modifier_label(
@@ -351,6 +425,137 @@ mod tests {
             "物理ダメージを 12〜24 追加する",
             &["12", "24"],
         );
+    }
+
+    #[test]
+    fn localized_modifier_highlights_values_in_both_ui_languages() {
+        for (raw, ja, en, source, locale, value, expected, highlight) in [
+            (
+                "最大ライフ +128",
+                "最大ライフ +#",
+                "+# to maximum Life",
+                Locale::Ja,
+                Locale::En,
+                128.,
+                "+128 to maximum Life",
+                "+128",
+            ),
+            (
+                "混沌耐性 +32%",
+                "混沌耐性 +#%",
+                "+#% to Chaos Resistance",
+                Locale::Ja,
+                Locale::En,
+                32.,
+                "+32% to Chaos Resistance",
+                "+32%",
+            ),
+            (
+                "+46% to Cold Resistance",
+                "冷気耐性 +#%",
+                "+#% to Cold Resistance",
+                Locale::En,
+                Locale::Ja,
+                46.,
+                "冷気耐性 +46%",
+                "+46%",
+            ),
+            (
+                "冷気耐性 −15%",
+                "冷気耐性 −#%",
+                "+#% to Cold Resistance",
+                Locale::Ja,
+                Locale::En,
+                15.,
+                "-15% to Cold Resistance",
+                "-15%",
+            ),
+        ] {
+            let modifier = condition_modifier(raw, Some(LocalizedText::new(ja, en)), vec![value]);
+            assert_condition_text(
+                localized_modifier_label(&modifier, source, locale, false).unwrap(),
+                expected,
+                &[highlight],
+            );
+        }
+    }
+
+    #[test]
+    fn localized_modifier_preserves_multiple_rolls_and_leaves_fixed_numbers_plain() {
+        let mut modifier = condition_modifier(
+            "レベル2で雷ダメージを12(10〜13)〜24追加する",
+            Some(LocalizedText::new(
+                "レベル2で雷ダメージを#〜#追加する",
+                "Adds # to # Lightning Damage at level 2",
+            )),
+            vec![12., 24.],
+        );
+        modifier.roll_ranges = vec![None, Some((22., 26.))];
+        for (hide, expected) in [
+            (
+                false,
+                "Adds 12(10〜13) to 24(22-26) Lightning Damage at level 2",
+            ),
+            (true, "Adds 12 to 24 Lightning Damage at level 2"),
+        ] {
+            assert_condition_text(
+                localized_modifier_label(&modifier, Locale::Ja, Locale::En, hide).unwrap(),
+                expected,
+                &["12", "24"],
+            );
+        }
+    }
+
+    #[test]
+    fn localized_modifier_uses_the_canonical_sign_for_inverse_matches() {
+        let mut modifier = condition_modifier(
+            "回復レートが15(10-20)%減少する",
+            Some(LocalizedText::new(
+                "回復レートが#%増加する",
+                "+#% increased Recovery rate",
+            )),
+            vec![15.],
+        );
+        modifier.negated = true;
+        modifier.roll_ranges = vec![Some((10., 20.))];
+        for (hide, expected, highlight) in [
+            (false, "-15(-20--10)% increased Recovery rate", "-15"),
+            (true, "-15% increased Recovery rate", "-15%"),
+        ] {
+            assert_condition_text(
+                localized_modifier_label(&modifier, Locale::Ja, Locale::En, hide).unwrap(),
+                expected,
+                &[highlight],
+            );
+        }
+    }
+
+    #[test]
+    fn localized_modifier_handles_no_values_and_rejects_unusable_templates() {
+        let mut modifier = condition_modifier(
+            "レベル20のスキルを付与する",
+            Some(LocalizedText::new(
+                "レベル20のスキルを付与する",
+                "Grants a Level 20 Skill",
+            )),
+            Vec::new(),
+        );
+        assert_condition_text(
+            localized_modifier_label(&modifier, Locale::Ja, Locale::En, false).unwrap(),
+            "Grants a Level 20 Skill",
+            &[],
+        );
+        for template in [
+            None,
+            Some(LocalizedText::new("レベル20のスキルを付与する", " ")),
+            Some(LocalizedText::new(
+                "レベル20のスキルを付与する",
+                "Grants a Level # Skill",
+            )),
+        ] {
+            modifier.matched_template = template;
+            assert!(localized_modifier_label(&modifier, Locale::Ja, Locale::En, false).is_none());
+        }
     }
 
     #[test]

@@ -401,7 +401,7 @@ fn reads_legacy_settings_and_normalizes_league_lists_on_load_and_save() -> io::R
     let path = directory.0.join(FILE);
     fs::write(
         &path,
-        r#"{"schema_version":1,"leagues":{"poe2":"Dawn"},"hotkey":"Ctrl+Alt+D"}"#,
+        r#"{"schema_version":1,"leagues":{"poe2":"Dawn"},"hotkey":"Ctrl+Alt+D","remember_trade_filters":false,"saved_listed_within":"two_weeks"}"#,
     )?;
     let (mut settings, warning) = Settings::load(Some(&directory.0));
     assert!(warning.is_none());
@@ -425,17 +425,18 @@ fn reads_legacy_settings_and_normalizes_league_lists_on_load_and_save() -> io::R
     assert!(settings.live_alert_sound);
     assert!(settings.whisper_alert_sound);
     assert_eq!(settings.toast_corner, ToastCorner::BottomRight);
-    assert!(settings.remember_trade_filters);
     assert_eq!(settings.saved_trade_status, TradeStatus::Available);
     assert_eq!(settings.saved_price_currency, None);
-    assert_eq!(settings.saved_listed_within, ListedWithin::Any);
     assert_eq!(settings.saved_corrupted, CorruptedFilter::Any);
     assert_eq!(settings.saved_mod_margin, 10);
 
     let dirty = [" Dawn ", "SSF Dawn", "Dawn", "Standard"].map(str::to_owned);
     settings.league_lists.insert("poe2".into(), dirty.to_vec());
     settings.save(&directory.0)?;
-    let saved: Settings = serde_json::from_slice(&fs::read(&path)?)?;
+    let saved_json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert!(saved_json.get("remember_trade_filters").is_none());
+    assert!(saved_json.get("saved_listed_within").is_none());
+    let saved: Settings = serde_json::from_value(saved_json)?;
     assert_eq!(saved.league_lists["poe2"], ["Dawn", "Standard"]);
 
     fs::write(&path, serde_json::to_vec(&settings)?)?;

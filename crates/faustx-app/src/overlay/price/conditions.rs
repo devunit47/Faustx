@@ -16,14 +16,14 @@ use gpui_kit::{
 use super::{
     bounds::Bound,
     condition_text::{
-        condition_checkbox_label, condition_value, format_equipment_label, format_modifier_label,
-        format_pseudo_label,
+        ConditionText, condition_checkbox_label, condition_value, format_equipment_label,
+        format_modifier_label, format_pseudo_label, localized_modifier_label,
     },
     filters::trade_choice,
     roll, table_row,
 };
 use crate::{
-    model::{AppraisalPreset, HiddenModReason, ItemSelection, ModRow, Model},
+    model::{HiddenModReason, ItemSelection, ModRow, Model},
     overlay::{Overlay, heading, hint, kind_tag, pill_badge, section_card, section_header, tr},
     theme::{Palette, category_text, readable_text, tint},
 };
@@ -49,20 +49,6 @@ impl Overlay {
             palette,
             cx,
         ));
-        if selection.preset == AppraisalPreset::BaseItem {
-            return section.child(
-                hint(
-                    cx,
-                    tr(
-                        locale,
-                        "ベースアイテム検索モード（装備性能・Mod 条件は適用されません）",
-                        "Base item search · Equipment metrics and modifier filters are paused",
-                    ),
-                )
-                .px_2()
-                .py_1p5(),
-            );
-        }
         if selection.conditions_collapsed {
             return section;
         }
@@ -131,12 +117,19 @@ impl Overlay {
         let (matched, kind, tier, text, details) = match row {
             ModRow::Modifier(index) => {
                 let modifier = &selection.item.modifiers[index];
+                let (text, details) = modifier_condition_text(
+                    modifier,
+                    source,
+                    locale,
+                    selection.roll_range(row).is_some(),
+                    reason,
+                );
                 (
                     modifier.is_matched(),
                     mod_kind(modifier, locale, palette),
                     modifier.tier,
-                    format_modifier_label(modifier, source, selection.roll_range(row).is_some()),
-                    mod_details(modifier, source, locale, reason),
+                    text,
+                    details,
                 )
             }
             ModRow::Pseudo(index) => {
@@ -144,7 +137,7 @@ impl Overlay {
                 (
                     true,
                     kind_tag(
-                        tr(locale, "疑似", "Pseudo"),
+                        tr(locale, "合計", "Pseudo"),
                         palette.categories().pseudo,
                         palette,
                     ),
@@ -190,7 +183,7 @@ impl Overlay {
                     .flex_shrink_0()
                     .child(kind.max_w_full().px_1()),
             )
-            .child(tier_cell(tier, palette, cx))
+            .child(tier_cell(tier, palette, row_bg, cx))
             .child(
                 condition_value(text, details, category_text(palette.highlight, row_bg), cx)
                     .flex_1()
@@ -237,18 +230,21 @@ fn mod_kind(modifier: &ParsedModifier, locale: Locale, palette: Palette) -> Div 
     })
 }
 
-fn mod_details(
+fn modifier_condition_text(
     modifier: &ParsedModifier,
     source: Locale,
     locale: Locale,
+    hide_roll_ranges: bool,
     reason: Option<&str>,
-) -> String {
-    let translation = modifier
-        .matched_template
-        .as_ref()
-        .map(|template| template.get(locale))
-        .filter(|text| source != locale && !text.is_empty());
-    [
+) -> (ConditionText, String) {
+    let localized = localized_modifier_label(modifier, source, locale, hide_roll_ranges);
+    let translation = modifier.matched_template.as_ref().and_then(|template| {
+        let text = template.get(locale).trim();
+        (localized.is_none() && source != locale && !text.is_empty()).then_some(text)
+    });
+    let text =
+        localized.unwrap_or_else(|| format_modifier_label(modifier, source, hide_roll_ranges));
+    let details = [
         translation,
         modifier.is_local.then_some("Local"),
         (!modifier.is_matched()).then_some(tr(locale, "辞書未照合", "Unmatched")),
@@ -262,13 +258,14 @@ fn mod_details(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
-    .join(" · ")
+    .join(" · ");
+    (text, details)
 }
 
 fn hidden_reason_text(reason: HiddenModReason, locale: Locale) -> &'static str {
     match reason {
         HiddenModReason::UniqueFixed => tr(locale, "ユニーク固定値", "Fixed unique"),
-        HiddenModReason::AggregatedByPseudo => tr(locale, "疑似に集約済み", "In pseudo"),
+        HiddenModReason::AggregatedByPseudo => tr(locale, "合計に集約済み", "In pseudo"),
         HiddenModReason::FlaskUtilityEnchant => {
             tr(locale, "自動発動エンチャント", "Utility enchant")
         }
@@ -280,24 +277,31 @@ fn hidden_reason_text(reason: HiddenModReason, locale: Locale) -> &'static str {
     }
 }
 
-fn tier_cell(tier: Option<u32>, palette: Palette, cx: &Context<Overlay>) -> Div {
+fn tier_cell(tier: Option<u32>, palette: Palette, row_bg: u32, cx: &Context<Overlay>) -> Div {
     div()
         .w(px(TIER_WIDTH))
         .flex_shrink_0()
         .children(tier.map(|tier| {
-            let label = format!("T{tier}");
-            if tier == 1 {
-                div()
-                    .w(px(29.))
-                    .text_center()
-                    .rounded_full()
-                    .text_xs()
+            let badge = div()
+                .w(px(29.))
+                .text_center()
+                .rounded_sm()
+                .border_1()
+                .text_xs()
+                .child(format!("T{tier}"));
+            match tier {
+                1 => badge
                     .font_semibold()
                     .bg(rgb(palette.warning))
-                    .text_color(rgb(readable_text(palette.canvas, palette.warning)))
-                    .child(label)
-            } else {
-                hint(cx, label).text_xs()
+                    .border_color(rgb(palette.warning))
+                    .text_color(rgb(readable_text(palette.canvas, palette.warning))),
+                2 => {
+                    let color = rgb(category_text(palette.warning, row_bg));
+                    badge.font_semibold().border_color(color).text_color(color)
+                }
+                _ => badge
+                    .border_color(rgb(palette.border_strong))
+                    .text_color(cx.theme().muted_foreground),
             }
         }))
 }
@@ -358,7 +362,7 @@ fn condition_toolbar(
             ),
             margin,
             choices,
-            selection.preset == AppraisalPreset::BaseItem,
+            false,
             Anchor::TopRight,
             |item, value| item.margin = value,
         )))
@@ -471,14 +475,48 @@ fn condition_header(
 
 #[cfg(test)]
 mod tests {
-    use faustx_core::GameVersion;
-    use faustx_data::{Catalog, LocalizedText};
+    use faustx_core::{GameVersion, StatKind, parse_item_text};
+    use faustx_data::{Catalog, LocalizedText, StatEntry};
 
-    use super::{Locale, mod_details};
+    use super::{Locale, modifier_condition_text};
+
+    #[test]
+    fn modifier_row_uses_only_the_ui_language_for_a_matched_modifier() {
+        let catalog = Catalog {
+            stats: vec![StatEntry {
+                game: GameVersion::Poe1,
+                stat_id: "explicit.test_life".into(),
+                template: LocalizedText::new("最大ライフ +#", "+# to maximum Life"),
+                kind: StatKind::Explicit,
+                local_categories: Vec::new(),
+            }],
+            ..Catalog::default()
+        };
+        for (clipboard, locale, expected) in [
+            (
+                "レアリティ: レア\n嵐の兜\n兜\n--------\n最大ライフ +128(115-129)",
+                Locale::En,
+                "+128 to maximum Life",
+            ),
+            (
+                "Rarity: Rare\nStorm Visage\nHelmet\n--------\n+128(115-129) to maximum Life",
+                Locale::Ja,
+                "最大ライフ +128",
+            ),
+        ] {
+            let item = parse_item_text(clipboard, &catalog, Some(GameVersion::Poe1)).unwrap();
+            let modifier = &item.modifiers[0];
+            assert!(modifier.is_matched());
+            let (text, details) =
+                modifier_condition_text(modifier, item.source_locale, locale, true, None);
+            assert_eq!(text.label, expected);
+            assert_eq!(details, "");
+        }
+    }
 
     #[test]
     fn modifier_details_hide_the_affix_and_keep_other_annotations() {
-        let item = faustx_core::parse_item_text(
+        let item = parse_item_text(
             "レアリティ: レア\n嵐の弓\n弓\n--------\n{ プレフィックスモッド「雷の」 }\n10から20の雷ダメージを追加する",
             &Catalog::default(),
             Some(GameVersion::Poe1),
@@ -486,10 +524,10 @@ mod tests {
         .unwrap();
         let mut modifier = item.modifiers[0].clone();
         assert_eq!(modifier.affix.as_deref(), Some("雷の"));
-        assert_eq!(
-            mod_details(&modifier, Locale::Ja, Locale::Ja, None),
-            "辞書未照合"
-        );
+        let (text, details) =
+            modifier_condition_text(&modifier, Locale::Ja, Locale::En, false, None);
+        assert_eq!(text.label, modifier.raw_text);
+        assert_eq!(details, "Unmatched");
 
         modifier.stat_id = Some("explicit.test_lightning".into());
         modifier.is_local = true;
@@ -498,12 +536,21 @@ mod tests {
             "Adds Lightning Damage",
         ));
         assert_eq!(
-            mod_details(&modifier, Locale::Ja, Locale::Ja, None),
+            modifier_condition_text(&modifier, Locale::Ja, Locale::Ja, false, None).1,
             "Local"
         );
-        assert_eq!(
-            mod_details(&modifier, Locale::Ja, Locale::En, None),
-            "Adds Lightning Damage · Local"
-        );
+        let (text, details) =
+            modifier_condition_text(&modifier, Locale::Ja, Locale::En, false, None);
+        assert_eq!(text.label, modifier.raw_text);
+        assert_eq!(details, "Adds Lightning Damage · Local");
+
+        modifier.matched_template = Some(LocalizedText::new(
+            "#から#の雷ダメージを追加する",
+            "Adds # to # Lightning Damage",
+        ));
+        let (text, details) =
+            modifier_condition_text(&modifier, Locale::Ja, Locale::En, false, Some("In pseudo"));
+        assert_eq!(text.label, "Adds 10 to 20 Lightning Damage");
+        assert_eq!(details, "Local · In pseudo");
     }
 }

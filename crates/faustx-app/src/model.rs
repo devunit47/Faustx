@@ -42,10 +42,7 @@ use currency_rates::CurrencyRates;
 pub use currency_rates::WatchPairError;
 pub(crate) use display::bilingual_name;
 pub use display::{Message, display_base_type, display_item_name, unknown_base_type};
-pub use faustx_core::{
-    AppraisalMinimum as MinimumFilter, RangeFilter as ModBounds,
-    SavedAppraisalPreset as AppraisalPreset,
-};
+pub use faustx_core::{AppraisalMinimum as MinimumFilter, RangeFilter as ModBounds};
 pub use item::ClipboardLoad;
 use price::conditions_changed;
 use selection::ModSelectionSource;

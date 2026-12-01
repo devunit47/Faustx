@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use faustx_core::{
-    AppraisalConditions, CorruptedFilter, Influence, ListedWithin, SearchHistoryStore, StatFilter,
+    AppraisalConditions, CorruptedFilter, Influence, SearchHistoryStore, StatFilter, TradeRarity,
 };
 use serde_json::{Value, json};
 
@@ -34,21 +34,16 @@ fn output(query: &TradeQuery, catalog: &Catalog, locale: Locale) -> Value {
 type Cases = BTreeMap<&'static str, Value>;
 
 fn unique_and_gem_cases(seed: &Catalog, cases: &mut Cases) {
-    let unique = selection(UNIQUE, GameVersion::Poe2, seed);
+    let mut unique = selection(UNIQUE, GameVersion::Poe2, seed);
+    unique.set_all_filters(false);
     cases.insert(
         "poe2_unique_ja",
         json!({
-            "mcp": {"text": UNIQUE, "game_hint": "poe2", "league": "Standard", "locale": "ja"},
+            "mcp": {"text": UNIQUE, "game_hint": "poe2", "league": "Standard", "locale": "ja",
+                "options": {"selected_stat_ids": []}},
             "output": output(&unique.query(), seed, Locale::Ja),
         }),
     );
-    let mut unique_base = unique;
-    unique_base.preset = AppraisalPreset::BaseItem;
-    cases.insert(
-        "poe2_unique_base",
-        output(&unique_base.query(), seed, Locale::Ja),
-    );
-
     let mut gem = selection(GEM, GameVersion::Poe2, seed);
     gem.options.equipment.min_rune_sockets = Some(2);
     gem.options.corrupted = CorruptedFilter::No;
@@ -69,10 +64,18 @@ fn unique_and_gem_cases(seed: &Catalog, cases: &mut Cases) {
 
 fn rare_ring_cases(seed: &Catalog, cases: &mut Cases) -> ItemSelection {
     let mut ring = selection(RING, GameVersion::Poe1, seed);
+    ring.set_all_filters(false);
+    cases.insert(
+        "poe1_rare_unchecked_en",
+        json!({
+            "mcp": {"text": RING, "game_hint": "poe1", "league": "Standard", "locale": "en",
+                "options": {"selected_stat_ids": []}},
+            "output": output(&ring.query(), seed, Locale::En),
+        }),
+    );
     ring.mods.fill(true);
     ring.pseudos.fill(true);
     ring.scope_base = false;
-    ring.options.listed_within = ListedWithin::OneWeek;
     ring.options.status = TradeStatus::Instant;
     ring.options.min_item_level = Some(84);
     ring.options.min_quality = Some(20);
@@ -99,7 +102,7 @@ fn rare_ring_cases(seed: &Catalog, cases: &mut Cases) -> ItemSelection {
                 "text": RING, "game_hint": "poe1", "league": "Standard", "locale": "en",
                 "options": {
                     "match_base_type": false, "status": ring.options.status,
-                    "listed_within": ring.options.listed_within, "min_item_level": 84,
+                    "min_item_level": 84,
                     "min_quality": 20, "min_memory_strands": 3, "fractured": ring.options.fractured,
                     "min_empty_prefixes": 1, "min_empty_suffixes": 2,
                     "equipment": ring.options.equipment, "price_currency": "divine",
@@ -192,6 +195,7 @@ fn saved_trade_case(ring: &ItemSelection, seed: &Catalog, cases: &mut Cases) {
 
 fn legacy_history_case(jewel: &ItemSelection, jewel_catalog: &Catalog, cases: &mut Cases) {
     let mut legacy_query = jewel.query();
+    legacy_query.rarity = Some(TradeRarity::Rare);
     legacy_query.stats.reverse();
     let mut repeated = StatFilter {
         stat_id: "pseudo.pseudo_total_life".into(),
