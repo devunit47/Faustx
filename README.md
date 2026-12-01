@@ -174,6 +174,8 @@ cargo build --workspace
 
 過去の修正に基づくプロパティテストは `cargo test --workspace prop_` で実行できます。`proptest` はテスト専用依存です。通常の `cargo test --workspace` にも含まれ、各性質を既定で 256 ケース検証します。ケース数は `PROPTEST_CASES`、再現用シードは `PROPTEST_RNG_SEED` で指定できます。性質に違反した入力は自動縮小され、`crates/*/proptest-regressions/` に保存されます。原因を確認し、修正と一緒にシードも管理してください（[proptest 設定](https://proptest-rs.github.io/proptest/proptest/tutorial/config.html)）。
 
+`tests/` 配下の統合テストでは、保存先を `crates/*/proptest-regressions/integration/` に明示しています。保存済みシードは通常のテスト実行時にも再実行されます。
+
 修正コミットと性質、未対応範囲は [回帰テスト対応表](docs/regression-properties.json) に記録しています。全バグのプロパティテスト化とコード量の半減は未達です。UI の配置・ホバー操作や OS の実動作は、生成テストとは別に既存テストと `--self-test` で確認します。
 
 マージ済みで変更のない worktree は `pwsh -File scripts/prune-worktrees.ps1` で候補を確認し、`-Apply` で削除します。ブランチ先頭が main と同じもの・実行中プロセスが使っているものは除外し、ブランチは削除しません。

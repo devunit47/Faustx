@@ -1,0 +1,8 @@
+# Seed captured during deliberate fault-injection review; the production mutation was reverted.
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 72d79bf7ea63ee23d9524bb32278ccf915d098e231f35a84b1a72122775497d8 # shrinks to suffix = "", poe2 = false

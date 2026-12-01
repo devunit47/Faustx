@@ -26,5 +26,20 @@ proptest! {
                 prop_assert!(!is_official_dictionary_url(&url));
             }
         }
+        // Use real dictionary routes so host checks cannot pass only because the
+        // randomly generated path never names a dictionary endpoint.
+        for host in ["www.pathofexile.com", "jp.pathofexile.com"] {
+            for api in ["trade", "trade2"] {
+                for endpoint in ["items", "stats", "static"] {
+                    let path = format!("api/{api}/data/{endpoint}");
+                    let url = format!("https://{host}/{path}");
+                    prop_assert!(is_official_dictionary_url(&url));
+                    for fake in [format!("{host}.{suffix}"), format!("{host}@{suffix}.com"), format!("{suffix}{host}")] {
+                        let url = format!("https://{fake}/{path}");
+                        prop_assert!(!is_official_dictionary_url(&url));
+                    }
+                }
+            }
+        }
     }
 }

@@ -8,13 +8,13 @@ proptest! {
         let mut cache = ResponseCache::default();
         let mut model = VecDeque::<(u8, bool, Duration, String)>::new();
         let mut now = Duration::ZERO;
-        for (id, advance, payload) in operations {
+        for (sequence, (id, advance, payload)) in operations.into_iter().enumerate() {
             if advance_time { now += Duration::from_secs(advance); }
             model.retain(|(_, _, stored, _)| now.checked_sub(*stored).unwrap() < CACHE_TTL);
             let key = || CacheKey { url: format!("/{id}"), payload: payload.then(|| "query".into()) };
             let expected = model.iter().find(|(old, body, _, _)| *old == id && *body == payload);
             prop_assert_eq!(cache.get(&key(), now).map(AsRef::as_ref), expected.map(|(_, _, _, body)| body.as_str()));
-            let body = format!("{id}@{}", now.as_secs());
+            let body = format!("{id}#{sequence}@{}", now.as_secs());
             cache.insert(key(), body.clone().into(), now);
             model.retain(|(old, old_payload, _, _)| *old != id || *old_payload != payload);
             model.push_back((id, payload, now, body));

@@ -4,7 +4,7 @@
   "half_codebase_target_lines": 33064,
   "half_codebase_target_met": false,
   "all_historical_bugs_covered": false,
-  "scope": "HEAD から到達可能な履歴の件名・本文に fix / 修正 / regression が含まれる非マージコミット 21 件を候補として整理。機能追加コミット内の全修正を網羅した監査ではない。property_tests は記載した性質の検証であり、コミット全体の保証ではない。",
+  "scope": "baseline_commit から到達可能な履歴の件名・本文に fix / 修正 / regression が含まれる非マージコミット 21 件を候補として整理。機能追加コミット内の全修正を網羅した監査ではない。property_tests は記載した性質の検証であり、コミット全体の保証ではない。",
   "run": "cargo test --workspace prop_",
   "failure_seeds": "crates/*/proptest-regressions/ は無視しない。失敗時は最小入力と原因を確認し、修正とともにシードを保存する。",
   "candidates": [
@@ -36,7 +36,7 @@
     {
       "commit": "5974b02",
       "property_tests": ["prop_stale_completions_leave_current_request_untouched"],
-      "remaining": "現行の単一リクエスト制約内で古い完了通知を再送。実ネットワークのタイミングを網羅する保証ではない。"
+      "remaining": "現行の単一リクエスト制約内で、ゲーム切替後の同一 ID の成功・失敗応答と、新リクエスト開始後の旧 ID の再送を検証。実ネットワークのタイミングを網羅する保証ではない。"
     },
     {
       "commit": "ca08c75",

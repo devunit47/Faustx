@@ -22,6 +22,12 @@ fn game(poe2: bool) -> GameVersion {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/integration/properties.txt")
+        ))),
+        ..ProptestConfig::default()
+    })]
     // 30efe21, aa5089f: selecting any ambiguous match keeps all alternatives in one OR group.
     #[test]
     fn prop_ambiguous_mod_ids_are_order_independent(

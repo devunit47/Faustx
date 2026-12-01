@@ -17,7 +17,21 @@ fn data(items: &str) -> TradeData<'_> {
     }
 }
 
+fn snapshot(sections: [&str; 3]) -> TradeData<'_> {
+    TradeData {
+        items: sections[0],
+        stats: sections[1],
+        static_data: sections[2],
+    }
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/integration/properties.txt")
+        ))),
+        ..ProptestConfig::default()
+    })]
     // 41f2a03: labels may change, but official numeric selectors and stable IDs may not.
     #[test]
     fn prop_numeric_labels_keep_identity(number in 1_u32..1_000_000, suffix in "[a-z]{1,20}", poe2 in any::<bool>()) {
@@ -77,14 +91,28 @@ proptest! {
     }
 
     #[test]
-    fn prop_failed_catalog_import_is_atomic(suffix in ".{0,40}", broken_section in 0..3_usize) {
-        let mut catalog = Catalog::builtin_seed();
-        let before = catalog.clone();
+    fn prop_failed_catalog_import_is_atomic(suffix in ".{0,40}", poe2 in any::<bool>()) {
+        let game = if poe2 { GameVersion::Poe2 } else { GameVersion::Poe1 };
+        let before = Catalog::builtin_seed();
+        let valid = [
+            json!({"result":[{"id":"gem","entries":[{"id":"atomic-item","type":format!("New gem {suffix}")}]}]}).to_string(),
+            json!({"result":[{"id":"explicit","entries":[{"id":"explicit.atomic","text":format!("# new stat {suffix}"),"type":"explicit"}]}]}).to_string(),
+            json!({"result":[{"id":"Currency","entries":[{"id":"atomic-currency","text":format!("New currency {suffix}")}]}]}).to_string(),
+        ];
+        // All three valid sections must actually change the catalog; empty input cannot
+        // expose a merge that commits early sections before a later parse error.
+        let mut imported = before.clone();
+        imported.merge_trade_data(game, snapshot(valid.each_ref().map(String::as_str)), snapshot(valid.each_ref().map(String::as_str))).unwrap();
+        prop_assert_ne!(&imported.items, &before.items);
+        prop_assert_ne!(&imported.stats, &before.stats);
+        prop_assert_ne!(&imported.currencies, &before.currencies);
         let malformed = format!("{{broken {suffix}");
-        let mut sections = [EMPTY; 3];
-        sections[broken_section] = &malformed;
-        let broken = TradeData { items: sections[0], stats: sections[1], static_data: sections[2] };
-        prop_assert!(catalog.merge_trade_data(GameVersion::Poe1, data(EMPTY), broken).is_err());
-        prop_assert_eq!(catalog, before);
+        for broken_section in 0..6 {
+            let mut sections = [valid.each_ref().map(String::as_str); 2];
+            sections[broken_section / 3][broken_section % 3] = &malformed;
+            let mut catalog = before.clone();
+            prop_assert!(catalog.merge_trade_data(game, snapshot(sections[0]), snapshot(sections[1])).is_err());
+            prop_assert_eq!(&catalog, &before);
+        }
     }
 }

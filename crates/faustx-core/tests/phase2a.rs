@@ -135,6 +135,12 @@ fn saved_trade_migration_partitions_folders_and_preserves_backup() {
 }
 
 proptest::proptest! {
+#![proptest_config(proptest::test_runner::Config {
+    failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/integration/phase2a.txt")
+    ))),
+    ..proptest::test_runner::Config::default()
+})]
 #[test]
 fn prop_saved_trade_migration_resumes_without_replacing_the_written_game(one_count in 1..8, two_count in 1..8) {
     use faustx_core::{LEGACY_SAVED_TRADES_FILE, saved_trades_file_name};

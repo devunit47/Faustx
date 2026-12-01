@@ -206,6 +206,12 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
 
 #[cfg(windows)]
 proptest::proptest! {
+#![proptest_config(proptest::test_runner::Config {
+    failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/integration/phase3a.txt")
+    ))),
+    ..proptest::test_runner::Config::default()
+})]
 #[test]
 fn prop_tailer_detects_replacement_with_the_same_timestamp_and_old_anchor(length in 4097_usize..16384, changed in 1_usize..4096) {
     use std::{
@@ -254,6 +260,12 @@ fn prop_tailer_detects_replacement_with_the_same_timestamp_and_old_anchor(length
 }
 
 proptest::proptest! {
+#![proptest_config(proptest::test_runner::Config {
+    failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/integration/phase3a.txt")
+    ))),
+    ..proptest::test_runner::Config::default()
+})]
 #[test]
 fn prop_tailer_detects_truncate_and_regrowth_between_polls(length in 4097_usize..16384, changed in 1_usize..4096) {
     let nonce = SystemTime::now()

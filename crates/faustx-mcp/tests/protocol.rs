@@ -15,6 +15,12 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/proptest-regressions/integration/protocol.txt")
+        ))),
+        ..ProptestConfig::default()
+    })]
     // 0332f62: IDs are echoed exactly, notifications stay silent, invalid params do not dispatch.
     #[test]
     fn prop_rpc_ids_notifications_and_invalid_params(

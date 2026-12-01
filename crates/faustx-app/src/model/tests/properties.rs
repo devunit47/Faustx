@@ -2,7 +2,20 @@ use faustx_core::{GameVersion, Locale};
 use proptest::prelude::*;
 
 use super::{ITEM, empty_result, ready_model};
-use crate::worker::{Event, Job, JobError, Output, PricesOutput};
+use crate::worker::{Event, Job, JobError, Output, PricesOutput, Search};
+
+fn reply(search: &Search, success: bool) -> Result<Output, JobError> {
+    if success {
+        Ok(Output::Prices(Box::new(PricesOutput {
+            search: search.clone(),
+            prices: empty_result(),
+            history: vec![],
+            history_warning: None,
+        })))
+    } else {
+        Err(JobError::Detail("stale failure".into()))
+    }
+}
 
 proptest! {
     // 5974b02: completion order and content cannot make old requests replace a new search.
@@ -11,14 +24,20 @@ proptest! {
         requests in 2_usize..12, replies in prop::collection::vec((any::<usize>(), any::<bool>()), 1..30),
     ) {
         let (mut model, jobs) = ready_model();
-        let mut pending: Vec<(crate::worker::Search, u64)> = Vec::new();
+        let mut pending: Vec<(Search, u64)> = Vec::new();
         for index in 0..requests {
             let game = if index % 2 == 0 { GameVersion::Poe1 } else { GameVersion::Poe2 };
             model.switch_game(game);
             // Only one job can run at a time. Retire it before starting the next one,
             // then replay its delayed/duplicate replies while the newest job is active.
-            if let Some((_, id)) = pending.last() {
-                model.receive(Event::TradeComplete(*id, Err(JobError::Detail("retired".into()))));
+            if let Some((search, id)) = pending.last() {
+                // A changed game invalidates the result even while its ID still
+                // matches the in-flight request. Check this before duplicate IDs.
+                let switched_status = model.status.clone();
+                model.receive(Event::TradeComplete(*id, reply(search, replies[index % replies.len()].1)));
+                prop_assert!(!model.busy);
+                prop_assert!(model.prices.is_none());
+                prop_assert!(model.status == switched_status);
             }
             model.parse_clipboard(ITEM.into(), Some(game), false);
             model.search_prices();
@@ -29,10 +48,7 @@ proptest! {
         let status = model.status.clone();
         for (index, success) in replies {
             let (search, id) = &pending[index % pending.len()];
-            let result = if success {
-                Ok(Output::Prices(Box::new(PricesOutput { search: search.clone(), prices: empty_result(), history: vec![], history_warning: None })))
-            } else { Err(JobError::Detail("stale failure".into())) };
-            model.receive(Event::TradeComplete(*id, result));
+            model.receive(Event::TradeComplete(*id, reply(search, success)));
             prop_assert!(model.busy);
             prop_assert!(model.prices.is_none());
             prop_assert!(model.status == status);
