@@ -1,0 +1,242 @@
+use std::collections::{BTreeSet, HashMap};
+
+use faustx_core::GameVersion;
+
+use super::ready_model;
+use crate::{
+    model::{PendingResult, WatchPairError},
+    settings::{Settings, game_key},
+    worker::{Event, Job, Output},
+};
+
+#[test]
+fn watched_currency_pairs_save_immediately_and_stay_separate_per_game() -> std::io::Result<()> {
+    use crate::settings::{MajorCurrency, WatchedCurrencyRate};
+
+    let directory = crate::settings::tests::TestDirectory::new()?;
+    let (mut model, jobs) = ready_model();
+    model.data_dir = Some(directory.0.clone());
+    let pair = WatchedCurrencyRate {
+        from_id: "divine".into(),
+        to: MajorCurrency::Base,
+    };
+    assert_eq!(
+        model.add_watched_rate(WatchedCurrencyRate {
+            from_id: "chaos".into(),
+            to: MajorCurrency::Base
+        }),
+        Err(WatchPairError::SameCurrency)
+    );
+    assert_eq!(
+        model.add_watched_rate(WatchedCurrencyRate {
+            from_id: "divine".into(),
+            to: MajorCurrency::Divine
+        }),
+        Err(WatchPairError::SameCurrency)
+    );
+    assert_eq!(model.add_watched_rate(pair.clone()), Ok(()));
+    assert_eq!(
+        model.add_watched_rate(pair.clone()),
+        Err(WatchPairError::Duplicate)
+    );
+    assert!(
+        matches!(jobs.try_recv(), Ok(Job::WatchedRates { market, currency_ids, force_sync: false })
+            if market.game == GameVersion::Poe1 && currency_ids == ["divine".into()].into())
+    );
+    assert_eq!(
+        Settings::load(Some(&directory.0)).0.watched_currency_rates["poe1"].as_slice(),
+        std::slice::from_ref(&pair)
+    );
+
+    let poe1 = model.market.clone();
+    model.switch_game(GameVersion::Poe2);
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::Catalog(GameVersion::Poe2))
+    ));
+    assert!(model.watched_rates().is_empty());
+    assert_eq!(
+        model.add_watched_rate(WatchedCurrencyRate {
+            from_id: "exalted".into(),
+            to: MajorCurrency::Base
+        }),
+        Err(WatchPairError::SameCurrency)
+    );
+    assert_eq!(model.add_watched_rate(pair.clone()), Ok(()));
+    model.receive(Event::Complete(Ok(Output::WatchedRates(
+        crate::worker::WatchedRatesOutput {
+            market: poe1,
+            prices: HashMap::new(),
+            trends: HashMap::new(),
+            latest_hour: None,
+            observed_leagues: BTreeSet::new(),
+        },
+    ))));
+    assert!(
+        matches!(jobs.try_recv(), Ok(Job::WatchedRates { market, .. }) if market.game == GameVersion::Poe2)
+    );
+    model.remove_watched_rate(&pair);
+    assert!(model.watched_rates().is_empty());
+    let (saved, warning) = Settings::load(Some(&directory.0));
+    assert_eq!(warning, None);
+    assert_eq!(saved.watched_currency_rates.len(), 1);
+    assert_eq!(
+        saved.watched_currency_rates["poe1"].as_slice(),
+        std::slice::from_ref(&pair)
+    );
+    model.switch_game(GameVersion::Poe1);
+    assert_eq!(model.watched_rates(), &[pair]);
+    Ok(())
+}
+
+#[test]
+fn market_changes_clear_watched_rates_and_ignore_an_old_result_on_return() {
+    use crate::settings::{MajorCurrency, WatchedCurrencyRate};
+    use crate::worker::WatchedRatesOutput;
+    use faustx_core::exchange::DIVINE_METADATA;
+
+    let (mut model, jobs) = ready_model();
+    let market = model.market.clone();
+    model.update_leagues(market.game, ["Current".into()]);
+    let price = faustx_core::ReferencePrice {
+        name: "Divine Orb".into(),
+        source: faustx_core::ReferenceSource::OfficialExchange,
+        fetched_at_unix_secs: Some(3_600),
+        base_amount: 120.0,
+        base_currency: "Chaos Orb".into(),
+        divine_amount: Some(1.0),
+        change_7d_percent: None,
+        listing_count: None,
+        icon_url: None,
+        trend_currency: None,
+        sparkline_7d: Vec::new(),
+        related: Vec::new(),
+    };
+    let trend = faustx_core::exchange::PriceTrend {
+        currency_id: DIVINE_METADATA.into(),
+        quote_currency: MajorCurrency::Base.metadata_id(market.game).into(),
+        points: Vec::new(),
+        min_price: 120.0,
+        max_price: 120.0,
+        latest_price: 120.0,
+        change_percent: None,
+    };
+    let output = || {
+        Event::Complete(Ok(Output::WatchedRates(WatchedRatesOutput {
+            market: market.clone(),
+            prices: HashMap::from([("divine".into(), price.clone())]),
+            trends: HashMap::from([("divine".into(), trend.clone())]),
+            latest_hour: Some(3600),
+            observed_leagues: BTreeSet::new(),
+        })))
+    };
+    model.set_currency_rates_visible(true);
+    model
+        .add_watched_rate(WatchedCurrencyRate {
+            from_id: "divine".into(),
+            to: MajorCurrency::Base,
+        })
+        .unwrap();
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::WatchedRates {
+            force_sync: false,
+            ..
+        })
+    ));
+    model.receive(output());
+    assert_eq!(model.watched_rate_price("divine"), Some(&price));
+    assert_eq!(model.watched_rate_trend("divine"), Some(&trend));
+    assert_eq!(model.watched_rates_latest_hour(), Some(3600));
+
+    model.refresh_watched_rates();
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::WatchedRates {
+            force_sync: true,
+            ..
+        })
+    ));
+    model.select_league("Current".into());
+    assert!(model.watched_rate_price("divine").is_none());
+    assert!(model.watched_rate_trend("divine").is_none());
+    assert_eq!(model.watched_rates_latest_hour(), None);
+    model.select_league(market.league.clone());
+    model.receive(output());
+    assert!(model.watched_rate_price("divine").is_none());
+    assert!(model.watched_rate_trend("divine").is_none());
+    assert!(
+        matches!(jobs.try_recv(), Ok(Job::WatchedRates { market: requested, force_sync: false, .. })
+            if requested == market)
+    );
+    model.receive(output());
+    assert_eq!(model.watched_rate_price("divine"), Some(&price));
+    assert_eq!(model.watched_rate_trend("divine"), Some(&trend));
+    model.switch_game(GameVersion::Poe2);
+    assert!(model.watched_rate_trend("divine").is_none());
+    assert_eq!(model.watched_rates_latest_hour(), None);
+}
+
+#[test]
+fn watched_trends_survive_one_pair_removal_and_clear_after_the_last_pair() {
+    use crate::settings::{MajorCurrency, WatchedCurrencyRate};
+    use crate::worker::WatchedRatesOutput;
+    use faustx_core::exchange::PriceTrend;
+
+    let (mut model, _) = ready_model();
+    let pair = WatchedCurrencyRate {
+        from_id: "mirror".into(),
+        to: MajorCurrency::Base,
+    };
+    let mirror_divine = WatchedCurrencyRate {
+        to: MajorCurrency::Divine,
+        ..pair.clone()
+    };
+    let chaos_divine = WatchedCurrencyRate {
+        from_id: "chaos".into(),
+        to: MajorCurrency::Divine,
+    };
+    let market = model.market.clone();
+    model.settings.watched_currency_rates.insert(
+        game_key(market.game).into(),
+        vec![pair.clone(), mirror_divine.clone(), chaos_divine.clone()],
+    );
+    let output = || WatchedRatesOutput {
+        market: market.clone(),
+        prices: HashMap::new(),
+        trends: ["mirror", "divine"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id.into(),
+                    PriceTrend {
+                        currency_id: id.into(),
+                        quote_currency: "Chaos Orb".into(),
+                        points: Vec::new(),
+                        min_price: 1.0,
+                        max_price: 1.0,
+                        latest_price: 1.0,
+                        change_percent: None,
+                    },
+                )
+            })
+            .collect(),
+        latest_hour: Some(3600),
+        observed_leagues: BTreeSet::new(),
+    };
+    model.pending_result = Some(PendingResult::WatchedRates);
+    model.apply_watched_rates(output());
+    model.remove_watched_rate(&pair);
+    assert!(model.watched_rate_trend("mirror").is_some());
+    model.remove_watched_rate(&mirror_divine);
+    assert!(model.watched_rate_trend("mirror").is_none());
+    assert!(model.watched_rate_trend("divine").is_some());
+    model.pending_result = Some(PendingResult::WatchedRates);
+    model.apply_watched_rates(output());
+    assert!(model.watched_rate_trend("mirror").is_none());
+    model.pending_result = Some(PendingResult::WatchedRates);
+    model.remove_watched_rate(&chaos_divine);
+    model.apply_watched_rates(output());
+    assert!(model.watched_rate_trend("divine").is_none());
+    assert_eq!(model.watched_rates_latest_hour(), None);
+}

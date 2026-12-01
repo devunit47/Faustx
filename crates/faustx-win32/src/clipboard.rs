@@ -1,7 +1,6 @@
 use std::{
     io,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -23,12 +22,9 @@ use windows::Win32::{
         },
     },
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetWindowThreadProcessId, HWND_MESSAGE, WINDOW_EX_STYLE,
-        WINDOW_STYLE,
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
     },
 };
-
-static OWN_CLIPBOARD_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 #[must_use]
 #[allow(unsafe_code)]
@@ -129,45 +125,6 @@ pub fn read_clipboard_text() -> Result<Option<String>, Box<dyn std::error::Error
         .transpose()?)
 }
 
-/// Reads a newer external clipboard revision. A busy clipboard can be retried with
-/// the same previous sequence. An observed revision without readable external text
-/// is returned with no text, so it does not trigger repeated reads.
-#[must_use]
-pub fn read_changed_external_clipboard_text(previous: u32) -> Option<(u32, Option<String>)> {
-    let clipboard = Clipboard::open(None).ok()?;
-    let sequence = clipboard_sequence_number();
-    if sequence == 0 || sequence == previous {
-        return None;
-    }
-    if sequence == OWN_CLIPBOARD_SEQUENCE.load(Ordering::Relaxed) || clipboard_owned_by_process() {
-        return Some((sequence, None));
-    }
-    let text = clipboard
-        .unicode_text()
-        .ok()
-        .flatten()
-        .and_then(|text| text.read().ok());
-    // Delayed rendering may advance the sequence while getting the text.
-    Some((clipboard_sequence_number(), text))
-}
-
-#[allow(unsafe_code)]
-fn clipboard_owned_by_process() -> bool {
-    // SAFETY: GetClipboardOwner does not take any arguments.
-    let Ok(owner) = (unsafe { GetClipboardOwner() }) else {
-        return false;
-    };
-    let mut process = 0;
-    // SAFETY: Win32 writes at most one process ID to this local variable.
-    unsafe { GetWindowThreadProcessId(owner, Some(&raw mut process)) };
-    process == std::process::id()
-}
-
-fn record_own_clipboard_write() {
-    // Call while the clipboard is still open so this sequence belongs to our write.
-    OWN_CLIPBOARD_SEQUENCE.store(clipboard_sequence_number(), Ordering::Relaxed);
-}
-
 struct ClipboardOwner(HWND);
 
 impl ClipboardOwner {
@@ -234,9 +191,7 @@ impl ClipboardMemory {
         unsafe {
             EmptyClipboard()?;
         }
-        let result = self.publish_text(clipboard);
-        record_own_clipboard_write();
-        result
+        self.publish_text(clipboard)
     }
 
     #[allow(unsafe_code)]
@@ -305,7 +260,6 @@ impl TemporaryClipboard {
             drop(clipboard);
             return Err(convert(restored));
         }
-        record_own_clipboard_write();
         Ok(temporary)
     }
 
@@ -343,7 +297,6 @@ impl TemporaryClipboard {
                 result = Err(error);
             }
         }
-        record_own_clipboard_write();
         result
     }
 }

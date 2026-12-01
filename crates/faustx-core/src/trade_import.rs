@@ -23,7 +23,7 @@ pub struct ImportedTrade {
 }
 
 const INVALID_URL: &str = "公式 Trade URL を貼り付けてください / Paste an official Trade URL.";
-const MISSING_QUERY: &str = "検索 ID だけでは条件を取得できません。公式サイトで検索条件を開き、表示された URL をそのままコピーするか、検索 JSON を貼り付けてください / A search ID alone has no criteria. Open the search filters on the official site and copy the URL as shown, or paste search JSON.";
+const MISSING_QUERY: &str = "検索 ID だけでは条件を取得できません。PoB などが生成する ?q= 付き URL、または検索 JSON を貼り付けてください / A search ID alone has no criteria. Paste a URL with ?q= from a tool such as PoB, or paste the search JSON.";
 const INVALID_JSON: &str = "公式検索 JSON が無効です / Invalid official search JSON.";
 const INPUT_TOO_LARGE: &str = "検索 JSON が 1 MiB を超えています / Search JSON exceeds 1 MiB.";
 const EMPTY_INPUT: &str = "入力が空です / The input is empty.";
@@ -188,16 +188,6 @@ fn has_filter_value(value: &Value) -> bool {
                 _ => has_filter_value(value),
             })
         })
-}
-
-/// Recognizes a standalone official search URL and reports whether it includes search criteria.
-#[must_use]
-pub fn official_trade_url_has_query(input: &str) -> Option<bool> {
-    let input = input.trim().trim_start_matches('\u{feff}').trim_start();
-    if input.contains(char::is_whitespace) {
-        return None;
-    }
-    url_parts(input).ok().map(|(_, _, query)| query.is_some())
 }
 
 fn parse_url(input: &str) -> Result<(GameVersion, String, String), &'static str> {
@@ -401,7 +391,6 @@ mod tests {
     fn imports_official_compressed_covens_search() {
         let catalog = Catalog::builtin_seed();
         let url = format!("https://jp.pathofexile.com/trade/search/Covens/{COVENS_SEGMENT}");
-        assert_eq!(official_trade_url_has_query(&url), Some(true));
         let imported = parse_trade_import(&url, GameVersion::Poe2, Locale::Ja, &catalog).unwrap();
         assert_eq!(imported.query.game, GameVersion::Poe1);
         assert_eq!(imported.league.as_deref(), Some("Covens"));
@@ -435,7 +424,6 @@ mod tests {
                 let url = format!(
                     "https://www.pathofexile.com/trade2/search/{realm}League%20%2B/{segment}"
                 );
-                assert_eq!(official_trade_url_has_query(&url), Some(true));
                 let imported =
                     parse_trade_import(&url, GameVersion::Poe1, Locale::En, &catalog).unwrap();
                 assert_eq!(imported.query.game, GameVersion::Poe2);
@@ -474,43 +462,6 @@ mod tests {
         assert!(parse(&compress(&body)).is_ok());
         body.push(b' ');
         assert_eq!(parse(&compress(&body)), Err(INVALID_JSON));
-    }
-
-    #[test]
-    fn recognizes_only_standalone_supported_search_urls() {
-        for (input, expected) in [
-            (
-                " https://www.pathofexile.com/trade/search/Standard?q=%7B%7D ",
-                Some(true),
-            ),
-            (
-                "https://jp.pathofexile.com/trade2/search/poe2/Standard/abc",
-                Some(false),
-            ),
-            (
-                "https://www.pathofexile.com/trade2/search/Standard?q=%7B%7D",
-                Some(true),
-            ),
-            (
-                "https://jp.pathofexile.com/trade/search/Standard/abc#?q=%7B%7D",
-                Some(false),
-            ),
-            (
-                "https://www.pathofexile.com.example/trade/search/Standard",
-                None,
-            ),
-            ("https://poe.game.qq.com/trade/search/Standard", None),
-            ("https://www.pathofexile.com/trade/exchange/Standard", None),
-            (
-                "https://www.pathofexile.com/trade/search/Standard/abc\nnotes",
-                None,
-            ),
-            ("Item Class: Rings\nRarity: Rare\nStorm Coil", None),
-            ("copied text", None),
-            ("{\"query\":{}}", None),
-        ] {
-            assert_eq!(official_trade_url_has_query(input), expected, "{input}");
-        }
     }
 
     #[test]

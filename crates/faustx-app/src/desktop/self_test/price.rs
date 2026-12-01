@@ -1,0 +1,271 @@
+use std::time::{Duration, Instant};
+
+use faustx_win32::{Command, OverlayWindow, Resident};
+use gpui_kit::{
+    AsyncApp, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
+};
+
+use crate::{
+    model::{ModBounds, ModRow},
+    overlay::Overlay,
+    settings::{PriceWindowHeight, PriceWindowSizePreset},
+};
+
+use super::{Desktop, OpenOverlay, Surface, viewport_matches};
+
+pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
+    let loaded = desktop.model.update(cx, |model, cx| {
+        model.dictionary = Some(faustx_core::CoreService::default().dictionary());
+        let item = "Item Class: Bows\nRarity: Rare\nStorm Volley\nSpine Bow\n--------\nPhysical Damage: 100-200\nAttacks per Second: 1.5\n--------\nSockets: W-W-W-W-W W\n--------\nItem Level: 84\n--------\nMemory Strands: 78\n--------\n+80 to maximum Life";
+        model.load_manual_clipboard(Ok(Some(item.to_owned())));
+        cx.notify();
+        model.item.as_ref().is_some_and(|selection| {
+            let query = selection.query();
+            query.equipment.dps.min.is_some()
+                && query.stats.iter().any(|stat| stat.stat_id == "pseudo.pseudo_total_life")
+        })
+    });
+    desktop.show(Surface::Price, None, false, Some(true), cx);
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let native = open.native;
+    let size_ok = viewport_matches(
+        open,
+        PriceWindowSizePreset::default().size(PriceWindowHeight::Standard),
+        cx,
+    );
+    let style_ok = native.is_visible_borderless_topmost();
+    let inputs_ok = loaded
+        && open
+            .window
+            .update(cx, |_, window, cx| {
+                open.view
+                    .update(cx, |view, cx| view.self_test_edit_price_inputs(window, cx))
+            })
+            .unwrap_or(false)
+        && cx.update(|cx| {
+            desktop.model.read(cx).item.as_ref().is_some_and(|item| {
+                let query = item.query();
+                query.min_item_level == Some(83)
+                    && query.min_memory_strands == Some(56)
+                    && query.price_range.min == Some(1.5)
+                    && query.price_range.max == Some(12.5)
+                    && query.equipment.min_sockets == Some(5)
+                    && query.equipment.min_links == Some(4)
+                    && query.equipment.dps.min == Some(190.)
+                    && query.equipment.dps.max == Some(240.)
+                    && item.bounds(ModRow::Modifier(0))
+                        == ModBounds {
+                            min: Some(70.),
+                            max: Some(90.),
+                        }
+            })
+        });
+    let roll_ok = verify_roll_slider(desktop, cx).await;
+    let listing_hover_ok = verify_listing_hover_presets(desktop, cx).await;
+    let pin_ok = verify_price_watch(desktop, native, cx).await;
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    let destroyed = !native.exists();
+    let main_preserved = desktop
+        .open(Surface::Main)
+        .is_some_and(|main| main.native.exists());
+    println!(
+        "price HWND size: {size_ok}, borderless/topmost: {style_ok}, pin state: {pin_ok}, inline bounds and minimums: {inputs_ok}, destroyed: {destroyed}, main preserved: {main_preserved}"
+    );
+    size_ok
+        && style_ok
+        && pin_ok
+        && inputs_ok
+        && roll_ok
+        && listing_hover_ok
+        && destroyed
+        && main_preserved
+}
+
+async fn verify_roll_slider(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    const ITEM: &str =
+        include_str!("../../../../faustx-core/tests/fixtures/highwayman_ring_ja.txt");
+    const CATALOG: &[u8] =
+        include_bytes!("../../../../faustx-core/tests/fixtures/duplicate_mod_catalog.json");
+    let Ok(catalog) = faustx_data::Catalog::read_json(CATALOG) else {
+        return false;
+    };
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let index = desktop.model.update(cx, |model, cx| {
+        model.dictionary = Some(faustx_core::CoreService::new(catalog).dictionary());
+        model.locale = faustx_data::Locale::Ja;
+        model.load_manual_clipboard(Ok(Some(ITEM.to_owned())));
+        cx.notify();
+        model
+            .item
+            .as_ref()?
+            .item
+            .modifiers
+            .iter()
+            .position(|modifier| modifier.stat_id.as_deref() == Some("explicit.stat_2250533757"))
+    });
+    let Some(index) = index else {
+        println!("price roll fixture did not match");
+        return false;
+    };
+    let mut layouts_ok = true;
+    for preset in PriceWindowSizePreset::ALL {
+        for height in PriceWindowHeight::ALL {
+            open.view
+                .update(cx, |view, cx| view.start_roll_layout_check(index, cx));
+            desktop.model.update(cx, |model, cx| {
+                model.settings.price_window_size = Some(preset);
+                model.settings.price_window_height = height;
+                cx.notify();
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let size_ok = viewport_matches(open, preset.size(height), cx);
+            let unclipped = cx.update(|cx| open.view.read(cx).checked_roll_layout().is_some());
+            println!("price {preset:?}/{height:?}: viewport {size_ok}, roll layout {unclipped}");
+            layouts_ok &= size_ok && unclipped;
+        }
+    }
+    let interactions_ok = verify_roll_interaction(open, ModRow::Modifier(index), cx).await;
+    println!(
+        "Highwayman roll slider and unclipped heading/checkbox at all presets: {layouts_ok}, pointer and min input sync: {interactions_ok}"
+    );
+    layouts_ok && interactions_ok
+}
+
+async fn verify_listing_hover_presets(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let mut passed = true;
+    for preset in PriceWindowSizePreset::ALL {
+        desktop.model.update(cx, |model, cx| {
+            model.settings.price_window_size = Some(preset);
+            model.settings.price_window_height = PriceWindowHeight::Standard;
+            cx.notify();
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        passed &= viewport_matches(open, preset.size(PriceWindowHeight::Standard), cx);
+        passed &= Overlay::verify_listing_hover(&open.view, open.window, preset, cx).await;
+    }
+    passed
+}
+
+async fn verify_roll_interaction(open: &OpenOverlay, row: ModRow, cx: &mut AsyncApp) -> bool {
+    let Some((track, _)) = cx.update(|cx| open.view.read(cx).checked_roll_layout()) else {
+        return false;
+    };
+    let position = |ratio| point(track.left() + track.size.width * ratio, track.center().y);
+    let dispatch = |event, cx: &mut AsyncApp| {
+        open.window
+            .update(cx, |_, window, cx| window.dispatch_event(event, cx))
+            .is_ok()
+    };
+    let down = |button, ratio, cx: &mut AsyncApp| {
+        dispatch(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position: position(ratio),
+                click_count: 1,
+                ..MouseDownEvent::default()
+            }),
+            cx,
+        )
+    };
+    let up = |button, ratio, cx: &mut AsyncApp| {
+        dispatch(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position: position(ratio),
+                click_count: 1,
+                ..MouseUpEvent::default()
+            }),
+            cx,
+        )
+    };
+    let min_is = |expected, cx: &mut AsyncApp| {
+        cx.update(|cx| {
+            open.view.update(cx, |view, cx| {
+                view.self_test_roll_min(row, cx).as_deref() == Some(expected)
+            })
+        })
+    };
+    let click = down(MouseButton::Left, 0.4, cx) && min_is("7", cx);
+    let drag = dispatch(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            pressed_button: Some(MouseButton::Left),
+            position: position(1.2),
+            ..MouseMoveEvent::default()
+        }),
+        cx,
+    ) && up(MouseButton::Left, 1.2, cx)
+        && min_is("10", cx);
+    let edit = open
+        .window
+        .update(cx, |_, window, cx| {
+            open.view.update(cx, |view, cx| {
+                view.self_test_edit_roll_min(row, "8", window, cx)
+            })
+        })
+        .unwrap_or(false);
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    let marker = cx.update(|cx| {
+        open.view
+            .read(cx)
+            .checked_roll_layout()
+            .is_some_and(|(_, min)| (min - 0.6).abs() < f64::EPSILON)
+    });
+    let reset =
+        down(MouseButton::Right, 0.4, cx) && up(MouseButton::Right, 0.4, cx) && min_is("5.4", cx);
+    println!(
+        "price roll click: {click}, drag outside: {drag}, input edit: {edit}, rendered marker: {marker}, reset: {reset}"
+    );
+    click && drag && edit && marker && reset
+}
+
+async fn verify_price_watch(
+    desktop: &mut Desktop,
+    native: OverlayWindow,
+    cx: &mut AsyncApp,
+) -> bool {
+    let initially_pinned = desktop.outside_click_target(cx).is_none()
+        && !desktop.resident.is_outside_click_watch_active();
+    desktop.handle(&Command::OutsideClick(native), cx);
+    desktop.handle(&Command::OverlayBlurred(native), cx);
+    let mut pin_ok = initially_pinned;
+    for pinned in [false, true, false] {
+        let Some(open) = desktop.open(Surface::Price) else {
+            return false;
+        };
+        open.view.update(cx, |view, cx| view.set_pinned(pinned, cx));
+        desktop.handle(&Command::SetPricePinned(native, pinned), cx);
+        pin_ok &= wait_for_price_watch(&desktop.resident, !pinned, cx).await;
+    }
+    desktop.handle(&Command::OutsideClick(native), cx);
+    let removed = wait_for_price_watch(&desktop.resident, false, cx).await;
+    println!("price mouse hook follows pin: {pin_ok}, removed after outside close: {removed}");
+    pin_ok && removed && desktop.open(Surface::Price).is_none()
+}
+
+async fn wait_for_price_watch(resident: &Resident, active: bool, cx: &AsyncApp) -> bool {
+    let start = Instant::now();
+    while resident.is_outside_click_watch_active() != active {
+        if start.elapsed() >= Duration::from_secs(1) {
+            return false;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    true
+}

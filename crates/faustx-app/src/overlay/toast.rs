@@ -8,7 +8,7 @@ use gpui_kit::{
     Context, Div, ElementId, Entity, InteractiveElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Task, Window,
     base::StyledExt,
-    component::{Disableable, Sizable, button::Button},
+    component::{Sizable, button::Button},
     div,
     prelude::FluentBuilder,
     rems, rgb,
@@ -19,9 +19,7 @@ use super::{
     workflow::{stash_view, whisper_price},
 };
 use crate::{
-    model::{
-        ClipboardTradeNotice, LiveNotice, Message, Model, PurchaseReply, PurchaseRow, WhisperRow,
-    },
+    model::{LiveNotice, Message, Model, PurchaseReply, PurchaseRow, WhisperRow},
     theme::{DEFAULT_FONT_SIZE, Palette, tint},
 };
 
@@ -29,7 +27,6 @@ const MAX_WHISPERS: usize = 3;
 const MAX_LIVE: usize = 2;
 const WHISPER_HEIGHT: u16 = 60;
 const LIVE_HEIGHT: u16 = 30;
-const COPIED_TRADE_HEIGHT: u16 = 86;
 const CARD_GAP: u16 = 4;
 const WIDTH: u16 = 360;
 
@@ -38,14 +35,13 @@ enum WhisperNotice<'a> {
     Reply(&'a PurchaseRow, &'a PurchaseReply),
 }
 
-pub fn height(whispers: usize, live: usize, copied_trade: bool, font_size: u8) -> u16 {
+pub fn height(whispers: usize, live: usize, font_size: u8) -> u16 {
     let whispers = u16::try_from(whispers.min(MAX_WHISPERS)).unwrap_or_default();
     let live = u16::try_from(live.min(MAX_LIVE)).unwrap_or_default();
     let base = 62
         + whispers * WHISPER_HEIGHT
         + live * LIVE_HEIGHT
-        + u16::from(copied_trade) * COPIED_TRADE_HEIGHT
-        + (whispers + live + u16::from(copied_trade)).saturating_sub(1) * CARD_GAP;
+        + (whispers + live).saturating_sub(1) * CARD_GAP;
     (base * u16::from(font_size)).div_ceil(u16::from(DEFAULT_FONT_SIZE))
 }
 
@@ -398,83 +394,6 @@ impl Toast {
                 },
             ))
     }
-
-    fn copied_trade(
-        id: u32,
-        notice: &ClipboardTradeNotice,
-        model: &Model,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = model.locale;
-        let (heading, detail) = copied_trade_text(notice, locale);
-        let offer = matches!(notice, ClipboardTradeNotice::Offer(_));
-        let color = palette.highlight;
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .h(rems(f32::from(COPIED_TRADE_HEIGHT) / 16.))
-            .flex_shrink_0()
-            .overflow_hidden()
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(tint(palette.border_strong, color, 52)))
-            .bg(rgb(tint(palette.panel, color, 10)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_semibold()
-                            .truncate()
-                            .child(heading),
-                    )
-                    .children(offer.then(|| {
-                        Self::button(
-                            cx,
-                            "toast-save-official",
-                            tr(locale, "保存", "Save"),
-                            move |toast, cx| {
-                                toast.model.update(cx, |model, cx| {
-                                    model.save_copied_trade(id);
-                                    cx.notify();
-                                });
-                            },
-                        )
-                        .disabled(!model.can_submit())
-                    }))
-                    .child(Self::button(
-                        cx,
-                        "toast-dismiss-official",
-                        tr(locale, "消去", "Dismiss"),
-                        move |toast, cx| {
-                            toast.model.update(cx, |model, cx| {
-                                model.dismiss_copied_trade_notice(id);
-                                cx.notify();
-                            });
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .line_height(rems(14. / 16.))
-                    .text_color(rgb(palette.text_soft))
-                    .when(
-                        matches!(
-                            notice,
-                            ClipboardTradeNotice::Offer(_) | ClipboardTradeNotice::AlreadySaved(_)
-                        ),
-                        Styled::truncate,
-                    )
-                    .child(detail.to_owned()),
-            )
-    }
 }
 
 impl Render for Toast {
@@ -492,10 +411,8 @@ impl Render for Toast {
             )
             .collect();
         notices.sort_unstable_by_key(|(id, _)| Reverse(*id));
-        let copied_trade = model.clipboard_trade.notice.as_ref();
         let count = notices.len()
             + workflow.toast_live_notices().count()
-            + usize::from(copied_trade.is_some())
             + usize::from(model.tray_guidance.is_some());
         div()
             .size_full()
@@ -524,11 +441,6 @@ impl Render for Toast {
                             super::section_body().child(message.text(model.locale).to_owned()),
                         )
                     }))
-                    .children(
-                        copied_trade.map(|(id, notice)| {
-                            Self::copied_trade(*id, notice, model, palette, cx)
-                        }),
-                    )
                     .children(notices.into_iter().take(MAX_WHISPERS).map(
                         |(_, notice)| match notice {
                             WhisperNotice::Incoming(row) => Self::whisper(row, model, palette, cx),
@@ -554,53 +466,11 @@ impl Render for Toast {
                         model
                             .crash_notice
                             .as_ref()
-                            .or_else(|| model.clipboard_trade.feedback())
                             .or(workflow.chat_feedback.as_ref())
                             .or(self.feedback.as_ref())
                             .map(|status| status.text(model.locale).to_owned()),
                     ),
             )
-    }
-}
-
-fn copied_trade_text(notice: &ClipboardTradeNotice, locale: Locale) -> (&'static str, &str) {
-    match notice {
-        ClipboardTradeNotice::Offer(search) => (
-            tr(locale, "公式検索を検出しました", "Official search detected"),
-            search.title.as_str(),
-        ),
-        ClipboardTradeNotice::AlreadySaved(title) => (
-            tr(
-                locale,
-                "公式検索は保存済みです",
-                "Official search already saved",
-            ),
-            title.as_str(),
-        ),
-        ClipboardTradeNotice::MissingQuery => (
-            tr(
-                locale,
-                "検索条件を取得できません",
-                "Search criteria unavailable",
-            ),
-            tr(
-                locale,
-                "検索 ID だけでは条件を取得できません。公式サイトで検索条件を開き、表示された URL をそのままコピーしてください。",
-                "A search ID alone has no criteria. Open the search filters on the official site and copy the URL as shown.",
-            ),
-        ),
-        ClipboardTradeNotice::InvalidQuery => (
-            tr(
-                locale,
-                "公式検索条件が無効です",
-                "Invalid official search criteria",
-            ),
-            tr(
-                locale,
-                "公式サイトで検索条件を開き、表示された URL をコピーし直してください。",
-                "Open the search filters on the official site and copy the URL again.",
-            ),
-        ),
     }
 }
 

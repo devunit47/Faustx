@@ -645,7 +645,10 @@ fn imports_official_search_to_selected_folder_and_preserves_advanced_query() -> 
             "name":"import_trade_url","arguments":{"input":"https://www.pathofexile.com/trade/search/Standard/id"}
         }),
     );
-    assert!(error.to_string().contains("copy the URL as shown"));
+    assert_eq!(error["result"]["isError"], true);
+    let error_text = error.to_string();
+    assert!(error_text.contains("?q="));
+    assert!(error_text.contains("search JSON"));
     assert_eq!(
         call(&mut server, "export_saved_trades", json!({}))["folders"][0]["bookmarks"],
         *bookmarks

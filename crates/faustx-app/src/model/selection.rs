@@ -1,0 +1,503 @@
+mod rolls;
+
+use faustx_core::{
+    AutoBoundMode, FracturedFilter, GameVersion, ItemRarity, Locale, ParsedItem, QueryOptions,
+    RangeFilter, SavedAppraisalQueryShape, StatKind, TradeQuery,
+};
+use faustx_data::CatalogView;
+
+use super::{
+    AppraisalPreset, MinimumFilter, ModBounds,
+    equipment::{EquipmentRow, equipment_rows},
+};
+use crate::settings::Settings;
+
+pub struct ItemSelection {
+    pub item: ParsedItem,
+    pub mods: Vec<bool>,
+    pub pseudos: Vec<bool>,
+    pub equipment: Vec<EquipmentRow>,
+    pub margin: u8,
+    pub options: QueryOptions,
+    pub scope_base: bool,
+    pub preset: AppraisalPreset,
+    pub influences: Vec<bool>,
+    pub price_currency: Option<String>,
+    pub price_range_texts: [String; 2],
+    pub conditions_collapsed: bool,
+    pub show_hidden_mods: bool,
+    pub(super) minimum_texts: [Option<String>; MinimumFilter::ALL.len()],
+    pub(super) mod_hidden: Vec<Option<HiddenModReason>>,
+    pub(super) mod_bounds: Vec<ModBounds>,
+    pub(super) pseudo_bounds: Vec<ModBounds>,
+    pub(super) mod_selection_source: ModSelectionSource,
+    pub(super) query_shape: Option<SavedAppraisalQueryShape>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModSelectionSource {
+    Initial,
+    Edited,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModRow {
+    Modifier(usize),
+    Pseudo(usize),
+    Equipment(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HiddenModReason {
+    UniqueFixed,
+    AggregatedByPseudo,
+    FlaskUtilityEnchant,
+    MapRoll,
+    ReflectedInEquipment,
+    RedundantMetric,
+}
+
+fn classify_modifiers(
+    item: &ParsedItem,
+    equipment: &[EquipmentRow],
+) -> Vec<Option<HiddenModReason>> {
+    let unique = item.rarity == ItemRarity::Unique;
+    let advanced = unique
+        && item.raw_text.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with('{') && line.ends_with('}')
+        });
+    let category = item.category.as_deref().unwrap_or_default();
+    let flask = category == "flask" || category.starts_with("flask.");
+    let map = matches!(category, "map" | "map.waystone");
+    let reflected = item.rarity == ItemRarity::Rare
+        && equipment.iter().any(|row| {
+            let family = if row.weapon { "weapon" } else { "armour" };
+            category == family
+                || category
+                    .split_once('.')
+                    .is_some_and(|(root, _)| root == family)
+        });
+    item.modifiers
+        .iter()
+        .map(|modifier| match modifier.kind {
+            StatKind::Explicit
+                if unique
+                    && modifier.auto_bound_mode() != AutoBoundMode::ExactMax
+                    && (modifier.values.is_empty()
+                        || (advanced
+                            && modifier.roll_min.is_none()
+                            && modifier.roll_max.is_none())) =>
+            {
+                Some(HiddenModReason::UniqueFixed)
+            }
+            StatKind::Explicit if map && !unique => Some(HiddenModReason::MapRoll),
+            StatKind::Explicit if reflected && modifier.is_local => {
+                Some(HiddenModReason::ReflectedInEquipment)
+            }
+            StatKind::Enchant if flask && is_flask_automation(&modifier.raw_text) => {
+                Some(HiddenModReason::FlaskUtilityEnchant)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_flask_automation(text: &str) -> bool {
+    if ["時に使用される", "効果終了時に再使用される"]
+        .iter()
+        .any(|pattern| text.contains(pattern))
+    {
+        return true;
+    }
+    let text = text.to_ascii_lowercase();
+    text.starts_with("used when ") || text.starts_with("reused at the end of this flask")
+}
+
+fn hide_aggregated_modifiers(
+    item: &ParsedItem,
+    catalog: Option<&dyn CatalogView>,
+    mod_hidden: &mut [Option<HiddenModReason>],
+) {
+    let Some(catalog) = catalog else { return };
+    for pseudo in &item.pseudos {
+        let pure_ids: &[&str] = match pseudo.stat_id.as_str() {
+            "pseudo.pseudo_total_elemental_resistance" => &[
+                "explicit.stat_3372524247",
+                "explicit.stat_4220027924",
+                "explicit.stat_1671376347",
+                "explicit.stat_2901986750",
+            ],
+            "pseudo.pseudo_total_chaos_resistance" => &["explicit.stat_2923486259"],
+            _ => continue,
+        };
+        let Some(rule) = catalog
+            .pseudo_rules()
+            .find(|rule| rule.game == item.game && rule.pseudo_stat_id == pseudo.stat_id)
+        else {
+            continue;
+        };
+        let mut contributors = item.modifiers.iter().enumerate().filter(|(_, modifier)| {
+            modifier
+                .pseudo_contribution_with(|id| rule.weight_for(id))
+                .is_some()
+        });
+        let (Some(first), Some(second)) = (contributors.next(), contributors.next()) else {
+            continue;
+        };
+        for (index, modifier) in [first, second].into_iter().chain(contributors) {
+            if modifier.kind == StatKind::Explicit
+                && modifier
+                    .stat_id
+                    .as_deref()
+                    .is_some_and(|id| pure_ids.contains(&id))
+            {
+                mod_hidden[index].get_or_insert(HiddenModReason::AggregatedByPseudo);
+            }
+        }
+    }
+}
+
+fn parse_minimum(text: &str) -> Result<Option<u32>, ()> {
+    match text.trim() {
+        "" => Ok(None),
+        digits if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+            digits.parse().map(Some).map_err(|_| ())
+        }
+        _ => Err(()),
+    }
+}
+
+pub(super) fn parse_bound(text: &str) -> Result<Option<f64>, std::num::ParseFloatError> {
+    let text = text.trim();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        text.parse().map(Some)
+    }
+}
+
+impl ItemSelection {
+    pub(super) fn new(item: ParsedItem, catalog: Option<&dyn CatalogView>) -> Self {
+        let equipment = equipment_rows(&item);
+        let mut mod_hidden = classify_modifiers(&item, &equipment);
+        hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
+        Self {
+            mods: vec![false; item.modifiers.len()],
+            pseudos: vec![false; item.pseudos.len()],
+            equipment,
+            margin: 10,
+            options: QueryOptions {
+                fractured: if item.flags.fractured {
+                    FracturedFilter::Yes
+                } else {
+                    FracturedFilter::Any
+                },
+                min_gem_level: item.gem_level(),
+                min_quality: item
+                    .quality
+                    .filter(|&quality| item.rarity == ItemRarity::Gem && quality > 0),
+                ..QueryOptions::default()
+            },
+            scope_base: true,
+            preset: AppraisalPreset::Finished,
+            influences: vec![false; item.flags.influences.len()],
+            price_currency: None,
+            price_range_texts: [String::new(), String::new()],
+            conditions_collapsed: false,
+            show_hidden_mods: false,
+            minimum_texts: MinimumFilter::ALL.map(|filter| filter.initial_text(&item)),
+            mod_hidden,
+            mod_bounds: vec![ModBounds::default(); item.modifiers.len()],
+            pseudo_bounds: vec![ModBounds::default(); item.pseudos.len()],
+            mod_selection_source: ModSelectionSource::Initial,
+            query_shape: None,
+            item,
+        }
+    }
+
+    pub(super) fn refresh_item(
+        &mut self,
+        item: ParsedItem,
+        catalog: Option<&dyn CatalogView>,
+        auto_select_key_mods: bool,
+    ) -> bool {
+        let mut equipment = equipment_rows(&item);
+        let mut mod_hidden = classify_modifiers(&item, &equipment);
+        hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
+        if item == self.item && mod_hidden == self.mod_hidden {
+            return false;
+        }
+        self.mod_hidden = mod_hidden;
+        if self.mod_selection_source == ModSelectionSource::Initial {
+            self.mods.clear();
+            self.mods.resize(item.modifiers.len(), false);
+            self.mod_bounds
+                .resize(item.modifiers.len(), ModBounds::default());
+            self.pseudos.clear();
+            self.pseudos.resize(item.pseudos.len(), false);
+            self.pseudo_bounds
+                .resize(item.pseudos.len(), ModBounds::default());
+            self.equipment = equipment;
+            self.item = item;
+            if auto_select_key_mods {
+                self.select_key_mods(catalog);
+            }
+            return true;
+        }
+        let mut previous = 0;
+        let mut mods = vec![false; item.modifiers.len()];
+        let mut mod_bounds = vec![ModBounds::default(); item.modifiers.len()];
+        for (index, modifier) in item.modifiers.iter().enumerate() {
+            if !modifier.is_matched() {
+                continue;
+            }
+            let ids = modifier.matched_stat_ids();
+            let Some(offset) = self.item.modifiers[previous..].iter().position(|old| {
+                old.kind == modifier.kind
+                    && old.raw_text == modifier.raw_text
+                    && old.matched_stat_ids().iter().any(|id| ids.contains(id))
+            }) else {
+                continue;
+            };
+            let old_index = previous + offset;
+            mods[index] = self.mods[old_index];
+            mod_bounds[index] = self.mod_bounds[old_index];
+            previous = old_index + 1;
+        }
+        let mut pseudos = vec![false; item.pseudos.len()];
+        let mut pseudo_bounds = vec![ModBounds::default(); item.pseudos.len()];
+        for (index, pseudo) in item.pseudos.iter().enumerate() {
+            if let Some(old_index) = self
+                .item
+                .pseudos
+                .iter()
+                .position(|old| old.stat_id == pseudo.stat_id)
+            {
+                pseudos[index] = self.pseudos[old_index];
+                pseudo_bounds[index] = self.pseudo_bounds[old_index];
+            }
+        }
+        self.mods = mods;
+        self.mod_bounds = mod_bounds;
+        self.pseudos = pseudos;
+        self.pseudo_bounds = pseudo_bounds;
+        for row in &mut equipment {
+            if let Some(old) = self.equipment.iter().find(|old| old.metric == row.metric) {
+                row.enabled = old.enabled;
+                row.bounds = old.bounds;
+            }
+        }
+        self.equipment = equipment;
+        self.item = item;
+        true
+    }
+
+    pub(super) fn restore_trade_filters(&mut self, settings: &Settings) {
+        self.options.status = settings.saved_trade_status;
+        self.price_currency = match (self.item.game, settings.saved_price_currency.as_deref()) {
+            (GameVersion::Poe1, Some("exalted_divine")) => Some("chaos_divine".into()),
+            (GameVersion::Poe2, Some("chaos_divine")) => Some("exalted_divine".into()),
+            (_, currency) => currency.map(str::to_owned),
+        };
+        self.options.listed_within = settings.saved_listed_within;
+        self.margin = settings.saved_mod_margin.min(100);
+    }
+
+    pub(super) fn save_trade_filters(&self, settings: &mut Settings) {
+        settings.saved_trade_status = self.options.status;
+        settings
+            .saved_price_currency
+            .clone_from(&self.price_currency);
+        settings.saved_listed_within = self.options.listed_within;
+        settings.saved_mod_margin = self.margin;
+    }
+    pub fn edit_price_range(&mut self, min: &str, max: &str) -> bool {
+        let [min_text, max_text] = &mut self.price_range_texts;
+        min.clone_into(min_text);
+        max.clone_into(max_text);
+        let Some(range) = self.parse_price_range() else {
+            return false;
+        };
+        self.options.price_range = range;
+        true
+    }
+
+    fn parse_price_range(&self) -> Option<RangeFilter> {
+        let [min, max] = &self.price_range_texts;
+        let min = parse_bound(min).ok()?;
+        let max = parse_bound(max).ok()?;
+        let range = RangeFilter { min, max };
+        range.is_valid_price().then_some(range)
+    }
+
+    pub fn invalid_price_range(&self) -> bool {
+        self.parse_price_range().is_none()
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = ModRow> + use<> {
+        (0..self.mods.len())
+            .map(ModRow::Modifier)
+            .chain((0..self.pseudos.len()).map(ModRow::Pseudo))
+            .chain((0..self.equipment.len()).map(ModRow::Equipment))
+    }
+
+    pub fn row_roll(&self, row: ModRow) -> (Option<f64>, bool) {
+        match row {
+            ModRow::Modifier(index) => {
+                let modifier = &self.item.modifiers[index];
+                (modifier.trade_value(), modifier.negated)
+            }
+            ModRow::Pseudo(index) => (
+                self.query_shape
+                    .is_none()
+                    .then_some(self.item.pseudos[index].value),
+                false,
+            ),
+            ModRow::Equipment(index) => (self.equipment[index].value, false),
+        }
+    }
+
+    pub fn minimum_text(&self, filter: MinimumFilter) -> Option<&str> {
+        self.minimum_texts[filter as usize].as_deref()
+    }
+
+    pub fn edit_minimum(&mut self, filter: MinimumFilter, text: &str) -> bool {
+        let Some(stored) = &mut self.minimum_texts[filter as usize] else {
+            return false;
+        };
+        text.clone_into(stored);
+        let Ok(minimum) = parse_minimum(text) else {
+            return false;
+        };
+        filter.set_minimum(&mut self.options, minimum);
+        true
+    }
+
+    pub fn set_minimum_enabled(&mut self, filter: MinimumFilter, enabled: bool) {
+        let value = self.minimum_text(filter).and_then(|text| {
+            parse_minimum(text)
+                .ok()
+                .flatten()
+                .or_else(|| filter.initial_text(&self.item)?.parse().ok())
+        });
+        filter.set_minimum(&mut self.options, value.filter(|_| enabled));
+    }
+
+    pub fn invalid_minimum(&self, filter: MinimumFilter) -> bool {
+        self.minimum_text(filter)
+            .is_some_and(|text| parse_minimum(text).is_err())
+    }
+
+    pub fn has_uncommitted_minimum(&self) -> bool {
+        MinimumFilter::ALL
+            .into_iter()
+            .any(|filter| self.invalid_minimum(filter))
+    }
+
+    pub fn hidden_reason(&self, row: ModRow) -> Option<HiddenModReason> {
+        match row {
+            ModRow::Modifier(index) => self.mod_hidden[index],
+            ModRow::Pseudo(_) => None,
+            ModRow::Equipment(index) => self.equipment[index].hidden,
+        }
+    }
+
+    pub fn row_selected(&self, row: ModRow) -> bool {
+        match row {
+            ModRow::Modifier(index) => self.mods[index],
+            ModRow::Pseudo(index) => self.pseudos[index],
+            ModRow::Equipment(index) => self.equipment[index].enabled,
+        }
+    }
+
+    pub fn is_row_visible(&self, row: ModRow) -> bool {
+        self.show_hidden_mods || self.row_selected(row) || self.hidden_reason(row).is_none()
+    }
+
+    // Count unchecked low-priority rows in either toggle state.
+    pub fn hidden_filter_count(&self) -> usize {
+        self.rows()
+            .filter(|&row| self.hidden_reason(row).is_some() && !self.row_selected(row))
+            .count()
+    }
+
+    fn is_visible_selectable(&self, row: ModRow) -> bool {
+        self.is_row_visible(row)
+            && match row {
+                ModRow::Modifier(index) => self.item.modifiers[index].is_matched(),
+                ModRow::Pseudo(_) | ModRow::Equipment(_) => true,
+            }
+    }
+
+    fn visible_selectable_rows(&self) -> impl Iterator<Item = ModRow> {
+        self.rows().filter(|&row| self.is_visible_selectable(row))
+    }
+
+    pub fn selectable_filter_count(&self) -> usize {
+        self.visible_selectable_rows().count()
+    }
+
+    pub fn all_filters_selected(&self) -> bool {
+        let mut rows = self.visible_selectable_rows().peekable();
+        rows.peek().is_some() && rows.all(|row| self.row_selected(row))
+    }
+
+    pub fn set_all_filters(&mut self, enabled: bool) {
+        for row in self.rows() {
+            let selected = enabled && self.is_visible_selectable(row);
+            self.set_row_selected(row, selected);
+        }
+    }
+
+    pub fn set_row_selected(&mut self, row: ModRow, selected: bool) {
+        self.mod_selection_source = ModSelectionSource::Edited;
+        self.assign_row_selected(row, selected);
+    }
+
+    pub(super) fn assign_row_selected(&mut self, row: ModRow, selected: bool) {
+        match row {
+            ModRow::Modifier(index) => self.mods[index] = selected,
+            ModRow::Pseudo(index) => self.pseudos[index] = selected,
+            ModRow::Equipment(index) => self.equipment[index].enabled = selected,
+        }
+    }
+
+    fn has_auto_search_filters(&self) -> bool {
+        self.rows().any(|row| self.row_selected(row))
+            || (self.scope_base
+                && (self.item.item_identity.is_some()
+                    || (matches!(self.item.rarity, ItemRarity::Normal | ItemRarity::Rare)
+                        && self.item.source_locale == Locale::En
+                        && !self.item.base_type.is_empty())))
+    }
+
+    pub(super) fn can_auto_search(&self, rare_enabled: bool) -> bool {
+        is_confirmed_item(&self.item)
+            || match self.item.rarity {
+                ItemRarity::Normal => self.has_auto_search_filters(),
+                ItemRarity::Rare | ItemRarity::Magic => {
+                    rare_enabled && self.has_auto_search_filters()
+                }
+                _ => false,
+            }
+    }
+
+    pub fn query(&self) -> TradeQuery {
+        self.snapshot().build_query()
+    }
+}
+
+fn is_confirmed_item(item: &ParsedItem) -> bool {
+    match item.rarity {
+        ItemRarity::Currency => false,
+        ItemRarity::Unique => !item.is_unidentified_unique(),
+        ItemRarity::DivinationCard | ItemRarity::Gem => true,
+        _ => {
+            item.category
+                .as_deref()
+                .and_then(|category| category.split('.').next())
+                == Some("map")
+        }
+    }
+}

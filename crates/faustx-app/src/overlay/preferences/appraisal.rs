@@ -1,0 +1,241 @@
+use faustx_win32::CopyMode;
+use gpui_kit::{
+    Context, Div, ParentElement, Styled,
+    base::Disableable,
+    component::{Sizable, switch::Switch},
+    div,
+};
+
+use super::{Model, Overlay, setting_group, setting_hint, setting_row, setting_toggle, tr};
+use crate::{
+    overlay::SelectionButton,
+    settings::{PriceWindowHeight, PriceWindowSizePreset},
+};
+
+impl Overlay {
+    pub(super) fn appraisal_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(Self::appraisal_search_controls(model, cx))
+            .child(
+                setting_group(tr(locale, "査定画面と結果", "Window and results"))
+                    .child(Self::price_window_size_controls(model, cx))
+                    .child(Self::price_window_height_controls(model, cx))
+                    .child(Self::seller_name_control(model, cx))
+                    .child(Self::initial_pin_control(model, cx)),
+            )
+    }
+
+    fn price_window_size_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_row(
+            tr(locale, "査定画面の幅", "Price Check window width"),
+            None,
+            div().flex().flex_wrap().items_center().gap_2().children(
+                [
+                    (
+                        PriceWindowSizePreset::Compact,
+                        "price-window-compact",
+                        tr(locale, "小", "Compact"),
+                    ),
+                    (
+                        PriceWindowSizePreset::Standard,
+                        "price-window-standard",
+                        tr(locale, "標準", "Standard"),
+                    ),
+                    (
+                        PriceWindowSizePreset::Wide,
+                        "price-window-wide",
+                        tr(locale, "大", "Wide"),
+                    ),
+                ]
+                .map(|(preset, id, name)| {
+                    let (width, _) = preset.dimensions(PriceWindowHeight::Standard);
+                    Self::model_button(cx, id, format!("{name} ({width})"), move |model| {
+                        model.settings.price_window_size = Some(preset);
+                    })
+                    .highlight_selected(
+                        model.settings.price_window_size.unwrap_or_default() == preset,
+                    )
+                }),
+            ),
+        )
+    }
+
+    fn price_window_height_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_row(
+            tr(locale, "査定画面の高さ", "Price Check window height"),
+            None,
+            div().flex().flex_wrap().items_center().gap_2().children(
+                [
+                    (
+                        PriceWindowHeight::Standard,
+                        "price-window-height-standard",
+                        tr(locale, "標準", "Standard"),
+                    ),
+                    (
+                        PriceWindowHeight::Tall,
+                        "price-window-height-tall",
+                        tr(locale, "高め", "Tall"),
+                    ),
+                    (
+                        PriceWindowHeight::Taller,
+                        "price-window-height-taller",
+                        tr(locale, "さらに高め", "Taller"),
+                    ),
+                ]
+                .map(|(height, id, label)| {
+                    Self::model_button(cx, id, label, move |model| {
+                        model.settings.price_window_height = height;
+                    })
+                    .highlight_selected(model.settings.price_window_height == height)
+                }),
+            ),
+        )
+    }
+
+    fn appraisal_search_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_group(tr(locale, "取り込みと検索条件", "Item capture and search"))
+            .child(setting_row(
+                tr(locale, "アイテム情報のコピー方法", "Item copy method"),
+                Some(setting_hint(
+                    cx,
+                    tr(
+                        locale,
+                        "査定キーを押したときのコピー操作です。",
+                        "Controls how the appraisal hotkeys copy item details.",
+                    ),
+                )),
+                div().flex().flex_wrap().gap_2().children(
+                    [
+                        (
+                            CopyMode::AdvancedWithFallback,
+                            "copy-advanced",
+                            tr(locale, "Ctrl+Alt+C 優先", "Prefer Ctrl+Alt+C"),
+                        ),
+                        (CopyMode::Normal, "copy-normal", "Ctrl+C"),
+                        (
+                            CopyMode::ManualOnly,
+                            "copy-manual",
+                            tr(locale, "手動コピー", "Copy manually"),
+                        ),
+                    ]
+                    .map(|(mode, id, label)| {
+                        Self::model_button(cx, id, label, move |model| {
+                            model.settings.copy_mode = mode;
+                        })
+                        .highlight_selected(model.settings.copy_mode == mode)
+                    }),
+                ),
+            ))
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "レア・マジックの主要 Mod を条件に追加",
+                    "Preselect key mods for rare and magic items",
+                ),
+                None,
+                Switch::new("auto-select-key-mods")
+                    .small()
+                    .checked(model.settings.auto_select_key_mods)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.settings.auto_select_key_mods = *enabled;
+                        });
+                    })),
+            ))
+            .child(setting_toggle(
+                tr(
+                    locale,
+                    "査定キーで自動検索",
+                    "Search automatically on appraisal hotkey",
+                ),
+                Some(setting_hint(
+                    cx,
+                    tr(
+                        locale,
+                        "オフにすると条件を確認してから検索できます。",
+                        "Turn off to review the filters before searching.",
+                    ),
+                )),
+                Switch::new("auto-search")
+                    .small()
+                    .checked(model.settings.auto_search_on_hotkey)
+                    .on_change(cx.listener(|overlay, enabled, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model.settings.auto_search_on_hotkey = *enabled;
+                        });
+                    })),
+            ))
+            .child(
+                div().pl_3().child(setting_toggle(
+                    tr(
+                        locale,
+                        "レア・マジックも自動検索",
+                        "Include rare and magic items in automatic searches",
+                    ),
+                    None,
+                    Switch::new("auto-search-rare")
+                        .small()
+                        .checked(model.settings.auto_search_rare_on_hotkey)
+                        .disabled(!model.settings.auto_search_on_hotkey)
+                        .on_change(cx.listener(|overlay, enabled, _, cx| {
+                            overlay.update_model(cx, |model| {
+                                model.settings.auto_search_rare_on_hotkey = *enabled;
+                            });
+                        })),
+                )),
+            )
+    }
+
+    fn seller_name_control(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_toggle(
+            tr(locale, "出品者名を伏せる", "Mask seller names"),
+            Some(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "価格一覧で ****#1234 の形式で表示します。",
+                    "Shows names as ****#1234 in price listings.",
+                ),
+            )),
+            Switch::new("hide-seller-names")
+                .small()
+                .checked(model.settings.hide_seller_names)
+                .on_change(cx.listener(|overlay, enabled, _, cx| {
+                    overlay.update_model(cx, |model| model.settings.hide_seller_names = *enabled);
+                })),
+        )
+    }
+
+    fn initial_pin_control(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_toggle(
+            tr(
+                locale,
+                "メニューや起動オプションから開く査定をピン留めしない",
+                "Open Price Check unpinned from menus or startup",
+            ),
+            Some(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "別のウィンドウに切り替えると査定画面を閉じます。",
+                    "Price Check closes when you switch to another window.",
+                ),
+            )),
+            Switch::new("auto-hide")
+                .small()
+                .checked(model.settings.auto_hide_on_blur)
+                .on_change(cx.listener(|overlay, enabled, _, cx| {
+                    overlay.update_model(cx, |model| model.settings.auto_hide_on_blur = *enabled);
+                })),
+        )
+    }
+}
