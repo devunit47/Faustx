@@ -120,29 +120,7 @@ pub(crate) fn build_item_query(
 /// does not affect the resulting official search.
 #[must_use]
 pub fn query_from_lookup_hit(hit: &LookupHit, catalog: &dyn CatalogView) -> Option<TradeQuery> {
-    let mut query = TradeQuery {
-        raw_official_payload: None,
-        game: hit.game,
-        item_identity: None,
-        category: None,
-        rarity: None,
-        status: TradeStatus::default(),
-        corrupted: CorruptedFilter::default(),
-        fractured: FracturedFilter::default(),
-        min_item_level: None,
-        min_gem_level: None,
-        min_quality: None,
-        min_memory_strands: None,
-        min_empty_prefixes: None,
-        min_empty_suffixes: None,
-        equipment: EquipmentFilters::default(),
-        price_currency: None,
-        price_range: RangeFilter::default(),
-        influences: Vec::new(),
-        stats: Vec::new(),
-        base_type: None,
-        name: None,
-    };
+    let mut query = TradeQuery::empty(hit.game);
     match hit.kind {
         LookupKind::Item => {
             let item = catalog.items().find(|entry| {

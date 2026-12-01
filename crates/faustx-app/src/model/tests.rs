@@ -5,6 +5,7 @@ mod filters;
 mod market;
 mod preferences;
 mod prices;
+mod properties;
 mod rolls;
 mod saved;
 mod workflow;

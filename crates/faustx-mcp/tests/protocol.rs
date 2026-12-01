@@ -11,7 +11,34 @@ use faustx_core::exchange::{DIVINE_METADATA, base_metadata, latest_completed_hou
 use faustx_core::http::{HttpError, HttpResponse, HttpTransport};
 use faustx_core::{CoreService, GameVersion, SearchHistoryEntry};
 use faustx_mcp::McpServer;
+use proptest::prelude::*;
 use serde_json::{Value, json};
+
+proptest! {
+    // 0332f62: IDs are echoed exactly, notifications stay silent, invalid params do not dispatch.
+    #[test]
+    fn prop_rpc_ids_notifications_and_invalid_params(
+        id in prop_oneof![any::<i64>().prop_map(|id| json!(id)), ".{0,80}".prop_map(|id| json!(id))],
+        invalid in prop_oneof![Just(Value::Null), any::<bool>().prop_map(|v| json!(v)), any::<i64>().prop_map(|v| json!(v)), Just(json!([]))],
+    ) {
+        let directory = TestDirectory::new().unwrap();
+        let transport = Arc::new(Official::default());
+        let mut server = McpServer::with_transport(&directory.0, transport.clone()).unwrap();
+        let ping = json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+        let response: Value = serde_json::from_str(&server.handle_json_line(&ping.to_string()).unwrap()).unwrap();
+        prop_assert_eq!(&response["id"], &id);
+        prop_assert_eq!(&response["result"], &json!({}));
+        for method in ["ping", "tools/call", "unrecognized"] {
+            let notification = json!({"jsonrpc":"2.0","method":method,"params":invalid});
+            prop_assert!(server.handle_json_line(&notification.to_string()).is_none());
+            let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":invalid});
+            let response: Value = serde_json::from_str(&server.handle_json_line(&request.to_string()).unwrap()).unwrap();
+            prop_assert_eq!(&response["id"], &id);
+            prop_assert_eq!(&response["error"]["code"], &json!(-32602));
+        }
+        prop_assert_eq!(transport.requests.load(Ordering::Relaxed), 0);
+    }
+}
 
 struct TestDirectory(PathBuf);
 

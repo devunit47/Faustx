@@ -12,7 +12,7 @@ use faustx_core::{
     BookmarkFilter, BookmarkPatch, CoreService, GameVersion, HistoryFilter, MarketCurrency,
     MarketScope, SavedTradeBookmark, SavedTradeError, SavedTradeFolder, SavedTradeStore,
     SearchHistoryEntry, SearchHistoryError, SearchHistoryStore, SyncExchangeRequest, TradeQuery,
-    TradeStatus, query_from_lookup_hit,
+    query_from_lookup_hit,
 };
 use faustx_data::{Catalog, ItemEntry, ItemKind, LocalizedText, LookupKind, LookupRequest};
 use serde_json::{Value, json};
@@ -50,27 +50,8 @@ impl Drop for TempDir {
 
 fn query(game: GameVersion, id: &str) -> TradeQuery {
     TradeQuery {
-        raw_official_payload: None,
-        game,
         item_identity: Some(id.to_owned()),
-        category: None,
-        rarity: None,
-        status: TradeStatus::Available,
-        corrupted: faustx_core::CorruptedFilter::Any,
-        fractured: faustx_core::FracturedFilter::Any,
-        min_item_level: None,
-        min_gem_level: None,
-        min_quality: None,
-        min_memory_strands: None,
-        min_empty_prefixes: None,
-        min_empty_suffixes: None,
-        equipment: faustx_core::EquipmentFilters::default(),
-        price_currency: None,
-        price_range: faustx_core::RangeFilter::default(),
-        influences: Vec::new(),
-        stats: Vec::new(),
-        base_type: None,
-        name: None,
+        ..TradeQuery::empty(game)
     }
 }
 
@@ -153,23 +134,20 @@ fn saved_trade_migration_partitions_folders_and_preserves_backup() {
     assert_eq!(second.folders.len(), 2);
 }
 
+proptest::proptest! {
 #[test]
-fn saved_trade_migration_resumes_without_replacing_the_written_game() {
+fn prop_saved_trade_migration_resumes_without_replacing_the_written_game(one_count in 1..8, two_count in 1..8) {
     use faustx_core::{LEGACY_SAVED_TRADES_FILE, saved_trades_file_name};
 
     let mut legacy = SavedTradeStore::default();
     let folder = legacy.create_folder("Builds").unwrap();
-    legacy.add_bookmark(&folder, bookmark("")).unwrap();
-    legacy
-        .add_bookmark(
-            &folder,
-            SavedTradeBookmark {
-                game: POE2,
-                query: query(POE2, "ring"),
-                ..bookmark("")
-            },
-        )
-        .unwrap();
+    for (game, count) in [(POE1, one_count), (POE2, two_count)] {
+        for _ in 0..count {
+            legacy.add_bookmark(&folder, SavedTradeBookmark {
+                game, query: query(game, "ring"), ..bookmark("")
+            }).unwrap();
+        }
+    }
     let (one, two) = legacy.split_by_game();
     for (written, missing, expected) in [(POE1, POE2, &two), (POE2, POE1, &one)] {
         let directory = TempDir::new().unwrap();
@@ -202,6 +180,7 @@ fn saved_trade_migration_resumes_without_replacing_the_written_game() {
         assert!(!missing_path.exists());
         assert_eq!(core.saved_trades_for(missing), &SavedTradeStore::default());
     }
+}
 }
 
 #[test]

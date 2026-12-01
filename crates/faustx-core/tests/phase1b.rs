@@ -419,27 +419,8 @@ fn exchange_bridge_uses_only_matched_hourly_samples() {
 
 fn query(game: GameVersion) -> TradeQuery {
     TradeQuery {
-        raw_official_payload: None,
-        game,
-        item_identity: None,
-        category: None,
-        rarity: None,
-        status: TradeStatus::Available,
-        corrupted: faustx_core::CorruptedFilter::Any,
-        fractured: faustx_core::FracturedFilter::Any,
-        min_item_level: None,
-        min_gem_level: None,
-        min_quality: None,
-        min_memory_strands: None,
-        min_empty_prefixes: None,
-        min_empty_suffixes: None,
-        equipment: faustx_core::EquipmentFilters::default(),
-        price_currency: None,
-        price_range: faustx_core::RangeFilter::default(),
-        influences: Vec::new(),
-        stats: Vec::new(),
         base_type: Some("Example Base".to_owned()),
-        name: None,
+        ..TradeQuery::empty(game)
     }
 }
 

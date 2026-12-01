@@ -7,6 +7,9 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::rate_limit::RateLimitHeaders;
 
+#[cfg(test)]
+mod properties;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HttpResponse {
     pub status: u16,

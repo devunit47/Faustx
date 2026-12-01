@@ -14,7 +14,6 @@ use faustx_core::whisper::{
 };
 use faustx_core::{
     CoreService, GameVersion, Locale, MarketScope, SyncExchangeRequest, TargetPrice, TradeQuery,
-    TradeStatus,
 };
 use faustx_data::Catalog;
 use serde_json::{Value, json};
@@ -206,8 +205,9 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
 }
 
 #[cfg(windows)]
+proptest::proptest! {
 #[test]
-fn tailer_detects_replacement_with_the_same_timestamp_and_old_anchor() {
+fn prop_tailer_detects_replacement_with_the_same_timestamp_and_old_anchor(length in 4097_usize..16384, changed in 1_usize..4096) {
     use std::{
         fs::{File, FileTimes},
         os::windows::fs::FileTimesExt as _,
@@ -220,8 +220,8 @@ fn tailer_detects_replacement_with_the_same_timestamp_and_old_anchor() {
     let path =
         std::env::temp_dir().join(format!("Faustx-replace-{}-{nonce}.log", std::process::id()));
     let replacement = path.with_extension("replacement");
-    let mut original = vec![b'x'; 8 * 1024];
-    original[8191] = b'\n';
+    let mut original = vec![b'x'; length];
+    original[length - 1] = b'\n';
     fs::write(&path, &original).unwrap();
     let created = fs::metadata(&path).unwrap().created().unwrap();
     let mut tailer = ClientLogTailer::new(&path).unwrap();
@@ -237,7 +237,7 @@ fn tailer_detects_replacement_with_the_same_timestamp_and_old_anchor() {
     };
 
     let mut contents = original.clone();
-    contents[8192 - 128] = b'y';
+    contents[length - 1 - changed] = b'y';
     contents.extend_from_slice(b"Rotated has joined the area.\n");
     replace(&contents);
     assert!(tailer.poll_events().unwrap().is_empty());
@@ -251,17 +251,19 @@ fn tailer_detects_replacement_with_the_same_timestamp_and_old_anchor() {
     drop(file);
     fs::remove_file(path).unwrap();
 }
+}
 
+proptest::proptest! {
 #[test]
-fn tailer_detects_truncate_and_regrowth_between_polls() {
+fn prop_tailer_detects_truncate_and_regrowth_between_polls(length in 4097_usize..16384, changed in 1_usize..4096) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let path =
         std::env::temp_dir().join(format!("Faustx-regrow-{}-{nonce}.log", std::process::id()));
-    let mut original = vec![b'x'; 8 * 1024];
-    original[8191] = b'\n';
+    let mut original = vec![b'x'; length];
+    original[length - 1] = b'\n';
     fs::write(&path, &original).unwrap();
     let mut tailer = ClientLogTailer::new(&path).unwrap();
     let mut file = OpenOptions::new()
@@ -269,7 +271,7 @@ fn tailer_detects_truncate_and_regrowth_between_polls() {
         .truncate(true)
         .open(&path)
         .unwrap();
-    original[8192 - 128] = b'y';
+    original[length - 1 - changed] = b'y';
     file.write_all(&original).unwrap();
     file.write_all(b"Regrown has joined the area.\n").unwrap();
     assert!(tailer.poll_events().unwrap().is_empty());
@@ -278,6 +280,7 @@ fn tailer_detects_truncate_and_regrowth_between_polls() {
         [ClientLogEvent::Area(event)] if event.player == "New"));
     drop(file);
     fs::remove_file(path).unwrap();
+}
 }
 
 struct Digest;
@@ -314,27 +317,8 @@ fn entry() -> LiveSearchEntry {
         game,
         league: "Standard".to_owned(),
         query: TradeQuery {
-            raw_official_payload: None,
-            game,
-            category: None,
-            item_identity: None,
-            rarity: None,
-            status: TradeStatus::Available,
-            corrupted: faustx_core::CorruptedFilter::Any,
-            fractured: faustx_core::FracturedFilter::Any,
-            min_item_level: None,
-            min_gem_level: None,
-            min_quality: None,
-            min_memory_strands: None,
-            min_empty_prefixes: None,
-            min_empty_suffixes: None,
-            equipment: faustx_core::EquipmentFilters::default(),
-            price_currency: None,
-            price_range: faustx_core::RangeFilter::default(),
-            influences: Vec::new(),
-            stats: vec![],
             base_type: Some("Ring".to_owned()),
-            name: None,
+            ..TradeQuery::empty(game)
         },
         enabled: true,
         target_price: None,

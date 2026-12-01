@@ -102,6 +102,42 @@ use std::{
 };
 
 use super::*;
+use proptest::prelude::*;
+
+proptest! {
+    // 8b8cb70, 7389f56: unrelated old settings never enable direct chat or assign a shortcut.
+    #[test]
+    fn prop_legacy_settings_do_not_enable_chat(theme in "[a-z-]{0,30}", grouped in any::<bool>()) {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "schema_version":1, "theme_id":theme, "grouped_listings":grouped,
+        })).unwrap();
+        prop_assert_eq!(settings.chat_mode, ChatMode::CopyOnly);
+        prop_assert!(settings.chat_shortcuts.iter().all(|entry| entry.hotkey.is_none()));
+        prop_assert!(settings.chat_shortcuts.iter().all(|entry| entry.command != "/hideout"));
+    }
+
+    // ca08c75: explicit recovery preserves every original byte before saving current settings.
+    #[test]
+    fn prop_settings_recovery_preserves_corrupt_input(bytes in prop::collection::vec(any::<u8>(), 0..256), volume in any::<u8>()) {
+        let directory = TestDirectory::new().unwrap();
+        let path = directory.0.join(FILE);
+        let mut original = b"{invalid-json:".to_vec();
+        original.extend(bytes);
+        fs::write(&path, &original).unwrap();
+        let (mut settings, warning) = Settings::load(Some(&directory.0));
+        prop_assert!(warning.is_some());
+        prop_assert_eq!(fs::read(&path).unwrap(), original.clone());
+        settings.alert_sound_volume = volume;
+        settings.resume_saving(&directory.0).unwrap();
+        let backups: Vec<_> = fs::read_dir(&directory.0).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(&format!("{FILE}.broken-"))).collect();
+        prop_assert_eq!(backups.len(), 1);
+        prop_assert_eq!(fs::read(&backups[0]).unwrap(), original);
+        let (restored, warning) = Settings::load(Some(&directory.0));
+        prop_assert!(warning.is_none());
+        prop_assert_eq!(restored.alert_sound_volume, volume.min(100));
+    }
+}
 
 #[test]
 fn settings_default_to_copy_only_and_respect_explicit_chat_mode() -> serde_json::Result<()> {

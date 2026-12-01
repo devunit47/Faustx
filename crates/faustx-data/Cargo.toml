@@ -11,5 +11,8 @@ serde_json.workspace = true
 [lints]
 workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [target."cfg(windows)".dependencies]
 windows = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem"] }

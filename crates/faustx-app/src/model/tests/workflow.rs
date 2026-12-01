@@ -192,8 +192,9 @@ fn removing_last_watch_cancels_a_start_still_waiting_for_acknowledgement() {
     assert!(model.workflow.watched.is_empty());
 }
 
+proptest::proptest! {
 #[test]
-fn stopped_manual_check_ignores_a_queued_result_after_restart() {
+fn prop_stopped_manual_check_ignores_a_queued_result_after_restart(retry_after in 0_u64..3600, title in "[a-z]{1,20}") {
     use crate::worker::workflow::LiveUpdate;
 
     let (mut model, jobs) = ready_model();
@@ -228,7 +229,7 @@ fn stopped_manual_check_ignores_a_queued_result_after_restart() {
             notifications: vec![LiveSearchNotification {
                 game: key.0,
                 bookmark_id: key.1.clone(),
-                title: "Watch".into(),
+                title,
                 league: "Standard".into(),
                 official_trade_url: empty_result().official_trade_url,
                 new_listings: Vec::new(),
@@ -238,7 +239,7 @@ fn stopped_manual_check_ignores_a_queued_result_after_restart() {
             }],
             periodic: false,
             checking: false,
-            error: Some(JobError::RateLimit(17)),
+            error: Some(JobError::RateLimit(retry_after)),
         },
     }));
     assert!(model.workflow.checking_live);
@@ -255,6 +256,7 @@ fn stopped_manual_check_ignores_a_queued_result_after_restart() {
         },
     }));
     assert!(!model.workflow.checking_live);
+}
 }
 
 #[test]

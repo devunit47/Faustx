@@ -9,6 +9,7 @@ Faustx relies on open-source Rust crates listed in [Cargo.toml](Cargo.toml) (inc
 - [base64](https://crates.io/crates/base64) (MIT OR Apache-2.0) and [flate2](https://crates.io/crates/flate2) (MIT OR Apache-2.0) support encoded and compressed trade data.
 - [ureq](https://crates.io/crates/ureq) (MIT OR Apache-2.0) provides synchronous HTTP and uses [native-tls](https://crates.io/crates/native-tls) (MIT OR Apache-2.0) and [schannel](https://crates.io/crates/schannel) (MIT) for TLS on Windows.
 - [log](https://crates.io/crates/log) (MIT OR Apache-2.0) provides the logging facade.
+- [proptest](https://crates.io/crates/proptest) (MIT OR Apache-2.0) generates and shrinks regression inputs as a development-only dependency.
 
 ## Upstream Data Sources
 

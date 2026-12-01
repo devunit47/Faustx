@@ -473,3 +473,33 @@ pub struct TradeQuery {
     #[serde(default)]
     pub name: Option<String>,
 }
+
+impl TradeQuery {
+    /// Creates a query with default listing status and no item filters in the selected game.
+    #[must_use]
+    pub fn empty(game: GameVersion) -> Self {
+        Self {
+            game,
+            raw_official_payload: None,
+            item_identity: None,
+            category: None,
+            rarity: None,
+            status: TradeStatus::default(),
+            corrupted: CorruptedFilter::default(),
+            fractured: FracturedFilter::default(),
+            min_item_level: None,
+            min_gem_level: None,
+            min_quality: None,
+            min_memory_strands: None,
+            min_empty_prefixes: None,
+            min_empty_suffixes: None,
+            equipment: EquipmentFilters::default(),
+            price_currency: None,
+            price_range: RangeFilter::default(),
+            influences: Vec::new(),
+            stats: Vec::new(),
+            base_type: None,
+            name: None,
+        }
+    }
+}

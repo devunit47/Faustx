@@ -8,10 +8,7 @@ use faustx_data::{CatalogView, normalize};
 use flate2::bufread::GzDecoder;
 use serde_json::{Value, json};
 
-use crate::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Locale, RangeFilter,
-    TradeQuery, TradeStatus, trade_category_names,
-};
+use crate::{GameVersion, Locale, TradeQuery, trade_category_names};
 
 pub const IMPORTED_FOLDER_TITLE: &str = "取込 / Imported";
 
@@ -127,27 +124,8 @@ pub fn parse_trade_import(
         league,
         title,
         query: TradeQuery {
-            game,
             raw_official_payload: Some(payload),
-            item_identity: None,
-            category: None,
-            rarity: None,
-            status: TradeStatus::default(),
-            corrupted: CorruptedFilter::default(),
-            fractured: FracturedFilter::default(),
-            min_item_level: None,
-            min_gem_level: None,
-            min_quality: None,
-            min_memory_strands: None,
-            min_empty_prefixes: None,
-            min_empty_suffixes: None,
-            equipment: EquipmentFilters::default(),
-            price_currency: None,
-            price_range: RangeFilter::default(),
-            influences: Vec::new(),
-            stats: Vec::new(),
-            base_type: None,
-            name: None,
+            ..TradeQuery::empty(game)
         },
     })
 }

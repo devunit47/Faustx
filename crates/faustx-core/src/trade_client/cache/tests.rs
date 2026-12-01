@@ -1,4 +1,32 @@
 use super::*;
+use proptest::prelude::*;
+
+proptest! {
+    // 2661c6a: key, TTL and capacity invariants across arbitrary cache operation sequences.
+    #[test]
+    fn prop_cache_matches_fifo_model(operations in prop::collection::vec((0_u8..80, 0_u64..400, any::<bool>()), 1..160), advance_time in any::<bool>()) {
+        let mut cache = ResponseCache::default();
+        let mut model = VecDeque::<(u8, bool, Duration, String)>::new();
+        let mut now = Duration::ZERO;
+        for (id, advance, payload) in operations {
+            if advance_time { now += Duration::from_secs(advance); }
+            model.retain(|(_, _, stored, _)| now.checked_sub(*stored).unwrap() < CACHE_TTL);
+            let key = || CacheKey { url: format!("/{id}"), payload: payload.then(|| "query".into()) };
+            let expected = model.iter().find(|(old, body, _, _)| *old == id && *body == payload);
+            prop_assert_eq!(cache.get(&key(), now).map(AsRef::as_ref), expected.map(|(_, _, _, body)| body.as_str()));
+            let body = format!("{id}@{}", now.as_secs());
+            cache.insert(key(), body.clone().into(), now);
+            model.retain(|(old, old_payload, _, _)| *old != id || *old_payload != payload);
+            model.push_back((id, payload, now, body));
+            if model.len() > CACHE_CAPACITY { model.pop_front(); }
+            prop_assert_eq!(cache.entries.len(), model.len());
+            for (id, payload, _, body) in &model {
+                let key = CacheKey { url: format!("/{id}"), payload: payload.then(|| "query".into()) };
+                prop_assert_eq!(cache.get(&key, now).map(AsRef::as_ref), Some(body.as_str()));
+            }
+        }
+    }
+}
 
 fn cache_key(index: usize) -> CacheKey {
     CacheKey {

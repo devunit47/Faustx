@@ -172,6 +172,10 @@ cargo build --workspace
 
 ローカルでは `pwsh -File scripts/verify.ps1` で fmt・Clippy・全テスト・セルフテストを実行し、続けて今回のビルドで使われなかった `target/` 内の古い成果物を削除できます。掃除には `cargo install cargo-sweep` が必要です（未導入なら検証のみ実行）。掃除を省く場合は `-NoSweep` を指定します。
 
+過去の修正に基づくプロパティテストは `cargo test --workspace prop_` で実行できます。`proptest` はテスト専用依存です。通常の `cargo test --workspace` にも含まれ、各性質を既定で 256 ケース検証します。ケース数は `PROPTEST_CASES`、再現用シードは `PROPTEST_RNG_SEED` で指定できます。性質に違反した入力は自動縮小され、`crates/*/proptest-regressions/` に保存されます。原因を確認し、修正と一緒にシードも管理してください（[proptest 設定](https://proptest-rs.github.io/proptest/proptest/tutorial/config.html)）。
+
+修正コミットと性質、未対応範囲は [回帰テスト対応表](docs/regression-properties.json) に記録しています。全バグのプロパティテスト化とコード量の半減は未達です。UI の配置・ホバー操作や OS の実動作は、生成テストとは別に既存テストと `--self-test` で確認します。
+
 マージ済みで変更のない worktree は `pwsh -File scripts/prune-worktrees.ps1` で候補を確認し、`-Apply` で削除します。ブランチ先頭が main と同じもの・実行中プロセスが使っているものは除外し、ブランチは削除しません。
 
 ## 規約遵守（Grinding Gear Games Developer Policy）

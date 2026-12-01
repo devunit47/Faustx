@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod properties;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateLimitWindow {
     pub limit: u64,

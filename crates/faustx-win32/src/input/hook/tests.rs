@@ -1,33 +1,53 @@
 use global_hotkey::hotkey::{Code, HotKey};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F1, VK_MENU, VK_OEM_102, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CANCEL, VK_F1, VK_MENU, VK_OEM_102, VK_PAUSE, VK_TAB,
+};
 
 use super::*;
+use proptest::prelude::*;
 
 fn unexpected_key_query(_: u16) -> Option<Modifiers> {
     unreachable!("this event must not query the async key state");
 }
 
+proptest! {
 #[test]
-fn capture_on_release_suppresses_repeats_and_emits_once() {
+fn prop_key_capture_emits_once(trigger in 1_u16..256, repeats in 0..100) {
     let (sender, mut commands) = futures::channel::mpsc::unbounded();
     let mut state = HookState {
         config: Arc::default(),
         sender,
         captured: None,
     };
-    let trigger = VK_F1.0 + 4;
     state.capture_on_release(trigger, Command::SyncChatShortcuts);
-    for _ in 0..3 {
-        assert!(state.handle(u32::from(trigger), false, unexpected_key_query));
+    // Pause/Break may have no release event, so their command must run immediately.
+    let immediate = trigger == VK_PAUSE.0 || trigger == VK_CANCEL.0;
+    if immediate {
+        assert!(matches!(commands.try_recv(), Ok(Command::SyncChatShortcuts)));
+        assert!(state.captured.is_none());
+    }
+    for _ in 0..repeats {
+        assert_eq!(state.handle(u32::from(trigger), false, unexpected_key_query), !immediate);
     }
     assert!(commands.try_recv().is_err());
-    assert!(state.handle(u32::from(trigger), true, unexpected_key_query));
-    assert!(matches!(
-        commands.try_recv(),
-        Ok(Command::SyncChatShortcuts)
-    ));
+    assert_eq!(state.handle(u32::from(trigger), true, unexpected_key_query), !immediate);
+    if !immediate {
+        assert!(matches!(commands.try_recv(), Ok(Command::SyncChatShortcuts)));
+    }
     assert!(!state.handle(u32::from(trigger), true, unexpected_key_query));
     assert!(commands.try_recv().is_err());
+}
+}
+
+proptest! {
+    // f033d82: ordinary keyboard traffic never queries input state or emits a command.
+    #[test]
+    fn prop_unregistered_keys_do_not_query_input_state(vk in any::<u32>(), released in any::<bool>()) {
+        let (sender, mut commands) = futures::channel::mpsc::unbounded();
+        let mut state = HookState { config: Arc::default(), sender, captured: None };
+        prop_assert!(!state.handle(vk, released, unexpected_key_query));
+        prop_assert!(commands.try_recv().is_err());
+    }
 }
 
 #[test]
