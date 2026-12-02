@@ -23,14 +23,14 @@ use gpui_kit::{
     component::theme::ActiveTheme, div, prelude::FluentBuilder, px, rgb,
 };
 
-use super::{Overlay, PriceView, heading, hint, section_body, section_card, section_header, tr};
+use super::{Overlay, heading, hint, section_body, section_card, section_header, tr};
 use crate::{
     model::{Message, Model},
     theme::Palette,
 };
 use filters::property_controls;
 use item_card::ListingItemCard;
-use overview::item_heading;
+use overview::{item_heading, item_metadata};
 
 pub(super) use currency_rates::{
     currency_icon_sized, currency_number, currency_trend_label, major_currency_names,
@@ -46,45 +46,40 @@ impl Overlay {
         {
             return Self::currency_panel(&selection.item, model, palette, cx);
         }
-        let view = self.price_view;
         let overview = section_card(palette)
             .child(
                 section_header(palette)
-                    .py_0p5()
-                    .when(
-                        view != PriceView::Appraisal || model.item.is_none(),
-                        |header| header.border_color(rgb(palette.surface)),
+                    .flex_nowrap()
+                    .py_1()
+                    .when(model.item.is_none(), |header| {
+                        header.border_color(rgb(palette.surface))
+                    })
+                    .children(
+                        model
+                            .item
+                            .as_ref()
+                            .map(|selection| item_heading(selection, model, palette, cx).flex_1()),
                     )
-                    .children(model.item.as_ref().map(|selection| {
-                        item_heading(selection, model, palette, cx)
-                            .flex_1()
-                            .min_w(px(160.))
-                    }))
-                    .child(Self::price_actions(model, view, cx)),
+                    .child(Self::price_actions(model, cx)),
             )
-            .when(view == PriceView::Appraisal, |card| {
-                card.children(model.item.as_ref().map(|selection| {
-                    section_body()
-                        .py_1()
-                        .children(Self::catalog_hint(&selection.item, model, cx))
-                        .child(property_controls(
-                            selection,
-                            &self.bound_inputs,
-                            model.locale,
-                            cx,
-                        ))
-                }))
-            });
+            .children(model.item.as_ref().map(|selection| {
+                section_body()
+                    .children(item_metadata(selection, model, palette, cx))
+                    .children(Self::catalog_hint(&selection.item, model, cx))
+                    .child(property_controls(
+                        selection,
+                        &self.bound_inputs,
+                        model.locale,
+                        cx,
+                    ))
+            }));
         div()
             .flex()
             .flex_col()
             .min_w_0()
             .gap_2()
             .child(overview)
-            .child(match view {
-                PriceView::History => Self::history_panel(model, cx),
-                PriceView::Appraisal => self.appraisal_panel(model, palette, cx),
-            })
+            .child(self.appraisal_panel(model, palette, cx))
     }
 
     fn appraisal_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
@@ -175,12 +170,15 @@ pub(super) struct ListingHover {
     visible: bool,
 }
 
+// The condition heading and select-all checkbox share this inset.
+const TABLE_INSET: f32 = 12.;
+
 fn table_row(cx: &Context<Overlay>) -> Div {
     div()
         .flex()
         .items_center()
         .gap_2()
-        .px_2()
+        .px(px(TABLE_INSET))
         .py_0p5()
         .border_b_1()
         .border_color(cx.theme().border)

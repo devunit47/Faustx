@@ -15,10 +15,10 @@ use gpui_kit::{
     px,
 };
 
-use super::{filters::segment_button, reference::reference_chip};
+use super::{filters::segment_button, reference::reference_control};
 use crate::{
     model::{ItemSelection, Model, display_base_type, display_item_name, unknown_base_type},
-    overlay::{Overlay, PriceView, SelectionButton, badge, heading, hint, pill_badge, segment, tr},
+    overlay::{Overlay, badge, heading, hint, pill_badge, segment, tr},
     settings::SECONDS_PER_DAY,
     theme::Palette,
     worker::now,
@@ -82,7 +82,7 @@ impl Overlay {
         )
     }
 
-    pub(super) fn price_actions(model: &Model, view: PriceView, cx: &Context<Self>) -> Div {
+    pub(super) fn price_actions(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let has_search = model.item.is_some() || model.external_search.is_some();
         let save = tr(
@@ -90,28 +90,12 @@ impl Overlay {
             "現在の検索条件を保存トレードに追加",
             "Save current filters to Saved Trades",
         );
-        let count = model.local.history.len();
-        let history = match locale {
-            Locale::Ja => format!("履歴 ({count}件)"),
-            Locale::En => format!("History ({count})"),
-        };
-        let history_target = if view == PriceView::History {
-            PriceView::Appraisal
-        } else {
-            PriceView::History
-        };
         div()
             .flex()
             .items_center()
             .flex_shrink_0()
             .gap_1p5()
             .ml_auto()
-            .when(view == PriceView::History, |row| {
-                row.child(
-                    Self::price_view_button("back-to-appraisal", PriceView::Appraisal, cx)
-                        .label(tr(locale, "査定に戻る", "Back to appraisal")),
-                )
-            })
             .child(Self::reload_item_button(locale, cx))
             .child(
                 utility_button(Button::new("save-trade"), IconName::BookmarkPlus)
@@ -121,15 +105,6 @@ impl Overlay {
                     .on_click(cx.listener(|overlay, _, _, cx| {
                         overlay.update_model(cx, Model::save_prices);
                     })),
-            )
-            .child(
-                utility_button(
-                    Self::price_view_button("history", history_target, cx),
-                    IconName::Clock,
-                )
-                .tooltip(history.clone())
-                .accessibility_label(history)
-                .highlight_selected(view == PriceView::History),
             )
     }
 
@@ -160,19 +135,6 @@ impl Overlay {
                     }));
                 })
                 .detach();
-            }))
-    }
-
-    fn price_view_button(id: &'static str, view: PriceView, cx: &Context<Self>) -> Button {
-        Button::new(id)
-            .small()
-            .ghost()
-            .on_click(cx.listener(move |overlay, _, window, cx| {
-                overlay.focus_overlay(window, cx);
-                overlay.clear_listing_hover();
-                overlay.price_view = view;
-                overlay.scroll_to_top();
-                cx.notify();
             }))
     }
 }
@@ -212,6 +174,7 @@ pub(super) fn item_heading(
             .flex_nowrap()
             .min_w_0()
             .max_w_full()
+            .flex_1()
             .child(
                 segment_button(
                     cx,
@@ -251,7 +214,7 @@ pub(super) fn item_heading(
     };
     div()
         .flex()
-        .flex_wrap()
+        .flex_nowrap()
         .min_w_0()
         .items_center()
         .gap_1()
@@ -261,22 +224,47 @@ pub(super) fn item_heading(
             rarity_color,
             palette,
         ))
-        .children(
-            item_flags(item, locale)
-                .into_iter()
-                .map(|flag| badge(flag, cx.theme().muted_foreground)),
-        )
-        .children(
-            item.metrics
-                .as_ref()
-                .and_then(|metrics| equipment_badges(metrics, palette)),
-        )
-        .children(
-            model
-                .reference_price
-                .as_ref()
-                .map(|price| reference_chip(price, model, palette, cx)),
-        )
+}
+
+pub(super) fn item_metadata(
+    selection: &ItemSelection,
+    model: &Model,
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Option<Div> {
+    let item = &selection.item;
+    let flags = item_flags(item, model.locale);
+    let metrics = item
+        .metrics
+        .as_ref()
+        .and_then(|metrics| equipment_badges(metrics, palette));
+    let reference = reference_control(item, model, palette, cx);
+    if flags.is_empty() && metrics.is_none() && reference.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1()
+            .when(!flags.is_empty() || metrics.is_some(), |meta| {
+                meta.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(
+                            flags
+                                .into_iter()
+                                .map(|flag| badge(flag, cx.theme().muted_foreground)),
+                        )
+                        .children(metrics),
+                )
+            })
+            .children(reference),
+    )
 }
 
 fn equipment_badges(metrics: &EquipmentMetrics, palette: Palette) -> Option<Div> {

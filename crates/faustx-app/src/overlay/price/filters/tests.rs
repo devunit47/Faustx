@@ -1,13 +1,12 @@
 use super::super::{
     conditions::{MOD_MARGINS, margin_label},
-    reference::estimate_label,
     tr,
 };
 use super::{corruption_label, price_currency_choices, trade_status_label};
 use faustx_core::{CorruptedFilter, GameVersion, Locale, TradeStatus};
 
 #[test]
-fn price_filter_choices_and_estimate_use_the_localized_labels() {
+fn price_filter_choices_use_the_localized_labels() {
     for (value, ja, en) in [
         (
             TradeStatus::Instant,
@@ -52,8 +51,6 @@ fn price_filter_choices_and_estimate_use_the_localized_labels() {
         ]
     );
     assert_eq!(margin_label(10, Locale::En), "Min −10%");
-    assert_eq!(estimate_label(Locale::Ja), "相場目安");
-    assert_eq!(estimate_label(Locale::En), "Estimate");
 }
 
 #[test]

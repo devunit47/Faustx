@@ -36,7 +36,6 @@ use crate::{
         Overlay, SelectionButton, badge, heading, hint, pill_badge, section_body, section_card,
         section_header, segment, tr,
     },
-    settings::ListingCardSize,
     theme::{Palette, category_text, readable_text},
 };
 
@@ -207,35 +206,7 @@ impl Overlay {
                             });
                         })),
                 )
-                .when(!grouped, |row| {
-                    row.child(Self::listing_card_size_controls(model, cx))
-                })
             })
-    }
-
-    fn listing_card_size_controls(model: &Model, cx: &Context<Self>) -> Div {
-        let locale = model.locale;
-        segment(cx)
-            .child(hint(cx, tr(locale, "カード", "Card")).pl_1().text_xs())
-            .children(
-                [
-                    (ListingCardSize::Small, "listing-card-small", tr(locale, "小", "S")),
-                    (ListingCardSize::Medium, "listing-card-medium", tr(locale, "中", "M")),
-                    (ListingCardSize::Large, "listing-card-large", tr(locale, "大", "L")),
-                ]
-                .map(|(size, id, label)| {
-                    Self::model_button(cx, id, label, move |model| {
-                        model.settings.listing_card_size = size;
-                    })
-                    .ghost()
-                    .highlight_selected(model.settings.listing_card_size == size)
-                    .tooltip(tr(
-                        locale,
-                        "価格行のカードが長いときは、行にカーソルを置いて Ctrl＋ホイールでスクロール",
-                        "For long cards, hover the price row and scroll with Ctrl + mouse wheel",
-                    ))
-                }),
-            )
     }
 
     pub(super) fn set_listing_grouping(&mut self, grouped: bool, cx: &mut Context<Self>) {

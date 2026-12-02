@@ -1,6 +1,6 @@
 use faustx_core::{
-    GameVersion, Locale, ParsedItem, ReferenceError, ReferencePrice, ReferencePriceResult,
-    ReferenceSource, icon_cache::official_icon_url,
+    GameVersion, Locale, ParsedItem, ReferencePrice, ReferencePriceResult, ReferenceSource,
+    icon_cache::official_icon_url,
 };
 use faustx_data::{CatalogView, builtin_currency_icon};
 use gpui_kit::{
@@ -10,7 +10,9 @@ use gpui_kit::{
 
 use super::{
     currency_icon,
-    reference::{reference_chip, reference_refresh, reference_source_label, reference_sparkline},
+    reference::{
+        reference_control, reference_refresh, reference_source_label, reference_sparkline,
+    },
 };
 use crate::{
     model::Model,
@@ -78,22 +80,9 @@ impl Overlay {
             }));
         let panel = section_card(palette).child(header);
         let Some(quote) = quote else {
-            return panel.child(
-                section_body()
-                    .children(
-                        model
-                            .reference_price
-                            .as_ref()
-                            .map(|price| reference_chip(price, model, palette, cx)),
-                    )
-                    .when(model.can_submit() && !matches!(&model.reference_price, Some(Err(error)) if !matches!(error, ReferenceError::Unavailable)), |panel| {
-                        panel.child(div().child(Self::model_button(
-                            cx,
-                            "load-currency-rate",
-                            tr(locale, "参考価格を取得", "Load reference price"),
-                            Model::search_reference_price,
-                        )))
-                    }),
+            return panel.children(
+                reference_control(item, model, palette, cx)
+                    .map(|control| section_body().child(control)),
             );
         };
         panel.child(
@@ -333,7 +322,7 @@ fn currency_footer(
                 .items_center()
                 .gap_1()
                 .child(hint(cx, currency_source_label(quote.source, locale)).text_xs())
-                .children(reference_refresh(Some(quote), model, palette, cx)),
+                .child(reference_refresh(Some(quote), model, palette, cx)),
         )
         .when(change.is_some() || sparkline.is_some(), |footer| {
             footer.child(

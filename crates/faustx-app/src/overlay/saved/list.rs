@@ -1,12 +1,13 @@
 use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
 use faustx_data::normalize;
 use gpui_kit::{
-    Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
+    Anchor, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
     base::{Disableable, StyledExt},
     component::{
         Sizable,
         button::{Button, ButtonVariants},
         input::Input,
+        menu::{DropdownMenu, PopupMenuItem},
     },
     div,
     prelude::FluentBuilder,
@@ -61,7 +62,8 @@ impl Overlay {
                                 cx.notify();
                             })),
                     )
-                    .children(Self::transfer_buttons(model, cx)),
+                    .child(Self::official_import_button(model, cx))
+                    .child(Self::backup_menu(model, cx)),
             )
             .children(
                 self.collapsible
@@ -71,7 +73,7 @@ impl Overlay {
         let mut panel = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_2p5()
             .child(command_card(palette).child(controls));
         if model.trade_retry_wait().is_some()
             || model.workflow.live_status.is_some()
@@ -104,47 +106,73 @@ impl Overlay {
         panel.child(section_card(palette).children(empty).children(rows))
     }
 
-    fn transfer_buttons(model: &Model, cx: &Context<Self>) -> Vec<Button> {
+    fn official_import_button(model: &Model, cx: &Context<Self>) -> Button {
+        let locale = model.locale;
+        Self::clipboard_button(
+            cx,
+            "import-official-trade",
+            tr(locale, "公式トレードを追加", "Add Official Trade"),
+            Model::import_official_clipboard,
+        )
+        .tooltip(tr(
+            locale,
+            "クリップボードの公式 Trade の検索 URL（検索条件付き）または検索 JSON を、\n保存トレードとして 1 件追加します。\n保存先は選択中のフォルダ（未選択なら「取込」フォルダ）です。\n検索 ID だけの URL は条件を復元できません。",
+            "Add one saved trade from an official Trade search URL (with filters)\nor search JSON in the clipboard.\nIt goes to the selected folder, or the \"Imported\" folder if none is selected.\nURLs with only a search ID cannot be restored.",
+        ))
+        .disabled(!model.can_submit())
+    }
+
+    fn backup_menu(model: &Model, cx: &Context<Self>) -> impl IntoElement {
         let locale = model.locale;
         let game = model.market.game;
-        vec![
-            Self::clipboard_button(
-                cx,
-                "import-official-trade",
-                tr(locale, "公式トレードを追加", "Add Official Trade"),
-                Model::import_official_clipboard,
-            )
+        let trigger = Button::new("saved-trade-backup")
+            .small()
+            .ghost()
+            .label(tr(locale, "入出力", "Import / export"))
+            .dropdown_caret(true)
             .tooltip(tr(
                 locale,
-                "クリップボードの公式 Trade の検索 URL（検索条件付き）または検索 JSON を、\n保存トレードとして 1 件追加します。\n保存先は選択中のフォルダ（未選択なら「取込」フォルダ）です。\n検索 ID だけの URL は条件を復元できません。",
-                "Add one saved trade from an official Trade search URL (with filters)\nor search JSON in the clipboard.\nIt goes to the selected folder, or the \"Imported\" folder if none is selected.\nURLs with only a search ID cannot be restored.",
-            ))
-            .disabled(!model.can_submit()),
-            Self::clipboard_button(
-                cx,
-                "import-bookmarks",
-                tr(locale, "バックアップを取込", "Merge Backup"),
-                Model::import_clipboard,
-            )
-            .tooltip(tr(
-                locale,
-                "「バックアップをコピー」やフォルダの「JSON」でコピーした保存トレードの JSON を\nクリップボードから読み込み、今の保存トレードに追加（マージ）します。\n既存の保存トレードは消えません。",
-                "Read saved-trades JSON copied with \"Copy Backup\" or a folder's \"JSON\" button\nfrom the clipboard and merge it into your saved trades.\nExisting saved trades are kept.",
-            ))
-            .disabled(!model.can_submit()),
-            Self::model_button(
-                cx,
-                "export-bookmarks",
-                tr(locale, "バックアップをコピー", "Copy Backup"),
-                move |model| model.save_action(SavedAction::Export(game, None)),
-            )
-            .tooltip(tr(
-                locale,
-                "表示中のゲームの保存トレード（全フォルダ）を JSON でクリップボードにコピーします。\nバックアップや別 PC への移行に使い、「バックアップを取込」で読み込めます。",
-                "Copy all saved trades (every folder) for the current game to the clipboard as JSON.\nUse it for backups or moving to another PC; load it with \"Merge Backup\".",
-            ))
-            .disabled(!model.can_submit()),
-        ]
+                "保存トレードの JSON をクリップボードから取り込むか、コピーします",
+                "Merge saved-trades JSON from the clipboard or copy it there",
+            ));
+        if !model.can_submit() {
+            return trigger.disabled(true).into_any_element();
+        }
+        let overlay = cx.weak_entity();
+        trigger
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let import = overlay.clone();
+                let export = overlay.clone();
+                menu.item(
+                    PopupMenuItem::new(tr(
+                        locale,
+                        "バックアップを取り込む（既存データに追加）",
+                        "Merge backup from clipboard",
+                    ))
+                    .on_click(move |_, _, cx| {
+                        drop(import.update(cx, |overlay, cx| {
+                            overlay.import_clipboard(Model::import_clipboard, cx);
+                        }));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(tr(
+                        locale,
+                        "バックアップをクリップボードにコピー",
+                        "Copy backup to clipboard",
+                    ))
+                    .on_click(move |_, _, cx| {
+                        drop(export.update(cx, |overlay, cx| {
+                            overlay.update_model(cx, |model| {
+                                if model.can_submit() {
+                                    model.save_action(SavedAction::Export(game, None));
+                                }
+                            });
+                        }));
+                    }),
+                )
+            })
+            .into_any_element()
     }
 
     pub(super) fn bookmark_row(

@@ -81,6 +81,11 @@ impl Overlay {
                     .map(|(index, pair)| rate_row(model, pair, index, cx)),
             )
         };
-        div().flex().flex_col().gap_2().child(controls).child(list)
+        div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(controls)
+            .child(list)
     }
 }

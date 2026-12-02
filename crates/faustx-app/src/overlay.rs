@@ -49,7 +49,6 @@ use components::{
     SelectionButton, active_palette, badge, command_card, game_color, game_tag, heading, hint,
     kind_tag, localized_memory, pill_badge, preview, section_body, section_card, section_header,
     segment, striped_row, sub_card, table_header_row, titled_card, tr, vertical_divider,
-    working_set_mb,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,7 +85,7 @@ const MAIN_TABS: [MainTab; 4] = [
         id: "saved-tab",
         ja: "保存トレード",
         en: "Saved trades",
-        tooltip_ja: "保存した検索条件と査定履歴を管理・ライブ監視",
+        tooltip_ja: "保存した検索条件と価格チェック履歴を管理・ライブ監視",
         tooltip_en: "Manage saved trade searches, history, and live alerts",
     },
     MainTab {
@@ -130,10 +129,12 @@ fn main_tab_after_scroll(
     Some(MAIN_TABS[next].tab)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum PriceView {
-    Appraisal,
-    History,
+#[derive(Default, Clone, Copy, Eq, PartialEq)]
+enum ChatEditor {
+    #[default]
+    Closed,
+    Add,
+    Edit(usize),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -185,7 +186,7 @@ pub struct Overlay {
     values: [SharedString; FIELDS],
     preedit: [Option<String>; FIELDS],
     synced_hotkeys: [Option<String>; 3],
-    chat_shortcut_edit: Option<usize>,
+    chat_editor: ChatEditor,
     show_sent_whispers: bool,
     purchase_expiry: Option<(Instant, gpui_kit::Task<()>)>,
     bookmark_edit: saved::BookmarkEdit,
@@ -206,7 +207,6 @@ pub struct Overlay {
     league_picker_open: bool,
     pinned: bool,
     ignore_blur_until: Option<Instant>,
-    price_view: PriceView,
     listing_hover: price::ListingHoverState,
     bound_inputs: price::bounds::BoundInputs,
     roll_drag: Option<(u64, usize)>,
@@ -216,6 +216,7 @@ pub struct Overlay {
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     browsing_client_log: bool,
+    settings_section: preferences::SettingsSection,
     sound_controls: Option<preferences::SoundControls>,
     lookup_kind: Option<LookupKind>,
     return_tab: Tab,
@@ -291,7 +292,7 @@ impl Overlay {
             values,
             preedit: Default::default(),
             synced_hotkeys: [None, None, None],
-            chat_shortcut_edit: None,
+            chat_editor: ChatEditor::default(),
             show_sent_whispers: false,
             purchase_expiry: None,
             bookmark_edit: saved::BookmarkEdit::default(),
@@ -312,7 +313,6 @@ impl Overlay {
             tab: initial_tab,
             league_picker_open: false,
             ignore_blur_until: None,
-            price_view: PriceView::Appraisal,
             listing_hover: price::ListingHoverState::default(),
             bound_inputs: price::bounds::BoundInputs::default(),
             roll_drag: None,
@@ -322,6 +322,7 @@ impl Overlay {
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
             browsing_client_log: false,
+            settings_section: preferences::SettingsSection::default(),
             sound_controls,
             lookup_kind: None,
             return_tab: initial_tab,
@@ -429,7 +430,6 @@ impl Overlay {
 
     pub(crate) fn show_appraisal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.info.surface == Surface::Price {
-            self.price_view = PriceView::Appraisal;
             self.change_tab(Tab::Price, window, cx);
         } else {
             drop(self.commands.unbounded_send(Command::ShowPriceCheck));
@@ -477,13 +477,12 @@ impl Overlay {
             theme::apply(&appearance, cx);
         }
     }
-}
-
-impl Render for Overlay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let model = self.model.read(cx);
-        self.schedule_purchase_expiry(model, cx);
-        let palette = active_palette(model);
+    fn scrollable_content(
+        &self,
+        model: &Model,
+        palette: theme::Palette,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
         let (scroll_id, content) = match self.tab {
             Tab::Price => ("price-content", self.price_panel(model, palette, cx)),
             Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
@@ -494,6 +493,50 @@ impl Render for Overlay {
         };
         let scroll = &self.scroll;
         let price = self.tab == Tab::Price;
+        let settings = self.tab == Tab::Settings;
+        div()
+            .flex()
+            .min_h_0()
+            .min_w_0()
+            .flex_1()
+            .bg(rgb(palette.canvas))
+            .when(settings, |row| {
+                row.child(self.settings_sidebar(model, palette, cx))
+            })
+            .child(
+                div()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex_1()
+                    .relative()
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .size_full()
+                            .track_scroll(scroll)
+                            .overflow_y_scroll()
+                            .when(price || settings, |view| view.min_w_0().overflow_x_hidden())
+                            .lock_scroll_axis()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .pr_4()
+                                    .when(price, |content| content.min_w_0().pl_4())
+                                    .py_2()
+                                    .child(content),
+                            ),
+                    )
+                    .vertical_scrollbar(scroll),
+            )
+    }
+}
+
+impl Render for Overlay {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = self.model.read(cx);
+        self.schedule_purchase_expiry(model, cx);
+        let palette = active_palette(model);
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|overlay, event: &KeyDownEvent, window, cx| {
@@ -535,34 +578,8 @@ impl Render for Overlay {
             .when(self.info.surface == Surface::Main, |root| {
                 root.child(self.tabs(model.locale, palette, cx))
             })
-            .child(
-                div()
-                    .min_h_0()
-                    .when(price, Styled::min_w_0)
-                    .flex_1()
-                    .bg(rgb(palette.canvas))
-                    .relative()
-                    .child(
-                        div()
-                            .id(scroll_id)
-                            .size_full()
-                            .track_scroll(scroll)
-                            .overflow_y_scroll()
-                            .when(price, |view| view.min_w_0().overflow_x_hidden())
-                            .lock_scroll_axis()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .px_3()
-                                    .pr_4()
-                                    .when(price, |content| content.min_w_0().pl_4())
-                                    .py_2()
-                                    .child(content),
-                            ),
-                    )
-                    .vertical_scrollbar(scroll),
-            )
-            .child(self.footer(model, cx))
+            .child(self.scrollable_content(model, palette, cx))
+            .child(Self::footer(model, cx))
             .children(self.listing_card(model))
             .when(self.league_picker_open, |root| {
                 root.child(

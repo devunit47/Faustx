@@ -3,7 +3,7 @@ use gpui_kit::{
     Context, Div, ParentElement, Styled, component::theme::ActiveTheme, div, prelude::FluentBuilder,
 };
 
-use super::{Model, Overlay, setting_hint, setting_row, tr};
+use super::{Model, Overlay, setting_hint, setting_path, setting_row, tr};
 use crate::overlay::game_label;
 
 impl Overlay {
@@ -26,16 +26,12 @@ impl Overlay {
                 Self::dictionary_sync(model, "sync-catalog", cx),
             ))
             .children(model.data_dir.as_ref().map(|path| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(tr(locale, "データ保存先", "Data directory")),
-                    )
-                    .child(setting_hint(cx, path.display().to_string()))
+                setting_path(
+                    "data-directory",
+                    tr(locale, "データ保存先", "Data directory"),
+                    path,
+                    cx,
+                )
             }))
             .when(selected != model.settings.theme_id, |panel| {
                 panel.child(div().text_color(palette.warning).child(format!(

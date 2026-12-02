@@ -2,14 +2,14 @@ use faustx_win32::CopyMode;
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
     base::Disableable,
-    component::{Sizable, switch::Switch},
+    component::{Sizable, button::ButtonVariants, switch::Switch},
     div,
 };
 
 use super::{Model, Overlay, setting_group, setting_hint, setting_row, setting_toggle, tr};
 use crate::{
-    overlay::SelectionButton,
-    settings::{PriceWindowHeight, PriceWindowSizePreset},
+    overlay::{SelectionButton, segment},
+    settings::{ListingCardSize, PriceWindowHeight, PriceWindowSizePreset},
 };
 
 impl Overlay {
@@ -21,9 +21,10 @@ impl Overlay {
             .gap_3()
             .child(Self::appraisal_search_controls(model, cx))
             .child(
-                setting_group(tr(locale, "査定画面と結果", "Window and results"))
+                setting_group(tr(locale, "価格チェック画面と結果", "Window and results"))
                     .child(Self::price_window_size_controls(model, cx))
                     .child(Self::price_window_height_controls(model, cx))
+                    .child(Self::listing_card_size_controls(model, cx))
                     .child(Self::seller_name_control(model, cx))
                     .child(Self::initial_pin_control(model, cx)),
             )
@@ -32,9 +33,9 @@ impl Overlay {
     fn price_window_size_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         setting_row(
-            tr(locale, "査定画面の幅", "Price Check window width"),
+            tr(locale, "価格チェック画面の幅", "Price Check window width"),
             None,
-            div().flex().flex_wrap().items_center().gap_2().children(
+            segment(cx).children(
                 [
                     (
                         PriceWindowSizePreset::Compact,
@@ -57,6 +58,7 @@ impl Overlay {
                     Self::model_button(cx, id, format!("{name} ({width})"), move |model| {
                         model.settings.price_window_size = Some(preset);
                     })
+                    .ghost()
                     .highlight_selected(
                         model.settings.price_window_size.unwrap_or_default() == preset,
                     )
@@ -68,9 +70,13 @@ impl Overlay {
     fn price_window_height_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         setting_row(
-            tr(locale, "査定画面の高さ", "Price Check window height"),
+            tr(
+                locale,
+                "価格チェック画面の高さ",
+                "Price Check window height",
+            ),
             None,
-            div().flex().flex_wrap().items_center().gap_2().children(
+            segment(cx).children(
                 [
                     (
                         PriceWindowHeight::Standard,
@@ -92,7 +98,53 @@ impl Overlay {
                     Self::model_button(cx, id, label, move |model| {
                         model.settings.price_window_height = height;
                     })
+                    .ghost()
                     .highlight_selected(model.settings.price_window_height == height)
+                }),
+            ),
+        )
+    }
+
+    fn listing_card_size_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_row(
+            tr(
+                locale,
+                "価格一覧のホバーカードサイズ",
+                "Listing hover card size",
+            ),
+            Some(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "長いカードは行にカーソルを置き、Ctrl＋ホイールでスクロールできます。",
+                    "For long cards, hover the listing row and scroll with Ctrl + mouse wheel.",
+                ),
+            )),
+            segment(cx).children(
+                [
+                    (
+                        ListingCardSize::Small,
+                        "listing-card-small",
+                        tr(locale, "小", "Small"),
+                    ),
+                    (
+                        ListingCardSize::Medium,
+                        "listing-card-medium",
+                        tr(locale, "中", "Medium"),
+                    ),
+                    (
+                        ListingCardSize::Large,
+                        "listing-card-large",
+                        tr(locale, "大", "Large"),
+                    ),
+                ]
+                .map(|(size, id, label)| {
+                    Self::model_button(cx, id, label, move |model| {
+                        model.settings.listing_card_size = size;
+                    })
+                    .ghost()
+                    .highlight_selected(model.settings.listing_card_size == size)
                 }),
             ),
         )
@@ -107,11 +159,11 @@ impl Overlay {
                     cx,
                     tr(
                         locale,
-                        "査定キーを押したときのコピー操作です。",
+                        "価格チェックキーを押したときのコピー操作です。",
                         "Controls how the appraisal hotkeys copy item details.",
                     ),
                 )),
-                div().flex().flex_wrap().gap_2().children(
+                segment(cx).children(
                     [
                         (
                             CopyMode::AdvancedWithFallback,
@@ -129,6 +181,7 @@ impl Overlay {
                         Self::model_button(cx, id, label, move |model| {
                             model.settings.copy_mode = mode;
                         })
+                        .ghost()
                         .highlight_selected(model.settings.copy_mode == mode)
                     }),
                 ),
@@ -152,7 +205,7 @@ impl Overlay {
             .child(setting_toggle(
                 tr(
                     locale,
-                    "査定キーで自動検索",
+                    "価格チェックキーで自動検索",
                     "Search automatically on appraisal hotkey",
                 ),
                 Some(setting_hint(
@@ -219,14 +272,14 @@ impl Overlay {
         setting_toggle(
             tr(
                 locale,
-                "メニューや起動オプションから開く査定をピン留めしない",
+                "メニューや起動オプションから開く価格チェックをピン留めしない",
                 "Open Price Check unpinned from menus or startup",
             ),
             Some(setting_hint(
                 cx,
                 tr(
                     locale,
-                    "別のウィンドウに切り替えると査定画面を閉じます。",
+                    "別のウィンドウに切り替えると価格チェック画面を閉じます。",
                     "Price Check closes when you switch to another window.",
                 ),
             )),

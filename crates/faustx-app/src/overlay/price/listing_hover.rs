@@ -6,7 +6,7 @@ use gpui_kit::{
 use super::{LISTING_HOVER_DELAY, ListingHover, hover_fixture, item_card::ListingItemCard};
 use crate::{
     model::Model,
-    overlay::{Overlay, PriceView, Tab},
+    overlay::{Overlay, Tab},
 };
 
 impl Overlay {
@@ -16,7 +16,6 @@ impl Overlay {
 
     pub(in crate::overlay) fn can_hover_listing(&self, model: &Model, revision: u64) -> bool {
         self.tab == Tab::Price
-            && self.price_view == PriceView::Appraisal
             && !model.settings.grouped_listings
             && model.price_results_revision == revision
             && model.prices.is_some()

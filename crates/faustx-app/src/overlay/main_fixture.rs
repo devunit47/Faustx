@@ -13,6 +13,7 @@ use crate::theme;
 pub(super) struct MainLayout {
     first_tab: Cell<Option<Point<Pixels>>>,
     lookup_fits: Cell<bool>,
+    settings_fits: Cell<bool>,
 }
 
 impl MainLayout {
@@ -20,6 +21,21 @@ impl MainLayout {
         let fixture = self.clone();
         canvas(
             move |bounds, _, _| fixture.first_tab.set(Some(bounds.center())),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub(super) fn settings_probe(self: &Rc<Self>) -> impl IntoElement {
+        let fixture = self.clone();
+        canvas(
+            move |bounds, window, _| {
+                fixture.settings_fits.set(
+                    window.rem_size() == px(f32::from(theme::MAX_FONT_SIZE))
+                        && bounds.right() <= window.content_mask().bounds.right() - px(4.),
+                );
+            },
             |_, (), _, _| {},
         )
         .absolute()
@@ -101,13 +117,17 @@ impl Overlay {
         let mut fits = true;
         for locale in [Locale::Ja, Locale::En] {
             layout.lookup_fits.set(false);
+            layout.settings_fits.set(false);
             view.update(cx, |view, cx| {
                 view.update_model(cx, |model| model.select_locale(locale));
             });
             wait_for_frame(cx).await;
-            let locale_fits = layout.lookup_fits.get();
-            println!("compact dictionary controls at 24px ({locale:?}): {locale_fits}");
-            fits &= locale_fits;
+            let lookup_fits = layout.lookup_fits.get();
+            let settings_fits = layout.settings_fits.get();
+            println!(
+                "compact main at 24px ({locale:?}): dictionary {lookup_fits}, settings button {settings_fits}"
+            );
+            fits &= lookup_fits && settings_fits;
         }
         let settings_opened = window
             .update(cx, |_, window, cx| {

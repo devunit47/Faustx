@@ -19,7 +19,7 @@ use crate::{
     model::{Model, PurchaseRow, WhisperRow},
     overlay::{
         Overlay, SelectionButton, Tab, active_palette, game_label, heading, hint, pill_badge,
-        section_body, section_card, section_header, striped_row, tr, vertical_divider,
+        section_body, section_card, section_header, segment, striped_row, tr, vertical_divider,
     },
     settings::ChatMode,
     theme::{Palette, category_text, readable_text, tint},
@@ -71,27 +71,30 @@ impl Overlay {
             .child(
                 section_header(palette)
                     .child(heading(tr(locale, "トレードウィスパー", "Trade whispers")))
-                    .children(
-                        [
-                            (false, tr(locale, "受信", "Received")),
-                            (true, tr(locale, "送信", "Sent")),
-                        ]
-                        .map(|(show_sent, label)| {
-                            Button::new(("whisper-direction", usize::from(show_sent)))
-                                .small()
-                                .label(label)
-                                .highlight_selected(sent == show_sent)
-                                .on_click(cx.listener(move |overlay, _, _, cx| {
-                                    overlay.show_sent_whispers = show_sent;
-                                    cx.notify();
-                                }))
-                        }),
-                    )
                     .child(pill_badge(
                         count.to_string(),
                         palette.categories().whisper,
                         palette,
                     ))
+                    .child(
+                        segment(cx).children(
+                            [
+                                (false, tr(locale, "受信", "Received")),
+                                (true, tr(locale, "送信", "Sent")),
+                            ]
+                            .map(|(show_sent, label)| {
+                                Button::new(("whisper-direction", usize::from(show_sent)))
+                                    .small()
+                                    .label(label)
+                                    .ghost()
+                                    .highlight_selected(sent == show_sent)
+                                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                                        overlay.show_sent_whispers = show_sent;
+                                        cx.notify();
+                                    }))
+                            }),
+                        ),
+                    )
                     .child(Self::whisper_header_actions(model, sent, count, cx)),
             )
             .when(count == 0, |list| {
@@ -449,5 +452,5 @@ impl Overlay {
 }
 
 fn column() -> Div {
-    div().flex().flex_col().gap_2()
+    div().flex().flex_col().gap_2p5()
 }

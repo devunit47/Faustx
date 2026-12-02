@@ -31,9 +31,9 @@ use crate::{
 use super::{
     MAIN_TABS, MainTab, Overlay, SelectionButton, Tab, badge,
     freshness::Freshness,
-    game_label, main_fixture, main_tab_after_scroll,
+    game_tag, main_fixture, main_tab_after_scroll,
     price::{currency_icon_sized, currency_number, major_currency_names, reference_source_label},
-    tr, working_set_mb,
+    segment, tr, vertical_divider,
 };
 
 impl Overlay {
@@ -58,10 +58,13 @@ impl Overlay {
                 .cursor_grab()
                 .window_control_area(WindowControlArea::Drag)
         };
+        let major_rate = is_main
+            .then(|| toolbar_major_rate(model, palette))
+            .flatten();
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .px_3()
             .py_1()
             .border_b_1()
@@ -69,6 +72,7 @@ impl Overlay {
             .bg(rgb(palette.surface))
             .child(
                 drag()
+                    .flex_shrink_0()
                     .font_semibold()
                     .px_1()
                     .gap_1()
@@ -77,35 +81,20 @@ impl Overlay {
                         cx.listener(|overlay, _, window, cx| overlay.focus.focus(window, cx)),
                     )
                     .child(img(HEADER_ICON).size(px(16.)).flex_shrink_0())
-                    .child("Faustx"),
+                    .when(is_main, |title| title.child("Faustx"))
+                    .id("toolbar-drag-title")
+                    .tooltip(|window, cx| Tooltip::new("Faustx").build(window, cx)),
             )
-            .child(if self.info.surface == Surface::Price {
-                badge(game_label(model.market.game), cx.theme().muted_foreground)
-            } else {
+            .when(is_main, |bar| bar.child(vertical_divider(palette)))
+            .child(if is_main {
                 Self::game_switch(model, palette, cx)
+            } else {
+                game_tag(model.market.game, palette)
             })
-            .child(drag().flex_1().min_w(px(8.)))
             .child(self.league_trigger(model, palette, cx))
-            .children(toolbar_major_rate(model, palette))
-            .when(is_main, |bar| {
-                bar.child(
-                    Button::new("settings")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Settings)
-                        .tooltip(tr(locale, "設定", "Settings"))
-                        .accessibility_label(tr(locale, "設定", "Settings"))
-                        .highlight_selected(self.tab == Tab::Settings)
-                        .aria_expanded(self.tab == Tab::Settings)
-                        .on_click(cx.listener(|overlay, _, window, cx| {
-                            let tab = if overlay.tab == Tab::Settings {
-                                overlay.return_tab
-                            } else {
-                                Tab::Settings
-                            };
-                            overlay.change_tab(tab, window, cx);
-                        })),
-                )
+            .child(drag().flex_1().min_w(px(8.)))
+            .when_some(major_rate, |bar, rate| {
+                bar.child(rate).child(vertical_divider(palette))
             })
             .child(self.pin_button(locale, cx))
             .when(is_main, |bar| bar.child(self.minimize_button(model, cx)))
@@ -121,7 +110,7 @@ impl Overlay {
             .children(
                 self.toolbar_fit
                     .clone()
-                    .filter(|_| model.major_currency_rate().is_some())
+                    .filter(|_| !is_main || model.major_currency_rate().is_some())
                     .map(|fit| {
                         canvas(
                             move |bounds, window, _| {
@@ -258,25 +247,30 @@ impl Overlay {
                     .small()
                     .ghost()
                     .max_w_full()
+                    .border_1()
+                    .bg(rgb(if open {
+                        palette.selected
+                    } else {
+                        palette.panel
+                    }))
+                    .border_color(rgb(if open {
+                        palette.highlight
+                    } else {
+                        palette.border_strong
+                    }))
                     .accessibility_label(tr(model.locale, "リーグを選択", "Select league"))
                     .tooltip(format!(
                         "{} · {}",
                         tr(model.locale, "リーグを選択", "Select league"),
                         model.market.league
                     ))
-                    .when(open, |button| {
-                        button
-                            .bg(rgb(palette.surface))
-                            .border_1()
-                            .border_color(rgb(palette.highlight))
-                    })
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .child(model.market.league.clone()),
                     )
-                    .child(if open { "▴" } else { "▾" })
+                    .child(div().flex_shrink_0().child(if open { "▴" } else { "▾" }))
                     .aria_expanded(open)
                     .on_click(cx.listener(|overlay, _, window, cx| {
                         overlay.focus_overlay(window, cx);
@@ -309,7 +303,7 @@ impl Overlay {
         div()
             .absolute()
             .top_full()
-            .right_0()
+            .left_0()
             .mt(px(7.))
             .w(px(236.))
             .flex()
@@ -400,41 +394,32 @@ impl Overlay {
     }
 
     fn game_switch(model: &Model, palette: theme::Palette, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_shrink_0()
-            .gap_0p5()
-            .p_0p5()
-            .rounded_sm()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().title_bar)
-            .children(
-                [(GameVersion::Poe1, "PoE 1"), (GameVersion::Poe2, "PoE 2")].map(|(game, name)| {
-                    Button::new(name)
-                        .small()
-                        .ghost()
-                        .label(name)
-                        .tooltip(format!(
-                            "{} {name}",
-                            tr(model.locale, "ゲームを切り替え", "Switch game to")
-                        ))
-                        .when(model.market.game != game, |button| {
-                            button.text_color(rgb(theme::readable_text(
-                                palette.secondary,
-                                palette.canvas,
-                            )))
-                        })
-                        .highlight_selected(model.market.game == game)
-                        .on_click(cx.listener(move |overlay, _, _, cx| {
-                            overlay.league_picker_open = false;
-                            overlay.update_model(cx, |model| {
-                                model.switch_game(game);
-                                model.ensure_major_currency_rate();
-                            });
-                        }))
-                }),
-            )
+        segment(cx).flex_nowrap().flex_shrink_0().children(
+            [(GameVersion::Poe1, "PoE 1"), (GameVersion::Poe2, "PoE 2")].map(|(game, name)| {
+                Button::new(name)
+                    .small()
+                    .ghost()
+                    .label(name)
+                    .tooltip(format!(
+                        "{} {name}",
+                        tr(model.locale, "ゲームを切り替え", "Switch game to")
+                    ))
+                    .when(model.market.game != game, |button| {
+                        button.text_color(rgb(theme::readable_text(
+                            palette.secondary,
+                            palette.surface,
+                        )))
+                    })
+                    .highlight_selected(model.market.game == game)
+                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                        overlay.league_picker_open = false;
+                        overlay.update_model(cx, |model| {
+                            model.switch_game(game);
+                            model.ensure_major_currency_rate();
+                        });
+                    }))
+            }),
+        )
     }
 
     pub(super) fn close(&mut self) {
@@ -445,27 +430,7 @@ impl Overlay {
     }
 
     pub(super) fn tabs(&self, locale: Locale, palette: theme::Palette, cx: &Context<Self>) -> Div {
-        let mut tabs = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(palette.border_strong))
-            .bg(rgb(palette.panel))
-            .on_scroll(
-                cx.listener(|overlay, event: &gpui_kit::ScrollEvent, window, cx| {
-                    let delta = event.delta.pixel_delta(window.line_height());
-                    if let Some(tab) = main_tab_after_scroll(overlay.tab, overlay.return_tab, delta)
-                    {
-                        cx.stop_propagation();
-                        if tab != overlay.tab {
-                            overlay.change_tab(tab, window, cx);
-                        }
-                    }
-                }),
-            );
+        let mut tabs = div().flex().flex_wrap().min_w_0().items_center().gap_0p5();
         for MainTab {
             tab,
             id,
@@ -478,6 +443,7 @@ impl Overlay {
             let label = tr(locale, ja, en);
             let button = Button::new(id)
                 .small()
+                .px_1()
                 .label(label)
                 .tooltip(tr(locale, tooltip_ja, tooltip_en))
                 .on_click(cx.listener(move |overlay, _, window, cx| {
@@ -522,13 +488,67 @@ impl Overlay {
                     ),
             );
         }
-        tabs.child(
-            div()
-                .flex_1()
-                .h(px(28.))
-                .cursor_grab()
-                .window_control_area(WindowControlArea::Drag),
-        )
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(palette.border_strong))
+            .bg(rgb(palette.panel))
+            .on_scroll(
+                cx.listener(|overlay, event: &gpui_kit::ScrollEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    if let Some(tab) = main_tab_after_scroll(overlay.tab, overlay.return_tab, delta)
+                    {
+                        cx.stop_propagation();
+                        if tab != overlay.tab {
+                            overlay.change_tab(tab, window, cx);
+                        }
+                    }
+                }),
+            )
+            .child(tabs)
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(28.))
+                    .cursor_grab()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .children(
+                        self.main_fixture
+                            .as_ref()
+                            .map(main_fixture::MainLayout::settings_probe),
+                    )
+                    .child(self.settings_button(locale, cx)),
+            )
+    }
+
+    fn settings_button(&self, locale: Locale, cx: &Context<Self>) -> Button {
+        Button::new("settings")
+            .small()
+            .px_1()
+            .ghost()
+            .icon(IconName::Settings)
+            .label(tr(locale, "設定", "Settings"))
+            .flex_shrink_0()
+            .tooltip(tr(locale, "設定", "Settings"))
+            .highlight_selected(self.tab == Tab::Settings)
+            .aria_expanded(self.tab == Tab::Settings)
+            .on_click(cx.listener(|overlay, _, window, cx| {
+                let tab = if overlay.tab == Tab::Settings {
+                    overlay.return_tab
+                } else {
+                    Tab::Settings
+                };
+                overlay.change_tab(tab, window, cx);
+            }))
     }
 
     pub fn set_idle_memory(&mut self, usage: Option<MemoryUsage>, cx: &mut Context<Self>) {
@@ -541,17 +561,15 @@ impl Overlay {
     }
 
     pub fn set_visible_memory(&mut self, usage: Option<MemoryUsage>, cx: &mut Context<Self>) {
-        // Settings rounds to one decimal place, while the footer truncates to whole MB.
-        let displayed = |usage: Option<MemoryUsage>| {
-            usage.map(|usage| (usage.to_string(), working_set_mb(usage)))
-        };
-        if displayed(self.visible_memory) != displayed(usage) {
+        if self.visible_memory.map(|usage| usage.to_string())
+            != usage.map(|usage| usage.to_string())
+        {
             self.visible_memory = usage;
             cx.notify();
         }
     }
 
-    pub(super) fn footer(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn footer(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let status = model.status.text(locale).to_owned();
         let rate_limited = status.contains("429");
@@ -596,13 +614,6 @@ impl Overlay {
                     .available_release()
                     .map(|release| Self::release_button("footer-release", release, locale, cx)),
             )
-            .when(self.info.surface == Surface::Main, |row| {
-                let memory = self.visible_memory.map_or_else(
-                    || "WS —".to_owned(),
-                    |usage| format!("WS {} MB", working_set_mb(usage)),
-                );
-                row.child(div().flex_shrink_0().child(memory))
-            })
     }
 }
 

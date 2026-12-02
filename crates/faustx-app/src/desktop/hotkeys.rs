@@ -126,7 +126,7 @@ impl Desktop {
             HotkeyAction::Hide => self.hide(Surface::Price, true, cx),
             HotkeyAction::NotifyCopyFailure => self.show_timed_feedback(
                 Message::new(
-                    "査定用アイテムを読み取れませんでした",
+                    "価格チェック用のアイテムを読み取れませんでした",
                     "Could not read the item",
                 ),
                 cx,

@@ -60,19 +60,24 @@ impl Overlay {
         Button::new(id)
             .label(label)
             .small()
-            .on_click(cx.listener(move |overlay, _, _, cx| {
-                if !overlay.model.read(cx).can_submit() {
-                    return;
-                }
-                cx.spawn(async move |overlay, cx| {
-                    let result =
-                        faustx_win32::read_clipboard_text().map_err(|error| error.to_string());
-                    drop(overlay.update(cx, |overlay, cx| {
-                        overlay.update_model(cx, |model| action(model, result));
-                    }));
-                })
-                .detach();
-            }))
+            .on_click(cx.listener(move |overlay, _, _, cx| overlay.import_clipboard(action, cx)))
+    }
+
+    pub(super) fn import_clipboard(
+        &self,
+        action: fn(&mut Model, Result<Option<String>, String>),
+        cx: &mut Context<Self>,
+    ) {
+        if !self.model.read(cx).can_submit() {
+            return;
+        }
+        cx.spawn(async move |overlay, cx| {
+            let result = faustx_win32::read_clipboard_text().map_err(|error| error.to_string());
+            drop(overlay.update(cx, |overlay, cx| {
+                overlay.update_model(cx, |model| action(model, result));
+            }));
+        })
+        .detach();
     }
 
     pub(super) fn trade_button(

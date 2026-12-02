@@ -70,8 +70,8 @@ pub(super) fn section_header(palette: theme::Palette) -> Div {
         .flex_wrap()
         .items_center()
         .gap_2()
-        .px_2()
-        .py_1()
+        .px_3()
+        .py_1p5()
         .bg(rgb(palette.surface))
         .text_color(rgb(theme::readable_text(palette.text, palette.surface)))
         .border_b_1()
@@ -133,7 +133,7 @@ pub(super) fn vertical_divider(palette: theme::Palette) -> Div {
 }
 
 pub(super) fn section_body() -> Div {
-    div().flex().flex_col().min_w_0().gap_1p5().px_2().py_1p5()
+    div().flex().flex_col().min_w_0().gap_2().px_3().py_2()
 }
 
 pub(super) fn titled_card(
@@ -211,10 +211,6 @@ pub(crate) fn game_label(game: GameVersion) -> &'static str {
         GameVersion::Poe1 => "PoE 1",
         GameVersion::Poe2 => "PoE 2",
     }
-}
-
-pub(super) fn working_set_mb(usage: MemoryUsage) -> usize {
-    usage.working_set_bytes / 1_000_000
 }
 
 pub(super) fn localized_memory(usage: Option<MemoryUsage>, locale: Locale) -> String {

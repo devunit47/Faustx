@@ -1,16 +1,18 @@
 use faustx_data::Locale;
 use faustx_win32::Command;
 use gpui_kit::{
-    Context, Div, ParentElement, Styled,
+    Context, Div, ParentElement,
     base::Disableable,
-    component::{Sizable, button::Button},
-    div,
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+    },
 };
 
 use super::{Model, Overlay, setting_hint, setting_row, tr};
 use crate::{
     desktop::resize_overlay,
-    overlay::SelectionButton,
+    overlay::{SelectionButton, segment},
     settings::{MinimizeBehavior, OverlayPositionMode, WindowSizePreset},
 };
 
@@ -23,11 +25,11 @@ impl Overlay {
                 cx,
                 tr(
                     locale,
-                    "メイン画面と査定画面に適用",
+                    "メイン画面と価格チェック画面に適用",
                     "Applies to the main and Price Check windows",
                 ),
             )),
-            div().flex().flex_wrap().gap_2().children(
+            segment(cx).children(
                 [
                     (
                         OverlayPositionMode::Remembered,
@@ -44,6 +46,7 @@ impl Overlay {
                     Self::model_button(cx, id, label, move |model| {
                         model.settings.position_mode = mode;
                     })
+                    .ghost()
                     .highlight_selected(model.settings.position_mode == mode)
                 }),
             ),
@@ -72,7 +75,7 @@ impl Overlay {
         setting_row(
             tr(locale, "最小化したとき", "When minimized"),
             None,
-            div().flex().flex_wrap().items_center().gap_2().children(
+            segment(cx).children(
                 [
                     (
                         MinimizeBehavior::Taskbar,
@@ -89,6 +92,7 @@ impl Overlay {
                     Self::model_button(cx, id, label, move |model| {
                         model.settings.minimize_behavior = behavior;
                     })
+                    .ghost()
                     .highlight_selected(model.settings.minimize_behavior == behavior)
                 }),
             ),
@@ -101,7 +105,7 @@ impl Overlay {
         setting_row(
             tr(locale, "メイン画面のサイズ", "Main window size"),
             None,
-            div().flex().flex_wrap().items_center().gap_2().children(
+            segment(cx).children(
                 [
                     (
                         WindowSizePreset::Compact,
@@ -123,7 +127,9 @@ impl Overlay {
                     let (width, height) = preset.dimensions();
                     Button::new(id)
                         .small()
-                        .label(format!("{name} ({width}×{height})"))
+                        .label(name)
+                        .tooltip(format!("{name} ({width}×{height})"))
+                        .ghost()
                         .highlight_selected(settings.window_size.unwrap_or_default() == preset)
                         .disabled(self.native.is_none())
                         .on_click(cx.listener(move |overlay, _, _, cx| {
@@ -146,12 +152,13 @@ impl Overlay {
         setting_row(
             tr(locale, "表示言語", "Display language"),
             None,
-            div().flex().flex_wrap().gap_2().children(
+            segment(cx).children(
                 [(Locale::Ja, "JA", "日本語"), (Locale::En, "EN", "English")].map(
                     |(choice, id, label)| {
                         Self::model_button(cx, id, label, move |model| {
                             model.select_locale(choice);
                         })
+                        .ghost()
                         .highlight_selected(locale == choice)
                     },
                 ),

@@ -18,12 +18,12 @@ use crate::{
 
 use super::{
     Field, Overlay, SelectionButton, active_palette, command_card, hint, kind_tag, main_fixture,
-    pill_badge, section_body, section_card, striped_row, table_header_row, tr,
+    pill_badge, section_body, section_card, segment, striped_row, table_header_row, tr,
 };
 
 impl Overlay {
     fn lookup_filters(&self, locale: Locale, palette: theme::Palette, cx: &Context<Self>) -> Div {
-        div().flex().items_center().flex_wrap().gap_1().children(
+        segment(cx).children(
             [
                 (None, "all", tr(locale, "すべて", "All")),
                 (
@@ -132,7 +132,7 @@ impl Overlay {
                             ),
                     ),
             );
-        div().flex().flex_col().gap_2().child(controls).children(
+        div().flex().flex_col().gap_2p5().child(controls).children(
             results
                 .map(|(catalog, hits, count)| self.lookup_results(catalog, hits, count, model, cx)),
         )

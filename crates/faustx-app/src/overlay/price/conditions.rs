@@ -2,11 +2,13 @@ use std::rc::Rc;
 
 use faustx_core::{AffixKind, Locale, ParsedModifier, StatKind};
 use gpui_kit::{
-    Anchor, Context, Div, ParentElement, Styled,
+    Anchor, Context, Div, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
     assets::IconName,
     base::{Disableable, StyledExt},
     component::{
         Sizable, button::ButtonVariants, checkbox::Checkbox, input::Input, theme::ActiveTheme,
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder,
@@ -14,6 +16,7 @@ use gpui_kit::{
 };
 
 use super::{
+    TABLE_INSET,
     bounds::Bound,
     condition_text::{
         ConditionText, condition_checkbox_label, condition_value, format_equipment_label,
@@ -29,7 +32,7 @@ use crate::{
 };
 
 const BOUND_WIDTH: f32 = 56.;
-const KIND_WIDTH: f32 = 80.;
+const KIND_WIDTH: f32 = 60.;
 const TIER_WIDTH: f32 = 32.;
 
 impl Overlay {
@@ -126,7 +129,7 @@ impl Overlay {
                 );
                 (
                     modifier.is_matched(),
-                    mod_kind(modifier, locale, palette),
+                    mod_kind(modifier, index, locale, palette).into_any_element(),
                     modifier.tier,
                     text,
                     details,
@@ -137,10 +140,19 @@ impl Overlay {
                 (
                     true,
                     kind_tag(
-                        tr(locale, "合計", "Pseudo"),
+                        tr(locale, "合計", "Sum"),
                         palette.categories().pseudo,
                         palette,
-                    ),
+                    )
+                    .max_w_full()
+                    .px(px(2.))
+                    .whitespace_nowrap()
+                    .id(("condition-kind-pseudo", index))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(tr(locale, "疑似 Mod（合計）", "Pseudo (total)"))
+                            .build(window, cx)
+                    })
+                    .into_any_element(),
                     None,
                     format_pseudo_label(pseudo.label.get(locale), selection.row_roll(row).0),
                     reason.unwrap_or_default().to_owned(),
@@ -148,14 +160,20 @@ impl Overlay {
             }
             ModRow::Equipment(index) => {
                 let metric = &selection.equipment[index];
-                let kind = if metric.weapon {
-                    tr(locale, "武器", "Weapon")
+                let (kind, full) = if metric.weapon {
+                    (tr(locale, "武器", "Wpn."), tr(locale, "武器", "Weapon"))
                 } else {
-                    tr(locale, "防具", "Armour")
+                    (tr(locale, "防具", "Arm."), tr(locale, "防具", "Armour"))
                 };
                 (
                     true,
-                    kind_tag(kind, palette.categories().equipment, palette),
+                    kind_tag(kind, palette.categories().equipment, palette)
+                        .max_w_full()
+                        .px(px(2.))
+                        .whitespace_nowrap()
+                        .id(("condition-kind-equipment", index))
+                        .tooltip(move |window, cx| Tooltip::new(full).build(window, cx))
+                        .into_any_element(),
                     None,
                     format_equipment_label(metric.label(locale), metric.value),
                     reason.unwrap_or_default().to_owned(),
@@ -176,13 +194,7 @@ impl Overlay {
         table_row(cx)
             .when(selected, |row| row.bg(rgb(row_bg)))
             .child(div().w(px(20.)).flex_shrink_0().child(check))
-            .child(
-                div()
-                    .flex()
-                    .w(px(KIND_WIDTH))
-                    .flex_shrink_0()
-                    .child(kind.max_w_full().px_1()),
-            )
+            .child(div().flex().w(px(KIND_WIDTH)).flex_shrink_0().child(kind))
             .child(tier_cell(tier, palette, row_bg, cx))
             .child(
                 condition_value(text, details, category_text(palette.highlight, row_bg), cx)
@@ -212,22 +224,55 @@ impl Overlay {
     }
 }
 
-fn mod_kind(modifier: &ParsedModifier, locale: Locale, palette: Palette) -> Div {
+fn mod_kind(
+    modifier: &ParsedModifier,
+    index: usize,
+    locale: Locale,
+    palette: Palette,
+) -> impl IntoElement {
     let colors = palette.categories();
-    let (label, color) = match (modifier.kind, modifier.affix_kind) {
-        (StatKind::Implicit, _) => (tr(locale, "暗黙", "Implicit"), colors.implicit),
-        (StatKind::Crafted, _) => (tr(locale, "クラフト", "Crafted"), colors.crafted),
-        (StatKind::Fractured, _) => (tr(locale, "フラクチャー", "Fractured"), colors.fractured),
-        (StatKind::Enchant, _) => (tr(locale, "エンチャント", "Enchant"), colors.enchant),
-        (StatKind::Rune, _) => (tr(locale, "ルーン", "Rune"), colors.rune),
-        (_, Some(AffixKind::Prefix)) => ("P", colors.prefix),
-        (_, Some(AffixKind::Suffix)) => ("S", colors.suffix),
-        _ => ("Mod", colors.equipment),
+    let (label, full, color) = match (modifier.kind, modifier.affix_kind) {
+        (StatKind::Implicit, _) => (
+            tr(locale, "暗黙", "Impl."),
+            tr(locale, "暗黙 Mod", "Implicit"),
+            colors.implicit,
+        ),
+        (StatKind::Crafted, _) => (
+            tr(locale, "クラフト", "Craft"),
+            tr(locale, "クラフト", "Crafted"),
+            colors.crafted,
+        ),
+        (StatKind::Fractured, _) => (
+            tr(locale, "フラク", "Fract."),
+            tr(locale, "フラクチャー", "Fractured"),
+            colors.fractured,
+        ),
+        (StatKind::Enchant, _) => (
+            tr(locale, "エンチャ", "Ench."),
+            tr(locale, "エンチャント", "Enchant"),
+            colors.enchant,
+        ),
+        (StatKind::Rune, _) => (
+            tr(locale, "ルーン", "Rune"),
+            tr(locale, "ルーン", "Rune"),
+            colors.rune,
+        ),
+        (_, Some(AffixKind::Prefix)) => {
+            ("P", tr(locale, "プレフィックス", "Prefix"), colors.prefix)
+        }
+        (_, Some(AffixKind::Suffix)) => ("S", tr(locale, "サフィックス", "Suffix"), colors.suffix),
+        _ => ("Mod", "Mod", colors.equipment),
     };
-    kind_tag(label, color, palette).when(modifier.kind == StatKind::Crafted, |tag| {
-        tag.border_1()
-            .border_color(rgb(tint(palette.panel, color, 50)))
-    })
+    kind_tag(label, color, palette)
+        .max_w_full()
+        .px(px(2.))
+        .truncate()
+        .when(modifier.kind == StatKind::Crafted, |tag| {
+            tag.border_1()
+                .border_color(rgb(tint(palette.panel, color, 50)))
+        })
+        .id(("condition-kind", index))
+        .tooltip(move |window, cx| Tooltip::new(full).build(window, cx))
 }
 
 fn modifier_condition_text(
@@ -337,6 +382,7 @@ fn condition_toolbar(
         .map(|value| (value, margin_label(value, locale)));
     // Match the horizontal padding of table_row for the select-all column.
     section_header(palette)
+        .px(px(TABLE_INSET))
         .py_0p5()
         .min_w_0()
         .child(
@@ -368,10 +414,10 @@ fn condition_toolbar(
         )))
         .children((low_priority_count > 0).then(|| {
             let label = match (locale, selection.show_hidden_mods) {
-                (Locale::Ja, false) => format!("他 {low_priority_count} 件を表示"),
+                (Locale::Ja, false) => format!("他 {low_priority_count} 件"),
                 (Locale::Ja, true) => format!("他 {low_priority_count} 件を隠す"),
                 (Locale::En, false) => format!("Show {low_priority_count} hidden"),
-                (Locale::En, true) => format!("Hide {low_priority_count} low-priority"),
+                (Locale::En, true) => format!("Hide {low_priority_count}"),
             };
             Overlay::model_button(cx, "toggle-hidden-conditions", label, |model| {
                 if let Some(item) = &mut model.item {
@@ -390,20 +436,18 @@ fn condition_toolbar(
             })
         }))
         .child(
-            Overlay::model_button(
-                cx,
-                "collapse-conditions",
-                if selection.conditions_collapsed {
-                    tr(locale, "条件を開く", "Expand conditions")
-                } else {
-                    tr(locale, "条件をたたむ", "Collapse conditions")
-                },
-                |model| {
-                    if let Some(item) = &mut model.item {
-                        item.conditions_collapsed = !item.conditions_collapsed;
-                    }
-                },
-            )
+            Overlay::model_button(cx, "collapse-conditions", "", |model| {
+                if let Some(item) = &mut model.item {
+                    item.conditions_collapsed = !item.conditions_collapsed;
+                }
+            })
+            .ghost()
+            .accessibility_label(if selection.conditions_collapsed {
+                tr(locale, "条件を開く", "Expand conditions")
+            } else {
+                tr(locale, "条件をたたむ", "Collapse conditions")
+            })
+            .aria_expanded(!selection.conditions_collapsed)
             .tooltip(if selection.conditions_collapsed {
                 tr(locale, "検索条件一覧を表示", "Show the modifier filters")
             } else {

@@ -146,7 +146,8 @@ pub(super) fn property_controls(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_2()
+        .gap_x_3()
+        .gap_y_1p5()
         .children(MinimumFilter::ALL.into_iter().filter_map(|filter| {
             let input = inputs.minimum(filter)?;
             Some(minimum_controls(selection, filter, input, locale, cx))
@@ -173,11 +174,10 @@ pub(super) fn property_controls(
         })
         .child(
             div()
-                .ml_auto()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
                 .child(trade_choice(
                     cx,
                     (
@@ -300,14 +300,18 @@ pub(super) fn trade_filters(
         .flex()
         .flex_col()
         .items_start()
+        .min_w_0()
         .gap_1p5()
-        .child(status)
+        .child(div().max_w_full().child(status))
         .child(
             div()
                 .flex()
+                .flex_wrap()
+                .min_w_0()
+                .max_w_full()
                 .items_center()
                 .gap_2()
-                .child(currency)
+                .child(div().min_w_0().max_w_full().child(currency))
                 .child(price_range_controls(selection, inputs, locale, cx)),
         )
 }
@@ -349,6 +353,7 @@ fn price_range_controls(
     };
     div()
         .flex()
+        .flex_shrink_0()
         .items_center()
         .gap_1()
         .children(field(Bound::Min, tr(locale, "価格の最小", "Minimum price")))
@@ -453,8 +458,9 @@ pub(in crate::overlay) fn filter_choice<T: Clone + Eq + 'static, L: Into<SharedS
         .map_or_else(|| id.into(), |(_, label)| label.clone());
     let trigger = Button::new(id)
         .small()
-        .label(label)
-        .tooltip(tooltip)
+        .max_w_full()
+        .label(label.clone())
+        .tooltip(format!("{tooltip} · {label}"))
         .dropdown_caret(true);
     if disabled {
         // The popover handles clicks independently of its trigger button.

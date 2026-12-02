@@ -83,7 +83,7 @@ pub(super) fn fit_restored_bounds(
 pub fn resize_price_overlay(native: OverlayWindow, (width, height): (u16, u16)) {
     // SetWindowPos delivers WM_SIZE synchronously. Call outside GPUI's AppCell borrow.
     if let Err(error) = native.resize_in_work_area(width, height) {
-        log::warn!("査定ウィンドウのサイズを設定できませんでした ({error})");
+        log::warn!("価格チェックウィンドウのサイズを設定できませんでした ({error})");
     }
 }
 

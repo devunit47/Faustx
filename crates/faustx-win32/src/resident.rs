@@ -391,7 +391,7 @@ fn main_window_shortcut<'a>(
 ) -> Result<Shortcut, String> {
     let shortcut = Shortcut::parse(spec)?;
     if appraisal.is_some_and(|keys| keys.iter().any(|key| key.hook == shortcut.hook)) {
-        return Err("査定ホットキーと重複しています (appraisal hotkey conflict)".into());
+        return Err("価格チェックのホットキーと重複しています (appraisal hotkey conflict)".into());
     }
     if chat_keys
         .into_iter()

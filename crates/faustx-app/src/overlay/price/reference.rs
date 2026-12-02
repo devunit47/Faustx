@@ -1,6 +1,6 @@
 use faustx_core::{
-    GameVersion, Locale, ParsedItem, ReferenceError, ReferencePrice, ReferencePriceResult,
-    ReferenceSource, UnidentifiedCandidate, supports_reference_price,
+    Locale, ParsedItem, ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceSource,
+    UnidentifiedCandidate, supports_reference_price,
 };
 use gpui_kit::{
     Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
@@ -22,7 +22,35 @@ use crate::{
     theme::{Palette, readable_text},
 };
 
-pub(super) fn reference_chip(
+pub(super) fn reference_control(
+    item: &ParsedItem,
+    model: &Model,
+    palette: Palette,
+    cx: &Context<Overlay>,
+) -> Option<Div> {
+    if let Some(price) = &model.reference_price {
+        return Some(reference_chip(price, model, palette, cx));
+    }
+    let label = initial_estimate_label(item, model.locale)?;
+    Some(
+        div().child(
+            Overlay::model_button(cx, "reference-price", label, Model::search_reference_price)
+                .outline()
+                .disabled(!model.can_submit())
+                .tooltip(tr(
+                    model.locale,
+                    "poe.ninja 等から相場目安を取得",
+                    "Fetch a market estimate from poe.ninja",
+                )),
+        ),
+    )
+}
+
+fn initial_estimate_label(item: &ParsedItem, locale: Locale) -> Option<&'static str> {
+    supports_reference_price(item).then(|| tr(locale, "相場目安を取得", "Get market estimate"))
+}
+
+fn reference_chip(
     price: &Result<ReferencePriceResult, ReferenceError>,
     model: &Model,
     palette: Palette,
@@ -65,7 +93,7 @@ pub(super) fn reference_chip(
                 .gap_1()
                 .child(badge(label, color.into()))
                 .children(reference_sparkline(&price.sparkline_7d, palette, cx))
-                .children(reference_refresh(Some(price), model, palette, cx)),
+                .child(reference_refresh(Some(price), model, palette, cx)),
         )
         .when(!price.related.is_empty(), |chip| {
             let quotes = price
@@ -122,18 +150,16 @@ fn reference_error(error: &ReferenceError, model: &Model, cx: &Context<Overlay>)
         .items_center()
         .gap_1()
         .child(hint(cx, message).text_xs())
-        .when(!matches!(error, ReferenceError::Unavailable), |row| {
-            row.child(
-                Overlay::model_button(
-                    cx,
-                    "retry-reference-price",
-                    tr(locale, "再試行", "Retry"),
-                    Model::refresh_reference_price,
-                )
-                .disabled(!model.can_submit())
-                .tooltip(message),
+        .child(
+            Overlay::model_button(
+                cx,
+                "retry-reference-price",
+                tr(locale, "再試行", "Retry"),
+                Model::refresh_reference_price,
             )
-        })
+            .disabled(!model.can_submit())
+            .tooltip(message),
+        )
 }
 
 pub(in crate::overlay) fn reference_source_label(
@@ -151,35 +177,48 @@ pub(super) fn reference_refresh(
     model: &Model,
     palette: Palette,
     cx: &Context<Overlay>,
-) -> Option<Div> {
-    let freshness = Freshness::for_price(price?, model.locale)?;
-    let disabled = !model.can_submit() || !freshness.can_refresh();
+) -> Div {
+    let freshness = price.and_then(|price| Freshness::for_price(price, model.locale));
+    let (disabled, label) = refresh_state(freshness.as_ref(), model.can_submit(), model.locale);
     let button = Overlay::model_button(
         cx,
         "refresh-reference-price",
-        freshness.refresh_label(model.locale),
+        label,
         Model::refresh_reference_price,
     )
     .disabled(disabled);
-    let button = match freshness.stage {
-        Stage::Fresh => button.ghost(),
-        Stage::Aging => button.outline(),
-        Stage::Stale => button.primary(),
+    let button = match freshness.as_ref().map(|age| age.stage) {
+        Some(Stage::Fresh) => button.ghost(),
+        Some(Stage::Stale) => button.primary(),
+        _ => button.outline(),
     };
-    let tooltip = freshness.tooltip.clone();
-    Some(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(freshness.label("reference-price-age", palette, cx))
-            .child(
-                div()
-                    .id("refresh-reference-price-tooltip")
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                    .child(button),
-            ),
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .children(
+            freshness
+                .as_ref()
+                .map(|age| age.label("reference-price-age", palette, cx)),
+        )
+        .child(if let Some(age) = freshness {
+            button.tooltip(age.tooltip)
+        } else {
+            button
+        })
+}
+
+fn refresh_state(
+    freshness: Option<&Freshness>,
+    can_submit: bool,
+    locale: Locale,
+) -> (bool, &'static str) {
+    (
+        !can_submit || freshness.is_some_and(|age| !age.can_refresh()),
+        freshness.map_or(tr(locale, "更新", "Refresh"), |age| {
+            age.refresh_label(locale)
+        }),
     )
 }
 
@@ -228,7 +267,7 @@ fn candidate_prices(
                 .id(("unidentified-candidate", index))
                 .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
         }))
-        .children(reference_refresh(oldest, model, palette, cx))
+        .child(reference_refresh(oldest, model, palette, cx))
 }
 
 fn reference_unit(currency: &str) -> &str {
@@ -289,58 +328,6 @@ pub(super) fn reference_sparkline(
     )
 }
 
-pub(super) fn reference_price_button_state(
-    item: Option<&ParsedItem>,
-    can_submit: bool,
-    locale: Locale,
-    result: Option<&Result<ReferencePriceResult, ReferenceError>>,
-) -> (bool, &'static str, String) {
-    let freshness = result
-        .and_then(|result| result.as_ref().ok())
-        .and_then(|result| match result {
-            ReferencePriceResult::Quote(price) => Some(price.as_ref()),
-            ReferencePriceResult::Unidentified {
-                unidentified_candidates,
-            } => oldest_candidate_quote(unidentified_candidates),
-        })
-        .and_then(|price| Freshness::for_price(price, locale));
-    if let Some(age) = freshness.filter(|age| !age.can_refresh()) {
-        return (true, age.refresh_label(locale), age.tooltip);
-    }
-    let supported = item.is_some_and(supports_reference_price);
-    let tooltip = match (item.map(|item| item.game), supported) {
-        (_, true) => tr(
-            locale,
-            "poe.ninja 等から相場目安を取得（ユニーク・占いカード・ジェム・フラグメント等に対応）",
-            "Fetch market estimate from poe.ninja (supports uniques, divination cards, gems, fragments, etc.)",
-        ),
-        (Some(GameVersion::Poe1), false) => tr(
-            locale,
-            "このアイテムは相場目安の対象外です（ユニーク・占いカード・ジェム・一部フラグメント等のみ対応）",
-            "Market estimates are unavailable for this item (uniques, divination cards, gems, and supported fragments only)",
-        ),
-        (Some(GameVersion::Poe2), false) => tr(
-            locale,
-            "このアイテムは相場目安の対象外です（通貨・未鑑定ユニーク・対応ジェム／フラグメント等のみ対応）",
-            "Market estimates are unavailable for this item (currencies, unidentified uniques, and supported gems/fragments only)",
-        ),
-        (None, false) => tr(
-            locale,
-            "アイテムを読み込むと相場目安を取得できます（ユニーク・占いカード・ジェム等に対応）",
-            "Load an item to fetch a market estimate (uniques, divination cards, gems, etc.)",
-        ),
-    };
-    (
-        !supported || !can_submit,
-        estimate_label(locale),
-        tooltip.to_owned(),
-    )
-}
-
-pub(super) fn estimate_label(locale: Locale) -> &'static str {
-    tr(locale, "相場目安", "Estimate")
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -350,99 +337,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reference_price_button_explains_eligibility_in_both_locales() {
+    fn initial_estimate_is_only_offered_for_supported_items() {
+        use faustx_core::GameVersion;
+
         let catalog = Catalog::default();
         let parse =
             |game, header| faustx_core::parse_item_text(header, &catalog, Some(game)).unwrap();
         let gem = parse(GameVersion::Poe1, "Rarity: Gem\nFireball");
         let rare = parse(GameVersion::Poe1, "Rarity: Rare\nDoom Cord\nLeather Belt");
         let unique = parse(GameVersion::Poe2, "Rarity: Unique\nIngenuity\nUtility Belt");
-        for (item, supported, ja, en) in [
-            (
-                Some(&gem),
-                true,
-                "poe.ninja 等から相場目安を取得（ユニーク・占いカード・ジェム・フラグメント等に対応）",
-                "Fetch market estimate from poe.ninja (supports uniques, divination cards, gems, fragments, etc.)",
-            ),
-            (
-                Some(&rare),
-                false,
-                "このアイテムは相場目安の対象外です（ユニーク・占いカード・ジェム・一部フラグメント等のみ対応）",
-                "Market estimates are unavailable for this item (uniques, divination cards, gems, and supported fragments only)",
-            ),
-            (
-                Some(&unique),
-                false,
-                "このアイテムは相場目安の対象外です（通貨・未鑑定ユニーク・対応ジェム／フラグメント等のみ対応）",
-                "Market estimates are unavailable for this item (currencies, unidentified uniques, and supported gems/fragments only)",
-            ),
-            (
-                None,
-                false,
-                "アイテムを読み込むと相場目安を取得できます（ユニーク・占いカード・ジェム等に対応）",
-                "Load an item to fetch a market estimate (uniques, divination cards, gems, etc.)",
-            ),
+        for (locale, label) in [
+            (Locale::Ja, "相場目安を取得"),
+            (Locale::En, "Get market estimate"),
         ] {
-            for (locale, tooltip) in [(Locale::Ja, ja), (Locale::En, en)] {
-                assert_eq!(
-                    reference_price_button_state(item, true, locale, None),
-                    (!supported, estimate_label(locale), tooltip.to_owned())
-                );
-                assert_eq!(
-                    reference_price_button_state(item, false, locale, None),
-                    (true, estimate_label(locale), tooltip.to_owned())
-                );
-            }
+            assert_eq!(initial_estimate_label(&gem, locale), Some(label));
+            assert_eq!(initial_estimate_label(&rare, locale), None);
+            assert_eq!(initial_estimate_label(&unique, locale), None);
         }
     }
 
     #[test]
     fn reference_price_button_blocks_refresh_for_a_fresh_quote()
     -> Result<(), Box<dyn std::error::Error>> {
-        let item = faustx_core::parse_item_text(
-            "Rarity: Gem\nFireball",
-            &Catalog::default(),
-            Some(GameVersion::Poe1),
-        )?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let quote = |fetched_at_unix_secs| {
-            Ok(ReferencePriceResult::Quote(Box::new(ReferencePrice {
-                name: "Fireball".into(),
-                source: ReferenceSource::PoeNinja,
-                fetched_at_unix_secs,
-                base_amount: 1.0,
-                base_currency: "chaos".into(),
-                divine_amount: None,
-                change_7d_percent: None,
-                trend_currency: None,
-                listing_count: None,
-                icon_url: None,
-                sparkline_7d: Vec::new(),
-                related: Vec::new(),
-            })))
+        let quote = |fetched_at_unix_secs| ReferencePrice {
+            name: "Fireball".into(),
+            source: ReferenceSource::PoeNinja,
+            fetched_at_unix_secs,
+            base_amount: 1.0,
+            base_currency: "chaos".into(),
+            divine_amount: None,
+            change_7d_percent: None,
+            trend_currency: None,
+            listing_count: None,
+            icon_url: None,
+            sparkline_7d: Vec::new(),
+            related: Vec::new(),
         };
-        for (locale, label, tooltip) in [
-            (Locale::Ja, "更新不要", "最新のため更新不要です"),
-            (Locale::En, "Up to date", "Up to date; no refresh needed"),
-        ] {
-            let (disabled, actual_label, actual_tooltip) =
-                reference_price_button_state(Some(&item), true, locale, Some(&quote(Some(now))));
-            assert!(disabled);
-            assert_eq!(actual_label, label);
-            assert!(actual_tooltip.starts_with(tooltip));
+        for (locale, label) in [(Locale::Ja, "更新不要"), (Locale::En, "Up to date")] {
+            let freshness = Freshness::for_price(&quote(Some(now)), locale);
+            assert_eq!(
+                refresh_state(freshness.as_ref(), true, locale),
+                (true, label)
+            );
         }
-        for result in [
-            None,
-            Some(Err(ReferenceError::Unavailable)),
-            Some(quote(None)),
-            Some(quote(Some(now - 900))),
-            Some(quote(Some(now - 3600))),
-        ] {
-            let (disabled, label, _) =
-                reference_price_button_state(Some(&item), true, Locale::En, result.as_ref());
-            assert!(!disabled);
-            assert_eq!(label, "Estimate");
+        for fetched_at in [None, Some(now - 900), Some(now - 3600)] {
+            let freshness = Freshness::for_price(&quote(fetched_at), Locale::En);
+            assert!(!refresh_state(freshness.as_ref(), true, Locale::En).0);
+            assert!(refresh_state(freshness.as_ref(), false, Locale::En).0);
         }
+        assert_eq!(refresh_state(None, true, Locale::En), (false, "Refresh"));
         Ok(())
     }
 }

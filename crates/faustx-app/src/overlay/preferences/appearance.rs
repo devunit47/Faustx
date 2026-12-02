@@ -1,5 +1,5 @@
 use gpui_kit::{
-    Context, Div, ParentElement, SharedString, Styled,
+    Anchor, Context, Div, ParentElement, SharedString, Styled,
     base::{Disableable, StyledExt},
     component::{
         Sizable,
@@ -13,11 +13,12 @@ use gpui_kit::{
 };
 
 use super::{
-    Model, Overlay, active_palette, setting_group, setting_hint, setting_row, sub_card, tr,
+    Model, Overlay, active_palette, setting_group, setting_hint, setting_path, setting_row,
+    sub_card, tr,
 };
 use crate::{
     model::Message,
-    overlay::{Field, SelectionButton},
+    overlay::{Field, SelectionButton, price::filter_choice, segment},
     theme,
 };
 
@@ -25,12 +26,19 @@ impl Overlay {
     pub(super) fn theme_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let data_dir = model.data_dir.as_deref();
-        setting_group(tr(locale, "配色テーマ", "Color theme"))
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(Self::theme_cards(model, cx))
             .children(data_dir.map(|directory| {
                 let path = theme::themes_directory(directory);
-                let label = tr(locale, "保存先", "Save location");
-                setting_hint(cx, format!("{label} · {}", path.display()))
+                setting_path(
+                    "theme-directory",
+                    tr(locale, "保存先", "Save location"),
+                    &path,
+                    cx,
+                )
             }))
             .child(
                 div()
@@ -78,45 +86,56 @@ impl Overlay {
                             ),
                     ),
             )
-            .children(self.confirming_theme_template.as_ref().map(|template| {
-                let name = &template.name;
-                let message = match locale {
-                    faustx_core::Locale::Ja => format!("テーマ「{name}」のひな形を作成します。"),
-                    faustx_core::Locale::En => format!("Create a template for the theme “{name}”?"),
-                };
-                sub_card(active_palette(model))
+            .children(
+                self.confirming_theme_template
+                    .as_ref()
+                    .map(|template| Self::theme_template_confirmation(model, template, cx)),
+            )
+    }
+
+    fn theme_template_confirmation(
+        model: &Model,
+        template: &theme::ThemeTemplate,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
+        let name = &template.name;
+        let message = match locale {
+            faustx_core::Locale::Ja => format!("テーマ「{name}」のひな形を作成します。"),
+            faustx_core::Locale::En => format!("Create a template for the theme “{name}”?"),
+        };
+        sub_card(active_palette(model))
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_1p5()
+            .child(div().text_sm().child(message))
+            .child(setting_hint(cx, template.path().display().to_string()))
+            .child(
+                div()
                     .flex()
-                    .flex_col()
-                    .min_w_0()
+                    .flex_wrap()
                     .gap_1p5()
-                    .child(div().text_sm().child(message))
-                    .child(setting_hint(cx, template.path().display().to_string()))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .child(
-                                Button::new("confirm-theme-template")
-                                    .label(tr(locale, "作成する", "Create"))
-                                    .small()
-                                    .primary()
-                                    .on_click(cx.listener(|overlay, _, _, cx| {
-                                        overlay.create_theme_template(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("cancel-theme-template")
-                                    .label(tr(locale, "キャンセル", "Cancel"))
-                                    .small()
-                                    .ghost()
-                                    .on_click(cx.listener(|overlay, _, _, cx| {
-                                        overlay.confirming_theme_template = None;
-                                        cx.notify();
-                                    })),
-                            ),
+                        Button::new("confirm-theme-template")
+                            .label(tr(locale, "作成する", "Create"))
+                            .small()
+                            .primary()
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                overlay.create_theme_template(cx);
+                            })),
                     )
-            }))
+                    .child(
+                        Button::new("cancel-theme-template")
+                            .label(tr(locale, "キャンセル", "Cancel"))
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                overlay.confirming_theme_template = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn plan_theme_template(&mut self, cx: &mut Context<Self>) {
@@ -173,26 +192,44 @@ impl Overlay {
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .children(
-                    [
-                        ("font-small", "小", "Small", 14),
-                        ("font-normal", "標準", "Normal", 16),
-                        ("font-large", "大", "Large", 18),
-                        ("font-extra-large", "特大", "Extra large", 20),
-                    ]
-                    .into_iter()
-                    .map(|(id, ja, en, value)| {
-                        size_button(id, tr(locale, ja, en), Some(value))
-                            .highlight_selected(size == value)
-                    }),
+                .child(
+                    segment(cx).children(
+                        [
+                            ("font-small", "小", "Small", 14),
+                            ("font-normal", "標準", "Normal", 16),
+                            ("font-large", "大", "Large", 18),
+                            ("font-extra-large", "特大", "Extra large", 20),
+                        ]
+                        .into_iter()
+                        .map(|(id, ja, en, value)| {
+                            size_button(id, tr(locale, ja, en), Some(value))
+                                .ghost()
+                                .highlight_selected(size == value)
+                        }),
+                    ),
                 )
                 .child(
-                    size_button("font-decrease", "−", Some(size - 1))
-                        .disabled(size == theme::MIN_FONT_SIZE),
-                )
-                .child(
-                    size_button("font-increase", "+", Some(size + 1))
-                        .disabled(size == theme::MAX_FONT_SIZE),
+                    segment(cx)
+                        .child(
+                            size_button("font-decrease", "−", Some(size - 1))
+                                .ghost()
+                                .accessibility_label(tr(
+                                    locale,
+                                    "文字を小さく",
+                                    "Decrease font size",
+                                ))
+                                .disabled(size == theme::MIN_FONT_SIZE),
+                        )
+                        .child(
+                            size_button("font-increase", "+", Some(size + 1))
+                                .ghost()
+                                .accessibility_label(tr(
+                                    locale,
+                                    "文字を大きく",
+                                    "Increase font size",
+                                ))
+                                .disabled(size == theme::MAX_FONT_SIZE),
+                        ),
                 )
                 .child(
                     size_button(
@@ -200,6 +237,7 @@ impl Overlay {
                         tr(locale, "既定に戻す", "Restore default"),
                         None,
                     )
+                    .ghost()
                     .disabled(model.settings.font_size.is_none()),
                 ),
         )
@@ -228,79 +266,82 @@ impl Overlay {
             })
             .highlight_selected(resolved == family)
         };
-        let reset =
-            |id, label| Self::model_button(cx, id, label, |model| model.select_font_family(None));
-        setting_group(format!(
-            "{} · {resolved}",
-            tr(locale, "フォント", "Font family")
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    reset("font-default", tr(locale, "既定", "Default"))
-                        .highlight_selected(model.settings.font_family.is_none()),
-                )
-                .children(QUICK_FONTS.into_iter().filter_map(|family| {
-                    let family = if model.available_fonts().is_empty() {
-                        family
-                    } else {
-                        model.installed_font_family(family)?
-                    };
-                    Some(choose("font-quick", family))
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .child(
-                    div().flex_1().min_w_32().child(
-                        Input::new(self.input(Field::FontFamily))
+        let mut choices = vec![(None, tr(locale, "既定", "Default").to_owned())];
+        choices.extend(QUICK_FONTS.into_iter().filter_map(|family| {
+            let family = model.installed_font_family(family)?;
+            Some((Some(family.to_owned()), family.to_owned()))
+        }));
+        let selected = model.settings.font_family.as_ref().map(|family| {
+            model
+                .installed_font_family(family)
+                .unwrap_or(family)
+                .to_owned()
+        });
+        if let Some(family) = selected.as_ref().filter(|family| {
+            !choices
+                .iter()
+                .any(|(choice, _)| choice.as_ref() == Some(family))
+        }) {
+            choices.push((Some(family.clone()), resolved.to_owned()));
+        }
+        setting_group(tr(locale, "フォント", "Font family"))
+            .child(div().child(filter_choice(
+                cx,
+                ("quick-font", tr(locale, "フォントを選択", "Choose a font")),
+                selected,
+                choices,
+                false,
+                Anchor::TopLeft,
+                |overlay, family, cx| {
+                    overlay.update_model(cx, |model| model.select_font_family(family));
+                },
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div().flex_1().min_w_32().child(
+                            Input::new(self.input(Field::FontFamily))
+                                .small()
+                                .aria_label(tr(
+                                    locale,
+                                    "フォント名で検索",
+                                    "Search by font family",
+                                )),
+                        ),
+                    )
+                    .child(
+                        Button::new("font-apply")
+                            .label(tr(locale, "適用", "Apply"))
                             .small()
-                            .aria_label(tr(locale, "フォント名", "Font family")),
+                            .disabled(query.is_empty() || composing)
+                            .on_click(cx.listener(|overlay, _, _, cx| {
+                                if !overlay.is_composing(Field::FontFamily) {
+                                    let family = overlay.value(Field::FontFamily).trim();
+                                    if !family.is_empty() {
+                                        overlay.update_model(cx, |model| {
+                                            model.select_font_family(Some(family.to_owned()));
+                                        });
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .when(!query.is_empty() && !composing, |panel| {
+                panel.child(
+                    div().flex().flex_wrap().gap_1().children(
+                        model
+                            .available_fonts()
+                            .iter()
+                            .filter(|family| family.to_lowercase().contains(&query))
+                            .take(12)
+                            .map(|family| choose("font-match", family)),
                     ),
                 )
-                .child(
-                    Button::new("font-apply")
-                        .label(tr(locale, "適用", "Apply"))
-                        .small()
-                        .disabled(query.is_empty() || composing)
-                        .on_click(cx.listener(|overlay, _, _, cx| {
-                            if !overlay.is_composing(Field::FontFamily) {
-                                let family = overlay.value(Field::FontFamily).trim();
-                                if !family.is_empty() {
-                                    overlay.update_model(cx, |model| {
-                                        model.select_font_family(Some(family.to_owned()));
-                                    });
-                                }
-                            }
-                        })),
-                )
-                .child(
-                    reset(
-                        "font-family-reset",
-                        tr(locale, "既定に戻す", "Restore default"),
-                    )
-                    .disabled(model.settings.font_family.is_none()),
-                ),
-        )
-        .when(!query.is_empty() && !composing, |panel| {
-            panel.child(
-                div().flex().flex_wrap().gap_1().children(
-                    model
-                        .available_fonts()
-                        .iter()
-                        .filter(|family| family.to_lowercase().contains(&query))
-                        .take(12)
-                        .map(|family| choose("font-match", family)),
-                ),
-            )
-        })
+            })
     }
 
     fn theme_cards(model: &Model, cx: &Context<Self>) -> Div {

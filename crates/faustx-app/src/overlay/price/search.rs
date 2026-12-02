@@ -8,23 +8,19 @@ use gpui_kit::{
     component::{
         Icon, Sizable,
         button::{Button, ButtonVariants},
-        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder,
     px, rgb,
 };
 
-use super::{
-    filters::{minimum_input_hint, price_range_hint, trade_filters},
-    reference::reference_price_button_state,
-};
+use super::filters::{minimum_input_hint, price_range_hint, trade_filters};
 use crate::{
     model::{ItemSelection, Model},
     overlay::{
         Overlay, active_palette, command_card,
         conditions::{ConditionDraft, ConditionEditor},
-        heading, hint, section_body, section_header, tr,
+        hint, section_body, tr,
     },
     theme::tint,
 };
@@ -245,84 +241,42 @@ impl Overlay {
 
     pub(super) fn search_bar(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let (disabled, label, tooltip) = reference_price_button_state(
-            model.item.as_ref().map(|selection| &selection.item),
-            model.can_submit(),
-            locale,
-            model.reference_price.as_ref(),
-        );
         let palette = active_palette(model);
         let external = model.official_external_search();
-        command_card(palette)
-            .child(section_header(palette).child(heading(tr(
-                locale,
-                "出品条件",
-                "Listing filters",
-            ))))
-            .child(
-                section_body()
-                    .children(
-                        model.item.as_ref().map(|selection| {
-                            trade_filters(selection, &self.bound_inputs, locale, cx)
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .when(external.is_none(), |row| {
-                                row.child(self.search_button(model, cx))
-                            })
-                            .when(external.is_some(), |row| {
-                                row.child(self.external_search_actions(model, cx))
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap_2()
-                                    .ml_auto()
-                                    .child(
-                                        div()
-                                            .id("reference-price-tooltip")
-                                            .tooltip(move |window, cx| {
-                                                Tooltip::new(tooltip.clone()).build(window, cx)
-                                            })
-                                            .child(
-                                                Button::new("reference-price")
-                                                    .small()
-                                                    .label(label)
-                                                    .disabled(disabled)
-                                                    .on_click(cx.listener(
-                                                        |overlay, _, window, cx| {
-                                                            overlay.update_model(
-                                                                cx,
-                                                                Model::search_reference_price,
-                                                            );
-                                                            overlay.show_appraisal(window, cx);
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .child(official_trade_button(locale, cx)),
-                            ),
-                    )
-                    .children(self.external_conditions.error.map(|error| {
-                        let text = error
-                            .split_once(" / ")
-                            .map_or(error, |(ja, en)| tr(locale, ja, en));
-                        hint(cx, text)
-                    }))
-                    .children(external.and_then(|search| {
-                        self.external_conditions.draft.as_ref().map(|draft| {
-                            draft.render(ConditionEditor::Price, search.query.game, model, cx)
+        command_card(palette).child(
+            section_body()
+                .children(
+                    model
+                        .item
+                        .as_ref()
+                        .map(|selection| trade_filters(selection, &self.bound_inputs, locale, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .when(external.is_none(), |row| {
+                            row.child(self.search_button(model, cx))
                         })
-                    })),
-            )
+                        .when(external.is_some(), |row| {
+                            row.child(self.external_search_actions(model, cx))
+                        })
+                        .child(div().ml_auto().child(official_trade_button(locale, cx))),
+                )
+                .children(self.external_conditions.error.map(|error| {
+                    let text = error
+                        .split_once(" / ")
+                        .map_or(error, |(ja, en)| tr(locale, ja, en));
+                    hint(cx, text)
+                }))
+                .children(external.and_then(|search| {
+                    self.external_conditions.draft.as_ref().map(|draft| {
+                        draft.render(ConditionEditor::Price, search.query.game, model, cx)
+                    })
+                })),
+        )
     }
 }
 

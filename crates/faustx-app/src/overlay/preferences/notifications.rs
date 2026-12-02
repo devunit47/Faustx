@@ -1,12 +1,15 @@
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
     base::Disableable,
-    component::{Sizable, switch::Switch},
+    component::{Sizable, button::ButtonVariants, switch::Switch},
     div,
 };
 
 use super::{Model, Overlay, setting_group, setting_row, setting_toggle, tr};
-use crate::{overlay::SelectionButton, settings::ToastCorner};
+use crate::{
+    overlay::{SelectionButton, segment},
+    settings::ToastCorner,
+};
 
 impl Overlay {
     pub(super) fn toast_controls(model: &Model, cx: &Context<Self>) -> Div {
@@ -45,7 +48,7 @@ impl Overlay {
             .child(setting_row(
                 tr(locale, "通知バーの位置", "Notification bar position"),
                 None,
-                div().flex().flex_wrap().gap_2().children(
+                segment(cx).children(
                     [
                         (
                             ToastCorner::BottomRight,
@@ -72,6 +75,7 @@ impl Overlay {
                         Self::model_button(cx, id, label, move |model| {
                             model.settings.toast_corner = corner;
                         })
+                        .ghost()
                         .highlight_selected(model.settings.toast_corner == corner)
                     }),
                 ),

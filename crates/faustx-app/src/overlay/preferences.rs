@@ -1,19 +1,23 @@
 use faustx_data::Locale;
 use faustx_win32::Command;
 use gpui_kit::{
-    Context, Div, IntoElement, ParentElement, SharedString, Styled,
+    Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled,
     base::StyledExt,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
         switch::Switch,
+        tooltip::Tooltip,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder,
+    px, rgb,
 };
 
 use super::{
-    Overlay, active_palette, game_label, hint, localized_memory, pill_badge, section_body,
-    section_card, sub_card, titled_card, tr,
+    Overlay, SelectionButton, active_palette, game_label, hint, localized_memory, pill_badge,
+    sub_card, titled_card, tr,
 };
 use crate::{model::Model, theme};
 
@@ -29,6 +33,40 @@ mod sound;
 mod updates;
 
 pub(super) use sound::SoundControls;
+
+#[derive(Default, Clone, Copy, Eq, PartialEq)]
+pub(super) enum SettingsSection {
+    #[default]
+    General,
+    Appraisal,
+    Controls,
+    Notifications,
+    Appearance,
+    System,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 6] = [
+        Self::General,
+        Self::Appraisal,
+        Self::Controls,
+        Self::Notifications,
+        Self::Appearance,
+        Self::System,
+    ];
+
+    fn label(self, locale: Locale) -> &'static str {
+        let (ja, en) = match self {
+            Self::General => ("一般", "General"),
+            Self::Appraisal => ("価格チェック", "Price Check"),
+            Self::Controls => ("操作", "Controls"),
+            Self::Notifications => ("通知と音声", "Notifications & sound"),
+            Self::Appearance => ("外観", "Appearance"),
+            Self::System => ("システム", "System"),
+        };
+        tr(locale, ja, en)
+    }
+}
 
 fn setting_row(
     label: impl Into<SharedString>,
@@ -56,6 +94,26 @@ fn setting_hint(cx: &Context<Overlay>, text: impl Into<SharedString>) -> Div {
     hint(cx, text).text_xs()
 }
 
+fn setting_path(
+    id: &'static str,
+    label: &'static str,
+    path: &std::path::Path,
+    cx: &Context<Overlay>,
+) -> Div {
+    let value = path.display().to_string();
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .child(div().text_sm().child(label))
+        .child(
+            setting_hint(cx, value.clone())
+                .truncate()
+                .id(id)
+                .tooltip(move |window, cx| Tooltip::new(value.clone()).build(window, cx)),
+        )
+}
+
 fn setting_group(title: impl Into<SharedString>) -> Div {
     div()
         .flex()
@@ -69,119 +127,198 @@ fn setting_toggle(label: &'static str, detail: Option<Div>, switch: Switch) -> D
     setting_row(label, detail, switch.accessibility_label(label))
 }
 
+fn has_danger_mods(model: &Model) -> bool {
+    use faustx_data::GameVersion::{Poe1, Poe2};
+
+    [Poe1, Poe2]
+        .into_iter()
+        .any(|game| !model.settings.danger_mods.for_game(game).is_empty())
+}
+
 impl Overlay {
+    pub(super) fn settings_sidebar(
+        &self,
+        model: &Model,
+        palette: theme::Palette,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(168.))
+            .gap_1()
+            .px_2()
+            .py_2()
+            .bg(rgb(palette.panel))
+            .border_r_1()
+            .border_color(rgb(palette.border))
+            .children(
+                SettingsSection::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, section)| {
+                        let label = section.label(model.locale);
+                        Button::new(("settings-category", index))
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .h_auto()
+                            .min_h_8()
+                            .px_1p5()
+                            .py_1()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_left()
+                                    .whitespace_normal()
+                                    .child(label),
+                            )
+                            .accessibility_label(label)
+                            .highlight_selected(self.settings_section == section)
+                            .on_click(cx.listener(move |overlay, _, window, cx| {
+                                if overlay.settings_section != section {
+                                    overlay.focus_overlay(window, cx);
+                                    overlay.settings_section = section;
+                                    overlay.scroll_to_top();
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+            )
+    }
+
     pub(super) fn settings_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let palette = active_palette(model);
         let card = |ja, en, body| titled_card(palette, tr(locale, ja, en), body);
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(card(
-                "一般",
-                "General",
+        let stack = div().flex().flex_col().min_w_0().gap_2p5();
+        match self.settings_section {
+            SettingsSection::General => stack.child(titled_card(
+                palette,
+                SettingsSection::General.label(locale),
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap_2()
                     .child(Self::language_controls(model, cx))
                     .child(self.window_size_controls(model, cx))
                     .child(Self::minimize_behavior_controls(model, cx))
                     .child(Self::window_position_controls(model, cx))
                     .child(Self::reset_position_control(locale, cx)),
-            ))
-            .child(card(
-                "ホットキー",
-                "Hotkeys",
-                self.hotkey_controls(model, cx),
-            ))
-            .child(card(
-                "チャット操作",
-                "Chat actions",
-                self.chat_controls(model, cx),
-            ))
-            .child(card(
-                "査定",
-                "Price Check",
+            )),
+            SettingsSection::Appraisal => stack.child(titled_card(
+                palette,
+                SettingsSection::Appraisal.label(locale),
                 Self::appraisal_controls(model, cx),
-            ))
-            .child(card(
-                "通知と音声",
-                "Notifications and sound",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(Self::toast_controls(model, cx))
-                    .child(
-                        setting_group(tr(locale, "通知音", "Alert sounds"))
-                            .child(Self::sound_switches(model, cx))
-                            .children(
-                                self.sound_controls.as_ref().map(|controls| {
+            )),
+            SettingsSection::Controls => stack
+                .child(card(
+                    "ホットキー",
+                    "Hotkeys",
+                    self.hotkey_controls(model, cx),
+                ))
+                .child(card(
+                    "チャット操作",
+                    "Chat actions",
+                    self.chat_controls(model, cx),
+                )),
+            SettingsSection::Notifications => {
+                stack.child(titled_card(
+                    palette,
+                    SettingsSection::Notifications.label(locale),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(Self::toast_controls(model, cx))
+                        .child(
+                            setting_group(tr(locale, "通知音", "Alert sounds"))
+                                .child(Self::sound_switches(model, cx))
+                                .children(self.sound_controls.as_ref().map(|controls| {
                                     controls.render(model, self.native.is_some(), cx)
-                                }),
-                            ),
-                    ),
-            ))
+                                })),
+                        ),
+                ))
+            }
+            SettingsSection::Appearance => stack
+                .child(card(
+                    "配色テーマ",
+                    "Color theme",
+                    self.theme_controls(model, cx),
+                ))
+                .child(card(
+                    "文字",
+                    "Text",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(Self::font_size_controls(model, cx))
+                        .child(self.font_family_controls(model, cx))
+                        .child(sub_card(palette).child(setting_row(
+                            tr(locale, "文字プレビュー", "Text preview"),
+                            None,
+                            div().text_base().child("日本語 English 123,456"),
+                        ))),
+                )),
+            SettingsSection::System => self.system_settings(model, palette, cx),
+        }
+    }
+
+    fn system_settings(&self, model: &Model, palette: theme::Palette, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        let card = |ja, en, body| titled_card(palette, tr(locale, ja, en), body);
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_2p5()
             .child(card(
-                "外観・テーマ",
-                "Appearance & themes",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(self.theme_controls(model, cx))
-                    .child(
-                        setting_group(tr(locale, "文字", "Text"))
-                            .child(Self::font_size_controls(model, cx))
-                            .child(self.font_family_controls(model, cx))
-                            .child(sub_card(palette).child(setting_row(
-                                tr(locale, "文字プレビュー", "Text preview"),
-                                None,
-                                div().text_base().child("日本語 English 123,456"),
-                            ))),
-                    ),
-            ))
-            .child(card(
-                "データ・辞書",
-                "Data & dictionary",
-                Self::data_settings(model, cx),
-            ))
-            .child(card(
-                "診断",
-                "Diagnostics",
-                Self::diagnostic_controls(model, cx),
-            ))
-            .child(card(
-                "危険 Mod の登録",
-                "Registered dangerous mods",
-                Self::danger_mod_controls(model, cx),
-            ))
-            .child(card(
-                "更新",
-                "Updates",
+                "バージョンと更新",
+                "Version and updates",
                 Self::update_card_content(model, cx),
             ))
             .child(card(
-                "システム情報",
-                "System information",
-                self.system_info(model, cx),
+                "データと辞書",
+                "Data and dictionary",
+                Self::data_settings(model, cx),
             ))
-            .child(Self::quit_control(palette, locale, cx))
-    }
-
-    fn quit_control(palette: theme::Palette, locale: Locale, cx: &Context<Self>) -> Div {
-        section_card(palette).child(
-            section_body().items_start().child(
-                Button::new("quit-faustx")
-                    .small()
-                    .label(tr(locale, "Faustx を終了", "Quit Faustx"))
-                    .on_click(cx.listener(|overlay, _, _, _| {
-                        drop(overlay.commands.unbounded_send(Command::Quit));
-                    })),
-            ),
-        )
+            .child(card(
+                "診断とシステム情報",
+                "Diagnostics and system information",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(Self::diagnostic_controls(model, cx))
+                    .child(self.system_info(model, cx)),
+            ))
+            .when(has_danger_mods(model), |stack| {
+                stack.child(card(
+                    "危険 Mod の登録",
+                    "Registered dangerous mods",
+                    Self::danger_mod_controls(model, cx),
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(palette.border))
+                    .child(
+                        Button::new("quit-faustx")
+                            .small()
+                            .ghost()
+                            .label(tr(locale, "Faustx を終了", "Quit Faustx"))
+                            .on_click(cx.listener(|overlay, _, _, _| {
+                                drop(overlay.commands.unbounded_send(Command::Quit));
+                            })),
+                    ),
+            )
     }
 
     fn danger_mod_controls(model: &Model, cx: &Context<Self>) -> Div {
@@ -193,14 +330,6 @@ impl Overlay {
             .flex()
             .flex_col()
             .gap_2()
-            .child(setting_hint(
-                cx,
-                tr(
-                    locale,
-                    "登録済みの Mod です。登録機能は今後別の画面で提供予定です。",
-                    "These mods are registered. Registration will be available on another screen in the future.",
-                ),
-            ))
             .children([Poe1, Poe2].map(|game| {
                 let entries = model.settings.danger_mods.for_game(game);
                 div()

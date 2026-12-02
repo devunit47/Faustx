@@ -155,9 +155,7 @@ async fn verify_listing_hover_presets(desktop: &Desktop, cx: &mut AsyncApp) -> b
             .await;
         if preset == PriceWindowSizePreset::Compact {
             let toolbar_fits = Overlay::verify_compact_toolbar(&open.view, cx).await;
-            println!(
-                "price Compact toolbar with quote and long league at 24px (Ja/En): {toolbar_fits}"
-            );
+            println!("price Compact toolbar with long league at 24px (Ja/En): {toolbar_fits}");
             passed &= toolbar_fits;
         }
         passed &= viewport_matches(open, preset.size(PriceWindowHeight::Standard), cx);
