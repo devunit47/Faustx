@@ -25,7 +25,7 @@ pub(super) enum Stage {
 pub(super) struct Freshness {
     pub stage: Stage,
     age_secs: u64,
-    label: String,
+    pub(super) label: String,
     pub tooltip: String,
 }
 

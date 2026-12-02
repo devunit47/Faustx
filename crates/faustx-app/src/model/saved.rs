@@ -62,12 +62,14 @@ impl Model {
         if self.market.game != search.query.game {
             self.editing_bookmark = None;
         }
-        self.market = MarketScope {
+        let market = MarketScope {
             game: search.query.game,
             league: search.league.clone(),
         };
+        let market_changed = self.market != market;
+        self.market = market;
         self.clipboard_pending = None;
-        self.clear_market_results();
+        self.clear_market_results(market_changed);
         let catalog = self
             .dictionary
             .as_ref()
@@ -92,6 +94,7 @@ impl Model {
         // The first request uses the saved query, even if the snapshot includes
         // an uncommitted input. Subsequent searches use the current controls.
         self.submit_price_search(search);
+        self.ensure_major_currency_rate();
     }
 
     pub fn lookup_browser_url(&self, hit: &LookupHit) -> Option<String> {

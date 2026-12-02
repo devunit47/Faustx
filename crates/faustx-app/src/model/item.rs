@@ -203,6 +203,7 @@ impl Model {
                         }
                 });
                 self.run_pending_appraisal();
+                self.ensure_major_currency_rate();
                 ClipboardLoad::New
             }
             Err(error) => {

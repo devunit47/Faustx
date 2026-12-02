@@ -7,10 +7,13 @@ use std::{
 
 use faustx_core::{
     CoreService, GameVersion, HistoryFilter, LEGACY_SAVED_TRADES_FILE, MarketCurrency, MarketScope,
-    SavedTradeBookmark, SavedTradeError, SavedTradeStore, SearchHistoryEntry, SyncExchangeRequest,
-    live_search::BookmarkKey, service::LookupHit, trade_client::PriceCheckResult,
+    ReferencePrice, SavedTradeBookmark, SavedTradeError, SavedTradeStore, SearchHistoryEntry,
+    SyncExchangeRequest, live_search::BookmarkKey, service::LookupHit,
+    trade_client::PriceCheckResult,
 };
 use faustx_data::Locale;
+
+use crate::settings::MajorCurrency;
 
 use super::{
     HistoryAction, JobError, Output, SavedAction, SavedImportSummary, Search, TREND_HOURS,
@@ -292,45 +295,71 @@ fn default_folder(store: &mut SavedTradeStore) -> Result<String, SavedTradeError
     }
 }
 
-pub(super) fn watched_rates(
+fn ensure_exchange_snapshot(
     service: &mut CoreService,
-    market: MarketScope,
-    currency_ids: BTreeSet<String>,
+    market: &MarketScope,
     force_sync: bool,
-) -> Result<WatchedRatesOutput, JobError> {
+) -> Result<(), JobError> {
     let request = SyncExchangeRequest {
         market: market.clone(),
         now_unix_secs: now()?,
         hours: TREND_HOURS,
     };
-    if (force_sync || service.exchange_snapshot(&market).is_none())
+    if (force_sync || service.exchange_snapshot(market).is_none())
         && service.sync_exchange(&request).is_err()
-        && service.exchange_snapshot(&market).is_none()
+        && service.exchange_snapshot(market).is_none()
     {
         drop(service.load_cached_exchange(&request));
     }
+    Ok(())
+}
+
+pub(super) fn major_rate(
+    service: &mut CoreService,
+    market: &MarketScope,
+) -> Result<(Option<ReferencePrice>, BTreeSet<String>), JobError> {
+    ensure_exchange_snapshot(service, market, false)?;
+    let observed_leagues = service
+        .exchange_snapshot(market)
+        .map_or_else(BTreeSet::new, |snapshot| snapshot.observed_leagues.clone());
+    let divine = MajorCurrency::Divine.id(market.game);
+    let price = service
+        .resolve_watched_currency_references(market, [divine.into()], false)
+        .remove(divine);
+    Ok((price, observed_leagues))
+}
+
+pub(super) fn watched_rates(
+    service: &mut CoreService,
+    market: MarketScope,
+    mut currency_ids: BTreeSet<String>,
+    force_sync: bool,
+) -> Result<WatchedRatesOutput, JobError> {
+    ensure_exchange_snapshot(service, &market, force_sync)?;
     let snapshot = service.exchange_snapshot(&market);
     let observed_leagues = snapshot.map_or_else(BTreeSet::new, |s| s.observed_leagues.clone());
     let latest_hour = snapshot.map(|s| s.latest_hour);
-    let mut trend_ids = currency_ids.clone();
-    trend_ids.insert(
-        crate::settings::MajorCurrency::Divine
-            .id(market.game)
-            .into(),
-    );
-    let trends = trend_ids
-        .into_iter()
+    let divine = MajorCurrency::Divine.id(market.game);
+    let added_divine = currency_ids.insert(divine.into());
+    let trends = currency_ids
+        .iter()
         .filter_map(|id| {
             let trend = service.price_trend(&MarketCurrency {
                 market: market.clone(),
                 currency_id: id.clone(),
             })?;
-            Some((id, trend))
+            Some((id.clone(), trend))
         })
         .collect();
-    let prices = service.resolve_watched_currency_references(&market, currency_ids, force_sync);
+    let mut prices = service.resolve_watched_currency_references(&market, currency_ids, force_sync);
+    let major_rate = if added_divine {
+        prices.remove(divine)
+    } else {
+        prices.get(divine).cloned()
+    };
     Ok(WatchedRatesOutput {
         market,
+        major_rate,
         prices,
         trends,
         latest_hour,

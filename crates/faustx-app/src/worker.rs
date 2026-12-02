@@ -35,7 +35,9 @@ use catalog::{
     CatalogFetch, catalog_file_modified_at, create_service, fetch_leagues, finish_catalog_sync,
     start_catalog_fetcher, start_league_fetcher,
 };
-use storage::{edit_history, history, lookup_search, record_search, saved, watched_rates};
+use storage::{
+    edit_history, history, lookup_search, major_rate, record_search, saved, watched_rates,
+};
 use trade::spawn_trade;
 use workflow::{LiveResponse, LiveUpdate, WorkflowJob, WorkflowUpdate, WorkflowWorker};
 
@@ -72,6 +74,7 @@ pub enum Job {
     TradeRateLimited(u64),
     TradeResponse(Option<u64>, Result<Output, JobError>),
     LiveResponse(LiveResponse),
+    MajorRate(MarketScope),
     WatchedRates {
         market: MarketScope,
         currency_ids: BTreeSet<String>,
@@ -133,6 +136,11 @@ pub enum Event {
     Complete(Result<Output, JobError>),
     TradeComplete(u64, Result<Output, JobError>),
     LeaguesSynced(GameVersion, Vec<String>),
+    MajorRate {
+        market: MarketScope,
+        price: Option<ReferencePrice>,
+        observed_leagues: BTreeSet<String>,
+    },
     CatalogSynced(GameVersion, Dictionary, ImportReport, Option<String>),
     CatalogSyncFailed(GameVersion, JobError),
     Workflow(WorkflowUpdate),
@@ -164,7 +172,7 @@ pub enum Output {
         consumed: usize,
     },
     ReferencePrice(Result<ReferencePriceResult, ReferenceError>),
-    WatchedRates(WatchedRatesOutput),
+    WatchedRates(Box<WatchedRatesOutput>),
     Saved {
         saved: GameSavedTrades,
         imported: Option<SavedImportSummary>,
@@ -178,6 +186,7 @@ pub enum Output {
 
 pub struct WatchedRatesOutput {
     pub market: MarketScope,
+    pub major_rate: Option<ReferencePrice>,
     pub prices: HashMap<String, ReferencePrice>,
     pub trends: HashMap<String, PriceTrend>,
     pub latest_hour: Option<u64>,
@@ -372,6 +381,18 @@ fn run_jobs(
                 }
                 deliver_result(events, &mut workflow, id, result)
             }
+            Ok(Job::MajorRate(market)) => {
+                let (price, observed_leagues) = directory
+                    .and_then(|_| major_rate(&mut service, &market).ok())
+                    .unwrap_or_default();
+                events
+                    .unbounded_send(Event::MajorRate {
+                        market,
+                        price,
+                        observed_leagues,
+                    })
+                    .is_ok()
+            }
             Ok(job) => {
                 let result = execute(job, directory, &mut service, &mut workflow);
                 deliver_result(events, &mut workflow, None, result)
@@ -475,12 +496,15 @@ fn execute(
         | Job::Leagues(_)
         | Job::TradeResponse(..)
         | Job::LiveResponse(_)
+        | Job::MajorRate(_)
         | Job::ActiveLeagues(_) => Err(JobError::Detail("Unexpected background job".into())),
         Job::WatchedRates {
             market,
             currency_ids,
             force_sync,
-        } => watched_rates(service, market, currency_ids, force_sync).map(Output::WatchedRates),
+        } => watched_rates(service, market, currency_ids, force_sync)
+            .map(Box::new)
+            .map(Output::WatchedRates),
         Job::Saved(action) => {
             let output = saved(service, directory, action)?;
             if let Output::Saved { saved, edited, .. } = &output {

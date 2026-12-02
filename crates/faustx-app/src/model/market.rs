@@ -18,7 +18,7 @@ impl Model {
             self.editing_bookmark = None;
             self.set_item(None);
             self.clipboard_pending = None;
-            self.clear_market_results();
+            self.clear_market_results(true);
             if self.catalog_needs_sync(game) {
                 self.sync_catalog(game);
             }
@@ -79,12 +79,16 @@ impl Model {
         }
     }
 
-    pub(super) fn clear_market_results(&mut self) {
+    pub(super) fn clear_market_results(&mut self, market_changed: bool) {
         self.external_search = None;
         self.external_bookmark_id = None;
         self.clear_prices();
         self.clear_reference_price();
-        self.clear_watched_prices();
+        if market_changed {
+            self.clear_watched_prices();
+        } else {
+            self.clear_watched_rows();
+        }
     }
 
     pub fn select_locale(&mut self, locale: Locale) {
@@ -130,7 +134,7 @@ impl Model {
                 .insert(game_key(self.market.game).into(), league.clone());
             if league != self.market.league {
                 self.market.league = league;
-                self.clear_market_results();
+                self.clear_market_results(true);
                 self.mark_market_filter_changed();
                 if self
                     .item
@@ -199,7 +203,8 @@ impl Model {
             let league = self.settings.resolved_league(game);
             if self.market.league != league {
                 self.market.league = league.to_owned();
-                self.clear_market_results();
+                self.clear_market_results(true);
+                self.ensure_major_currency_rate();
             }
         }
         self.persist_settings();

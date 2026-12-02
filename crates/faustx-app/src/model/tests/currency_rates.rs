@@ -1,18 +1,16 @@
 use std::collections::{BTreeSet, HashMap};
 
-use faustx_core::GameVersion;
+use faustx_core::{GameVersion, Locale, ReferencePrice, ReferenceSource};
 
 use super::ready_model;
 use crate::{
     model::{PendingResult, WatchPairError},
-    settings::{Settings, game_key},
-    worker::{Event, Job, Output},
+    settings::{MajorCurrency, Settings, WatchedCurrencyRate, game_key},
+    worker::{Event, Job, Output, WatchedRatesOutput},
 };
 
 #[test]
 fn watched_currency_pairs_save_immediately_and_stay_separate_per_game() -> std::io::Result<()> {
-    use crate::settings::{MajorCurrency, WatchedCurrencyRate};
-
     let directory = crate::settings::tests::TestDirectory::new()?;
     let (mut model, jobs) = ready_model();
     model.data_dir = Some(directory.0.clone());
@@ -63,15 +61,16 @@ fn watched_currency_pairs_save_immediately_and_stay_separate_per_game() -> std::
         Err(WatchPairError::SameCurrency)
     );
     assert_eq!(model.add_watched_rate(pair.clone()), Ok(()));
-    model.receive(Event::Complete(Ok(Output::WatchedRates(
-        crate::worker::WatchedRatesOutput {
+    model.receive(Event::Complete(Ok(Output::WatchedRates(Box::new(
+        WatchedRatesOutput {
             market: poe1,
+            major_rate: None,
             prices: HashMap::new(),
             trends: HashMap::new(),
             latest_hour: None,
             observed_leagues: BTreeSet::new(),
         },
-    ))));
+    )))));
     assert!(
         matches!(jobs.try_recv(), Ok(Job::WatchedRates { market, .. }) if market.game == GameVersion::Poe2)
     );
@@ -91,16 +90,14 @@ fn watched_currency_pairs_save_immediately_and_stay_separate_per_game() -> std::
 
 #[test]
 fn market_changes_clear_watched_rates_and_ignore_an_old_result_on_return() {
-    use crate::settings::{MajorCurrency, WatchedCurrencyRate};
-    use crate::worker::WatchedRatesOutput;
     use faustx_core::exchange::DIVINE_METADATA;
 
     let (mut model, jobs) = ready_model();
     let market = model.market.clone();
     model.update_leagues(market.game, ["Current".into()]);
-    let price = faustx_core::ReferencePrice {
+    let price = ReferencePrice {
         name: "Divine Orb".into(),
-        source: faustx_core::ReferenceSource::OfficialExchange,
+        source: ReferenceSource::OfficialExchange,
         fetched_at_unix_secs: Some(3_600),
         base_amount: 120.0,
         base_currency: "Chaos Orb".into(),
@@ -122,13 +119,14 @@ fn market_changes_clear_watched_rates_and_ignore_an_old_result_on_return() {
         change_percent: None,
     };
     let output = || {
-        Event::Complete(Ok(Output::WatchedRates(WatchedRatesOutput {
+        Event::Complete(Ok(Output::WatchedRates(Box::new(WatchedRatesOutput {
             market: market.clone(),
+            major_rate: None,
             prices: HashMap::from([("divine".into(), price.clone())]),
             trends: HashMap::from([("divine".into(), trend.clone())]),
             latest_hour: Some(3600),
             observed_leagues: BTreeSet::new(),
-        })))
+        }))))
     };
     model.set_currency_rates_visible(true);
     model
@@ -179,8 +177,6 @@ fn market_changes_clear_watched_rates_and_ignore_an_old_result_on_return() {
 
 #[test]
 fn watched_trends_survive_one_pair_removal_and_clear_after_the_last_pair() {
-    use crate::settings::{MajorCurrency, WatchedCurrencyRate};
-    use crate::worker::WatchedRatesOutput;
     use faustx_core::exchange::PriceTrend;
 
     let (mut model, _) = ready_model();
@@ -203,6 +199,7 @@ fn watched_trends_survive_one_pair_removal_and_clear_after_the_last_pair() {
     );
     let output = || WatchedRatesOutput {
         market: market.clone(),
+        major_rate: None,
         prices: HashMap::new(),
         trends: ["mirror", "divine"]
             .into_iter()
@@ -239,4 +236,112 @@ fn watched_trends_survive_one_pair_removal_and_clear_after_the_last_pair() {
     model.apply_watched_rates(output());
     assert!(model.watched_rate_trend("divine").is_none());
     assert_eq!(model.watched_rates_latest_hour(), None);
+}
+
+fn divine_quote(base_amount: f64) -> ReferencePrice {
+    ReferencePrice {
+        name: "Divine Orb".into(),
+        source: ReferenceSource::PoeNinja,
+        base_amount,
+        base_currency: "chaos".into(),
+        divine_amount: Some(1.),
+        change_7d_percent: None,
+        trend_currency: None,
+        listing_count: None,
+        icon_url: None,
+        fetched_at_unix_secs: None,
+        sparkline_7d: Vec::new(),
+        related: Vec::new(),
+    }
+}
+
+#[test]
+fn major_rate_requests_are_isolated_and_deduplicated_per_market() -> std::io::Result<()> {
+    let directory = crate::settings::tests::TestDirectory::new()?;
+    let (mut model, jobs) = ready_model();
+    let original = model.market.clone();
+    assert!(model.watched_rates().is_empty());
+    model.ensure_major_currency_rate();
+    assert!(jobs.try_recv().is_err());
+
+    model.data_dir = Some(directory.0.clone());
+    model.busy = true;
+    let status = model.status.text(Locale::En).to_owned();
+    model.ensure_major_currency_rate();
+    model.ensure_major_currency_rate();
+    assert!(matches!(jobs.try_recv(), Ok(Job::MajorRate(market)) if market == original));
+    assert!(jobs.try_recv().is_err());
+    model.receive(Event::MajorRate {
+        market: original.clone(),
+        price: None,
+        observed_leagues: ["Current".to_owned(), "Other (PL88398)".to_owned()].into(),
+    });
+    assert!(model.available_leagues().contains(&"Current".into()));
+    assert!(
+        !model
+            .available_leagues()
+            .iter()
+            .any(|league| league.contains("PL88398"))
+    );
+    assert!(model.major_currency_rate().is_none());
+    model.ensure_major_currency_rate();
+    assert!(jobs.try_recv().is_err());
+    let quote = divine_quote(120.);
+    model.receive(Event::MajorRate {
+        market: original.clone(),
+        price: Some(quote.clone()),
+        observed_leagues: BTreeSet::new(),
+    });
+    assert_eq!(model.major_currency_rate(), Some(&quote));
+    assert!(model.busy);
+    assert_eq!(model.status.text(Locale::En), status);
+
+    model.select_league("Current".into());
+    assert!(model.major_currency_rate().is_none());
+    model.ensure_major_currency_rate();
+    assert!(matches!(jobs.try_recv(), Ok(Job::MajorRate(market)) if market == model.market));
+    model.receive(Event::MajorRate {
+        market: original,
+        price: Some(quote),
+        observed_leagues: ["Outdated".into()].into(),
+    });
+    assert!(model.major_currency_rate().is_none());
+    assert!(!model.available_leagues().contains(&"Outdated".into()));
+    Ok(())
+}
+
+#[test]
+fn watched_refresh_updates_major_rate_without_watching_divine() {
+    let (mut model, jobs) = ready_model();
+    let pair = WatchedCurrencyRate {
+        from_id: "mirror".into(),
+        to: MajorCurrency::Base,
+    };
+    model.add_watched_rate(pair.clone()).unwrap();
+    assert!(
+        matches!(jobs.try_recv(), Ok(Job::WatchedRates { currency_ids, .. })
+        if currency_ids == ["mirror".into()].into())
+    );
+    let market = model.market.clone();
+    let initial_quote = divine_quote(120.);
+    model.receive(Event::MajorRate {
+        market: market.clone(),
+        price: Some(initial_quote),
+        observed_leagues: BTreeSet::new(),
+    });
+    let refreshed_quote = divine_quote(130.);
+    model.receive(Event::Complete(Ok(Output::WatchedRates(Box::new(
+        WatchedRatesOutput {
+            market,
+            major_rate: Some(refreshed_quote.clone()),
+            prices: HashMap::new(),
+            trends: HashMap::new(),
+            latest_hour: None,
+            observed_leagues: BTreeSet::new(),
+        },
+    )))));
+    model.remove_watched_rate(&pair);
+    assert_eq!(model.major_currency_rate(), Some(&refreshed_quote));
+    assert!(model.watched_rate_price("divine").is_none());
+    assert!(jobs.try_recv().is_err());
 }

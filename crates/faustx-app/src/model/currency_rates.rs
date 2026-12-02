@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use faustx_core::{ReferencePrice, exchange::PriceTrend};
+use faustx_core::{MarketScope, ReferencePrice, exchange::PriceTrend};
 use faustx_data::{CatalogView, CurrencyRef};
 
 use super::{Message, Model, PendingResult, conditions_changed};
@@ -12,6 +12,8 @@ use crate::{
 #[derive(Default)]
 pub(super) struct CurrencyRates {
     pub(super) prices: HashMap<String, ReferencePrice>,
+    major_rate: Option<ReferencePrice>,
+    major_rate_requested: Option<MarketScope>,
     trends: HashMap<String, PriceTrend>,
     latest_hour: Option<u64>,
     visible: bool,
@@ -42,6 +44,26 @@ impl Model {
 
     pub fn watched_rate_price(&self, id: &str) -> Option<&ReferencePrice> {
         self.currency_rates.prices.get(id)
+    }
+
+    pub fn major_currency_rate(&self) -> Option<&ReferencePrice> {
+        self.currency_rates
+            .major_rate
+            .as_ref()
+            .or_else(|| self.watched_rate_price(MajorCurrency::Divine.id(self.market.game)))
+    }
+
+    pub fn ensure_major_currency_rate(&mut self) {
+        if self.data_dir.is_some()
+            && self.major_currency_rate().is_none()
+            && self.currency_rates.major_rate_requested.as_ref() != Some(&self.market)
+            && self
+                .jobs
+                .as_ref()
+                .is_some_and(|sender| sender.send(Job::MajorRate(self.market.clone())).is_ok())
+        {
+            self.currency_rates.major_rate_requested = Some(self.market.clone());
+        }
     }
 
     pub fn watched_rate_trend(&self, id: &str) -> Option<&PriceTrend> {
@@ -86,7 +108,7 @@ impl Model {
         pairs.retain(|row| row != pair);
         if pairs.is_empty() {
             self.settings.watched_currency_rates.remove(key);
-            self.clear_watched_prices();
+            self.clear_watched_rows();
         } else if !self
             .watched_rates()
             .iter()
@@ -127,6 +149,12 @@ impl Model {
     }
 
     pub(super) fn clear_watched_prices(&mut self) {
+        self.currency_rates.major_rate = None;
+        self.currency_rates.major_rate_requested = None;
+        self.clear_watched_rows();
+    }
+
+    pub(super) fn clear_watched_rows(&mut self) {
         self.currency_rates.prices.clear();
         self.currency_rates.trends.clear();
         self.currency_rates.latest_hour = None;
@@ -162,37 +190,62 @@ impl Model {
         }
     }
 
+    pub(super) fn apply_major_rate(
+        &mut self,
+        market: &MarketScope,
+        price: Option<ReferencePrice>,
+        observed_leagues: BTreeSet<String>,
+    ) {
+        if &self.market == market {
+            self.update_observed_exchange_leagues(market, observed_leagues);
+            self.currency_rates.major_rate = price;
+        }
+    }
+
+    fn update_observed_exchange_leagues(
+        &mut self,
+        market: &MarketScope,
+        observed_leagues: BTreeSet<String>,
+    ) {
+        if observed_leagues.is_empty()
+            || self
+                .settings
+                .league_lists
+                .get(game_key(market.game))
+                .is_some_and(|leagues| !leagues.is_empty())
+        {
+            return;
+        }
+        let known = self.leagues.remove(&market.game).unwrap_or_default();
+        self.update_leagues(
+            market.game,
+            known.into_iter().chain(
+                observed_leagues
+                    .into_iter()
+                    .filter(|league| !is_private_league(league)),
+            ),
+        );
+    }
+
     pub(super) fn apply_watched_rates(&mut self, output: WatchedRatesOutput) -> Message {
         let WatchedRatesOutput {
             market,
+            major_rate,
             mut prices,
             mut trends,
             latest_hour,
             observed_leagues,
         } = output;
-        if !observed_leagues.is_empty()
-            && self
-                .settings
-                .league_lists
-                .get(game_key(market.game))
-                .is_none_or(Vec::is_empty)
-        {
-            let known = self.leagues.remove(&market.game).unwrap_or_default();
-            self.update_leagues(
-                market.game,
-                known.into_iter().chain(
-                    observed_leagues
-                        .into_iter()
-                        .filter(|league| !is_private_league(league)),
-                ),
-            );
-        }
+        self.update_observed_exchange_leagues(&market, observed_leagues);
         if self.market != market || self.pending_result != Some(PendingResult::WatchedRates) {
             return conditions_changed();
         }
         self.pending_result = None;
         prices.retain(|id, _| self.watched_rates().iter().any(|pair| &pair.from_id == id));
         let divine = MajorCurrency::Divine.id(market.game);
+        if let Some(price) = major_rate.or_else(|| prices.get(divine).cloned()) {
+            self.currency_rates.major_rate = Some(price);
+        }
         trends.retain(|id, _| {
             id == divine || self.watched_rates().iter().any(|pair| &pair.from_id == id)
         });

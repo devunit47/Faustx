@@ -65,6 +65,7 @@ impl Model {
                 if let Some((text, game, automatic)) = self.clipboard_pending.take() {
                     self.parse_clipboard(text, game, automatic);
                 }
+                self.ensure_major_currency_rate();
             }
             Event::Complete(result) => self.finish_job(result),
             Event::TradeComplete(id, result) => self.finish_trade_request(id, result),
@@ -72,6 +73,14 @@ impl Model {
                 if !self.manual_league_updates.contains(&game) {
                     self.apply_league_list(game, leagues, false);
                 }
+            }
+            Event::MajorRate {
+                market,
+                price,
+                observed_leagues,
+            } => {
+                self.apply_major_rate(&market, price, observed_leagues);
+                return;
             }
             Event::CatalogSynced(game, dictionary, report, warning) => {
                 self.catalog_syncing.remove(&game);
@@ -200,7 +209,7 @@ impl Model {
                 }
             }
             Output::ReferencePrice(result) => self.apply_reference_price(result),
-            Output::WatchedRates(output) => self.apply_watched_rates(output),
+            Output::WatchedRates(output) => self.apply_watched_rates(*output),
             Output::Saved {
                 saved,
                 imported,

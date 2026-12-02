@@ -96,20 +96,23 @@ fn leagues_preserve_order_and_selection() {
 fn observed_exchange_leagues_are_public_fallback_candidates() {
     let (mut model, _) = ready_model();
     let market = model.market.clone();
-    model.apply(Output::WatchedRates(crate::worker::WatchedRatesOutput {
-        market,
-        prices: HashMap::new(),
-        trends: HashMap::new(),
-        latest_hour: None,
-        observed_leagues: [
-            "Current",
-            "Hardcore",
-            "HC Solo Self-Found",
-            "Other (PL88398)",
-        ]
-        .map(str::to_owned)
-        .into(),
-    }));
+    model.apply(Output::WatchedRates(Box::new(
+        crate::worker::WatchedRatesOutput {
+            market,
+            major_rate: None,
+            prices: HashMap::new(),
+            trends: HashMap::new(),
+            latest_hour: None,
+            observed_leagues: [
+                "Current",
+                "Hardcore",
+                "HC Solo Self-Found",
+                "Other (PL88398)",
+            ]
+            .map(str::to_owned)
+            .into(),
+        },
+    )));
     let leagues = model.available_leagues();
     assert!(leagues.iter().any(|league| league == "Current"));
     assert!(leagues.iter().any(|league| league == "Hardcore"));
@@ -127,13 +130,16 @@ fn observed_exchange_leagues_do_not_extend_official_candidates() {
             .map(str::to_owned)
             .to_vec(),
     ));
-    model.apply(Output::WatchedRates(crate::worker::WatchedRatesOutput {
-        market: model.market.clone(),
-        prices: HashMap::new(),
-        trends: HashMap::new(),
-        latest_hour: None,
-        observed_leagues: ["Event", "Other (PL88398)"].map(str::to_owned).into(),
-    }));
+    model.apply(Output::WatchedRates(Box::new(
+        crate::worker::WatchedRatesOutput {
+            market: model.market.clone(),
+            major_rate: None,
+            prices: HashMap::new(),
+            trends: HashMap::new(),
+            latest_hour: None,
+            observed_leagues: ["Event", "Other (PL88398)"].map(str::to_owned).into(),
+        },
+    )));
     assert_eq!(
         model.available_leagues(),
         ["Current", "Standard", "Official (PL12345)"]

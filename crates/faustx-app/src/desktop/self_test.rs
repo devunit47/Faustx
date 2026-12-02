@@ -94,8 +94,10 @@ async fn verify_main_tabs(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
     resize_overlay(&desktop.model, open.native, WindowSizePreset::Compact, cx);
     let compact = viewport_matches(open, WindowSizePreset::Compact.size(), cx);
     let checked = Overlay::verify_main_tabs(&open.view, open.window, cx).await;
+    let toolbar_fits = Overlay::verify_compact_toolbar(&open.view, cx).await;
+    println!("main Compact toolbar with quote and long league at 24px (Ja/En): {toolbar_fits}");
     resize_overlay(&desktop.model, open.native, original, cx);
-    compact && checked
+    compact && checked && toolbar_fits
 }
 
 async fn verify_typography(desktop: &Desktop, cx: &mut AsyncApp) -> bool {

@@ -17,6 +17,7 @@ pub(crate) mod toast;
 mod workflow;
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     rc::Rc,
     time::{Duration, Instant},
@@ -211,6 +212,7 @@ pub struct Overlay {
     roll_drag: Option<(u64, usize)>,
     roll_layout_check: Option<Rc<price::roll::LayoutCheck>>,
     main_fixture: Option<Rc<main_fixture::MainLayout>>,
+    toolbar_fit: Option<Rc<Cell<bool>>>,
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     browsing_client_log: bool,
@@ -316,6 +318,7 @@ impl Overlay {
             roll_drag: None,
             roll_layout_check: None,
             main_fixture: None,
+            toolbar_fit: None,
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
             browsing_client_log: false,
@@ -381,12 +384,13 @@ impl Overlay {
     }
 
     pub(crate) fn show_initial_currency_rates(&mut self, cx: &mut Context<Self>) {
-        if self.tab == Tab::Exchange {
-            self.model.update(cx, |model, cx| {
+        self.model.update(cx, |model, cx| {
+            if self.tab == Tab::Exchange {
                 model.set_currency_rates_visible(true);
-                cx.notify();
-            });
-        }
+            }
+            model.ensure_major_currency_rate();
+            cx.notify();
+        });
     }
 
     fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {

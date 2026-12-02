@@ -11,7 +11,7 @@ use crate::{
     settings::Settings,
     worker::{
         Job, JobError, Output, detail, execute, now,
-        storage::{load_local_stores, watched_rates},
+        storage::{load_local_stores, major_rate, watched_rates},
         workflow::WorkflowWorker,
     },
 };
@@ -78,6 +78,10 @@ fn reference_and_watched_rates_reuse_the_exchange_snapshot_cached_on_disk() -> R
     assert_eq!(rates.latest_hour, Some(hour));
     assert!(rates.prices.contains_key("regal"));
     assert!(!rates.prices.contains_key("divine"));
+    assert!(rates.major_rate.is_some_and(|price| {
+        price.source == faustx_core::ReferenceSource::OfficialExchange
+            && (price.base_amount - 150.0).abs() < 1e-9
+    }));
     assert_eq!(rates.trends["regal"].points.len(), 2);
     assert!((rates.trends["regal"].latest_price - 2.0).abs() < 1e-9);
     let divine = &rates.trends["divine"];
@@ -153,6 +157,10 @@ fn watched_rates_ignore_legacy_rates_and_fall_back_for_currencies_missing_from_e
     let mut warnings = Vec::new();
     load_local_stores(&mut service, &directory.0, &mut warnings);
     assert!(warnings.is_empty());
+    let (quote, _) = major_rate(&mut service, &market)?;
+    assert!(quote.is_some_and(|price| {
+        price.source == ReferenceSource::PoeNinja && (price.base_amount - 150.0).abs() < 1e-9
+    }));
     let rates = watched_rates(
         &mut service,
         market,

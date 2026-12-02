@@ -1,10 +1,14 @@
+use std::{cell::Cell, collections::BTreeSet, rc::Rc, time::Duration};
+
+use faustx_core::ReferencePrice;
 use faustx_data::{GameVersion, Locale};
 use faustx_win32::{Command, MemoryUsage};
 use gpui_kit::{
-    Context, Div, InteractiveElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WindowControlArea,
+    AsyncApp, Context, Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, WindowControlArea,
     assets::IconName,
     base::{Disableable, Selectable, StyledExt},
+    canvas,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
@@ -19,14 +23,17 @@ use gpui_kit::{
 use crate::{
     desktop::{HEADER_ICON, Surface},
     model::{Message, Model},
-    settings::{MinimizeBehavior, is_private_league},
+    settings::{MajorCurrency, MinimizeBehavior, is_private_league},
     theme,
-    worker::Job,
+    worker::{Event, Job},
 };
 
 use super::{
-    MAIN_TABS, MainTab, Overlay, SelectionButton, Tab, badge, game_label, main_fixture,
-    main_tab_after_scroll, tr, working_set_mb,
+    MAIN_TABS, MainTab, Overlay, SelectionButton, Tab, badge,
+    freshness::Freshness,
+    game_label, main_fixture, main_tab_after_scroll,
+    price::{currency_icon_sized, currency_number, major_currency_names, reference_source_label},
+    tr, working_set_mb,
 };
 
 impl Overlay {
@@ -79,6 +86,7 @@ impl Overlay {
             })
             .child(drag().flex_1().min_w(px(8.)))
             .child(self.league_trigger(model, palette, cx))
+            .children(toolbar_major_rate(model, palette))
             .when(is_main, |bar| {
                 bar.child(
                     Button::new("settings")
@@ -110,6 +118,86 @@ impl Overlay {
                     .tooltip(close_label)
                     .on_click(cx.listener(|overlay, _, _, _| overlay.close())),
             )
+            .children(
+                self.toolbar_fit
+                    .clone()
+                    .filter(|_| model.major_currency_rate().is_some())
+                    .map(|fit| {
+                        canvas(
+                            move |bounds, window, _| {
+                                fit.set(
+                                    window.rem_size() == px(f32::from(theme::MAX_FONT_SIZE))
+                                        && bounds.right() <= window.content_mask().bounds.right(),
+                                );
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .size(px(0.))
+                    }),
+            )
+    }
+
+    pub(crate) async fn verify_compact_toolbar(view: &Entity<Self>, cx: &mut AsyncApp) -> bool {
+        let (league, font_size, locale, price) = view.update(cx, |view, cx| {
+            let model = view.model.read(cx);
+            (
+                model.market.league.clone(),
+                model.settings.font_size,
+                model.locale,
+                model.major_currency_rate().cloned(),
+            )
+        });
+        let fit = Rc::new(Cell::new(false));
+        view.update(cx, |view, cx| {
+            view.toolbar_fit = Some(fit.clone());
+            view.update_model(cx, |model| {
+                model.market.league = "Long Private Challenge League (PL1234567890)".into();
+                model.select_font_size(Some(theme::MAX_FONT_SIZE));
+                model.receive(Event::MajorRate {
+                    market: model.market.clone(),
+                    price: Some(ReferencePrice {
+                        name: "Divine Orb".into(),
+                        source: faustx_core::ReferenceSource::PoeNinja,
+                        base_amount: 492.3,
+                        base_currency: MajorCurrency::Base.id(model.market.game).into(),
+                        divine_amount: Some(1.),
+                        change_7d_percent: None,
+                        trend_currency: None,
+                        listing_count: None,
+                        icon_url: None,
+                        fetched_at_unix_secs: None,
+                        sparkline_7d: Vec::new(),
+                        related: Vec::new(),
+                    }),
+                    observed_leagues: BTreeSet::new(),
+                });
+            });
+        });
+        let mut fits = true;
+        for locale in [Locale::Ja, Locale::En] {
+            fit.set(false);
+            view.update(cx, |view, cx| {
+                view.update_model(cx, |model| model.select_locale(locale));
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            fits &= fit.get();
+        }
+        view.update(cx, |view, cx| {
+            view.toolbar_fit = None;
+            view.update_model(cx, |model| {
+                model.market.league = league;
+                model.select_font_size(font_size);
+                model.select_locale(locale);
+                model.receive(Event::MajorRate {
+                    market: model.market.clone(),
+                    price,
+                    observed_leagues: BTreeSet::new(),
+                });
+            });
+        });
+        fits
     }
 
     fn pin_button(&self, locale: Locale, cx: &Context<Self>) -> Button {
@@ -164,6 +252,7 @@ impl Overlay {
             .relative()
             .min_w_0()
             .max_w(px(184.))
+            .flex_shrink(1.)
             .child(
                 Button::new("league-picker")
                     .small()
@@ -303,13 +392,17 @@ impl Overlay {
             .on_click(cx.listener(move |overlay, _, window, cx| {
                 overlay.league_picker_open = false;
                 overlay.focus_overlay(window, cx);
-                overlay.update_model(cx, |model| model.select_league(league.clone()));
+                overlay.update_model(cx, |model| {
+                    model.select_league(league.clone());
+                    model.ensure_major_currency_rate();
+                });
             }))
     }
 
     fn game_switch(model: &Model, palette: theme::Palette, cx: &Context<Self>) -> Div {
         div()
             .flex()
+            .flex_shrink_0()
             .gap_0p5()
             .p_0p5()
             .rounded_sm()
@@ -335,7 +428,10 @@ impl Overlay {
                         .highlight_selected(model.market.game == game)
                         .on_click(cx.listener(move |overlay, _, _, cx| {
                             overlay.league_picker_open = false;
-                            overlay.update_model(cx, |model| model.switch_game(game));
+                            overlay.update_model(cx, |model| {
+                                model.switch_game(game);
+                                model.ensure_major_currency_rate();
+                            });
                         }))
                 }),
             )
@@ -510,6 +606,80 @@ impl Overlay {
     }
 }
 
+fn toolbar_major_rate(model: &Model, palette: theme::Palette) -> Option<impl IntoElement> {
+    let price = model.major_currency_rate()?;
+    let game = model.market.game;
+    let locale = model.locale;
+    let (_, divine) = major_currency_names(game, MajorCurrency::Divine);
+    let (_, base) = major_currency_names(game, MajorCurrency::Base);
+    let label = |text| {
+        div()
+            .text_xs()
+            .text_color(rgb(theme::readable_text(
+                palette.secondary,
+                palette.surface,
+            )))
+            .child(text)
+    };
+    let price_for_tooltip = price.clone();
+    Some(
+        div()
+            .id("toolbar-major-rate")
+            .flex()
+            .items_center()
+            .gap_1()
+            .whitespace_nowrap()
+            .flex_shrink_0()
+            .child(label("1"))
+            .child(currency_icon_sized(
+                model,
+                game,
+                divine,
+                price.icon_url.as_deref(),
+                16.,
+            ))
+            .child(label("="))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(rgb(theme::category_text(
+                        palette.categories().currency,
+                        palette.surface,
+                    )))
+                    .child(toolbar_rate_number(price.base_amount)),
+            )
+            .child(currency_icon_sized(model, game, base, None, 16.))
+            .tooltip(move |window, cx| {
+                Tooltip::new(toolbar_rate_tooltip(game, locale, &price_for_tooltip))
+                    .build(window, cx)
+            }),
+    )
+}
+
+fn toolbar_rate_number(value: f64) -> String {
+    if value >= 10.0 {
+        format!("{:.0}", value.round())
+    } else {
+        currency_number(value)
+    }
+}
+
+fn toolbar_rate_tooltip(game: GameVersion, locale: Locale, price: &ReferencePrice) -> String {
+    let (divine_ja, divine_en) = major_currency_names(game, MajorCurrency::Divine);
+    let (base_ja, base_en) = major_currency_names(game, MajorCurrency::Base);
+    let divine = tr(locale, divine_ja, divine_en);
+    let base = tr(locale, base_ja, base_en);
+    let amount = currency_number(price.base_amount);
+    let source = reference_source_label(price.source, locale);
+    let mut tooltip = format!("1 {divine} = {amount} {base}\n{source}");
+    if let Some(freshness) = Freshness::for_price(price, locale) {
+        tooltip.push_str(" · ");
+        tooltip.push_str(&freshness.label);
+    }
+    tooltip
+}
+
 fn is_permanent_league(name: &str) -> bool {
     let mut tokens = name
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -538,4 +708,79 @@ pub(super) fn partition_leagues(leagues: Vec<String>) -> (Vec<String>, Vec<Strin
         }
     }
     (challenge, permanent, private)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use faustx_core::ReferenceSource;
+
+    #[test]
+    fn toolbar_rate_numbers_round_large_rates_and_keep_small_decimals() {
+        for (value, expected) in [
+            (492.3, "492"),
+            (164.5, "165"),
+            (10.4, "10"),
+            (9.75, "9.75"),
+            (8.5, "8.5"),
+            (1.254, "1.25"),
+        ] {
+            assert_eq!(toolbar_rate_number(value), expected);
+        }
+    }
+
+    #[test]
+    fn toolbar_rate_tooltip_localizes_both_markets_and_shows_source_and_freshness() {
+        let price = ReferencePrice {
+            name: "Divine Orb".into(),
+            source: ReferenceSource::OfficialExchange,
+            base_amount: 492.3,
+            base_currency: String::new(),
+            divine_amount: Some(1.),
+            change_7d_percent: None,
+            trend_currency: None,
+            listing_count: None,
+            icon_url: None,
+            fetched_at_unix_secs: None,
+            sparkline_7d: Vec::new(),
+            related: Vec::new(),
+        };
+        for (game, locale, expected) in [
+            (
+                GameVersion::Poe1,
+                Locale::Ja,
+                "1 神のオーブ = 492.3 カオスオーブ\n公式 Exchange",
+            ),
+            (
+                GameVersion::Poe1,
+                Locale::En,
+                "1 Divine Orb = 492.3 Chaos Orb\nOfficial Exchange",
+            ),
+            (
+                GameVersion::Poe2,
+                Locale::Ja,
+                "1 神のオーブ = 492.3 高貴なオーブ\n公式 Exchange",
+            ),
+            (
+                GameVersion::Poe2,
+                Locale::En,
+                "1 Divine Orb = 492.3 Exalted Orb\nOfficial Exchange",
+            ),
+        ] {
+            assert_eq!(toolbar_rate_tooltip(game, locale, &price), expected);
+        }
+        let recent_price = ReferencePrice {
+            source: ReferenceSource::PoeNinja,
+            fetched_at_unix_secs: Some(u64::MAX),
+            ..price
+        };
+        assert!(
+            toolbar_rate_tooltip(GameVersion::Poe2, Locale::En, &recent_price)
+                .ends_with("\npoe.ninja · Just now")
+        );
+        assert!(
+            toolbar_rate_tooltip(GameVersion::Poe2, Locale::Ja, &recent_price)
+                .ends_with("\npoe.ninja · たった今")
+        );
+    }
 }
