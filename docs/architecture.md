@@ -22,8 +22,7 @@ Faustx/
 ├── Cargo.toml
 ├── THIRD_PARTY_NOTICES.md
 ├── docs/
-│   ├── architecture.md
-│   └── ui-design.md     # 現行 UI デザインガイドライン（レイヤード・カード構造・色体系・制約）
+│   └── architecture.md
 └── crates/
     ├── faustx-data/     # PoE1/PoE2 × 日英 統一辞書スキーマ・クロス言語検索インデックス・ビルドツール
     ├── faustx-core/     # 言語非依存ドメインモデル、日英パーサ、Mod正規化/Pseudo、Trade API、Currency Exchange相場、保存トレード管理
