@@ -274,6 +274,47 @@ impl Overlay {
             )
     }
 
+    fn watch_bookmark_button(
+        model: &Model,
+        bookmark: &SavedTradeBookmark,
+        watched: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let locale = model.locale;
+        let watch_id = (bookmark.game, bookmark.id.clone());
+        Self::model_button(
+            cx,
+            "watch-bookmark",
+            if watched {
+                tr(locale, "監視中", "Watching")
+            } else {
+                tr(locale, "監視", "Watch")
+            },
+            move |model| model.watch_bookmark(watch_id.clone()),
+        )
+        .when(watched, |button| button.success().outline())
+        .tooltip(if watched {
+            tr(
+                locale,
+                "この保存トレードを監視対象から外します。",
+                "Remove this saved trade from monitoring.",
+            )
+        } else {
+            tr(
+                locale,
+                "この保存トレードを選択中のリーグで\n監視対象に追加します。",
+                "Add this saved trade to monitoring\nfor the selected league.",
+            )
+        })
+        .disabled(
+            !(if watched {
+                model.can_stop_live()
+            } else {
+                model.can_submit()
+            }),
+        )
+    }
+
     fn bookmark_actions(
         model: &Model,
         folder: &SavedTradeFolder,
@@ -290,7 +331,6 @@ impl Overlay {
             title: model.saved_bookmark_title(bookmark),
             appraisal: bookmark.appraisal.clone(),
         };
-        let watch_id = (game, bookmark.id.clone());
         let trade_query = bookmark.query.clone();
         let edit = bookmark.clone();
         let folder_id = folder.id.clone();
@@ -300,26 +340,7 @@ impl Overlay {
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(
-                Self::model_button(
-                    cx,
-                    "watch-bookmark",
-                    if watched {
-                        tr(locale, "監視中", "Watching")
-                    } else {
-                        tr(locale, "監視", "Watch")
-                    },
-                    move |model| model.watch_bookmark(watch_id.clone()),
-                )
-                .when(watched, |button| button.success().outline())
-                .disabled(
-                    !(if watched {
-                        model.can_stop_live()
-                    } else {
-                        model.can_submit()
-                    }),
-                ),
-            )
+            .child(Self::watch_bookmark_button(model, bookmark, watched, cx))
             .child(
                 Self::replay_button(
                     cx,

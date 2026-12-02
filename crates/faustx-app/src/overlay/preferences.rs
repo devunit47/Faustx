@@ -312,7 +312,7 @@ impl Overlay {
                     .child(
                         Button::new("quit-faustx")
                             .small()
-                            .ghost()
+                            .danger()
                             .label(tr(locale, "Faustx を終了", "Quit Faustx"))
                             .on_click(cx.listener(|overlay, _, _, _| {
                                 drop(overlay.commands.unbounded_send(Command::Quit));

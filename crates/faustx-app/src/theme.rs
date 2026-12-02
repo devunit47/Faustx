@@ -599,6 +599,10 @@ pub fn apply(appearance: &Appearance, cx: &mut App) {
         colors.success = rgb(palette.success).into();
         colors.warning = rgb(palette.warning).into();
         colors.danger = rgb(palette.danger).into();
+        colors.button_danger = colors.danger;
+        colors.button_danger_hover = rgb(tint(palette.danger, 0xff_ff_ff, 10)).into();
+        colors.button_danger_active = colors.danger;
+        colors.button_danger_foreground = rgb(readable_text(palette.canvas, palette.danger)).into();
         colors.success_foreground = canvas;
         colors.warning_foreground = canvas;
         colors.danger_foreground = canvas;
@@ -633,6 +637,18 @@ mod tests {
         Ok(())
     }
     use crate::settings::tests::TestDirectory;
+
+    #[test]
+    fn danger_button_is_readable_and_distinct_in_all_builtin_themes() {
+        for palette in [VS_DARK, TOKYO, PURPLE_GUY, POE_STYLE] {
+            let foreground = readable_text(palette.canvas, palette.danger);
+            for fill in [palette.danger, tint(palette.danger, 0xff_ff_ff, 10)] {
+                assert!(contrast(foreground, fill) >= 4.5);
+                assert!(contrast(fill, palette.panel) >= 3.);
+                assert!(contrast(fill, palette.surface) >= 3.);
+            }
+        }
+    }
 
     #[test]
     fn category_colors_remain_distinct_and_readable_in_all_builtin_themes() {

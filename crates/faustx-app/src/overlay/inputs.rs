@@ -19,6 +19,7 @@ impl Overlay {
             "Headhunter, maximum Life, カオスオーブ…",
             Self::watch_currency_placeholder(locale),
             "",
+            "",
             Self::bookmark_filter_label(locale),
             "",
             "",
@@ -48,6 +49,18 @@ impl Overlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.renaming_folder.as_ref().is_some_and(|(game, id)| {
+            !model
+                .read(cx)
+                .local
+                .saved
+                .get(*game)
+                .folders
+                .iter()
+                .any(|folder| folder.id == *id)
+        }) {
+            self.renaming_folder = None;
+        }
         if self
             .listing_hover
             .current

@@ -148,6 +148,7 @@ enum Field {
     Lookup,
     WatchCurrency,
     FolderTitle,
+    FolderRename,
     BookmarkFilter,
     BookmarkTitle,
     BookmarkTags,
@@ -178,6 +179,7 @@ pub struct OverlayInfo {
 struct CollapsibleControls {
     folder_manager_open: bool,
     whisper_path_expanded: bool,
+    live_help_open: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)] // Independent UI states that can be active together.
@@ -192,6 +194,7 @@ pub struct Overlay {
     bookmark_edit: saved::BookmarkEdit,
     external_conditions: price::ExternalConditions,
     confirming_folder: Option<(GameVersion, String)>,
+    renaming_folder: Option<(GameVersion, String)>,
     confirming_theme_template: Option<theme::ThemeTemplate>,
     collapsed_folders: HashSet<(GameVersion, String)>,
     collapsible: CollapsibleControls,
@@ -298,6 +301,7 @@ impl Overlay {
             bookmark_edit: saved::BookmarkEdit::default(),
             external_conditions: price::ExternalConditions::default(),
             confirming_folder: None,
+            renaming_folder: None,
             confirming_theme_template: None,
             collapsed_folders: HashSet::new(),
             collapsible: CollapsibleControls::default(),
@@ -415,8 +419,10 @@ impl Overlay {
         self.league_picker_open = false;
         self.scroll_to_top();
         self.confirming_folder = None;
+        self.renaming_folder = None;
         self.confirming_theme_template = None;
         self.collapsible.folder_manager_open = false;
+        self.collapsible.live_help_open = false;
         cx.notify();
     }
 

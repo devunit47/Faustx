@@ -82,6 +82,7 @@ pub struct Settings {
     pub toast_corner: ToastCorner,
     pub grouped_listings: bool,
     pub unique_seller_listings: bool,
+    // Preserved for settings.json schema v1 round trips.
     pub hide_seller_names: bool,
     pub saved_trade_status: TradeStatus,
     pub saved_price_currency: Option<String>,

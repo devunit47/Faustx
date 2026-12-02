@@ -98,6 +98,7 @@ impl Job {
 
 pub enum SavedAction {
     CreateFolder(GameVersion, String),
+    RenameFolder(GameVersion, String, String),
     DeleteFolder(GameVersion, String),
     Add(Search, Option<String>),
     Edit(GameVersion, String, BookmarkPatch),

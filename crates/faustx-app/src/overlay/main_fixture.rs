@@ -14,9 +14,28 @@ pub(super) struct MainLayout {
     first_tab: Cell<Option<Point<Pixels>>>,
     lookup_fits: Cell<bool>,
     settings_fits: Cell<bool>,
+    live_help_fits: Cell<bool>,
 }
 
 impl MainLayout {
+    pub(super) fn live_help_probe(self: &Rc<Self>) -> impl IntoElement {
+        let fixture = self.clone();
+        canvas(
+            move |bounds, window, _| {
+                let clip = window.content_mask().bounds;
+                fixture.live_help_fits.set(
+                    window.rem_size() == px(f32::from(theme::MAX_FONT_SIZE))
+                        && bounds.size.height > px(0.)
+                        && clip.contains(&bounds.origin)
+                        && clip.contains(&bounds.bottom_right()),
+                );
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
     pub(super) fn tab_probe(self: &Rc<Self>) -> impl IntoElement {
         let fixture = self.clone();
         canvas(
@@ -129,6 +148,7 @@ impl Overlay {
             );
             fits &= lookup_fits && settings_fits;
         }
+        let saved_help_fits = Self::verify_saved_live_help(view, window, &layout, cx).await;
         let settings_opened = window
             .update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| view.change_tab(Tab::Settings, window, cx));
@@ -147,7 +167,41 @@ impl Overlay {
             });
         }));
         println!("main initial {initial}, wheel {navigation}, fit {fits}, returned {returned}");
-        initial && navigation && fits && returned
+        initial && navigation && fits && saved_help_fits && returned
+    }
+
+    async fn verify_saved_live_help(
+        view: &Entity<Self>,
+        window: AnyWindowHandle,
+        layout: &MainLayout,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        let opened = window.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.change_tab(Tab::Saved, window, cx);
+                view.collapsible.live_help_open = true;
+            });
+        });
+        let mut fits = opened.is_ok();
+        for locale in [Locale::Ja, Locale::En] {
+            layout.live_help_fits.set(false);
+            view.update(cx, |view, cx| {
+                view.update_model(cx, |model| model.select_locale(locale));
+            });
+            wait_for_frame(cx).await;
+            let help_fits = layout.live_help_fits.get();
+            println!("compact saved trades at 24px ({locale:?}): live search help {help_fits}");
+            fits &= help_fits;
+        }
+        let closed = window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.change_tab(Tab::Lookup, window, cx);
+                    !view.collapsible.live_help_open
+                })
+            })
+            .unwrap_or(false);
+        fits && closed
     }
 }
 

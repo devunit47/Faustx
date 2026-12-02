@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::collections::HashMap;
 
 use faustx_core::{
     Locale, TradeStatus,
@@ -15,7 +15,6 @@ pub(super) struct ListingRow<'a> {
     pub amount: f64,
     pub currency: &'a str,
     pub count: usize,
-    pub account: Option<&'a str>,
     pub has_afk: bool,
     pub has_offline: bool,
     pub tab_wide_price: bool,
@@ -24,22 +23,7 @@ pub(super) struct ListingRow<'a> {
     levels: Option<(u32, u32)>,
 }
 
-fn format_seller_name(account: &str, hide: bool) -> Cow<'_, str> {
-    if !hide {
-        return Cow::Borrowed(account);
-    }
-    match account.rsplit_once('#') {
-        Some((_, suffix)) if !suffix.is_empty() => Cow::Owned(format!("****#{suffix}")),
-        _ => Cow::Borrowed("****"),
-    }
-}
-
 impl ListingRow<'_> {
-    pub fn account_label(&self, hide: bool) -> Option<Cow<'_, str>> {
-        self.account
-            .map(|account| format_seller_name(account, hide))
-    }
-
     pub fn sendable_purchase_whisper(&self, mode: ChatMode) -> Option<&str> {
         if mode != ChatMode::Direct || self.first_listing.instant_buyout {
             return None;
@@ -109,16 +93,11 @@ pub(super) fn listing_rows<'a>(
         let has_afk = show_seller_status && listing.seller_status == SellerStatus::Afk;
         let has_offline = show_seller_status && listing.seller_status == SellerStatus::Offline;
         let indexed_at = listing.indexed_at.as_deref().and_then(parse_timestamp);
-        let account = listing
-            .account_name
-            .as_deref()
-            .filter(|name| !name.is_empty());
         // Key by the exact amount to avoid merging distinct fractional prices.
         let key = (listing.currency.as_str(), listing.amount.to_bits());
         if grouped && let Some(position) = index.get(&key).copied() {
             let row: &mut ListingRow<'_> = &mut rows[position];
             row.count += 1;
-            row.account = row.account.or(account);
             row.has_afk |= has_afk;
             row.has_offline |= has_offline;
             row.tab_wide_price |= listing.tab_wide_price;
@@ -141,7 +120,6 @@ pub(super) fn listing_rows<'a>(
                 amount: listing.amount,
                 currency: &listing.currency,
                 count: 1,
-                account,
                 has_afk,
                 has_offline,
                 tab_wide_price: listing.tab_wide_price,
@@ -292,7 +270,6 @@ mod tests {
             ..listing.clone()
         };
         let rows = listing_rows([&listing, &other], true, TradeStatus::Any);
-        assert_eq!(rows[0].account_label(true).as_deref(), Some("****#1234"));
         assert_eq!(rows[0].first_listing.purchase_whisper(), Some(text));
         assert_eq!(
             rows[0].sendable_purchase_whisper(ChatMode::Direct),
@@ -436,7 +413,6 @@ mod tests {
                 amount: 50.0,
                 currency: "chaos",
                 count: 3,
-                account: Some("Seller"),
                 has_afk: true,
                 has_offline: true,
                 tab_wide_price: true,
@@ -502,25 +478,6 @@ mod tests {
         for grouped in [false, true] {
             let rows = listing_rows(&listings, grouped, TradeStatus::Instant);
             assert!(rows.iter().all(|row| !row.has_offline && !row.has_afk));
-        }
-    }
-}
-
-#[cfg(test)]
-mod seller_mask_tests {
-    use super::format_seller_name;
-
-    #[test]
-    fn masks_seller_names_only_when_enabled() {
-        for (name, masked) in [
-            ("SellerName#1234", "****#1234"),
-            ("Foo#Bar#1234", "****#1234"),
-            ("#1234", "****#1234"),
-            ("LegacyAccount", "****"),
-            ("SellerName#", "****"),
-        ] {
-            assert_eq!(format_seller_name(name, true), masked);
-            assert_eq!(format_seller_name(name, false), name);
         }
     }
 }

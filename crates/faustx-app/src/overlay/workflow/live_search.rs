@@ -1,8 +1,12 @@
 use faustx_core::{Locale, live_search::LiveSearchNotification};
 use gpui_kit::{
-    Context, Div, ParentElement, Styled,
+    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
     base::{Disableable, StyledExt},
-    component::button::ButtonVariants,
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+        tooltip::Tooltip,
+    },
     div, rgb,
 };
 
@@ -11,13 +15,13 @@ use crate::{
     model::Model,
     overlay::{
         Overlay, SelectionButton, active_palette, game_tag, hint, pill_badge, section_body,
-        section_card, section_header, tr,
+        section_card, section_header, sub_card, tr,
     },
     theme::{Palette, category_text, tint},
 };
 
 impl Overlay {
-    pub(in crate::overlay) fn live_controls(model: &Model, cx: &Context<Self>) -> Div {
+    pub(in crate::overlay) fn live_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let state = &model.workflow;
         let count = state.watched.len();
@@ -36,7 +40,16 @@ impl Overlay {
                     palette.categories().live_search
                 },
                 palette,
-            ))
+            )
+            .id("live-watched-count")
+            .tooltip(move |window, cx| {
+                Tooltip::new(tr(
+                    locale,
+                    "PoE 1 と PoE 2 の監視対象の合計です。\n保存行の「監視」で追加できます。",
+                    "Total watched across PoE 1 and PoE 2.\nUse Watch on a saved trade to add it.",
+                ))
+                .build(window, cx)
+            }))
             .child(
                 Self::model_button(
                     cx,
@@ -48,6 +61,15 @@ impl Overlay {
                     },
                     Model::check_live,
                 )
+                .tooltip(if state.checking_live {
+                    tr(locale, "実行中の一括確認を停止します。", "Stop the current one-time check.")
+                } else {
+                    tr(
+                        locale,
+                        "監視対象を順番に1回ずつ確認します。",
+                        "Check each watched trade once, in order.",
+                    )
+                })
                 .disabled(
                     !(if state.checking_live {
                         can_stop
@@ -68,7 +90,64 @@ impl Overlay {
                     Model::toggle_periodic_live,
                 )
                 .highlight_selected(state.periodic)
+                .tooltip(tr(
+                    locale,
+                    "定期監視を切り替えます。ON の間は公式 Trade で\n60秒ごとに1件ずつ確認します。",
+                    "Toggle periodic checks. When on, Faustx checks\none watched trade every 60 seconds via Official Trade.",
+                ))
                 .disabled(!(if state.periodic { can_stop } else { can_start })),
+            )
+            .child(
+                Button::new("live-help")
+                    .small()
+                    .ghost()
+                    .label(tr(locale, "仕組み", "How it works"))
+                    .highlight_selected(self.collapsible.live_help_open)
+                    .on_click(cx.listener(|overlay, _, _, cx| {
+                        overlay.collapsible.live_help_open = !overlay.collapsible.live_help_open;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(in crate::overlay) fn live_help(model: &Model) -> Div {
+        let locale = model.locale;
+        sub_card(active_palette(model))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .children(
+                [
+                    tr(
+                        locale,
+                        "保存行の「監視」で登録。PoE 1 / PoE 2 の両方を登録でき、それぞれ選択中のリーグを検索します。",
+                        "Use Watch on saved trades from either game. Each game uses its selected league.",
+                    ),
+                    tr(
+                        locale,
+                        "「今すぐ確認」は全件を順番に1回確認します。「定期監視」は公式 Trade を60秒ごとに1件ずつ検索します（WebSocket は使いません）。429 で自動停止します。",
+                        "Check now checks each trade once. Periodic monitoring polls Official Trade for one trade every 60 seconds (no WebSocket). A 429 rate limit stops checking.",
+                    ),
+                    tr(
+                        locale,
+                        "初回は出品を記録するだけです。2回目以降は新着を一覧に表示し、設定に応じて通知音と定期監視中のミニ通知バーでも知らせます。編集・リーグ変更で基準を取り直します。",
+                        "The first check only records existing listings. Later checks show new listings, with optional sound and a mini notification bar during periodic monitoring. Edits or league changes reset the baseline.",
+                    ),
+                    tr(
+                        locale,
+                        "保存行の「編集」で目標価格と「目標価格以下のみ通知」を設定できます。別通貨は相場レートで換算します。",
+                        "Use Edit to set a target price and alert only at or below it. Other currencies are converted using market rates.",
+                    ),
+                ]
+                .map(|text| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_1()
+                        .child(div().flex_shrink_0().child("•"))
+                        .child(div().flex_1().min_w_0().whitespace_normal().child(text))
+                }),
             )
     }
 
@@ -204,10 +283,6 @@ impl Overlay {
                             .text_color(rgb(category_text(colors.currency, palette.panel)))
                             .child(format!("{} {}", listing.amount, listing.currency)),
                     )
-                    .child(hint(
-                        cx,
-                        listing.account_name.as_deref().unwrap_or("—").to_owned(),
-                    ))
                     .children(
                         notice
                             .matched_target_listings

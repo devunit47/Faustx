@@ -25,7 +25,6 @@ impl Overlay {
                     .child(Self::price_window_size_controls(model, cx))
                     .child(Self::price_window_height_controls(model, cx))
                     .child(Self::listing_card_size_controls(model, cx))
-                    .child(Self::seller_name_control(model, cx))
                     .child(Self::initial_pin_control(model, cx)),
             )
     }
@@ -150,10 +149,9 @@ impl Overlay {
         )
     }
 
-    fn appraisal_search_controls(model: &Model, cx: &Context<Self>) -> Div {
+    fn copy_method_control(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        setting_group(tr(locale, "取り込みと検索条件", "Item capture and search"))
-            .child(setting_row(
+        setting_row(
                 tr(locale, "アイテム情報のコピー方法", "Item copy method"),
                 Some(setting_hint(
                     cx,
@@ -168,24 +166,50 @@ impl Overlay {
                         (
                             CopyMode::AdvancedWithFallback,
                             "copy-advanced",
-                            tr(locale, "Ctrl+Alt+C 優先", "Prefer Ctrl+Alt+C"),
+                            "Ctrl+Alt+C",
+                            tr(
+                                locale,
+                            "Mod の Tier・Prefix/Suffix・ロール幅などを\nコピーします。ゲームが反応しない場合は\nCtrl+C に自動で切り替えます。",
+                            "Copies details such as mod tiers, prefix/suffix\ntypes, and roll ranges. Falls back to Ctrl+C\nif the game does not respond.",
+                            ),
                         ),
-                        (CopyMode::Normal, "copy-normal", "Ctrl+C"),
+                        (
+                            CopyMode::Normal,
+                            "copy-normal",
+                            "Ctrl+C",
+                            tr(
+                                locale,
+                            "Ctrl+C のみ送信します。Tier やロール幅などの\n詳細は取得しません。Ctrl+Alt+C を避けたい場合や\n反応が遅い場合に使えます。",
+                            "Sends Ctrl+C only, without mod tiers or roll ranges.\nUse it if Ctrl+Alt+C is slow or you prefer to avoid it.",
+                            ),
+                        ),
                         (
                             CopyMode::ManualOnly,
                             "copy-manual",
                             tr(locale, "手動コピー", "Copy manually"),
+                            tr(
+                                locale,
+                            "先に手動でコピーしたクリップボードの内容を\n読み込みます。Faustx からコピーキーは送信しません。",
+                            "Reads the item you already copied to the clipboard.\nFaustx sends no copy keys.",
+                            ),
                         ),
                     ]
-                    .map(|(mode, id, label)| {
+                    .map(|(mode, id, label, tooltip)| {
                         Self::model_button(cx, id, label, move |model| {
                             model.settings.copy_mode = mode;
                         })
                         .ghost()
                         .highlight_selected(model.settings.copy_mode == mode)
+                        .tooltip(tooltip)
                     }),
                 ),
-            ))
+            )
+    }
+
+    fn appraisal_search_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_group(tr(locale, "取り込みと検索条件", "Item capture and search"))
+            .child(Self::copy_method_control(model, cx))
             .child(setting_toggle(
                 tr(
                     locale,
@@ -244,27 +268,6 @@ impl Overlay {
                         })),
                 )),
             )
-    }
-
-    fn seller_name_control(model: &Model, cx: &Context<Self>) -> Div {
-        let locale = model.locale;
-        setting_toggle(
-            tr(locale, "出品者名を伏せる", "Mask seller names"),
-            Some(setting_hint(
-                cx,
-                tr(
-                    locale,
-                    "価格一覧で ****#1234 の形式で表示します。",
-                    "Shows names as ****#1234 in price listings.",
-                ),
-            )),
-            Switch::new("hide-seller-names")
-                .small()
-                .checked(model.settings.hide_seller_names)
-                .on_change(cx.listener(|overlay, enabled, _, cx| {
-                    overlay.update_model(cx, |model| model.settings.hide_seller_names = *enabled);
-                })),
-        )
     }
 
     fn initial_pin_control(model: &Model, cx: &Context<Self>) -> Div {

@@ -57,14 +57,23 @@ impl Overlay {
                                     .on_click(cx.listener(move |overlay, _, window, cx| {
                                         overlay.focus_overlay(window, cx);
                                         overlay.saved_view = view;
+                                        overlay.renaming_folder = None;
+                                        overlay.confirming_folder = None;
                                         overlay.scroll_to_top();
                                         cx.notify();
                                     }))
                             }),
                         ),
                     )
-                    .child(Self::live_controls(model, cx).ml_auto()),
+                    .child(self.live_controls(model, cx).ml_auto()),
             )
+            .children(self.collapsible.live_help_open.then(|| {
+                Self::live_help(model).relative().children(
+                    self.main_fixture
+                        .as_ref()
+                        .map(super::main_fixture::MainLayout::live_help_probe),
+                )
+            }))
             .child(if self.saved_view == SavedView::History {
                 Self::history_panel(model, cx)
             } else {

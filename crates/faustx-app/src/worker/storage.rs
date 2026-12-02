@@ -198,6 +198,7 @@ pub(super) fn saved(
         action => {
             let game = match &action {
                 SavedAction::CreateFolder(game, _)
+                | SavedAction::RenameFolder(game, ..)
                 | SavedAction::DeleteFolder(game, _)
                 | SavedAction::Edit(game, ..)
                 | SavedAction::Delete(game, _) => *game,
@@ -233,6 +234,9 @@ fn edit_saved(
     match action {
         SavedAction::CreateFolder(_, title) => {
             drop(store.create_folder(title)?);
+        }
+        SavedAction::RenameFolder(_, id, title) => {
+            store.rename_folder(&id, title)?;
         }
         SavedAction::DeleteFolder(_, id) => {
             drop(store.delete_folder(&id)?);

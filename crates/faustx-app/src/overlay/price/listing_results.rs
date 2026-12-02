@@ -105,8 +105,7 @@ impl Overlay {
                     index,
                     locale,
                     palette,
-                    (!has_card, model.settings.hide_seller_names),
-                    cx,
+                    !has_card,
                 )
                 .children(listing_whisper_button(&listing, model, game, cx)),
                 div().child(listing.level_label()),
@@ -368,8 +367,7 @@ fn listing_price_cell(
     index: usize,
     locale: Locale,
     palette: Palette,
-    (show_badge_tooltips, hide_seller_names): (bool, bool),
-    cx: &Context<Overlay>,
+    show_badge_tooltips: bool,
 ) -> Div {
     let whisper_hint = listing.purchase_whisper_tooltip(locale);
     let mut price = currency.to_owned();
@@ -454,11 +452,6 @@ fn listing_price_cell(
                 }),
             )
         })
-        .children(
-            listing
-                .account_label(hide_seller_names)
-                .map(|account| hint(cx, account.into_owned()).text_xs()),
-        )
 }
 
 fn result_columns(locale: Locale, cx: &Context<Overlay>) -> Div {

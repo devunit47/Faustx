@@ -21,6 +21,60 @@ use crate::{
 };
 
 #[test]
+fn renaming_a_saved_folder_persists_its_title_and_keeps_its_bookmarks() {
+    use faustx_core::saved_trades_file_name;
+
+    let directory = crate::settings::tests::TestDirectory::new().unwrap();
+    let mut service = CoreService::default();
+    let (sender, jobs) = mpsc::channel();
+    let mut model = Model::new(Some(Arc::new(sender)), None);
+    model.receive(Event::Ready {
+        dictionary: service.dictionary(),
+        catalog_file_modified_at: None,
+        catalog_syncing: Vec::new(),
+        local: LocalData::default(),
+        warnings: Vec::new(),
+    });
+    let game = GameVersion::Poe2;
+    model.switch_game(game);
+    model.import_official_clipboard(Ok(Some(r#"{"type":"Divine Orb"}"#.into())));
+    let Job::Saved(import) = jobs.try_recv().unwrap() else {
+        unreachable!("expected an import job");
+    };
+    model.receive(Event::Complete(saved(
+        &mut service,
+        Some(&directory.0),
+        import,
+    )));
+    let before = service.saved_trades_for(game).folders[0].clone();
+    assert_eq!(before.bookmarks.len(), 1);
+    model.set_saved_folder(game, Some(before.id.clone()));
+    model.save_action(SavedAction::RenameFolder(
+        game,
+        before.id.clone(),
+        "相場監視".into(),
+    ));
+    let Job::Saved(rename @ SavedAction::RenameFolder(..)) = jobs.try_recv().unwrap() else {
+        unreachable!("expected a rename job");
+    };
+    model.receive(Event::Complete(saved(
+        &mut service,
+        Some(&directory.0),
+        rename,
+    )));
+
+    let persisted =
+        SavedTradeStore::load_from_path(directory.0.join(saved_trades_file_name(game))).unwrap();
+    let after = &persisted.folders[0];
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.title, "相場監視");
+    assert_eq!(after.bookmarks, before.bookmarks);
+    assert_eq!(model.local.saved.get(game), &persisted);
+    assert_eq!(model.saved_folder(game), Some(before.id.as_str()));
+    assert!(model.local.saved.get(GameVersion::Poe1).folders.is_empty());
+}
+
+#[test]
 fn official_import_saves_compressed_urls_and_json_in_the_imported_folder() {
     use faustx_core::{saved_trades_file_name, trade_import::IMPORTED_FOLDER_TITLE};
 

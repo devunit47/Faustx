@@ -1,7 +1,7 @@
 use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
 use faustx_data::normalize;
 use gpui_kit::{
-    Context, Div, InteractiveElement, ParentElement, SharedString, Styled,
+    Context, Div, Focusable, InteractiveElement, ParentElement, SharedString, Styled,
     assets::IconName,
     base::{Disableable, StyledExt},
     component::{
@@ -79,6 +79,7 @@ impl Overlay {
             .map(|(_, id)| id.as_str());
         let forced_open = folder_forced_open(folder, searching, editing);
         let key = (game, folder.id.clone());
+        let renaming = self.renaming_folder.as_ref() == Some(&key);
         let expanded = forced_open || !self.collapsed_folders.contains(&key);
         let count = if searching {
             format!("{}/{}", bookmarks.len(), folder.bookmarks.len())
@@ -165,7 +166,66 @@ impl Overlay {
                     .child(toggle)
                     .child(self.folder_actions(model, folder, cx)),
             )
+            .children(renaming.then(|| self.folder_rename_form(model, folder, cx)))
             .children(expanded.then(|| self.folder_children(model, folder, bookmarks, cx)))
+    }
+
+    fn folder_rename_form(
+        &self,
+        model: &Model,
+        folder: &SavedTradeFolder,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
+        let game = model.market.game;
+        let id = folder.id.clone();
+        let field = Field::FolderRename;
+        let title = self.value(field).trim().to_owned();
+        let disabled = !model.can_submit()
+            || title.is_empty()
+            || title == folder.title
+            || self.is_composing(field);
+        sub_card(active_palette(model))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w(px(180.)).child(
+                Input::new(self.input(field)).small().aria_label(tr(
+                    locale,
+                    "フォルダ名",
+                    "Folder name",
+                )),
+            ))
+            .child(
+                Button::new("save-folder-rename")
+                    .small()
+                    .primary()
+                    .label(tr(locale, "保存", "Save"))
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |overlay, _, window, cx| {
+                        overlay.focus_overlay(window, cx);
+                        overlay.renaming_folder = None;
+                        overlay.update_model(cx, |model| {
+                            model.save_action(SavedAction::RenameFolder(
+                                game,
+                                id.clone(),
+                                title.clone(),
+                            ));
+                        });
+                    })),
+            )
+            .child(
+                Button::new("cancel-folder-rename")
+                    .small()
+                    .ghost()
+                    .label(tr(locale, "キャンセル", "Cancel"))
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.focus_overlay(window, cx);
+                        overlay.renaming_folder = None;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn folder_children(
@@ -197,6 +257,43 @@ impl Overlay {
                     .iter()
                     .map(|bookmark| self.bookmark_row(model, folder, bookmark, cx)),
             )
+    }
+
+    fn folder_rename_button(
+        &self,
+        model: &Model,
+        folder: &SavedTradeFolder,
+        cx: &Context<Self>,
+    ) -> Button {
+        let locale = model.locale;
+        let rename_key = (model.market.game, folder.id.clone());
+        let current_title = folder.title.clone();
+        Button::new("rename-folder")
+            .small()
+            .ghost()
+            .label(tr(locale, "名前変更", "Rename"))
+            .highlight_selected(self.renaming_folder.as_ref() == Some(&rename_key))
+            .disabled(!model.can_submit())
+            .on_click(cx.listener(move |overlay, _, window, cx| {
+                if overlay.renaming_folder.as_ref() == Some(&rename_key) {
+                    return;
+                }
+                overlay.renaming_folder = Some(rename_key.clone());
+                overlay.confirming_folder = None;
+                let field = Field::FolderRename;
+                let value = overlay.input(field).update(cx, |state, cx| {
+                    state.set_value(current_title.clone(), window, cx);
+                    state.value()
+                });
+                overlay.values[field as usize] = value;
+                overlay.preedit[field as usize] = None;
+                overlay
+                    .input(field)
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+                cx.notify();
+            }))
     }
 
     fn folder_actions(&self, model: &Model, folder: &SavedTradeFolder, cx: &Context<Self>) -> Div {
@@ -241,6 +338,7 @@ impl Overlay {
                 })
                 .disabled(!model.can_submit()),
             )
+            .child(self.folder_rename_button(model, folder, cx))
             .child(
                 Self::model_button(cx, "export-folder", "JSON", move |model| {
                     model.save_action(SavedAction::Export(game, Some(export_id.clone())));
@@ -263,7 +361,10 @@ impl Overlay {
                         tr(locale, "削除", "Delete")
                     })
                     .disabled(!model.can_submit())
-                    .on_click(cx.listener(move |overlay, _, _, cx| {
+                    .on_click(cx.listener(move |overlay, _, window, cx| {
+                        if overlay.renaming_folder.take().is_some() {
+                            overlay.focus_overlay(window, cx);
+                        }
                         if overlay.confirming_folder.as_ref() == Some(&delete_key) {
                             overlay.update_model(cx, |model| {
                                 model.save_action(SavedAction::DeleteFolder(
