@@ -406,6 +406,7 @@ fn round_trips_and_atomically_replaces_settings() -> io::Result<()> {
         auto_search_rare_on_hotkey: false,
         auto_hide_on_blur: false,
         minimize_behavior: MinimizeBehavior::Tray,
+        close_behavior: CloseBehavior::Quit,
         position_mode: OverlayPositionMode::NearCursor,
         toast_notifications: false,
         live_alert_sound: false,
@@ -455,6 +456,7 @@ fn reads_legacy_settings_and_normalizes_league_lists_on_load_and_save() -> io::R
     assert!(settings.unique_seller_listings);
     assert!(!settings.hide_seller_names);
     assert_eq!(settings.minimize_behavior, MinimizeBehavior::Taskbar);
+    assert_eq!(settings.close_behavior, CloseBehavior::Tray);
     assert_eq!(settings.copy_mode, CopyMode::AdvancedWithFallback);
     assert_eq!(settings.position_mode, OverlayPositionMode::Remembered);
     assert!(settings.toast_notifications);

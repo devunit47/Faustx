@@ -221,6 +221,20 @@ pub enum MinimizeBehavior {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    #[default]
+    Tray,
+    Quit,
+}
+
+impl CloseBehavior {
+    pub fn closes_to_tray(self, tray_ready: bool) -> bool {
+        self == Self::Tray && tray_ready
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToastCorner {
     #[default]
     BottomRight,

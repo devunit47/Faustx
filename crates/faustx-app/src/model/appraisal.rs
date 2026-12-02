@@ -26,7 +26,7 @@ impl ItemSelection {
                 .collect(),
             margin: self.margin,
             options: self.options.clone(),
-            scope_base: self.scope_base,
+            scope_base: self.scope_base(),
             preset: SavedAppraisalPreset::Finished,
             influences: self.influences.clone(),
             price_currency: self.price_currency.clone(),
@@ -83,7 +83,7 @@ impl ItemSelection {
         }
         selection.margin = snapshot.margin;
         selection.options = snapshot.options;
-        selection.scope_base = snapshot.scope_base;
+        selection.set_scope_base(snapshot.scope_base);
         selection.price_currency = snapshot.price_currency;
         selection.price_range_texts = snapshot.price_range_texts;
         selection.minimum_texts =

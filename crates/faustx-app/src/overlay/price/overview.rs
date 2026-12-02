@@ -1,9 +1,13 @@
+use std::{cell::Cell, rc::Rc, time::Duration};
+
 use faustx_core::{EquipmentMetrics, GameVersion, ItemRarity, Locale, ParsedItem};
 use faustx_win32::CopyMode;
 use gpui_kit::{
-    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    AsyncApp, Context, Div, Entity, InteractiveElement, ParentElement, StatefulInteractiveElement,
+    Styled,
     assets::IconName,
     base::Disableable,
+    canvas,
     component::{
         Icon, Sizable,
         button::{Button, ButtonVariants},
@@ -82,30 +86,116 @@ impl Overlay {
         )
     }
 
-    pub(super) fn price_actions(model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn price_actions(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        let has_search = model.item.is_some() || model.external_search.is_some();
-        let save = tr(
-            locale,
-            "現在の検索条件を保存トレードに追加",
-            "Save current filters to Saved Trades",
-        );
+        let bookmark_title = model.price_bookmark_title();
+        let input_pending = model.item.is_some()
+            && self
+                .pending_search_inputs(model)
+                .into_iter()
+                .any(|pending| pending);
+        let save = if bookmark_title.is_some() {
+            tr(
+                locale,
+                "新しい保存トレードとして追加",
+                "Save as a new Saved Trade",
+            )
+        } else {
+            tr(
+                locale,
+                "現在の検索条件を保存トレードに追加",
+                "Save current filters to Saved Trades",
+            )
+        };
+        let official = model.official_external_search().is_some();
+        let fit = self
+            .price_bookmark_actions_fit
+            .clone()
+            .filter(|_| bookmark_title.is_some());
         div()
+            .relative()
             .flex()
             .items_center()
             .flex_shrink_0()
             .gap_1p5()
             .ml_auto()
             .child(Self::reload_item_button(locale, cx))
+            .children(bookmark_title.map(|title| {
+                let label = match locale {
+                    Locale::Ja => format!("「{title}」に上書き保存"),
+                    Locale::En => format!("Overwrite \"{title}\""),
+                };
+                utility_button(Button::new("overwrite-trade"), IconName::BookmarkCheck)
+                    .tooltip(label.clone())
+                    .accessibility_label(label)
+                    .disabled(!model.can_overwrite_prices() || input_pending)
+                    .on_click(cx.listener(move |overlay, _, window, cx| {
+                        if official {
+                            overlay.submit_external_conditions(
+                                window,
+                                cx,
+                                Model::save_external_bookmark,
+                            );
+                        } else {
+                            overlay.update_model(cx, Model::overwrite_prices);
+                        }
+                    }))
+            }))
             .child(
                 utility_button(Button::new("save-trade"), IconName::BookmarkPlus)
                     .tooltip(save)
                     .accessibility_label(save)
-                    .disabled(!has_search || !model.can_submit())
+                    .disabled(!model.can_save_prices() || input_pending)
                     .on_click(cx.listener(|overlay, _, _, cx| {
                         overlay.update_model(cx, Model::save_prices);
                     })),
             )
+            .children(fit.map(|fit| {
+                canvas(
+                    move |bounds, window, _| {
+                        let clip = window.content_mask().bounds;
+                        fit.set(
+                            window.rem_size() == px(f32::from(crate::theme::MAX_FONT_SIZE))
+                                && bounds.left() >= clip.left()
+                                && bounds.right() <= clip.right()
+                                && bounds.top() >= clip.top()
+                                && bounds.bottom() <= clip.bottom(),
+                        );
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            }))
+    }
+
+    pub(crate) async fn verify_price_bookmark_actions(
+        view: &Entity<Self>,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        let fit = Rc::new(Cell::new(false));
+        view.update(cx, |view, cx| {
+            view.price_bookmark_actions_fit = Some(fit.clone());
+            view.update_model(cx, |model| {
+                model.select_font_size(Some(crate::theme::MAX_FONT_SIZE));
+            });
+        });
+        let mut fits = true;
+        for locale in [Locale::Ja, Locale::En] {
+            fit.set(false);
+            view.update(cx, |view, cx| {
+                view.update_model(cx, |model| model.select_locale(locale));
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            fits &= fit.get();
+        }
+        view.update(cx, |view, cx| {
+            view.price_bookmark_actions_fit = None;
+            cx.notify();
+        });
+        fits
     }
 
     fn reload_item_button(locale: Locale, cx: &Context<Self>) -> Button {
@@ -180,9 +270,9 @@ pub(super) fn item_heading(
                     cx,
                     "scope-base",
                     exact_label.clone(),
-                    selection.scope_base,
+                    selection.scope_base(),
                     |model| {
-                        model.update_trade_filters(|item| item.scope_base = true);
+                        model.update_trade_filters(|item| item.set_scope_base(true));
                     },
                 )
                 .min_w_0()
@@ -195,9 +285,9 @@ pub(super) fn item_heading(
                     cx,
                     "scope-category",
                     category.clone(),
-                    !selection.scope_base,
+                    !selection.scope_base(),
                     |model| {
-                        model.update_trade_filters(|item| item.scope_base = false);
+                        model.update_trade_filters(|item| item.set_scope_base(false));
                     },
                 )
                 .min_w_0()

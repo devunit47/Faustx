@@ -208,6 +208,7 @@ pub(super) fn category_for_class(game: GameVersion, class: &str) -> Option<&'sta
         "flails" | "フレイル" => "weapon",
         "jewels" | "ジュエル" | "cluster jewels" | "クラスタージュエル" => "jewel",
         "abyss jewels" | "abyss jewel" | "アビスジュエル" => "jewel.abyss",
+        "waystones" | "ウェイストーン" if game == GameVersion::Poe2 => "map.waystone",
         "maps" | "waystones" | "マップ" | "ウェイストーン" => "map",
         "life flasks" | "ライフフラスコ" if game == GameVersion::Poe2 => "flask.life",
         "mana flasks" | "マナフラスコ" if game == GameVersion::Poe2 => "flask.mana",

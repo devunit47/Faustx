@@ -234,7 +234,7 @@ fn edit_appraisal_fixture(item: &mut ItemSelection) {
     item.options.fractured = FracturedFilter::Yes;
     item.price_currency = Some("divine".into());
     assert!(item.edit_price_range(" 1.50 ", "20"));
-    item.scope_base = false;
+    item.set_scope_base(false);
     item.set_all_filters(false);
     item.show_hidden_mods = true;
     item.influences.fill(true);

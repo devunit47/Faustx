@@ -1,19 +1,20 @@
 use faustx_data::Locale;
 use faustx_win32::Command;
 use gpui_kit::{
-    Context, Div, ParentElement,
+    Context, Div, ParentElement, Styled,
     base::Disableable,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
     },
+    div,
 };
 
 use super::{Model, Overlay, setting_hint, setting_row, tr};
 use crate::{
     desktop::resize_overlay,
     overlay::{SelectionButton, segment},
-    settings::{MinimizeBehavior, OverlayPositionMode, WindowSizePreset},
+    settings::{CloseBehavior, MinimizeBehavior, OverlayPositionMode, WindowSizePreset},
 };
 
 impl Overlay {
@@ -94,6 +95,40 @@ impl Overlay {
                     })
                     .ghost()
                     .highlight_selected(model.settings.minimize_behavior == behavior)
+                }),
+            ),
+        )
+    }
+
+    pub(super) fn close_behavior_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        setting_row(
+            tr(locale, "×ボタンで閉じたとき", "When closed"),
+            None,
+            segment(cx).children(
+                [
+                    (
+                        CloseBehavior::Tray,
+                        "close-tray",
+                        tr(locale, "タスクトレイに格納", "Close to system tray"),
+                    ),
+                    (
+                        CloseBehavior::Quit,
+                        "close-quit",
+                        tr(locale, "アプリを終了", "Quit Faustx"),
+                    ),
+                ]
+                .map(|(behavior, id, label)| {
+                    let button = Self::model_button(cx, id, label, move |model| {
+                        model.settings.close_behavior = behavior;
+                    })
+                    .ghost()
+                    .highlight_selected(model.settings.close_behavior == behavior);
+                    div().relative().child(button).children(
+                        self.main_fixture
+                            .as_ref()
+                            .map(|fixture| fixture.close_behavior_probe(behavior)),
+                    )
                 }),
             ),
         )

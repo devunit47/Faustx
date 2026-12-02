@@ -268,6 +268,9 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
 }
 
 fn verify_tray_settings_and_close(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
+    if !desktop.resident.tray_ready {
+        return false;
+    }
     let Some(native) = desktop.open(Surface::Main).map(|open| open.native) else {
         return false;
     };

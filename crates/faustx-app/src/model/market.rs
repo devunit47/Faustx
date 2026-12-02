@@ -81,7 +81,7 @@ impl Model {
 
     pub(super) fn clear_market_results(&mut self, market_changed: bool) {
         self.external_search = None;
-        self.external_bookmark_id = None;
+        self.price_bookmark = None;
         self.clear_prices();
         self.clear_reference_price();
         if market_changed {

@@ -153,6 +153,7 @@ fn legacy_replay_preserves_selectors_and_stat_groups_while_allowing_edits() {
 
     let (mut model, jobs) = ready_model();
     model.load_manual_clipboard(Ok(Some(ITEM.into())));
+    model.update_trade_filters(|item| item.set_scope_base(true));
     let mut search = model.current_search().unwrap();
     search.appraisal = None;
     let query = &mut search.query;
@@ -217,7 +218,7 @@ fn legacy_replay_preserves_selectors_and_stat_groups_while_allowing_edits() {
         let item = model.item.as_ref().unwrap();
         assert_eq!(item.item.base_type, "Two-Stone Ring");
         assert!(item.item.raw_text.is_empty());
-        assert_eq!(item.scope_base, exact);
+        assert_eq!(item.scope_base(), exact);
         assert_eq!(item.minimum_text(MinimumFilter::ItemLevel), Some("83"));
         assert_eq!(item.minimum_text(MinimumFilter::Quality), Some("20"));
         assert_eq!(item.minimum_text(MinimumFilter::EmptyPrefixes), Some("2"));
@@ -280,7 +281,7 @@ fn dictionary_base_replay_uses_catalog_category_without_adding_a_selector() {
     let item = model.item.as_mut().unwrap();
     assert!(item.item.category.is_some());
     assert_eq!(item.query(), expected);
-    item.scope_base = false;
+    item.set_scope_base(false);
     let broad = item.query();
     assert!(broad.item_identity.is_none());
     assert_eq!(broad.category, item.item.category);

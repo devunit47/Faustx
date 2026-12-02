@@ -25,6 +25,7 @@ mod tests;
 
 impl Overlay {
     pub(super) fn currency_panel(
+        &self,
         item: &ParsedItem,
         model: &Model,
         palette: Palette,
@@ -77,7 +78,12 @@ impl Overlay {
                     Locale::En => format!("Stack {count}"),
                 };
                 pill_badge(count, palette.categories().currency, palette)
-            }));
+            }))
+            .children(
+                model
+                    .price_bookmark_title()
+                    .map(|_| self.price_actions(model, cx)),
+            );
         let panel = section_card(palette).child(header);
         let Some(quote) = quote else {
             return panel.children(

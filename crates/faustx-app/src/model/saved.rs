@@ -70,6 +70,7 @@ impl Model {
         self.market = market;
         self.clipboard_pending = None;
         self.clear_market_results(market_changed);
+        self.price_bookmark = bookmark_id.map(|id| (search.query.game, id));
         let catalog = self
             .dictionary
             .as_ref()
@@ -86,9 +87,6 @@ impl Model {
         if let Some(item) = &self.item {
             search.appraisal = Some(item.snapshot());
         } else {
-            if search.query.raw_official_payload.is_some() {
-                self.external_bookmark_id = bookmark_id.map(|id| (search.query.game, id));
-            }
             self.external_search = Some(search.clone());
         }
         // The first request uses the saved query, even if the snapshot includes
@@ -113,9 +111,51 @@ impl Model {
     }
 
     pub fn save_prices(&mut self) {
-        if let Some(search) = self.current_search() {
+        if self.can_save_prices()
+            && let Some(search) = self.current_search()
+        {
             let folder = self.saved_folder(search.query.game).map(str::to_owned);
             self.save_action(SavedAction::Add(search, folder));
+        }
+    }
+
+    pub fn can_save_prices(&self) -> bool {
+        self.can_submit()
+            && (self.item.is_some() || self.external_search.is_some())
+            && !self.has_uncommitted_price_filters()
+    }
+
+    fn price_bookmark(&self) -> Option<&SavedTradeBookmark> {
+        let (game, id) = self
+            .price_bookmark
+            .as_ref()
+            .filter(|(game, _)| *game == self.market.game)?;
+        self.saved_bookmark(*game, id)
+    }
+
+    pub fn price_bookmark_title(&self) -> Option<String> {
+        self.price_bookmark()
+            .map(|bookmark| self.saved_bookmark_title(bookmark))
+    }
+
+    pub fn can_overwrite_prices(&self) -> bool {
+        self.can_save_prices() && self.price_bookmark().is_some()
+    }
+
+    pub fn overwrite_prices(&mut self) {
+        if self.can_overwrite_prices()
+            && let Some((game, id)) = self.price_bookmark.clone()
+            && let Some(search) = self.current_search()
+        {
+            self.save_action(SavedAction::Edit(
+                game,
+                id,
+                BookmarkPatch {
+                    query: Some(search.query),
+                    appraisal: search.appraisal,
+                    ..BookmarkPatch::default()
+                },
+            ));
         }
     }
 
@@ -258,25 +298,20 @@ impl Model {
         );
     }
 
+    #[cfg(test)]
     pub fn external_bookmark_id(&self) -> Option<&str> {
-        self.external_bookmark_id
-            .as_ref()
-            .map(|(_, id)| id.as_str())
+        self.official_external_search()?;
+        self.price_bookmark.as_ref().map(|(_, id)| id.as_str())
     }
 
     pub fn can_save_external_bookmark(&self) -> bool {
-        self.can_submit()
-            && self.official_external_search().is_some()
-            && self
-                .external_bookmark_id
-                .as_ref()
-                .is_some_and(|(game, id)| self.saved_bookmark(*game, id).is_some())
+        self.official_external_search().is_some() && self.can_overwrite_prices()
     }
 
     pub fn save_external_bookmark(&mut self, edits: &ConditionEdits) -> Result<(), &'static str> {
         // The active query still identifies the displayed search results.
         if self.can_save_external_bookmark()
-            && let Some((game, id)) = self.external_bookmark_id.clone()
+            && let Some((game, id)) = self.price_bookmark.clone()
             && let Some(search) = self.edited_external_search(edits)?
         {
             self.save_action(SavedAction::Edit(
@@ -382,6 +417,13 @@ impl Model {
             .is_some_and(|key| edited == Some(key) || store.find_bookmark(key.0, &key.1).is_none())
         {
             self.editing_bookmark = None;
+        }
+        if self
+            .price_bookmark
+            .as_ref()
+            .is_some_and(|(game, id)| store.find_bookmark(*game, id).is_none())
+        {
+            self.price_bookmark = None;
         }
         self.workflow.reconcile(&store, edited);
         self.local.saved = store;

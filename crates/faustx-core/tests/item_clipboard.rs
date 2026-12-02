@@ -310,7 +310,11 @@ fn parses_map_and_waystone_tiers_in_both_languages() {
         let item = parse_item_text(text, &Catalog::default(), game).unwrap();
         assert_eq!(item.game, game.unwrap_or(GameVersion::Poe2));
         assert_eq!(item.properties["map_tier"], "12");
-        assert_eq!(item.category.as_deref(), Some("map"));
+        let category = match item.game {
+            GameVersion::Poe1 => "map",
+            GameVersion::Poe2 => "map.waystone",
+        };
+        assert_eq!(item.category.as_deref(), Some(category));
         assert_eq!(item.modifiers.len(), 1);
         assert!(item.metrics.is_none());
     }

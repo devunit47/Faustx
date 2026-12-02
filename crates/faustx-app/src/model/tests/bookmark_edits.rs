@@ -247,12 +247,162 @@ fn external_bookmark_overwrite_includes_pending_edits_without_changing_active_se
 
     store.delete_bookmark(&id).unwrap();
     receive_poe1_saved(&mut model, store, None);
-    assert_eq!(model.external_bookmark_id(), Some(id.as_str()));
+    assert!(model.external_bookmark_id().is_none());
     assert!(!model.can_save_external_bookmark());
     model
         .save_external_bookmark(&ConditionEdits::default())
         .unwrap();
     assert!(jobs.try_recv().is_err());
+}
+
+fn appraisal_bookmark_fixture(model: &mut Model) -> (SavedTradeStore, String, Search) {
+    model.parse_clipboard(ITEM.to_owned(), None, false);
+    let mut search = model.current_search().unwrap();
+    search.title = "Original bookmark".into();
+    let mut store = SavedTradeStore::default();
+    let folder = store.create_folder("Appraisals").unwrap();
+    let id = store
+        .add_bookmark(
+            &folder,
+            SavedTradeBookmark {
+                id: String::new(),
+                title: search.title.clone(),
+                game: search.query.game,
+                league: search.league.clone(),
+                query: search.query.clone(),
+                appraisal: search.appraisal.clone(),
+                tags: vec![],
+                note: String::new(),
+                target_price_note: String::new(),
+                follow_active_league: false,
+                target_price: None,
+                alert_only_under_target: false,
+            },
+        )
+        .unwrap();
+    model.local.saved.poe1 = store.clone();
+    (store, id, search)
+}
+
+#[test]
+fn appraisal_overwrite_saves_the_current_query_and_snapshot_for_replay() {
+    let (mut model, jobs) = ready_model();
+    let (mut store, id, search) = appraisal_bookmark_fixture(&mut model);
+    model.replay_bookmark(search.clone(), id.clone());
+    assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+    model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+    assert_eq!(
+        model.price_bookmark_title().as_deref(),
+        Some("Original bookmark")
+    );
+    assert!(model.can_overwrite_prices());
+
+    model.update_trade_filters(|item| {
+        item.set_all_filters(false);
+        item.show_hidden_mods = true;
+        assert!(item.edit_price_range(" 1.50 ", "20"));
+    });
+    let expected = model.current_search().unwrap();
+    assert_ne!(expected.query, search.query);
+    assert_ne!(expected.appraisal, search.appraisal);
+    model.overwrite_prices();
+    let Job::Saved(SavedAction::Edit(GameVersion::Poe1, edited, patch)) = jobs.try_recv().unwrap()
+    else {
+        unreachable!("expected a bookmark overwrite");
+    };
+    assert_eq!(edited, id);
+    assert_eq!(patch.query.as_ref(), Some(&expected.query));
+    assert_eq!(patch.appraisal, expected.appraisal);
+    store.update_bookmark(&id, patch).unwrap();
+    let directory = crate::settings::tests::TestDirectory::new().unwrap();
+    let saved_file = directory
+        .0
+        .join(faustx_core::saved_trades_file_name(GameVersion::Poe1));
+    store.save_to_path(&saved_file).unwrap();
+    let store = SavedTradeStore::load_from_path(&saved_file).unwrap();
+    let bookmark = &store.folders[0].bookmarks[0];
+    let replay = Search {
+        query: bookmark.query.clone(),
+        league: bookmark.league.clone(),
+        title: bookmark.title.clone(),
+        appraisal: bookmark.appraisal.clone(),
+    };
+    assert_eq!(replay.title, search.title);
+    receive_poe1_saved(&mut model, store, Some((GameVersion::Poe1, edited)));
+    assert!(model.can_overwrite_prices());
+    model.save_prices();
+    let Job::Saved(SavedAction::Add(added, _)) = jobs.try_recv().unwrap() else {
+        unreachable!("expected a new bookmark");
+    };
+    assert_eq!(added.query, expected.query);
+    assert_eq!(added.appraisal, expected.appraisal);
+    model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+    model.replay_bookmark(replay, id);
+    let Job::Prices(restored, _, _) = jobs.try_recv().unwrap() else {
+        unreachable!("expected a replay search");
+    };
+    assert_eq!(restored.query, expected.query);
+    assert_eq!(
+        model.current_search().unwrap().appraisal,
+        expected.appraisal
+    );
+}
+
+#[test]
+fn appraisal_overwrite_target_is_cleared_when_leaving_the_bookmark() {
+    let (mut model, jobs) = ready_model();
+    let (mut store, id, search) = appraisal_bookmark_fixture(&mut model);
+    for clear in [
+        |model: &mut Model, _: &Search| {
+            model.load_manual_clipboard(Ok(Some(ITEM.replace("Storm Coil", "Storm Eye"))));
+        },
+        |model: &mut Model, search: &Search| model.replay_search(search.clone()),
+        |model: &mut Model, _: &Search| model.clear_market_results(false),
+    ] {
+        model.replay_bookmark(search.clone(), id.clone());
+        assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+        model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+        assert!(model.can_overwrite_prices());
+        clear(&mut model, &search);
+        assert!(model.price_bookmark.is_none());
+        assert!(!model.can_overwrite_prices());
+        if let Ok(job) = jobs.try_recv() {
+            assert!(matches!(job, Job::Prices(..)));
+            model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+        }
+    }
+    model.replay_bookmark(search, id.clone());
+    assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+    store.delete_bookmark(&id).unwrap();
+    receive_poe1_saved(&mut model, store, None);
+    assert!(model.price_bookmark.is_none());
+    assert!(!model.can_overwrite_prices());
+}
+
+#[test]
+fn appraisal_overwrite_waits_for_valid_price_and_minimum_inputs() {
+    use crate::model::MinimumFilter;
+
+    let (mut model, jobs) = ready_model();
+    let (_, id, search) = appraisal_bookmark_fixture(&mut model);
+    model.replay_bookmark(search, id);
+    assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+    model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+    model.edit_price_range("10", "5");
+    assert!(!model.can_overwrite_prices());
+    model.overwrite_prices();
+    model.save_prices();
+    assert!(jobs.try_recv().is_err());
+    model.edit_price_range("1", "5");
+    assert!(model.can_overwrite_prices());
+
+    model.update_trade_filters(|item| item.set_minimum_enabled(MinimumFilter::ItemLevel, true));
+    model.edit_price_minimum(MinimumFilter::ItemLevel, "-");
+    assert!(!model.can_overwrite_prices());
+    model.overwrite_prices();
+    assert!(jobs.try_recv().is_err());
+    model.edit_price_minimum(MinimumFilter::ItemLevel, "83");
+    assert!(model.can_overwrite_prices());
 }
 
 #[test]

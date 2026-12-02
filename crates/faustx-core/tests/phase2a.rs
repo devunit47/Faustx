@@ -404,17 +404,16 @@ fn history(game: GameVersion, item: &str, time: u64) -> SearchHistoryEntry {
     }
 }
 
-#[test]
-fn appraisal_round_trips_in_both_version_one_stores() {
+fn sample_appraisal() -> Option<faustx_core::SavedAppraisal> {
     use faustx_core::{QueryOptions, SavedAppraisal, SavedAppraisalPreset, parse_item_text};
 
-    let appraisal = SavedAppraisal {
+    Some(SavedAppraisal {
         item: parse_item_text(
             "Rarity: Rare\nStorm Coil\nTwo-Stone Ring\n--------\nItem Level: 84",
             &Catalog::builtin_seed(),
             Some(POE1),
         )
-        .unwrap(),
+        .ok()?,
         mods: Vec::new(),
         mod_bounds: Vec::new(),
         pseudos: Vec::new(),
@@ -431,7 +430,71 @@ fn appraisal_round_trips_in_both_version_one_stores() {
         show_hidden_mods: true,
         conditions_collapsed: false,
         query_shape: None,
+    })
+}
+
+#[test]
+fn bookmark_patch_replaces_the_appraisal_and_preserves_bookmark_metadata() {
+    use faustx_core::{RangeFilter, TargetPrice};
+
+    let mut store = SavedTradeStore::default();
+    let folder = store.create_folder("Appraisals").unwrap();
+    let mut original = bookmark("");
+    let mut appraisal = sample_appraisal().unwrap();
+    original.query = appraisal.build_query();
+    original.appraisal = Some(appraisal.clone());
+    original.target_price = Some(TargetPrice {
+        max_amount: 6.0,
+        currency: "divine".into(),
+    });
+    original.target_price_note = "Budget".into();
+    original.alert_only_under_target = true;
+    original.follow_active_league = true;
+    let id = store.add_bookmark(&folder, original).unwrap();
+    let original = store.folders[0].bookmarks[0].clone();
+
+    appraisal.scope_base = false;
+    appraisal.show_hidden_mods = false;
+    let edited_query = appraisal.build_query();
+    let patch = BookmarkPatch {
+        query: Some(edited_query.clone()),
+        appraisal: Some(appraisal.clone()),
+        ..BookmarkPatch::default()
     };
+    let decoded = serde_json::from_value(serde_json::to_value(patch).unwrap()).unwrap();
+    store.update_bookmark(&id, decoded).unwrap();
+    assert_eq!(store.folders[0].id, folder);
+    assert_eq!(
+        store.folders[0].bookmarks,
+        [SavedTradeBookmark {
+            query: edited_query.clone(),
+            appraisal: Some(appraisal.clone()),
+            ..original
+        }]
+    );
+
+    let mut price_only = edited_query;
+    price_only.price_range = RangeFilter {
+        min: Some(2.0),
+        max: None,
+    };
+    let legacy_patch = serde_json::to_value(BookmarkPatch {
+        query: Some(price_only.clone()),
+        ..BookmarkPatch::default()
+    })
+    .unwrap();
+    assert!(legacy_patch.get("appraisal").is_none());
+    store
+        .update_bookmark(&id, serde_json::from_value(legacy_patch).unwrap())
+        .unwrap();
+    appraisal.options.price_range = price_only.price_range;
+    appraisal.price_range_texts = ["2".into(), String::new()];
+    assert_eq!(store.folders[0].bookmarks[0].appraisal, Some(appraisal));
+}
+
+#[test]
+fn appraisal_round_trips_in_both_version_one_stores() {
+    let appraisal = sample_appraisal().unwrap();
     let mut saved = SavedTradeStore::default();
     let folder = saved.create_folder("Fixtures").unwrap();
     let legacy_id = saved.add_bookmark(&folder, bookmark("")).unwrap();

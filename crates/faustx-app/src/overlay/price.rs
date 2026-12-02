@@ -44,7 +44,7 @@ impl Overlay {
         if let Some(selection) = &model.item
             && selection.item.rarity == ItemRarity::Currency
         {
-            return Self::currency_panel(&selection.item, model, palette, cx);
+            return self.currency_panel(&selection.item, model, palette, cx);
         }
         let overview = section_card(palette)
             .child(
@@ -60,7 +60,7 @@ impl Overlay {
                             .as_ref()
                             .map(|selection| item_heading(selection, model, palette, cx).flex_1()),
                     )
-                    .child(Self::price_actions(model, cx)),
+                    .child(self.price_actions(model, cx)),
             )
             .children(model.item.as_ref().map(|selection| {
                 section_body()

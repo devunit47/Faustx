@@ -205,6 +205,7 @@ impl Overlay {
                     .child(Self::language_controls(model, cx))
                     .child(self.window_size_controls(model, cx))
                     .child(Self::minimize_behavior_controls(model, cx))
+                    .child(self.close_behavior_controls(model, cx))
                     .child(Self::window_position_controls(model, cx))
                     .child(Self::reset_position_control(locale, cx)),
             )),

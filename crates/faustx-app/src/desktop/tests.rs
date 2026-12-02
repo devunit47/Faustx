@@ -25,6 +25,7 @@ fn every_used_icon_is_available() -> gpui_kit::Result<()> {
         IconName::Minus,
         IconName::ClipboardPaste,
         IconName::BookmarkPlus,
+        IconName::BookmarkCheck,
         IconName::Scale,
         IconName::Clock,
         IconName::Settings,

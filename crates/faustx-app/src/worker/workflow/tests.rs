@@ -298,6 +298,108 @@ fn automatic_checks_wait_only_while_enabled_and_stop_on_rate_limit() {
     assert!(worker.watched.is_empty());
 }
 
+#[test]
+fn appraisal_overwrite_resets_a_watched_bookmarks_baseline() {
+    use crate::{
+        model::Model,
+        worker::{Event, Output, Search, execute},
+    };
+    use faustx_core::trade_client::PriceSummary;
+
+    let directory = crate::settings::tests::TestDirectory::new().unwrap();
+    let mut service = CoreService::default();
+    let mut worker = WorkflowWorker::default();
+    let (sender, jobs) = mpsc::channel();
+    let mut model = Model::new(Some(Arc::new(sender)), None);
+    model.dictionary = Some(service.dictionary());
+    model.load_manual_clipboard(Ok(Some(
+        "Item Class: Rings\nRarity: Rare\nStorm Coil\nTwo-Stone Ring\n--------\nItem Level: 84"
+            .into(),
+    )));
+    model.save_prices();
+    model.receive(Event::Complete(execute(
+        jobs.try_recv().unwrap(),
+        Some(&directory.0),
+        &mut service,
+        &mut worker,
+    )));
+    let bookmark = model.local.saved.poe1.folders[0].bookmarks[0].clone();
+    let key = (bookmark.game, bookmark.id.clone());
+    worker
+        .execute(
+            WorkflowJob::WatchBookmark(key.clone(), Some(LiveRun::default())),
+            &mut service,
+        )
+        .unwrap();
+    model.replay_bookmark(
+        Search {
+            query: bookmark.query.clone(),
+            appraisal: bookmark.appraisal,
+            title: bookmark.title.clone(),
+            league: bookmark.league.clone(),
+        },
+        key.1.clone(),
+    );
+    assert!(matches!(jobs.try_recv(), Ok(Job::Prices(..))));
+    model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+    let entry = LiveSearchEntry {
+        bookmark_id: key.1.clone(),
+        title: bookmark.title,
+        game: key.0,
+        league: bookmark.league,
+        query: bookmark.query,
+        enabled: true,
+        target_price: None,
+        alert_only_under_target: false,
+    };
+    let mut result = PriceCheckResult {
+        search_id: String::new(),
+        remaining_ids: Vec::new(),
+        total: None,
+        listings: Vec::new(),
+        summary: PriceSummary {
+            count: 0,
+            by_currency: std::collections::BTreeMap::new(),
+        },
+        official_trade_url: String::new(),
+    };
+    assert!(worker.live.apply_result(&entry, &result, 1).is_none());
+    let listing = |id| {
+        serde_json::from_value(json!({
+            "id": id, "amount": 1, "currency": "chaos", "item_name": "Two-Stone Ring"
+        }))
+        .unwrap()
+    };
+    result.listings.push(listing("before"));
+    assert!(worker.live.apply_result(&entry, &result, 2).is_some());
+
+    // Change the snapshot without changing the query, so only reconciliation can reset the baseline.
+    model.update_trade_filters(|item| item.show_hidden_mods = !item.show_hidden_mods);
+    model.overwrite_prices();
+    let output = execute(
+        jobs.try_recv().unwrap(),
+        Some(&directory.0),
+        &mut service,
+        &mut worker,
+    )
+    .unwrap();
+    let Output::Saved { saved, edited, .. } = output else {
+        unreachable!("expected an edited bookmark");
+    };
+    assert_eq!(edited.as_ref(), Some(&key));
+    assert_eq!(
+        saved.find_bookmark(key.0, &key.1).unwrap().query,
+        entry.query
+    );
+    assert!(worker.watched.contains(&key));
+    result.listings.push(listing("new-baseline"));
+    assert!(worker.live.apply_result(&entry, &result, 3).is_none());
+    result.listings.push(listing("after"));
+    let notification = worker.live.apply_result(&entry, &result, 4).unwrap();
+    assert_eq!(notification.new_listings.len(), 1);
+    assert_eq!(notification.new_listings[0].id, "after");
+}
+
 struct PausedSearch {
     started: mpsc::Sender<()>,
     release: Mutex<mpsc::Receiver<u16>>,

@@ -147,7 +147,7 @@ impl Model {
         Ok(())
     }
 
-    fn has_uncommitted_price_filters(&self) -> bool {
+    pub(super) fn has_uncommitted_price_filters(&self) -> bool {
         self.item
             .as_ref()
             .is_some_and(|item| item.invalid_price_range() || item.has_uncommitted_minimum())

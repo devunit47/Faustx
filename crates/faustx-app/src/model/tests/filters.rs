@@ -14,6 +14,100 @@ use crate::{
 };
 
 #[test]
+fn initial_price_scope_depends_on_game_category_rarity_and_identification() {
+    use ItemRarity::*;
+
+    let catalog = Catalog::builtin_seed();
+    let mut item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
+    let categories = [
+        (Some("weapon"), true),
+        (Some("weapon.bow"), true),
+        (Some("armour"), true),
+        (Some("armour.helmet"), true),
+        (Some("accessory"), true),
+        (Some("accessory.ring"), true),
+        (Some("jewel"), true),
+        (Some("jewel.base"), true),
+        (Some("jewel.abyss"), true),
+        (Some("jewel.cluster"), false),
+        (Some("jewel.other"), false),
+        (Some("weapons.bow"), false),
+        (Some("currency"), false),
+        (Some("gem"), false),
+        (Some("card"), false),
+        (Some("flask"), false),
+        (Some("flask.life"), false),
+        (Some("tincture"), false),
+        (Some("map"), false),
+        (Some("map.waystone"), false),
+        (Some("map.tablet"), false),
+        (Some("map.scarab"), false),
+        (Some("map.fragment"), false),
+        (Some("idol"), false),
+        (Some("heistmission.contract"), false),
+        (Some("logbook"), false),
+        (None, false),
+    ];
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        item.game = game;
+        for (category, equipment) in categories {
+            item.category = category.map(str::to_owned);
+            for rarity in [
+                Normal,
+                Magic,
+                Rare,
+                Unique,
+                Currency,
+                Gem,
+                DivinationCard,
+                Quest,
+                Unknown,
+            ] {
+                item.rarity = rarity;
+                for unidentified in [false, true] {
+                    item.flags.unidentified = unidentified;
+                    let category_scope =
+                        if game == GameVersion::Poe2 && category == Some("map.waystone") {
+                            rarity != Unique
+                        } else {
+                            equipment && matches!(rarity, Magic | Rare) && !unidentified
+                        };
+                    let selection = ItemSelection::new(item.clone(), None);
+                    assert_eq!(
+                        selection.scope_base(),
+                        !category_scope,
+                        "{game:?}, {category:?}, {rarity:?}, unidentified={unidentified}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dictionary_refresh_applies_the_default_and_preserves_chosen_or_restored_scope() {
+    let catalog = Catalog::builtin_seed();
+    let resolved = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe1)).unwrap();
+    let mut unresolved = resolved.clone();
+    unresolved.category = None;
+
+    let mut selection = ItemSelection::new(unresolved.clone(), None);
+    assert!(selection.scope_base());
+    assert!(selection.refresh_item(resolved.clone(), Some(&catalog), true));
+    assert!(!selection.scope_base());
+
+    // Returning to the original value is still an explicit choice.
+    let mut chosen = ItemSelection::new(unresolved, None);
+    chosen.set_scope_base(false);
+    chosen.set_scope_base(true);
+    let mut restored = ItemSelection::from_snapshot(chosen.snapshot(), None);
+    for selection in [&mut chosen, &mut restored] {
+        assert!(selection.refresh_item(resolved.clone(), Some(&catalog), true));
+        assert!(selection.scope_base());
+    }
+}
+
+#[test]
 fn disabling_key_mods_starts_unchecked_and_bulk_selection_skips_unmatched() {
     for text in [ITEM.to_owned(), ITEM.replace("Rare", "Magic")] {
         let (mut model, _) = ready_model();
@@ -331,6 +425,7 @@ fn unchecking_mods_keeps_nonunique_scope_and_other_filters() {
     selection.pseudos[0] = true;
     selection.options.min_item_level = Some(84);
     selection.influences[1] = true;
+    selection.set_scope_base(true);
     let finished = selection.query();
     assert_eq!(
         finished.to_official_payload(&catalog)["query"]["type"],
@@ -340,7 +435,7 @@ fn unchecking_mods_keeps_nonunique_scope_and_other_filters() {
     assert_eq!(finished.stats.len(), 2);
 
     selection.set_all_filters(false);
-    selection.scope_base = false;
+    selection.set_scope_base(false);
     selection.price_currency = Some("divine".into());
     model.search_prices();
     let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {

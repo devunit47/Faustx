@@ -59,6 +59,11 @@ fn hotkey_searches_confirmed_items_and_maps_once() {
             unreachable!("expected Trade before a reference lookup");
         };
         assert_eq!(search.query.game, game);
+        if copy.starts_with("Item Class: Waystones") {
+            assert_eq!(search.query.category.as_deref(), Some("map.waystone"));
+            assert!(search.query.item_identity.is_none());
+            assert!(search.query.base_type.is_none());
+        }
         let item = model.item.as_ref().unwrap();
         let expects_reference = item.item.rarity != ItemRarity::Rare;
         if copy.contains("maximum Life") {
@@ -270,7 +275,7 @@ fn manual_copy_disabled_auto_search_and_rate_limit_skip_the_worker() {
 }
 
 #[test]
-fn hotkey_with_selection_disabled_requires_a_resolved_base() {
+fn hotkey_with_selection_disabled_skips_unresolved_and_category_only_queries() {
     let (mut model, jobs) = ready_model();
     model.settings.auto_select_key_mods = false;
     let unknown = "アイテムクラス: ベルト\nレアリティ: マジック\n未知のベルト";
@@ -283,10 +288,13 @@ fn hotkey_with_selection_disabled_requires_a_resolved_base() {
         model.apply_hotkey_copy(Ok(Some(ITEM.into())), None),
         ClipboardLoad::New
     );
-    assert!(
-        matches!(jobs.try_recv(), Ok(Job::Prices(search, _, _)) if search.query.stats.is_empty()
-            && (search.query.item_identity.is_some() || search.query.base_type.is_some()))
+    let selection = model.item.as_ref().unwrap();
+    assert!(!selection.scope_base());
+    assert_eq!(
+        selection.query().category.as_deref(),
+        Some("accessory.ring")
     );
+    assert!(jobs.try_recv().is_err());
 }
 
 #[test]

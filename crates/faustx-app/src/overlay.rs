@@ -216,6 +216,7 @@ pub struct Overlay {
     roll_layout_check: Option<Rc<price::roll::LayoutCheck>>,
     main_fixture: Option<Rc<main_fixture::MainLayout>>,
     toolbar_fit: Option<Rc<Cell<bool>>>,
+    price_bookmark_actions_fit: Option<Rc<Cell<bool>>>,
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     browsing_client_log: bool,
@@ -261,12 +262,10 @@ impl Overlay {
                     );
                 }),
             );
-        }
-        if info.surface == Surface::Price
-            && let Some(native) = native
-        {
-            subscriptions.push(Self::observe_price_size(&model, native, cx));
-            subscriptions.push(Self::observe_price_activation(native, window, cx));
+            if info.surface == Surface::Price {
+                subscriptions.push(Self::observe_price_size(&model, native, cx));
+                subscriptions.push(Self::observe_price_activation(native, window, cx));
+            }
         }
         for (index, input) in inputs.iter().enumerate() {
             subscriptions.push(
@@ -323,6 +322,7 @@ impl Overlay {
             roll_layout_check: None,
             main_fixture: None,
             toolbar_fit: None,
+            price_bookmark_actions_fit: None,
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
             browsing_client_log: false,

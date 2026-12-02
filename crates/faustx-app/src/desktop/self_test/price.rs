@@ -1,14 +1,19 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
 
+use faustx_core::SavedTradeBookmark;
 use faustx_win32::{Command, OverlayWindow, Resident};
 use gpui_kit::{
     AsyncApp, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
 };
 
 use crate::{
-    model::{ModBounds, ModRow},
+    model::{ModBounds, ModRow, Model},
     overlay::Overlay,
     settings::{PriceWindowHeight, PriceWindowSizePreset},
+    worker::{Event, Job, Output, Search},
 };
 
 use super::{Desktop, OpenOverlay, Surface, viewport_matches};
@@ -156,12 +161,73 @@ async fn verify_listing_hover_presets(desktop: &Desktop, cx: &mut AsyncApp) -> b
         if preset == PriceWindowSizePreset::Compact {
             let toolbar_fits = Overlay::verify_compact_toolbar(&open.view, cx).await;
             println!("price Compact toolbar with long league at 24px (Ja/En): {toolbar_fits}");
-            passed &= toolbar_fits;
+            let actions_fit = verify_bookmark_actions(desktop, open, cx).await;
+            println!("price Compact bookmark actions at 24px (Ja/En): {actions_fit}");
+            passed &= toolbar_fits && actions_fit;
         }
         passed &= viewport_matches(open, preset.size(PriceWindowHeight::Standard), cx);
         passed &= Overlay::verify_listing_hover(&open.view, open.window, preset, cx).await;
     }
     passed
+}
+
+async fn verify_bookmark_actions(desktop: &Desktop, open: &OpenOverlay, cx: &mut AsyncApp) -> bool {
+    let (sender, jobs) = mpsc::channel();
+    let original = desktop.model.update(cx, |model, cx| {
+        let query = model.item.as_ref()?.query();
+        let mut fixture =
+            Model::with_settings(Some(Arc::new(sender)), None, (model.settings.clone(), None));
+        fixture.dictionary.clone_from(&model.dictionary);
+        fixture.item_revision = model.item_revision;
+        let search = Search {
+            query,
+            league: model.market.league.clone(),
+            title: "Compact bookmark actions".into(),
+            appraisal: None,
+        };
+        let game = search.query.game;
+        let (_, id) = fixture
+            .local
+            .saved
+            .get_mut(game)
+            .add_to_folder(
+                None,
+                "Fixture",
+                SavedTradeBookmark {
+                    id: String::new(),
+                    title: search.title.clone(),
+                    game,
+                    league: search.league.clone(),
+                    query: search.query.clone(),
+                    appraisal: None,
+                    tags: Vec::new(),
+                    note: String::new(),
+                    target_price_note: String::new(),
+                    follow_active_league: false,
+                    target_price: None,
+                    alert_only_under_target: false,
+                },
+            )
+            .ok()?;
+        fixture.replay_bookmark(search, id);
+        if !matches!(jobs.try_recv(), Ok(Job::Prices(..))) {
+            return None;
+        }
+        fixture.receive(Event::Complete(Ok(Output::History(Vec::new()))));
+        if !fixture.can_overwrite_prices() {
+            return None;
+        }
+        cx.notify();
+        Some(Box::new(std::mem::replace(model, fixture)))
+    });
+    let Some(original) = original else {
+        return false;
+    };
+    let fits = Overlay::verify_price_bookmark_actions(&open.view, cx).await;
+    open.view.update(cx, |view, cx| {
+        view.update_model(cx, |model| *model = *original);
+    });
+    fits
 }
 
 async fn verify_roll_interaction(open: &OpenOverlay, row: ModRow, cx: &mut AsyncApp) -> bool {

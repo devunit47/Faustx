@@ -72,7 +72,7 @@ impl Overlay {
         };
     }
 
-    fn submit_external_conditions(
+    pub(super) fn submit_external_conditions(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -97,7 +97,7 @@ impl Overlay {
         cx.notify();
     }
 
-    fn pending_search_inputs(&self, model: &Model) -> [bool; 3] {
+    pub(super) fn pending_search_inputs(&self, model: &Model) -> [bool; 3] {
         let pending_bounds = model
             .item
             .as_ref()
@@ -209,24 +209,6 @@ impl Overlay {
                         );
                     })),
             )
-            .children(model.external_bookmark_id().map(|_| {
-                Button::new("overwrite-external-bookmark")
-                    .small()
-                    .label(tr(locale, "上書き保存", "Save changes"))
-                    .tooltip(tr(
-                        locale,
-                        "編集中の条件を保存トレードに上書き",
-                        "Save the edited filters to the original saved trade",
-                    ))
-                    .disabled(!model.can_save_external_bookmark())
-                    .on_click(cx.listener(|overlay, _, window, cx| {
-                        overlay.submit_external_conditions(
-                            window,
-                            cx,
-                            Model::save_external_bookmark,
-                        );
-                    }))
-            }))
             .children(changes_pending.then(|| {
                 hint(
                     cx,

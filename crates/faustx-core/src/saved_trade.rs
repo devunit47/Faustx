@@ -118,6 +118,8 @@ pub struct BookmarkPatch {
     pub folder_id: Option<String>,
     pub league: Option<String>,
     pub query: Option<TradeQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appraisal: Option<SavedAppraisal>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -348,7 +350,9 @@ impl SavedTradeStore {
                 .alert_only_under_target
                 .unwrap_or(original.alert_only_under_target),
             league: patch.league.unwrap_or_else(|| original.league.clone()),
-            appraisal: original.appraisal_after_query_edit(patch.query.as_ref()),
+            appraisal: patch
+                .appraisal
+                .or_else(|| original.appraisal_after_query_edit(patch.query.as_ref())),
             query: patch.query.unwrap_or_else(|| original.query.clone()),
         };
         updated.validate()?;

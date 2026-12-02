@@ -41,7 +41,7 @@ impl Model {
 
     pub(super) fn set_item(&mut self, item: Option<ParsedItem>) {
         self.external_search = None;
-        self.external_bookmark_id = None;
+        self.price_bookmark = None;
         self.price_filters_dirty = false;
         self.item = item.map(|item| {
             let catalog = self

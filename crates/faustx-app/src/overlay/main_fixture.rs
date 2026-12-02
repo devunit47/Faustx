@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 
 use super::{Overlay, Tab};
-use crate::theme;
+use crate::{settings::CloseBehavior, theme};
 
 #[derive(Default)]
 pub(super) struct MainLayout {
@@ -15,9 +15,35 @@ pub(super) struct MainLayout {
     lookup_fits: Cell<bool>,
     settings_fits: Cell<bool>,
     live_help_fits: Cell<bool>,
+    close_tray_fits: Cell<bool>,
+    close_quit_fits: Cell<bool>,
 }
 
 impl MainLayout {
+    pub(super) fn close_behavior_probe(
+        self: &Rc<Self>,
+        behavior: CloseBehavior,
+    ) -> impl IntoElement {
+        let fixture = self.clone();
+        canvas(
+            move |bounds, window, _| {
+                let clip = window.content_mask().bounds;
+                let fits = window.rem_size() == px(f32::from(theme::MAX_FONT_SIZE))
+                    && bounds.size.width > px(0.)
+                    && bounds.size.height > px(0.)
+                    && clip.contains(&bounds.origin)
+                    && clip.contains(&bounds.bottom_right());
+                match behavior {
+                    CloseBehavior::Tray => fixture.close_tray_fits.set(fits),
+                    CloseBehavior::Quit => fixture.close_quit_fits.set(fits),
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
     pub(super) fn live_help_probe(self: &Rc<Self>) -> impl IntoElement {
         let fixture = self.clone();
         canvas(
@@ -154,7 +180,17 @@ impl Overlay {
                 view.update(cx, |view, cx| view.change_tab(Tab::Settings, window, cx));
             })
             .is_ok();
-        wait_for_frame(cx).await;
+        for locale in [Locale::Ja, Locale::En] {
+            layout.close_tray_fits.set(false);
+            layout.close_quit_fits.set(false);
+            view.update(cx, |view, cx| {
+                view.update_model(cx, |model| model.select_locale(locale));
+            });
+            wait_for_frame(cx).await;
+            let close_fits = layout.close_tray_fits.get() && layout.close_quit_fits.get();
+            println!("compact general settings at 24px ({locale:?}): close behavior {close_fits}");
+            fits &= close_fits;
+        }
         let returned = settings_opened && scroll(1., Tab::Saved, cx);
         drop(window.update(cx, |_, window, cx| {
             view.update(cx, |view, cx| {

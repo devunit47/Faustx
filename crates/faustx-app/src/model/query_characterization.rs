@@ -64,6 +64,9 @@ fn unique_and_gem_cases(seed: &Catalog, cases: &mut Cases) {
 
 fn rare_ring_cases(seed: &Catalog, cases: &mut Cases) -> ItemSelection {
     let mut ring = selection(RING, GameVersion::Poe1, seed);
+    assert!(!ring.scope_base());
+    // Keep the MCP case on its independently defined default.
+    ring.set_scope_base(true);
     ring.set_all_filters(false);
     cases.insert(
         "poe1_rare_unchecked_en",
@@ -75,7 +78,7 @@ fn rare_ring_cases(seed: &Catalog, cases: &mut Cases) -> ItemSelection {
     );
     ring.mods.fill(true);
     ring.pseudos.fill(true);
-    ring.scope_base = false;
+    ring.set_scope_base(false);
     ring.options.status = TradeStatus::Instant;
     ring.options.min_item_level = Some(84);
     ring.options.min_quality = Some(20);
@@ -141,6 +144,7 @@ fn flask_jewel_equipment_cases(seed: &Catalog, cases: &mut Cases) -> (ItemSelect
     )
     .unwrap();
     let mut jewel = selection(JEWEL, GameVersion::Poe1, &jewel_catalog);
+    assert!(!jewel.scope_base());
     jewel.set_all_filters(true);
     assert!(jewel.edit_bounds(ModRow::Modifier(1), "17", "19"));
     assert!(
@@ -194,7 +198,9 @@ fn saved_trade_case(ring: &ItemSelection, seed: &Catalog, cases: &mut Cases) {
 }
 
 fn legacy_history_case(jewel: &ItemSelection, jewel_catalog: &Catalog, cases: &mut Cases) {
-    let mut legacy_query = jewel.query();
+    let mut legacy_appraisal = jewel.snapshot();
+    legacy_appraisal.scope_base = true;
+    let mut legacy_query = legacy_appraisal.build_query();
     legacy_query.rarity = Some(TradeRarity::Rare);
     legacy_query.stats.reverse();
     let mut repeated = StatFilter {

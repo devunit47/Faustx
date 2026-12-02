@@ -39,6 +39,7 @@ gpui_kit::assets::icon_assets!(
         Minus,
         ClipboardPaste,
         BookmarkPlus,
+        BookmarkCheck,
         Scale,
         Clock,
         Settings,

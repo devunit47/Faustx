@@ -528,7 +528,7 @@
   "poe1_jewel_ja": {
     "query": {
       "game": "poe1",
-      "item_identity": "jewel:19:Murderous Eye Jewel:0::",
+      "item_identity": null,
       "category": "jewel.abyss",
       "rarity": "nonunique",
       "status": "available",
@@ -617,7 +617,6 @@
             ]
           }
         ],
-        "type": "Murderous Eye Jewel",
         "filters": {
           "type_filters": {
             "filters": {
@@ -635,7 +634,7 @@
         "price": "asc"
       }
     },
-    "official_trade_url": "https://jp.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1032614900%22%2C%22value%22%3A%7B%22min%22%3A-2.2%7D%7D%2C%7B%22id%22%3A%22explicit.stat_1582068183%22%2C%22value%22%3A%7B%22min%22%3A9.45%7D%7D%2C%7B%22id%22%3A%22explicit.stat_587431675%22%2C%22value%22%3A%7B%22min%22%3A9.0%7D%7D%5D%7D%2C%7B%22type%22%3A%22count%22%2C%22value%22%3A%7B%22min%22%3A1%7D%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1330109706%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%2C%7B%22id%22%3A%22explicit.stat_2561836520%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%5D%7D%5D%2C%22type%22%3A%22%E5%87%B6%E6%9A%B4%E3%81%AA%E7%9C%BC%E3%81%AE%E3%82%B8%E3%83%A5%E3%82%A8%E3%83%AB%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22jewel.abyss%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+    "official_trade_url": "https://jp.pathofexile.com/trade/search/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1032614900%22%2C%22value%22%3A%7B%22min%22%3A-2.2%7D%7D%2C%7B%22id%22%3A%22explicit.stat_1582068183%22%2C%22value%22%3A%7B%22min%22%3A9.45%7D%7D%2C%7B%22id%22%3A%22explicit.stat_587431675%22%2C%22value%22%3A%7B%22min%22%3A9.0%7D%7D%5D%7D%2C%7B%22type%22%3A%22count%22%2C%22value%22%3A%7B%22min%22%3A1%7D%2C%22filters%22%3A%5B%7B%22id%22%3A%22explicit.stat_1330109706%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%2C%7B%22id%22%3A%22explicit.stat_2561836520%22%2C%22value%22%3A%7B%22min%22%3A17.0%2C%22max%22%3A19.0%7D%7D%5D%7D%5D%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22jewel.abyss%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
   },
   "poe1_magic_flask_ja": {
     "query": {
@@ -1102,7 +1101,7 @@
         }
       },
       "stats": [],
-      "base_type": "Bow",
+      "base_type": null,
       "name": null
     },
     "payload": {
@@ -1116,7 +1115,6 @@
             "filters": []
           }
         ],
-        "type": "Bow",
         "filters": {
           "type_filters": {
             "filters": {
@@ -1145,7 +1143,7 @@
         "price": "asc"
       }
     },
-    "official_trade_url": "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%5D%7D%5D%2C%22type%22%3A%22Bow%22%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22weapon.bow%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%2C%22equipment_filters%22%3A%7B%22filters%22%3A%7B%22dps%22%3A%7B%22min%22%3A270.0%2C%22max%22%3A310.0%7D%2C%22aps%22%3A%7B%22min%22%3A1.8%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
+    "official_trade_url": "https://www.pathofexile.com/trade2/search/poe2/Standard?q=%7B%22query%22%3A%7B%22status%22%3A%7B%22option%22%3A%22available%22%7D%2C%22stats%22%3A%5B%7B%22type%22%3A%22and%22%2C%22filters%22%3A%5B%5D%7D%5D%2C%22filters%22%3A%7B%22type_filters%22%3A%7B%22filters%22%3A%7B%22category%22%3A%7B%22option%22%3A%22weapon.bow%22%7D%2C%22rarity%22%3A%7B%22option%22%3A%22nonunique%22%7D%7D%7D%2C%22equipment_filters%22%3A%7B%22filters%22%3A%7B%22dps%22%3A%7B%22min%22%3A270.0%2C%22max%22%3A310.0%7D%2C%22aps%22%3A%7B%22min%22%3A1.8%7D%7D%7D%7D%7D%2C%22sort%22%3A%7B%22price%22%3A%22asc%22%7D%7D"
   },
   "poe2_gem_en": {
     "mcp": {

@@ -151,12 +151,11 @@ impl Desktop {
                     self.sync_outside_click_watch(cx);
                 }
             }
-            Command::HideWindow(native) => match self.surface_for(*native) {
-                Some(Surface::Main) if self.resident.tray_ready => self.hide_main_to_tray(cx),
-                Some(Surface::Main) => return self.quit(cx),
-                Some(Surface::Price) => self.hide(Surface::Price, true, cx),
-                None => {}
-            },
+            Command::HideWindow(native) => {
+                if self.close_window(*native, cx) {
+                    return true;
+                }
+            }
             Command::OverlayBlurred(native) => {
                 // Focus can move to a native popup without leaving Price Check.
                 if self.outside_click_target(cx) == Some(*native)
@@ -206,6 +205,21 @@ impl Desktop {
             && self.resident.main_window_hotkey.is_none()
         {
             return self.quit(cx);
+        }
+        false
+    }
+
+    fn close_window(&mut self, native: OverlayWindow, cx: &mut AsyncApp) -> bool {
+        match self.surface_for(native) {
+            Some(Surface::Main) => {
+                let behavior = cx.update(|cx| self.model.read(cx).settings.close_behavior);
+                if !behavior.closes_to_tray(self.resident.tray_ready) {
+                    return self.quit(cx);
+                }
+                self.hide_main_to_tray(cx);
+            }
+            Some(Surface::Price) => self.hide(Surface::Price, true, cx),
+            None => {}
         }
         false
     }

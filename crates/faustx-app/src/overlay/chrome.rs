@@ -23,7 +23,7 @@ use gpui_kit::{
 use crate::{
     desktop::{HEADER_ICON, Surface},
     model::{Message, Model},
-    settings::{MajorCurrency, MinimizeBehavior, is_private_league},
+    settings::{CloseBehavior, MajorCurrency, MinimizeBehavior, is_private_league},
     theme,
     worker::{Event, Job},
 };
@@ -45,11 +45,12 @@ impl Overlay {
     ) -> Div {
         let locale = model.locale;
         let is_main = self.info.surface == Surface::Main;
-        let close_label = if is_main && self.info.tray_ready {
-            tr(locale, "トレイへ閉じる", "Close to tray")
-        } else {
-            tr(locale, "ウィンドウを閉じる", "Close window")
-        };
+        let close_label = close_button_label(
+            locale,
+            self.info.surface,
+            self.info.tray_ready,
+            model.settings.close_behavior,
+        );
         let drag = || {
             div()
                 .h(px(28.))
@@ -721,10 +722,62 @@ pub(super) fn partition_leagues(leagues: Vec<String>) -> (Vec<String>, Vec<Strin
     (challenge, permanent, private)
 }
 
+fn close_button_label(
+    locale: Locale,
+    surface: Surface,
+    tray_ready: bool,
+    behavior: CloseBehavior,
+) -> &'static str {
+    if surface != Surface::Main {
+        tr(locale, "ウィンドウを閉じる", "Close window")
+    } else if behavior.closes_to_tray(tray_ready) {
+        tr(locale, "トレイへ閉じる", "Close to tray")
+    } else {
+        tr(locale, "Faustx を終了", "Quit Faustx")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use faustx_core::ReferenceSource;
+
+    #[test]
+    fn close_behavior_only_uses_a_ready_tray_when_configured() {
+        assert!(CloseBehavior::Tray.closes_to_tray(true));
+        assert!(!CloseBehavior::Tray.closes_to_tray(false));
+        assert!(!CloseBehavior::Quit.closes_to_tray(true));
+        assert!(!CloseBehavior::Quit.closes_to_tray(false));
+    }
+
+    #[test]
+    fn close_button_label_matches_the_action_in_both_locales() {
+        for (locale, tray, quit, close) in [
+            (
+                Locale::Ja,
+                "トレイへ閉じる",
+                "Faustx を終了",
+                "ウィンドウを閉じる",
+            ),
+            (Locale::En, "Close to tray", "Quit Faustx", "Close window"),
+        ] {
+            for (behavior, ready, main_label) in [
+                (CloseBehavior::Tray, true, tray),
+                (CloseBehavior::Tray, false, quit),
+                (CloseBehavior::Quit, true, quit),
+                (CloseBehavior::Quit, false, quit),
+            ] {
+                assert_eq!(
+                    close_button_label(locale, Surface::Main, ready, behavior),
+                    main_label
+                );
+                assert_eq!(
+                    close_button_label(locale, Surface::Price, ready, behavior),
+                    close
+                );
+            }
+        }
+    }
 
     #[test]
     fn toolbar_rate_numbers_round_large_rates_and_keep_small_decimals() {

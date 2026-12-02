@@ -19,7 +19,7 @@ pub struct ItemSelection {
     pub equipment: Vec<EquipmentRow>,
     pub margin: u8,
     pub options: QueryOptions,
-    pub scope_base: bool,
+    scope_base_override: Option<bool>,
     pub influences: Vec<bool>,
     pub price_currency: Option<String>,
     pub price_range_texts: [String; 2],
@@ -176,6 +176,21 @@ pub(super) fn parse_bound(text: &str) -> Result<Option<f64>, std::num::ParseFloa
     }
 }
 
+fn default_scope_base(item: &ParsedItem) -> bool {
+    let Some(category) = item.category.as_deref() else {
+        return true;
+    };
+    if item.game == GameVersion::Poe2 && category == "map.waystone" {
+        return item.rarity == ItemRarity::Unique;
+    }
+    let family = category.split('.').next().unwrap_or_default();
+    let equipment = matches!(family, "weapon" | "armour" | "accessory")
+        || matches!(category, "jewel" | "jewel.base" | "jewel.abyss");
+    !(equipment
+        && matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare)
+        && !item.flags.unidentified)
+}
+
 impl ItemSelection {
     pub(super) fn new(item: ParsedItem, catalog: Option<&dyn CatalogView>) -> Self {
         let equipment = equipment_rows(&item);
@@ -198,7 +213,7 @@ impl ItemSelection {
                     .filter(|&quality| item.rarity == ItemRarity::Gem && quality > 0),
                 ..QueryOptions::default()
             },
-            scope_base: true,
+            scope_base_override: None,
             influences: vec![false; item.flags.influences.len()],
             price_currency: None,
             price_range_texts: [String::new(), String::new()],
@@ -212,6 +227,15 @@ impl ItemSelection {
             query_shape: None,
             item,
         }
+    }
+
+    pub fn scope_base(&self) -> bool {
+        self.scope_base_override
+            .unwrap_or_else(|| default_scope_base(&self.item))
+    }
+
+    pub fn set_scope_base(&mut self, scope_base: bool) {
+        self.scope_base_override = Some(scope_base);
     }
 
     pub(super) fn refresh_item(
@@ -461,7 +485,7 @@ impl ItemSelection {
 
     fn has_auto_search_filters(&self) -> bool {
         self.rows().any(|row| self.row_selected(row))
-            || (self.scope_base
+            || (self.scope_base()
                 && (self.item.item_identity.is_some()
                     || (matches!(self.item.rarity, ItemRarity::Normal | ItemRarity::Rare)
                         && self.item.source_locale == Locale::En

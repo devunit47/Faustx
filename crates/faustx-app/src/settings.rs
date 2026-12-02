@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::{DEFAULT_ID, MAX_FONT_SIZE, MIN_FONT_SIZE};
 pub use types::{
-    AlertSoundPaths, ChatMode, ChatShortcut, CheckedRelease, DangerMods, DiagnosticsSettings,
-    ListingCardSize, MajorCurrency, MinimizeBehavior, OverlayPositionMode, PriceWindowHeight,
-    PriceWindowSizePreset, SavedWindowBounds, ToastCorner, UpdateSettings, WatchedCurrencyRate,
-    WindowSizePreset,
+    AlertSoundPaths, ChatMode, ChatShortcut, CheckedRelease, CloseBehavior, DangerMods,
+    DiagnosticsSettings, ListingCardSize, MajorCurrency, MinimizeBehavior, OverlayPositionMode,
+    PriceWindowHeight, PriceWindowSizePreset, SavedWindowBounds, ToastCorner, UpdateSettings,
+    WatchedCurrencyRate, WindowSizePreset,
 };
 use types::{DEFAULT_ALERT_VOLUME, default_chat_shortcuts, is_default_alert_volume};
 
@@ -70,6 +70,8 @@ pub struct Settings {
     pub auto_hide_on_blur: bool,
     #[serde(default)]
     pub minimize_behavior: MinimizeBehavior,
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
     pub tray_guidance_shown: bool,
     pub position_mode: OverlayPositionMode,
     pub toast_notifications: bool,
@@ -132,6 +134,7 @@ impl Default for Settings {
             auto_search_rare_on_hotkey: true,
             auto_hide_on_blur: true,
             minimize_behavior: MinimizeBehavior::default(),
+            close_behavior: CloseBehavior::default(),
             tray_guidance_shown: false,
             position_mode: OverlayPositionMode::default(),
             toast_notifications: true,
