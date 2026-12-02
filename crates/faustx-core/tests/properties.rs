@@ -5,7 +5,6 @@ use std::io::Write as _;
 
 use base64::Engine as _;
 use faustx_core::query::official_trade_query_url;
-use faustx_core::stash_search::stash_search;
 use faustx_core::trade_conditions::{ConditionEdits, ConditionField, apply_edits};
 use faustx_core::trade_import::parse_trade_import;
 use faustx_core::{GameVersion, Locale, QueryOptions, TradeQuery, parse_item_text};
@@ -111,20 +110,6 @@ proptest! {
         prop_assert_eq!(&actual, &expected);
         prop_assert_eq!(apply_edits(&actual, &edits).unwrap(), actual);
         prop_assert_eq!(apply_edits(&payload, &ConditionEdits::default()).unwrap(), payload);
-    }
-
-    // 59285b2: AND terms with the same context retain exactly the strongest threshold.
-    #[test]
-    fn prop_stash_duplicates_collapse_to_highest_minimum(minima in prop::collection::vec(0_u32..1_000_000, 1..30), japanese in any::<bool>()) {
-        let text = if japanese { "アイテムクラス: 指輪\nレアリティ: レア\n指輪\n--------\n最大ライフ +80" }
-            else { "Item Class: Rings\nRarity: Rare\nRing\n--------\n+80 to maximum Life" };
-        let item = parse_item_text(text, &Catalog::builtin_seed(), Some(GameVersion::Poe1)).unwrap();
-        let modifier = &item.modifiers[0];
-        let highest = f64::from(*minima.iter().max().unwrap());
-        let expected = stash_search([(modifier, Some(highest))]);
-        prop_assert!(!expected.is_empty());
-        prop_assert_eq!(stash_search(minima.iter().map(|&min| (modifier, Some(f64::from(min))))), expected.clone());
-        prop_assert_eq!(stash_search(minima.iter().rev().map(|&min| (modifier, Some(f64::from(min))))), expected);
     }
 
     // c39373e, 30efe21: line-ending/locale variants preserve parsed rolls and explicit game hints.

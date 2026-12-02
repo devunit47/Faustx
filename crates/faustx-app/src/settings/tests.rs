@@ -274,12 +274,12 @@ fn window_size_presets_round_trip_without_changing_the_schema() -> serde_json::R
     assert!(legacy.price_window_bounds.is_none());
     assert_eq!(
         legacy.window_size.unwrap_or_default().size(),
-        size(px(760.), px(560.))
+        size(px(760.), px(680.))
     );
     for (preset, width, height) in [
-        (WindowSizePreset::Compact, 680, 520),
-        (WindowSizePreset::Standard, 760, 560),
-        (WindowSizePreset::Wide, 920, 660),
+        (WindowSizePreset::Compact, 680, 620),
+        (WindowSizePreset::Standard, 760, 680),
+        (WindowSizePreset::Wide, 920, 800),
     ] {
         let settings = Settings {
             window_size: Some(preset),

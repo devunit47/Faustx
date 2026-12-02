@@ -9,7 +9,7 @@ use crate::{
 
 use super::{
     AppAssets, HEADER_ICON,
-    bounds::{fit_saved_bounds, near_cursor_bounds, toast_bounds},
+    bounds::{fit_restored_bounds, fit_saved_bounds, near_cursor_bounds, toast_bounds},
     hotkeys::{HotkeyAction, hotkey_action},
     toast::toast_height,
 };
@@ -158,6 +158,24 @@ fn keeps_position_on_a_connected_secondary_display() {
     assert_eq!(
         fit_saved_bounds(saved, rect(-1280., 0., 1280., 984.)),
         Some(saved)
+    );
+}
+
+#[test]
+fn restored_main_bounds_use_current_preset_and_fit_the_work_area() {
+    let saved = rect(100., 100., 760., 560.);
+    let preferred = crate::settings::WindowSizePreset::Standard.size();
+    assert_eq!(
+        fit_restored_bounds(saved, preferred, rect(0., 0., 1920., 1080.)),
+        Some(rect(100., 100., 760., 680.))
+    );
+    assert_eq!(
+        fit_restored_bounds(saved, preferred, rect(0., 0., 640., 480.)),
+        Some(rect(0., 0., 640., 480.))
+    );
+    assert_eq!(
+        fit_restored_bounds(saved, preferred, rect(1000., 0., 640., 480.)),
+        None
     );
 }
 

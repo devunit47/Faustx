@@ -61,7 +61,7 @@
     {
       "commit": "08dd472",
       "property_tests": [],
-      "remaining": "スタッシュ検索のラベルとツールチップ文言。ランダム入力によるプロパティ化は未実施。"
+      "remaining": "対象のスタッシュ検索機能は削除済み。"
     },
     {
       "commit": "8101229",
@@ -85,8 +85,8 @@
     },
     {
       "commit": "59285b2",
-      "property_tests": ["prop_stash_duplicates_collapse_to_highest_minimum"],
-      "remaining": "ゲームの検索欄が 250 文字を受け取る性質は実機確認の対象。生成正規表現の全数値に対するマッチは未検証。"
+      "property_tests": [],
+      "remaining": "対象のスタッシュ検索機能は削除済み。"
     },
     {
       "commit": "7389f56",

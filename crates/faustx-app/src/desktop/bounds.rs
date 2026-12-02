@@ -30,15 +30,7 @@ impl Desktop {
         };
         let remember_position = settings.position_mode == OverlayPositionMode::Remembered;
         let restored = remember_position
-            .then(|| {
-                self.restored_bounds(
-                    remembered,
-                    (surface == Surface::Price || settings.window_size.is_some())
-                        .then_some(preferred),
-                    surface,
-                    cx,
-                )
-            })
+            .then(|| self.restored_bounds(remembered, preferred, surface, cx))
             .flatten();
         let bounds = restored.or_else(|| {
             (surface == Surface::Price || !remember_position)
@@ -62,24 +54,30 @@ impl Desktop {
     fn restored_bounds(
         &self,
         remembered: Option<SavedWindowBounds>,
-        preferred: Option<Size<Pixels>>,
+        preferred: Size<Pixels>,
         surface: Surface,
         cx: &App,
     ) -> Option<(Bounds<Pixels>, DisplayId)> {
-        let mut bounds = remembered.and_then(SavedWindowBounds::bounds)?;
+        let bounds = remembered.and_then(SavedWindowBounds::bounds)?;
         let mut displays = cx.displays();
         // Window coordinates on Windows are scaled for the window's display.
         displays.sort_by_key(|display| Some(display.id()) != self.last_display[surface as usize]);
         displays.into_iter().find_map(|display| {
             let area = display.visible_bounds();
-            let mut fitted = fit_saved_bounds(bounds, area)?;
-            if let Some(preferred) = preferred {
-                bounds.size = preferred;
-                fitted = fit_saved_bounds(bounds, area)?;
-            }
+            let fitted = fit_restored_bounds(bounds, preferred, area)?;
             Some((fitted, display.id()))
         })
     }
+}
+
+pub(super) fn fit_restored_bounds(
+    mut bounds: Bounds<Pixels>,
+    preferred: Size<Pixels>,
+    work_area: Bounds<Pixels>,
+) -> Option<Bounds<Pixels>> {
+    fit_saved_bounds(bounds, work_area)?;
+    bounds.size = preferred;
+    fit_saved_bounds(bounds, work_area)
 }
 
 pub fn resize_price_overlay(native: OverlayWindow, (width, height): (u16, u16)) {

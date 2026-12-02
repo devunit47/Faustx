@@ -17,7 +17,6 @@ mod record_id;
 pub mod releases;
 pub mod saved_trade;
 pub mod service;
-pub mod stash_search;
 mod statistics;
 mod trade_categories;
 pub mod trade_client;

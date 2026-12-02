@@ -3,7 +3,7 @@ mod price;
 use std::time::{Duration, Instant};
 
 use faustx_win32::{Command, ForegroundWindow, process_cpu_time, process_memory};
-use gpui_kit::{App, AsyncApp, Bounds, Pixels, Size, point, px, size};
+use gpui_kit::{App, AsyncApp, Bounds, Pixels, Size, point, px};
 
 use crate::{
     model::Model,
@@ -213,7 +213,7 @@ fn verify_main_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let saved = Some(
         Bounds {
             origin: point(px(42.), px(32.)),
-            size: size(px(760.), px(560.)),
+            size: WindowSizePreset::Standard.size(),
         }
         .into(),
     );

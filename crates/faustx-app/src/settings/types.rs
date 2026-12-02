@@ -249,9 +249,9 @@ pub enum WindowSizePreset {
 impl WindowSizePreset {
     pub fn dimensions(self) -> (u16, u16) {
         match self {
-            Self::Compact => (680, 520),
-            Self::Standard => (760, 560),
-            Self::Wide => (920, 660),
+            Self::Compact => (680, 620),
+            Self::Standard => (760, 680),
+            Self::Wide => (920, 800),
         }
     }
 

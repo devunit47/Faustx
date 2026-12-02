@@ -16,27 +16,16 @@ mod search;
 
 use std::{rc::Rc, time::Duration};
 
-use faustx_core::{
-    ItemRarity, Locale,
-    stash_search::{stash_search, stash_search_limit},
-};
+use faustx_core::{ItemRarity, Locale};
 use faustx_win32::CopyMode;
 use gpui_kit::{
     Context, Div, Entity, ParentElement, Pixels, Point, SharedString, Styled,
-    base::Disableable,
-    component::{
-        Sizable,
-        button::{Button, ButtonVariants},
-        theme::ActiveTheme,
-    },
-    div,
-    prelude::FluentBuilder,
-    px, rgb,
+    component::theme::ActiveTheme, div, prelude::FluentBuilder, px, rgb,
 };
 
 use super::{Overlay, PriceView, heading, hint, section_body, section_card, section_header, tr};
 use crate::{
-    model::{ItemSelection, Message, ModRow, Model},
+    model::{Message, Model},
     theme::Palette,
 };
 use filters::property_controls;
@@ -133,9 +122,6 @@ impl Overlay {
         };
         panel
             .child(self.modifiers(selection, model, palette, cx))
-            .when(!selection.item.modifiers.is_empty(), |panel| {
-                panel.child(Self::stash_search_controls(selection, locale, palette, cx))
-            })
             .child(self.search_bar(model, cx))
             .children(
                 model
@@ -143,68 +129,6 @@ impl Overlay {
                     .as_ref()
                     .map(|prices| self.price_results(prices, model, palette, cx)),
             )
-    }
-
-    fn stash_search_controls(
-        selection: &ItemSelection,
-        locale: Locale,
-        palette: Palette,
-        cx: &Context<Self>,
-    ) -> Div {
-        let query = stash_search(selection.item.modifiers.iter().enumerate().filter_map(
-            |(index, modifier)| {
-                let row = ModRow::Modifier(index);
-                selection.row_selected(row).then(|| {
-                    let minimum = selection.bounds(row).effective_min(
-                        modifier.trade_value(),
-                        selection.margin_fraction(),
-                        modifier.negated,
-                        modifier.auto_bound_mode(),
-                    );
-                    (modifier, minimum)
-                })
-            },
-        ));
-        let count = query.chars().count();
-        let limit = stash_search_limit(selection.item.game);
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
-                Button::new("copy-stash-search")
-                    .secondary()
-                    .small()
-                    .label(tr(
-                        locale,
-                        "選択 Mod で所持品を検索（Ctrl+F 用）",
-                        "Find owned items by selected mods (Ctrl+F)",
-                    ))
-                    .tooltip(tr(
-                        locale,
-                        "選択した個別 Mod の検索文字列をコピー元の言語でコピーします。ゲームのスタッシュ検索欄（Ctrl+F）に貼り付けると、条件に合う手持ちアイテムがハイライトされます",
-                        "Copies a search string for the selected modifiers in the item's language. Paste it into the in-game stash search (Ctrl+F) to highlight matching items you own",
-                    ))
-                    .disabled(query.is_empty())
-                    .on_click(cx.listener(move |overlay, _, _, cx| {
-                        overlay.copy_price_text(
-                            &query,
-                            Message::new("所持品検索の文字列をコピーしました", "Stash search string copied"),
-                            cx,
-                        );
-                    })),
-            )
-            .when(count > 0, |row| {
-                row.child(hint(cx, format!("{count} / {limit}")).text_xs())
-            })
-            .when(count > limit, |row| {
-                row.child(div().text_xs().text_color(rgb(palette.danger)).child(tr(
-                    locale,
-                    "想定の文字数上限を超えています",
-                    "Exceeds the estimated character limit",
-                )))
-            })
     }
 
     fn copy_price_text(&self, text: &str, success: Message, cx: &mut Context<Self>) {
