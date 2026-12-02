@@ -576,6 +576,50 @@ fn history_persists_and_failed_load_leaves_state_intact() {
     assert_eq!(restored.remove_history_entry(&id).unwrap().id, id);
 }
 
+#[test]
+fn history_edits_preserve_invalid_files_and_memory() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.0.join("history.json");
+    let mut service = CoreService::default();
+    service.record_search(history(POE1, "Keep", 1)).unwrap();
+    let filter = HistoryFilter::default();
+    let previous = service.list_history(&filter)[0].clone();
+    for bytes in ["{", r#"{"schema_version":2,"entries":[]}"#] {
+        fs::write(&path, bytes).unwrap();
+        let result =
+            service.edit_search_history(&path, |core| core.record_search(history(POE2, "New", 2)));
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+        assert_eq!(service.list_history(&filter), vec![&previous]);
+    }
+}
+
+#[test]
+fn history_edits_reload_the_latest_store_between_instances() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.0.join("history.json");
+    let mut first = CoreService::default();
+    let mut second = CoreService::default();
+    let id = first
+        .edit_search_history(&path, |core| core.record_search(history(POE1, "First", 1)))
+        .unwrap()
+        .unwrap();
+    second.load_search_history(&path).unwrap();
+    first
+        .edit_search_history(&path, |core| core.toggle_history_pin(&id))
+        .unwrap();
+    second
+        .edit_search_history(&path, |core| core.record_search(history(POE2, "Second", 2)))
+        .unwrap();
+    first
+        .edit_search_history(&path, |core| core.remove_history_entry(&id))
+        .unwrap();
+    let stored = SearchHistoryStore::load_from_path(&path).unwrap();
+    assert_eq!(stored.list(None, false, "").len(), 1);
+    assert_eq!(stored.list(None, false, "")[0].title, "Second");
+    assert!(second.list_history(&HistoryFilter::default())[1].pinned);
+}
+
 #[derive(Debug)]
 struct ExchangeDigests {
     game: GameVersion,

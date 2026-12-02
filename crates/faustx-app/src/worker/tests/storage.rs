@@ -340,5 +340,6 @@ fn records_searches_and_rolls_back_failed_pin_writes() {
     assert!(!history(&service)[0].pinned);
 
     fs::remove_dir(history_path).unwrap();
+    fs::remove_file(directory.join("search-history.lock")).unwrap();
     fs::remove_dir(directory).unwrap();
 }

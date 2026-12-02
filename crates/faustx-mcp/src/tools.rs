@@ -165,7 +165,9 @@ impl McpServer {
             "export_saved_trades" => self.export_saved(decode(arguments)?),
             "list_search_history" => {
                 let filter = decode::<HistoryFilter>(arguments)?;
-                self.reload_if_present(HISTORY_FILE, |core, path| core.load_search_history(path))?;
+                self.core
+                    .reload_search_history(self.data_dir.join(HISTORY_FILE))
+                    .map_err(ToolError::execution)?;
                 Ok(json!({"entries": self.core.list_history(&filter)}))
             }
             _ => Err(ToolError::UnknownTool(format!("Unknown tool: {name}"))),

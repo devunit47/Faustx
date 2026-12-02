@@ -22,16 +22,20 @@ impl CoreService {
             .list(filter.game, filter.pinned_only, &filter.query)
     }
 
-    /// Edits history and publishes it after successful persistence.
+    /// Locks and reloads the latest history, then publishes a successfully persisted edit.
     ///
     /// # Errors
-    /// Returns an error from the edit or the subsequent file write.
+    /// Returns an error from locking, loading, editing or persistence, retaining the current history.
     pub fn edit_search_history<T>(
         &mut self,
         path: impl AsRef<Path>,
         edit: impl FnOnce(&mut Self) -> Result<T, SearchHistoryError>,
     ) -> Result<T, SearchHistoryError> {
-        let previous = self.search_history.clone();
+        let path = path.as_ref();
+        let _lock = crate::atomic_file::lock(path)
+            .map_err(|error| SearchHistoryError::Io(error.to_string()))?;
+        let latest = SearchHistoryStore::load_or_default(path)?;
+        let previous = std::mem::replace(&mut self.search_history, latest);
         let result = edit(self).and_then(|value| {
             self.save_search_history(path)?;
             Ok(value)
@@ -77,6 +81,18 @@ impl CoreService {
         path: impl AsRef<Path>,
     ) -> Result<(), SearchHistoryError> {
         self.search_history = SearchHistoryStore::load_from_path(path)?;
+        Ok(())
+    }
+
+    /// Reloads history, treating a missing file as an empty store.
+    ///
+    /// # Errors
+    /// Returns an error for unreadable or invalid data, retaining the current history.
+    pub fn reload_search_history(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(), SearchHistoryError> {
+        self.search_history = SearchHistoryStore::load_or_default(path.as_ref())?;
         Ok(())
     }
 

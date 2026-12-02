@@ -814,6 +814,10 @@ fn lists_search_history_and_filters_favorites() {
     );
     assert_eq!(favorites["entries"].as_array().unwrap().len(), 1);
     assert_eq!(favorites["entries"][0]["title"], "Favorite");
+
+    fs::remove_file(dir.0.join("search-history.json")).unwrap();
+    let list = call(&mut server, "list_search_history", json!({}));
+    assert_eq!(list["entries"], json!([]));
 }
 
 #[test]

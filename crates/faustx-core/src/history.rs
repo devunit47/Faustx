@@ -188,7 +188,19 @@ impl SearchHistoryStore {
     /// Returns an error if the file is unreadable, malformed or invalid.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SearchHistoryError> {
         let bytes = fs::read(path).map_err(|error| SearchHistoryError::Io(error.to_string()))?;
-        let mut store: Self = serde_json::from_slice(&bytes)
+        Self::from_bytes(&bytes)
+    }
+
+    pub(crate) fn load_or_default(path: &Path) -> Result<Self, SearchHistoryError> {
+        match fs::read(path) {
+            Ok(bytes) => Self::from_bytes(&bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(SearchHistoryError::Io(error.to_string())),
+        }
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self, SearchHistoryError> {
+        let mut store: Self = serde_json::from_slice(bytes)
             .map_err(|error| SearchHistoryError::Json(error.to_string()))?;
         store.validate()?;
         store.trim();

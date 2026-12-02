@@ -1,6 +1,5 @@
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use faustx_core::CoreService;
@@ -118,22 +117,6 @@ impl McpServer {
                 }
             }
             _ => Err((-32601, "Method not found".to_owned())),
-        }
-    }
-
-    fn reload_if_present<T>(
-        &mut self,
-        file: &str,
-        load: impl FnOnce(&mut CoreService, &Path) -> Result<(), T>,
-    ) -> Result<(), tools::ToolError>
-    where
-        T: std::fmt::Display,
-    {
-        let path = self.data_dir.join(file);
-        match fs::metadata(&path) {
-            Ok(_) => load(&mut self.core, &path).map_err(tools::ToolError::execution),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(tools::ToolError::execution(error)),
         }
     }
 }

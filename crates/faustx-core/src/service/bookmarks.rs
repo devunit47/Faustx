@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -261,15 +261,7 @@ impl CoreService {
 }
 
 fn lock_saved_trades(path: &Path) -> Result<File, SavedTradeError> {
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))
-        .map_err(SavedTradeError::from)?;
-    lock.lock().map_err(SavedTradeError::from)?;
-    Ok(lock)
+    crate::atomic_file::lock(path).map_err(SavedTradeError::from)
 }
 
 fn migrate_locked(directory: &Path) -> Result<bool, SavedTradeError> {
