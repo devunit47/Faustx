@@ -325,8 +325,8 @@ fn malformed_item_card_fields_do_not_discard_valid_fields_or_break_fetch() {
     assert!(details.frame_type.is_none());
     assert!(details.note.is_none());
     assert!(!details.corrupted);
-    assert!(details.requirements.is_empty());
-    assert!(details.implicit_mods.is_empty());
+    assert_eq!(details.requirements, []);
+    assert_eq!(details.implicit_mods, []);
     assert_eq!(details.explicit_mods, [modifier("Useful", None)]);
     assert_eq!(
         details.properties,

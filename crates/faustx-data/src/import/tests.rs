@@ -247,13 +247,12 @@ fn sync_replaces_numeric_labels_in_old_catalog_and_preserves_ids() {
             assert!(hits.iter().any(|hit| hit.id == id && hit.text == name));
         }
     }
-    assert!(
-        index
-            .lookup(&crate::LookupRequest {
-                query: "10021".into(),
-                ..crate::LookupRequest::default()
-            })
-            .is_empty()
+    assert_eq!(
+        index.lookup(&crate::LookupRequest {
+            query: "10021".into(),
+            ..crate::LookupRequest::default()
+        }),
+        []
     );
     let mut saved = Vec::new();
     catalog.write_json(&mut saved).unwrap();

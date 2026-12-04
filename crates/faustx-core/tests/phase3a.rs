@@ -124,7 +124,7 @@ fn manual_commands_validate_player_and_localize_replies() {
             "",
             "/User",
         ] {
-            assert!(format_chat_command(bad, action, Locale::En).is_empty());
+            assert_eq!(format_chat_command(bad, action, Locale::En), "");
         }
         assert!(
             format_chat_command("Player_Name", action, Locale::En)
@@ -146,12 +146,12 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
     let path = std::env::temp_dir().join(format!("Faustx-{}-{nonce}.log", std::process::id()));
     fs::write(&path, b"Old has joined the area.\r\nOld incomplete").unwrap();
     let mut tailer = ClientLogTailer::new(&path).unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     let text = " Rest has joined the area.\nBuyerがエリアに入りました\r\n";
     let split = text.find('が').unwrap() + 1;
     file.write_all(&text.as_bytes()[..split]).unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     file.write_all(&text.as_bytes()[split..]).unwrap();
     file.write_all(
         b"@From Buyer: Hi, I would like to buy your Item \xff listed for 2 chaos in Standard\n",
@@ -165,22 +165,22 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
     assert!(
         matches!(&events[1], ClientLogEvent::TradeWhisper(event) if event.item_name == "Item �")
     );
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     drop(file);
 
     fs::write(&path, b"New has left the area.\n").unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     fs::write(
         &path,
         b"Different has joined the area.\nDifferent has left the area.\n",
     )
     .unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     fs::remove_file(&path).unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
+    assert_eq!(tailer.poll_events().unwrap(), []);
     fs::write(&path, b"Retry has joined the area.\n").unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(b"NewBuyer has joined the area.\n").unwrap();
     assert!(matches!(&tailer.poll_events().unwrap()[..],
@@ -193,7 +193,7 @@ fn tailer_handles_partial_utf8_lossy_rotation_and_retries() {
         b"Replacement has left the area.\nReplacement partial",
     )
     .unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(b" has left the area.\nAfterRotation has left the area.\n")
         .unwrap();
@@ -246,10 +246,10 @@ fn prop_tailer_detects_replacement_with_the_same_timestamp_and_old_anchor(length
     contents[length - 1 - changed] = b'y';
     contents.extend_from_slice(b"Rotated has joined the area.\n");
     replace(&contents);
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
 
     replace(&contents);
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(b"After has joined the area.\n").unwrap();
     assert!(matches!(&tailer.poll_events().unwrap()[..],
@@ -286,7 +286,7 @@ fn prop_tailer_detects_truncate_and_regrowth_between_polls(length in 4097_usize.
     original[length - 1 - changed] = b'y';
     file.write_all(&original).unwrap();
     file.write_all(b"Regrown has joined the area.\n").unwrap();
-    assert!(tailer.poll_events().unwrap().is_empty());
+    assert_eq!(tailer.poll_events().unwrap(), []);
     file.write_all(b"New has joined the area.\n").unwrap();
     assert!(matches!(&tailer.poll_events().unwrap()[..],
         [ClientLogEvent::Area(event)] if event.player == "New"));

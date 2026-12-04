@@ -305,5 +305,5 @@ fn master_checkbox_uses_visible_rows_and_clears_revealed_checks() {
     assert_eq!(selection.selectable_filter_count(), 3);
     assert_eq!(selection.hidden_filter_count(), 2);
     assert!(!selection.all_filters_selected());
-    assert!(selection.query().stats.is_empty());
+    assert_eq!(selection.query().stats, []);
 }

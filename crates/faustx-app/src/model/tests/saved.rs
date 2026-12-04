@@ -217,13 +217,13 @@ fn legacy_replay_preserves_selectors_and_stat_groups_while_allowing_edits() {
         assert_eq!(replayed.query, original);
         let item = model.item.as_ref().unwrap();
         assert_eq!(item.item.base_type, "Two-Stone Ring");
-        assert!(item.item.raw_text.is_empty());
+        assert_eq!(item.item.raw_text, "");
         assert_eq!(item.scope_base(), exact);
         assert_eq!(item.minimum_text(MinimumFilter::ItemLevel), Some("83"));
         assert_eq!(item.minimum_text(MinimumFilter::Quality), Some("20"));
         assert_eq!(item.minimum_text(MinimumFilter::EmptyPrefixes), Some("2"));
         assert_eq!(item.price_range_texts, ["2.5", "15"]);
-        assert!(item.item.modifiers[0].values.is_empty());
+        assert_eq!(item.item.modifiers[0].values, [] as [f64; 0]);
         assert_eq!(item.query(), original);
         let catalog = model
             .dictionary
@@ -312,13 +312,13 @@ fn legacy_base_appraisal_deserializes_with_modifier_and_equipment_rows_unchecked
         serde_json::from_value(serde_json::to_value(saved.conditions()).unwrap()).unwrap();
     assert_eq!(conditions.build_query(&saved.item), legacy_query);
     assert_eq!(legacy_query.rarity, None);
-    assert!(legacy_query.stats.is_empty());
+    assert_eq!(legacy_query.stats, []);
     assert!(legacy_query.equipment.dps.is_empty());
 
     let mut restored = ItemSelection::from_snapshot(saved, Some(&catalog));
     assert!(restored.rows().all(|row| !restored.row_selected(row)));
     assert_eq!(restored.query().rarity, Some(TradeRarity::NonUnique));
-    assert!(restored.query().stats.is_empty());
+    assert_eq!(restored.query().stats, []);
     assert!(restored.query().equipment.dps.is_empty());
     restored.set_row_selected(modifier, true);
     restored.set_row_selected(equipment, true);
@@ -452,7 +452,7 @@ fn history_update_replaces_local_entries_and_clears_its_warning() {
         Ok(Job::History(HistoryAction::ClearUnpinned))
     ));
     model.receive(Event::Complete(Ok(Output::History(Vec::new()))));
-    assert!(model.local.history.is_empty());
+    assert_eq!(model.local.history, []);
     assert_eq!(
         model.warnings,
         [format!("{LEGACY_SAVED_TRADES_FILE} · invalid JSON")]

@@ -122,7 +122,7 @@ fn clipboard_appraisal_maps_item_rarity_independently_of_selected_mods() {
         item.rarity = rarity;
         let query = faustx_core::build_trade_query(&item, &options);
         assert_eq!(query.rarity, Some(TradeRarity::NonUnique));
-        assert!(query.stats.is_empty());
+        assert_eq!(query.stats, []);
     }
     for rarity in [
         ItemRarity::Currency,
@@ -305,7 +305,7 @@ fn parses_shared_currency_with_hint_and_omits_description_mods() {
     let item = parse_item_text(text, &catalog, Some(GameVersion::Poe2)).unwrap();
     assert_eq!(item.properties["stack_size"], "2/20");
     assert_eq!(item.localized_name.as_ref().unwrap().ja, "カオスオーブ");
-    assert!(item.modifiers.is_empty());
+    assert_eq!(item.modifiers, []);
     assert_eq!(
         parse_item_text("random text", &catalog, None),
         Err(ParseError::MissingRarity)

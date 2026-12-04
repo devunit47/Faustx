@@ -44,8 +44,7 @@ impl Model {
         }
         let cache = settings
             .previous_check()
-            .map(|previous| previous.cache.clone())
-            .unwrap_or_default();
+            .map_or_default(|previous| previous.cache.clone());
         self.update_check.checking = true;
         self.update_check.failed = false;
         self.update_check.status = None;

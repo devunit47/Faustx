@@ -686,7 +686,7 @@ fn price_result_json_without_remaining_ids_is_compatible() {
         "official_trade_url": "https://www.pathofexile.com/trade/search/Standard/old",
     });
     let result: PriceCheckResult = serde_json::from_value(old_json.clone()).unwrap();
-    assert!(result.remaining_ids.is_empty());
+    assert_eq!(result.remaining_ids, [] as [String; 0]);
     assert_eq!(serde_json::to_value(result).unwrap(), old_json);
 }
 
@@ -789,7 +789,7 @@ fn malformed_imported_query_is_rejected_when_saving_and_before_sending() {
             .add_to_folder(None, "Fixture", bookmark.clone())
             .is_err()
     );
-    assert!(store.folders.is_empty());
+    assert_eq!(store.folders, []);
     store.folders.push(SavedTradeFolder {
         id: "legacy-folder".into(),
         title: "Legacy".into(),

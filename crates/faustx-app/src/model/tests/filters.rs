@@ -115,7 +115,7 @@ fn disabling_key_mods_starts_unchecked_and_bulk_selection_skips_unmatched() {
         assert_eq!(model.parse_clipboard(text, None, false), ClipboardLoad::New);
         let item = model.item.as_mut().unwrap();
         assert_eq!(item.mods, [false, false]);
-        assert!(!item.pseudos.is_empty());
+        assert_ne!(item.pseudos, [] as [bool; 0]);
         assert!(item.pseudos.iter().all(|selected| !selected));
         item.item.modifiers[1].stat_id = None;
         item.show_hidden_mods = true;
@@ -130,7 +130,7 @@ fn disabling_key_mods_starts_unchecked_and_bulk_selection_skips_unmatched() {
         assert!(item.all_filters_selected());
         item.set_all_filters(false);
         assert!(!item.all_filters_selected());
-        assert!(item.query().stats.is_empty());
+        assert_eq!(item.query().stats, []);
     }
 }
 
@@ -441,7 +441,7 @@ fn unchecking_mods_keeps_nonunique_scope_and_other_filters() {
     let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
         unreachable!("expected a price search");
     };
-    assert!(search.query.stats.is_empty());
+    assert_eq!(search.query.stats, []);
     assert_eq!(search.query.rarity, Some(TradeRarity::NonUnique));
     assert_eq!(search.query.min_item_level, Some(84));
     assert_eq!(search.query.influences, [faustx_core::Influence::Elder]);
@@ -475,7 +475,7 @@ fn unchecking_mods_preserves_the_unique_name_and_rarity() {
     let mut selection = ItemSelection::new(item, Some(&catalog));
     selection.set_all_filters(false);
     let query = selection.query();
-    assert!(query.stats.is_empty());
+    assert_eq!(query.stats, []);
     assert_eq!(query.rarity, Some(TradeRarity::Unique));
     let payload = query.to_official_payload(&catalog);
     assert_eq!(payload["query"]["name"], "Headhunter");

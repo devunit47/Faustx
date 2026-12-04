@@ -582,7 +582,7 @@ mod tests {
             assert_eq!(hits[0].score, score);
         }
         request.kind = Some(LookupKind::Stat);
-        assert!(index.lookup(&request).is_empty());
+        assert_eq!(index.lookup(&request), []);
     }
 
     #[test]

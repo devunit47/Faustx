@@ -21,7 +21,7 @@ fn copy_waits_only_for_keys_that_interfere_with_the_attempt() {
 fn copy_modes_choose_the_correct_chords_in_order() {
     assert_eq!(CopyMode::AdvancedWithFallback.attempts(), [true, false]);
     assert_eq!(CopyMode::Normal.attempts(), [false]);
-    assert!(CopyMode::ManualOnly.attempts().is_empty());
+    assert_eq!(CopyMode::ManualOnly.attempts(), [] as [bool; 0]);
     assert_eq!(
         copy_modifiers(true, false, false),
         [Some(VK_LCONTROL), Some(VK_LMENU)]

@@ -71,7 +71,7 @@ fn renaming_a_saved_folder_persists_its_title_and_keeps_its_bookmarks() {
     assert_eq!(after.bookmarks, before.bookmarks);
     assert_eq!(model.local.saved.get(game), &persisted);
     assert_eq!(model.saved_folder(game), Some(before.id.as_str()));
-    assert!(model.local.saved.get(GameVersion::Poe1).folders.is_empty());
+    assert_eq!(model.local.saved.get(GameVersion::Poe1).folders, []);
 }
 
 #[test]

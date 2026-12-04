@@ -285,7 +285,7 @@ fn saved_trade_crud_filters_and_persists_through_service() {
             },
         )
         .unwrap();
-    assert!(service.saved_trades().folders[0].bookmarks.is_empty());
+    assert_eq!(service.saved_trades().folders[0].bookmarks, []);
     for text in ["　ＭＡＧＥ　", "upgrade", "ベルト交換", "belt collection"] {
         let rows = service.filter_bookmarks(&BookmarkFilter {
             game: Some(POE1),
@@ -297,13 +297,12 @@ fn saved_trade_crud_filters_and_persists_through_service() {
         assert_eq!(rows[0].bookmark.query, new_query);
         assert_eq!(rows[0].bookmark.target_price_note, "80 div");
     }
-    assert!(
-        service
-            .filter_bookmarks(&BookmarkFilter {
-                game: Some(POE2),
-                ..BookmarkFilter::default()
-            })
-            .is_empty()
+    assert_eq!(
+        service.filter_bookmarks(&BookmarkFilter {
+            game: Some(POE2),
+            ..BookmarkFilter::default()
+        }),
+        []
     );
     for patch in [
         BookmarkPatch {

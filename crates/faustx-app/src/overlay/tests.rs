@@ -12,7 +12,7 @@ use super::{
 fn main_tab_tooltips_describe_each_tab_in_both_languages() {
     for tab in MAIN_TABS {
         for (label, tooltip) in [(tab.ja, tab.tooltip_ja), (tab.en, tab.tooltip_en)] {
-            assert!(!tooltip.trim().is_empty());
+            assert_ne!(tooltip.trim(), "");
             assert_ne!(label, tooltip);
         }
     }

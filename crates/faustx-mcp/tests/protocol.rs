@@ -281,7 +281,7 @@ fn discovers_all_ten_tools_with_input_schemas() {
         "list_search_history",
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-        assert!(!tool["description"].as_str().unwrap().is_empty());
+        assert_ne!(tool["description"].as_str().unwrap(), "");
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["inputSchema"]["properties"].is_object());
     }
@@ -888,7 +888,7 @@ fn runs_real_stdio_binary_with_one_response_line_per_request() {
         String::from_utf8_lossy(&stderr)
     );
     assert!(status.unwrap().success());
-    assert!(stderr.is_empty());
+    assert_eq!(stderr, [] as [u8; 0]);
     let stdout = String::from_utf8(stdout).unwrap();
     let messages: Vec<Value> = stdout
         .lines()

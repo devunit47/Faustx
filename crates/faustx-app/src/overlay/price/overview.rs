@@ -597,6 +597,9 @@ mod tests {
                 "Ward 120"
             ]
         );
-        assert!(equipment_labels(&EquipmentMetrics::default()).is_empty());
+        assert_eq!(
+            equipment_labels(&EquipmentMetrics::default()),
+            [] as [String; 0]
+        );
     }
 }

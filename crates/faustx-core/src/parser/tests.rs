@@ -217,7 +217,7 @@ fn parses_poe2_flask_categories_and_properties_in_both_locales() {
             assert_eq!(item.rarity, ItemRarity::Normal);
             assert_eq!(item.category.as_deref(), Some(category));
             assert_eq!(item.properties["charge_cost"], charge_cost);
-            assert!(item.modifiers.is_empty());
+            assert_eq!(item.modifiers, []);
             assert_eq!(
                 build_trade_query(&item, &QueryOptions::default())
                     .category
@@ -256,7 +256,7 @@ fn separates_flask_style_properties_from_non_flask_mods() {
             Some(game),
         )
         .unwrap();
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, []);
         assert_eq!(item.properties[first_key], lines.lines().next().unwrap());
         assert_eq!(
             item.properties["charge_cost"],

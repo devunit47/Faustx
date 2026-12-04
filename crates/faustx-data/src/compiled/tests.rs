@@ -120,7 +120,7 @@ fn binary_is_reused_and_rebuilt_while_the_old_mapping_is_live() -> io::Result<()
     let second = CompiledCatalog::load_or_build(&dir.0)?;
     catalog.refresh_builtin_pseudos();
     assert_eq!(second.to_catalog(), catalog);
-    assert!(!first.to_catalog().items.is_empty());
+    assert_ne!(first.to_catalog().items, []);
     drop(second);
     let saved = first.save(&json)?;
     assert_eq!(saved.to_catalog(), first.to_catalog());

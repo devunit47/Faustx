@@ -294,5 +294,8 @@ fn more_prices_keeps_candidates_on_retry_and_ignores_a_replaced_search() {
             consumed: 1,
         }),
     ));
-    assert!(model.prices.as_ref().unwrap().remaining_ids.is_empty());
+    assert_eq!(
+        model.prices.as_ref().unwrap().remaining_ids,
+        [] as [String; 0]
+    );
 }

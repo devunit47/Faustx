@@ -80,7 +80,7 @@ fn folder_filter_matches_lookup_item_names_in_both_languages() {
         })
         .remove(0);
     assert_eq!(hit.text.en, "Two-Stone Ring");
-    assert!(!hit.text.ja.is_empty());
+    assert_ne!(hit.text.ja, "");
     let trade_query = service.query_from_lookup_hit(&hit).unwrap();
     assert!(trade_query.item_identity.is_some());
 

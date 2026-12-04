@@ -273,9 +273,8 @@ fn run(
             .map_err(|error| warnings.push(format!("catalog.json · {error}")))
             .ok()
     });
-    let (catalog_jobs, catalog_syncing) = catalog_jobs
-        .map(|(sender, syncing)| (Some(sender), syncing))
-        .unwrap_or_default();
+    let (catalog_jobs, catalog_syncing) =
+        catalog_jobs.map_or_default(|(sender, syncing)| (Some(sender), syncing));
     if events
         .unbounded_send(Event::Ready {
             dictionary: service.dictionary(),

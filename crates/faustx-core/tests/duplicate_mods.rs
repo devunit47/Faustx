@@ -63,7 +63,7 @@ fn japanese_highwayman_accepts_either_implicit_id_in_the_selection() {
     assert_eq!(item.modifiers[0].matched_stat_ids(), RARITY_IDS);
     assert_eq!(item.modifiers[0].roll_ranges, [Some((6.0, 15.0))]);
     assert_eq!(item.modifiers[3].values, [100.0]);
-    assert!(item.modifiers[3].roll_ranges.is_empty());
+    assert_eq!(item.modifiers[3].roll_ranges, []);
     let query = build_trade_query(
         &item,
         &QueryOptions {
@@ -162,6 +162,6 @@ fn normal_jewel_copy_keeps_properties_and_excludes_usage_text() {
         assert_eq!(item.category.as_deref(), Some("jewel.abyss"));
         assert_eq!(item.properties["jewel_radius"], radius);
         assert_eq!(item.properties["jewel_limit"], "1");
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, []);
     }
 }

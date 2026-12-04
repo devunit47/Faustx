@@ -156,7 +156,7 @@ fn watched_rates_ignore_legacy_rates_and_fall_back_for_currencies_missing_from_e
     let mut service = CoreService::with_transport(catalog, Arc::new(FallbackFixture), Some(cache));
     let mut warnings = Vec::new();
     load_local_stores(&mut service, &directory.0, &mut warnings);
-    assert!(warnings.is_empty());
+    assert_eq!(warnings, [] as [String; 0]);
     let (quote, _) = major_rate(&mut service, &market)?;
     assert!(quote.is_some_and(|price| {
         price.source == ReferenceSource::PoeNinja && (price.base_amount - 150.0).abs() < 1e-9

@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(entry.template.get(Locale::Ja), "最大ライフ +#");
         assert_eq!(entry.template.get(Locale::En), "+# to maximum Life");
         assert_eq!(entry.kind, StatKind::Explicit);
-        assert!(entry.local_categories.is_empty());
+        assert_eq!(entry.local_categories, [] as [String; 0]);
     }
 
     #[test]

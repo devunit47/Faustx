@@ -155,7 +155,7 @@ fn settings_default_to_copy_only_and_respect_explicit_chat_mode() -> serde_json:
         r#"{"schema_version":1,"chat_mode":"copy_only","chat_shortcuts":[]}"#,
     )?;
     assert_eq!(settings.chat_mode, ChatMode::CopyOnly);
-    assert!(settings.chat_shortcuts.is_empty());
+    assert_eq!(settings.chat_shortcuts, []);
     let settings: Settings = serde_json::from_str(r#"{"schema_version":1,"chat_mode":"direct"}"#)?;
     assert_eq!(settings.chat_mode, ChatMode::Direct);
     Ok(())

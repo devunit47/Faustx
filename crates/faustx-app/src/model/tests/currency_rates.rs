@@ -52,7 +52,7 @@ fn watched_currency_pairs_save_immediately_and_stay_separate_per_game() -> std::
         jobs.try_recv(),
         Ok(Job::Catalog(GameVersion::Poe2))
     ));
-    assert!(model.watched_rates().is_empty());
+    assert_eq!(model.watched_rates(), []);
     assert_eq!(
         model.add_watched_rate(WatchedCurrencyRate {
             from_id: "exalted".into(),
@@ -75,7 +75,7 @@ fn watched_currency_pairs_save_immediately_and_stay_separate_per_game() -> std::
         matches!(jobs.try_recv(), Ok(Job::WatchedRates { market, .. }) if market.game == GameVersion::Poe2)
     );
     model.remove_watched_rate(&pair);
-    assert!(model.watched_rates().is_empty());
+    assert_eq!(model.watched_rates(), []);
     let (saved, warning) = Settings::load(Some(&directory.0));
     assert_eq!(warning, None);
     assert_eq!(saved.watched_currency_rates.len(), 1);
@@ -260,7 +260,7 @@ fn major_rate_requests_are_isolated_and_deduplicated_per_market() -> std::io::Re
     let directory = crate::settings::tests::TestDirectory::new()?;
     let (mut model, jobs) = ready_model();
     let original = model.market.clone();
-    assert!(model.watched_rates().is_empty());
+    assert_eq!(model.watched_rates(), []);
     model.ensure_major_currency_rate();
     assert!(jobs.try_recv().is_err());
 

@@ -139,7 +139,7 @@ fn computes_defences_from_displayed_values_in_both_languages() {
         ] {
             check_number(actual, expected);
         }
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, []);
     }
     let shield = parse_item_text(
         "Item Class: Shields\nRarity: Normal\nShield\n--------\nChance to Block: 25%",
@@ -283,7 +283,7 @@ fn keeps_gem_level_separate_from_requirements_and_parses_corruption() {
         assert_eq!(item.properties["required_level"], "70");
         assert_eq!(item.quality, Some(19));
         assert!(item.flags.corrupted);
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, []);
     }
 }
 
@@ -353,7 +353,7 @@ fn reads_card_and_socketable_item_properties_without_description_mods() {
         assert_eq!(item.properties["stack_size"], "1/5");
         assert_eq!(item.rarity, rarity);
         assert_eq!(item.category.as_deref(), Some(category));
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, []);
     }
 }
 
