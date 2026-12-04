@@ -91,13 +91,13 @@ Windows の MSVC ツールチェーンを使用します。通常起動は `carg
 
 ローカルでは `pwsh -File scripts/verify.ps1` で fmt・Clippy・全テスト・セルフテストを実行します。`cargo-sweep` を導入済みの場合は、検証後に今回使わなかった `target/` の古い成果物を掃除します（導入は `cargo install cargo-sweep`、掃除を省く場合は `-NoSweep`）。
 
-[Windows CI](.github/workflows/ci.yml) は main への push とプルリクエストで次を実行します。
+[Windows CI](.github/workflows/ci.yml) は main への push とプルリクエスト（ドキュメントのみの変更を除く）で次を実行します（CI 上では依存クレートの `opt-level=0` を指定してビルド時間を短縮しています）。
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --workspace
+cargo build --workspace --bins
 ```
 
 - プロパティテストは通常のテストに含まれ、単独では `cargo test --workspace prop_` で実行できます。テスト専用依存の `proptest` は各性質を既定で 256 ケース検証します。ケース数は `PROPTEST_CASES`、再現用シードは `PROPTEST_RNG_SEED` で指定できます。[proptest 設定](https://proptest-rs.github.io/proptest/proptest/tutorial/config.html)
