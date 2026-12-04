@@ -1,11 +1,13 @@
 mod rolls;
 
+use std::collections::BTreeSet;
+
 use faustx_core::{
     AutoBoundMode, CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, ParsedItem,
-    QueryOptions, RangeFilter, SanctifiedFilter, SavedAppraisalQueryShape, StatKind,
-    TempleRoomPriority, TradeQuery,
+    ParsedModifier, QueryOptions, RangeFilter, SanctifiedFilter, SavedAppraisalQueryShape,
+    StatKind, TempleRoomPriority, TradeQuery, unidentified_unique_candidates,
 };
-use faustx_data::CatalogView;
+use faustx_data::{CatalogView, LocalizedText};
 
 use super::{
     MinimumFilter, ModBounds,
@@ -20,6 +22,8 @@ pub struct ItemSelection {
     pub equipment: Vec<EquipmentRow>,
     pub margin: u8,
     pub options: QueryOptions,
+    pub unique_candidates: Vec<(String, LocalizedText)>,
+    pub other_mage_legacies: Vec<String>,
     scope_base_override: Option<bool>,
     pub influences: Vec<bool>,
     pub price_currency: Option<String>,
@@ -89,6 +93,7 @@ fn classify_modifiers(
             }
             StatKind::Explicit
                 if unique
+                    && modifier.mage_legacy_id().is_none()
                     && modifier.auto_bound_mode() != AutoBoundMode::ExactMax
                     && (modifier.values.is_empty()
                         || (advanced
@@ -219,17 +224,68 @@ fn default_fractured_filter(item: &ParsedItem) -> FracturedFilter {
     }
 }
 
+fn unique_choices(
+    item: &ParsedItem,
+    catalog: Option<&dyn CatalogView>,
+) -> Vec<(String, LocalizedText)> {
+    catalog.map_or_else(Vec::new, |catalog| {
+        unidentified_unique_candidates(catalog, item)
+            .into_iter()
+            .map(|entry| (entry.id.to_owned(), entry.name.to_owned()))
+            .collect()
+    })
+}
+
+fn only_unique(choices: &[(String, LocalizedText)]) -> Option<String> {
+    if let [(id, _)] = choices {
+        Some(id.clone())
+    } else {
+        None
+    }
+}
+
+fn other_mage_legacies(item: &ParsedItem, catalog: Option<&dyn CatalogView>) -> Vec<String> {
+    if item.game != GameVersion::Poe2 {
+        return Vec::new();
+    }
+    let present: BTreeSet<_> = item
+        .modifiers
+        .iter()
+        .filter_map(ParsedModifier::mage_legacy_id)
+        .collect();
+    let Some(catalog) = catalog.filter(|_| !present.is_empty()) else {
+        return Vec::new();
+    };
+    catalog
+        .stats()
+        .filter(|stat| {
+            stat.game == item.game
+                && stat.stat_id.starts_with(ParsedModifier::MAGE_LEGACY_PREFIX)
+                && !present.contains(stat.stat_id)
+        })
+        .map(|stat| stat.stat_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 impl ItemSelection {
     pub(super) fn new(item: ParsedItem, catalog: Option<&dyn CatalogView>) -> Self {
         let equipment = equipment_rows(&item);
         let mut mod_hidden = classify_modifiers(&item, &equipment);
         hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
+        let unique_candidates = unique_choices(&item, catalog);
+        let other_mage_legacies = other_mage_legacies(&item, catalog);
         let mut selection = Self {
             mods: vec![false; item.modifiers.len()],
             pseudos: vec![false; item.pseudos.len()],
             equipment,
             margin: if item.is_viscera() { 0 } else { 10 },
             options: QueryOptions {
+                identified: item.is_unidentified_unique().then_some(false),
+                selected_unique_identity: only_unique(&unique_candidates),
+                excluded_stats: other_mage_legacies.clone(),
                 fractured: default_fractured_filter(&item),
                 sanctified: if item.game == GameVersion::Poe2 && item.flags.sanctified {
                     SanctifiedFilter::Yes
@@ -251,6 +307,8 @@ impl ItemSelection {
                 not_catalysed: item.can_filter_not_catalysed(),
                 ..QueryOptions::default()
             },
+            unique_candidates,
+            other_mage_legacies,
             scope_base_override: None,
             influences: vec![false; item.flags.influences.len()],
             price_currency: None,
@@ -269,6 +327,7 @@ impl ItemSelection {
             selection.select_viscera_implicits();
         }
         selection.select_temple_rooms();
+        selection.select_mage_legacies();
         for filter in [MinimumFilter::AreaLevel, MinimumFilter::StoredExperience] {
             if selection.minimum_text(filter).is_some() {
                 selection.set_minimum_enabled(filter, true);
@@ -303,8 +362,25 @@ impl ItemSelection {
         let mut equipment = equipment_rows(&item);
         let mut mod_hidden = classify_modifiers(&item, &equipment);
         hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
+        let candidates = unique_choices(&item, catalog);
+        let exclusions = other_mage_legacies(&item, catalog);
+        let choices_changed =
+            candidates != self.unique_candidates || exclusions != self.other_mage_legacies;
+        if candidates != self.unique_candidates {
+            if self.unique_candidates.is_empty() && self.options.selected_unique_identity.is_none()
+            {
+                self.options.selected_unique_identity = only_unique(&candidates);
+            }
+            self.unique_candidates = candidates;
+        }
+        if exclusions != self.other_mage_legacies {
+            if self.options.excluded_stats == self.other_mage_legacies {
+                self.options.excluded_stats.clone_from(&exclusions);
+            }
+            self.other_mage_legacies = exclusions;
+        }
         if item == self.item && mod_hidden == self.mod_hidden {
-            return false;
+            return choices_changed;
         }
         self.mod_hidden = mod_hidden;
         if self.mod_selection_source == ModSelectionSource::Initial {
@@ -319,6 +395,7 @@ impl ItemSelection {
             self.equipment = equipment;
             self.item = item;
             self.select_temple_rooms();
+            self.select_mage_legacies();
             if self.item.is_viscera() {
                 self.select_viscera_implicits();
             } else if auto_select_key_mods {
@@ -433,6 +510,44 @@ impl ItemSelection {
         }
     }
 
+    fn select_mage_legacies(&mut self) {
+        for (selected, modifier) in self.mods.iter_mut().zip(&self.item.modifiers) {
+            *selected |= modifier.mage_legacy_id().is_some();
+        }
+    }
+
+    fn mage_legacy_id(&self, row: ModRow) -> Option<&str> {
+        let ModRow::Modifier(index) = row else {
+            return None;
+        };
+        self.query_shape
+            .is_none()
+            .then_some(())
+            .and_then(|()| self.item.modifiers[index].mage_legacy_id())
+    }
+
+    pub fn mage_legacy_count(&self, row: ModRow) -> Option<usize> {
+        let id = self.mage_legacy_id(row)?;
+        Some(
+            self.item
+                .modifiers
+                .iter()
+                .filter(|modifier| modifier.mage_legacy_id() == Some(id))
+                .count(),
+        )
+    }
+
+    fn is_duplicate_mage_legacy(&self, row: ModRow) -> bool {
+        let ModRow::Modifier(index) = row else {
+            return false;
+        };
+        self.mage_legacy_id(row).is_some_and(|id| {
+            self.item.modifiers[..index]
+                .iter()
+                .any(|modifier| modifier.mage_legacy_id() == Some(id))
+        })
+    }
+
     pub fn is_temple_room(&self, row: ModRow) -> bool {
         matches!(row, ModRow::Modifier(index) if self.item.modifiers[index].temple_room_priority().is_some())
     }
@@ -469,7 +584,7 @@ impl ItemSelection {
         let Ok(minimum) = parse_minimum(filter, text) else {
             return false;
         };
-        filter.set_minimum(&mut self.options, minimum);
+        self.apply_minimum(filter, minimum);
         true
     }
 
@@ -480,7 +595,17 @@ impl ItemSelection {
                 .flatten()
                 .or_else(|| filter.initial_text(&self.item)?.parse().ok())
         });
-        filter.set_minimum(&mut self.options, value.filter(|_| enabled));
+        self.apply_minimum(filter, value.filter(|_| enabled));
+    }
+
+    fn apply_minimum(&mut self, filter: MinimumFilter, value: Option<u64>) {
+        filter.set_minimum(&mut self.options, value);
+        if matches!(filter, MinimumFilter::UnidentifiedTier)
+            && value.is_some()
+            && self.item.is_unidentified_unique()
+        {
+            self.options.identified = Some(false);
+        }
     }
 
     pub fn invalid_minimum(&self, filter: MinimumFilter) -> bool {
@@ -491,6 +616,25 @@ impl ItemSelection {
     pub fn set_corruption_filter(&mut self, (corrupted, twice): (CorruptedFilter, Option<bool>)) {
         self.options.corrupted = corrupted;
         self.options.twice_corrupted = twice;
+    }
+
+    pub fn set_identification_filter(&mut self, identified: Option<bool>) {
+        self.options.identified = identified;
+        if identified != Some(false) {
+            self.options.unidentified_tier = None;
+        }
+    }
+
+    pub fn select_unique(&mut self, identity: Option<String>) {
+        self.set_scope_base(true);
+        if let Some(shape) = &mut self.query_shape {
+            shape.item_identity.clone_from(&identity);
+            shape.name = None;
+            if shape.base_type.is_none() && !self.item.base_type.is_empty() {
+                shape.base_type = Some(self.item.base_type.clone());
+            }
+        }
+        self.options.selected_unique_identity = identity;
     }
 
     pub fn has_uncommitted_minimum(&self) -> bool {
@@ -508,6 +652,13 @@ impl ItemSelection {
     }
 
     pub fn row_selected(&self, row: ModRow) -> bool {
+        if let Some(id) = self.mage_legacy_id(row) {
+            return self
+                .mods
+                .iter()
+                .zip(&self.item.modifiers)
+                .any(|(selected, modifier)| *selected && modifier.mage_legacy_id() == Some(id));
+        }
         match row {
             ModRow::Modifier(index) => self.mods[index],
             ModRow::Pseudo(index) => self.pseudos[index],
@@ -517,6 +668,7 @@ impl ItemSelection {
 
     pub fn is_row_visible(&self, row: ModRow) -> bool {
         !self.is_excluded_temple_room(row)
+            && !self.is_duplicate_mage_legacy(row)
             && (self.show_hidden_mods
                 || self.row_selected(row)
                 || self.hidden_reason(row).is_none())
@@ -531,7 +683,9 @@ impl ItemSelection {
 
     pub fn candidate_filter_count(&self) -> usize {
         self.rows()
-            .filter(|&row| !self.is_excluded_temple_room(row))
+            .filter(|&row| {
+                !self.is_excluded_temple_room(row) && !self.is_duplicate_mage_legacy(row)
+            })
             .count()
     }
 
@@ -558,6 +712,9 @@ impl ItemSelection {
 
     pub fn set_all_filters(&mut self, enabled: bool) {
         for row in self.rows() {
+            if self.is_duplicate_mage_legacy(row) {
+                continue;
+            }
             let selected = enabled && self.is_visible_selectable(row);
             self.set_row_selected(row, selected);
         }
@@ -568,6 +725,14 @@ impl ItemSelection {
             return;
         }
         self.mod_selection_source = ModSelectionSource::Edited;
+        if let Some(id) = self.mage_legacy_id(row).map(str::to_owned) {
+            for (enabled, modifier) in self.mods.iter_mut().zip(&self.item.modifiers) {
+                if modifier.mage_legacy_id() == Some(&id) {
+                    *enabled = selected;
+                }
+            }
+            return;
+        }
         self.assign_row_selected(row, selected);
     }
 

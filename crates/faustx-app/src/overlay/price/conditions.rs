@@ -117,16 +117,20 @@ impl Overlay {
             palette.panel
         };
         let source = selection.item.source_locale;
+        let legacy_count = selection.mage_legacy_count(row);
         let (matched, kind, tier, text, details) = match row {
             ModRow::Modifier(index) => {
                 let modifier = &selection.item.modifiers[index];
-                let (text, details) = modifier_condition_text(
+                let (mut text, details) = modifier_condition_text(
                     modifier,
                     source,
                     locale,
                     selection.roll_range(row).is_some(),
                     reason,
                 );
+                if let Some(count) = legacy_count.filter(|&count| count > 1) {
+                    text.label = format!("{} ×{count}", text.label);
+                }
                 (
                     modifier.is_matched(),
                     mod_kind(modifier, index, locale, palette).into_any_element(),
@@ -180,17 +184,7 @@ impl Overlay {
                 )
             }
         };
-        let (id, name) = condition_checkbox_label(row, &text.label);
-        let check = Checkbox::new(id)
-            .tooltip(tr(locale, "この条件を検索に使う", "Use this search filter"))
-            .accessibility_label(name)
-            .checked(selected)
-            .disabled(!matched)
-            .on_click(cx.listener(move |overlay, checked, _, cx| {
-                overlay.update_model(cx, |model| {
-                    model.update_trade_filters(|item| item.set_row_selected(row, *checked));
-                });
-            }));
+        let check = condition_checkbox(row, &text.label, selected, matched, locale, cx);
         table_row(cx)
             .when(selected, |row| row.bg(rgb(row_bg)))
             .child(div().w(px(20.)).flex_shrink_0().child(check))
@@ -202,9 +196,10 @@ impl Overlay {
                     .min_w_0()
                     .children(self.roll_slider(selection, row, locale, cx)),
             )
-            .when(!selection.is_temple_room(row), |line| {
-                line.child(self.mod_bounds_controls(row, matched, locale))
-            })
+            .when(
+                !selection.is_temple_room(row) && legacy_count.is_none(),
+                |line| line.child(self.mod_bounds_controls(row, matched, locale)),
+            )
     }
 
     fn mod_bounds_controls(&self, row: ModRow, matched: bool, locale: Locale) -> Div {
@@ -224,6 +219,27 @@ impl Overlay {
                     }))
             }))
     }
+}
+
+fn condition_checkbox(
+    row: ModRow,
+    label: &str,
+    selected: bool,
+    matched: bool,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Checkbox {
+    let (id, name) = condition_checkbox_label(row, label);
+    Checkbox::new(id)
+        .tooltip(tr(locale, "この条件を検索に使う", "Use this search filter"))
+        .accessibility_label(name)
+        .checked(selected)
+        .disabled(!matched)
+        .on_click(cx.listener(move |overlay, checked, _, cx| {
+            overlay.update_model(cx, |model| {
+                model.update_trade_filters(|item| item.set_row_selected(row, *checked));
+            });
+        }))
 }
 
 fn mod_kind(

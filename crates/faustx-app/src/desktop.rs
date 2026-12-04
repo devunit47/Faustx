@@ -38,6 +38,7 @@ gpui_kit::assets::icon_assets!(
     OverlayIcons,
     [
         Pin,
+        Plus,
         Check,
         Minus,
         ClipboardPaste,

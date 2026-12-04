@@ -11,6 +11,7 @@ mod browser;
 mod item_states;
 mod maps;
 mod special_items;
+mod unique_filters;
 mod viscera;
 
 const OLD_QUERY: &str =

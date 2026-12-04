@@ -162,8 +162,20 @@ impl AutoBoundMode {
 }
 
 impl ParsedModifier {
+    pub const MAGE_LEGACY_PREFIX: &str = "explicit.stat_264262054|";
+
+    #[must_use]
+    pub fn mage_legacy_id(&self) -> Option<&str> {
+        self.stat_id
+            .as_deref()
+            .filter(|id| id.starts_with(Self::MAGE_LEGACY_PREFIX))
+    }
+
     #[must_use]
     pub fn auto_bound_mode(&self) -> AutoBoundMode {
+        if self.mage_legacy_id().is_some() {
+            return AutoBoundMode::ExactMin;
+        }
         if !self.negated
             && let Some((first, rest)) = self.matched_stat_ids().split_first()
         {
@@ -196,6 +208,9 @@ impl ParsedModifier {
     /// Scalar effective roll for trade filters, including multi-value modifiers.
     #[must_use]
     pub fn trade_value(&self) -> Option<f64> {
+        if self.mage_legacy_id().is_some() {
+            return Some(1.);
+        }
         crate::modifier::stat_value(if self.effective_values.is_empty() {
             &self.values
         } else {
@@ -526,14 +541,6 @@ impl ParsedItem {
         self.rarity == ItemRarity::Unique && self.flags.unidentified
     }
 
-    pub(crate) fn has_tiered_unidentified_base(&self) -> bool {
-        self.game == GameVersion::Poe1
-            && self.unidentified_tier.is_some_and(|tier| tier > 0)
-            && self.is_unidentified_unique()
-            && self.name == self.base_type
-            && self.item_identity.is_none()
-    }
-
     #[must_use]
     pub fn gem_level(&self) -> Option<u32> {
         if self.rarity != ItemRarity::Gem {
@@ -776,6 +783,8 @@ pub struct TradeQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub twice_corrupted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unidentified_tier: Option<u32>,
     #[serde(default)]
     pub fractured: FracturedFilter,
@@ -813,6 +822,8 @@ pub struct TradeQuery {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub influences: Vec<Influence>,
     pub stats: Vec<StatFilter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_stats: Vec<String>,
     /// Base name for items outside the catalog.
     #[serde(default)]
     pub base_type: Option<String>,
@@ -834,6 +845,7 @@ impl TradeQuery {
             status: TradeStatus::default(),
             corrupted: CorruptedFilter::default(),
             twice_corrupted: None,
+            identified: None,
             unidentified_tier: None,
             fractured: FracturedFilter::default(),
             sanctified: SanctifiedFilter::default(),
@@ -853,6 +865,7 @@ impl TradeQuery {
             price_range: RangeFilter::default(),
             influences: Vec::new(),
             stats: Vec::new(),
+            excluded_stats: Vec::new(),
             base_type: None,
             name: None,
         }

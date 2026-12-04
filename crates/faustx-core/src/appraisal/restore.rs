@@ -57,7 +57,12 @@ impl SavedAppraisal {
             || query.item_identity.is_some()
             || query.base_type.is_some()
             || query.name.is_some();
-        let options = query_options(query, equipment, scope_base);
+        let mut options = query_options(query, equipment, scope_base);
+        if item.is_unidentified_unique() {
+            options
+                .selected_unique_identity
+                .clone_from(&query.item_identity);
+        }
         Self {
             mods: vec![true; item.modifiers.len()],
             mod_bounds,
@@ -126,6 +131,8 @@ fn query_options(
         status: query.status,
         corrupted: query.corrupted,
         twice_corrupted: query.twice_corrupted,
+        identified: query.identified,
+        selected_unique_identity: None,
         unidentified_tier: query.unidentified_tier,
         fractured: query.fractured,
         sanctified: query.sanctified,
@@ -147,6 +154,7 @@ fn query_options(
         influences: query.influences.clone(),
         min_margin: 0.,
         selected_stat_ids: None,
+        excluded_stats: query.excluded_stats.clone(),
     }
 }
 
@@ -271,7 +279,7 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
         flags: ItemFlags {
             corrupted,
             twice_corrupted: corrupted && query.twice_corrupted == Some(true),
-            unidentified: unidentified_tier.is_some(),
+            unidentified: !query.identified.unwrap_or(unidentified_tier.is_none()),
             sanctified: query.game == GameVersion::Poe2
                 && query.sanctified == SanctifiedFilter::Yes,
             mutated: query.mutated.filter(|_| query.game == GameVersion::Poe2),

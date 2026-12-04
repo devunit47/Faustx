@@ -29,6 +29,10 @@ pub struct QueryOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub twice_corrupted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_unique_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unidentified_tier: Option<u32>,
     #[serde(default)]
     pub fractured: FracturedFilter,
@@ -65,6 +69,8 @@ pub struct QueryOptions {
     /// Absent selects matched mods for magic and rare items. An empty list selects none.
     /// Explicit selections can include pseudo stats or any candidate ID of a matched mod.
     pub selected_stat_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_stats: Vec<String>,
 }
 
 impl Default for QueryOptions {
@@ -73,6 +79,8 @@ impl Default for QueryOptions {
             status: TradeStatus::Available,
             corrupted: CorruptedFilter::Any,
             twice_corrupted: None,
+            identified: None,
+            selected_unique_identity: None,
             unidentified_tier: None,
             fractured: FracturedFilter::Any,
             sanctified: SanctifiedFilter::Any,
@@ -94,6 +102,7 @@ impl Default for QueryOptions {
             influences: Vec::new(),
             min_margin: 0.1,
             selected_stat_ids: None,
+            excluded_stats: Vec::new(),
         }
     }
 }
@@ -122,14 +131,15 @@ pub(crate) fn build_item_query(
                 .map(|(english, _)| english)
         })
         .flatten();
-    let unidentified_base = item.has_tiered_unidentified_base();
+    let unidentified_base = item.is_unidentified_unique();
     let base_type = (exact && unidentified_base)
         .then(|| {
             item.localized_base_type
                 .as_ref()
                 .map(|name| name.en.as_str())
+                .filter(|base| !base.is_empty())
+                .unwrap_or(&item.base_type)
         })
-        .flatten()
         .filter(|base| !base.is_empty())
         .or(special_base)
         .or_else(|| {
@@ -142,7 +152,11 @@ pub(crate) fn build_item_query(
     TradeQuery {
         raw_official_payload: None,
         game: item.game,
-        item_identity: item.item_identity.clone().filter(|_| exact),
+        item_identity: if unidentified_base {
+            options.selected_unique_identity.clone().filter(|_| exact)
+        } else {
+            item.item_identity.clone().filter(|_| exact)
+        },
         category: item.category.clone(),
         rarity: match item.rarity {
             _ if viscera || chronicle => None,
@@ -155,6 +169,7 @@ pub(crate) fn build_item_query(
         status: options.status,
         corrupted: options.corrupted,
         twice_corrupted: options.twice_corrupted,
+        identified: options.identified,
         unidentified_tier: options.unidentified_tier,
         fractured: options.fractured,
         sanctified: options.sanctified,
@@ -176,6 +191,7 @@ pub(crate) fn build_item_query(
         price_range: options.price_range,
         influences: options.influences.clone(),
         stats,
+        excluded_stats: options.excluded_stats.clone(),
         base_type,
         name: (english && item.rarity == ItemRarity::Unique && !unidentified_base)
             .then(|| item.name.clone()),

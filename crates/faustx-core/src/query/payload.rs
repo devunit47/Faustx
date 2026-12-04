@@ -78,7 +78,8 @@ impl TradeQuery {
                     max: filter.max,
                 }
                 .is_valid()
-        }) && self.price_range.is_valid_price()
+        }) && self.excluded_stats.iter().all(|id| !id.trim().is_empty())
+            && self.price_range.is_valid_price()
             && self
                 .equipment
                 .ranges()
@@ -101,7 +102,7 @@ impl TradeQuery {
         let item = self.catalog_item(catalog);
         let mut query = json!({
             "status": { "option": self.status.official_option() },
-            "stats": self.stat_groups()
+            "stats": self.stat_groups(catalog)
         });
         if let Some(item) = item {
             let selector = |option: &str| {
@@ -210,6 +211,10 @@ impl TradeQuery {
         } else {
             self.apply_poe2_item_states(query);
         }
+        if let Some(identified) = self.identified {
+            query["filters"]["misc_filters"]["filters"]["identified"] =
+                json!({ "option": if identified { "true" } else { "false" } });
+        }
         let corrupted = match self.corrupted {
             CorruptedFilter::Any => None,
             CorruptedFilter::No => Some("false"),
@@ -265,7 +270,10 @@ impl TradeQuery {
             query["filters"]["misc_filters"]["filters"]["stored_experience"] =
                 json!({ "min": min });
         }
-        if let Some(tier) = self.unidentified_tier.filter(|&tier| tier > 0) {
+        if let Some(tier) = self
+            .unidentified_tier
+            .filter(|&tier| tier > 0 && self.identified != Some(true))
+        {
             let misc = &mut query["filters"]["misc_filters"]["filters"];
             misc["identified"] = json!({ "option": "false" });
             misc["unidentified_tier"] = json!({ "min": tier, "max": tier });

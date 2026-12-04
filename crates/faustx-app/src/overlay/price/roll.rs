@@ -19,6 +19,9 @@ pub(in crate::overlay) struct LayoutCheck {
     pub(super) special_minimum: Cell<Option<Pixels>>,
     pub(super) sanctified: Cell<Option<Pixels>>,
     pub(super) mutated: Cell<Option<Pixels>>,
+    pub(super) unique_picker: Cell<Option<Pixels>>,
+    pub(super) identified: Cell<Option<Pixels>>,
+    pub(super) legacy_exclusion: Cell<Option<Pixels>>,
     track: Cell<Option<(Bounds<Pixels>, f64)>>,
 }
 
@@ -57,6 +60,9 @@ impl Overlay {
             special_minimum: Cell::default(),
             sanctified: Cell::default(),
             mutated: Cell::default(),
+            unique_picker: Cell::default(),
+            identified: Cell::default(),
+            legacy_exclusion: Cell::default(),
             track: Cell::default(),
         }));
         cx.notify();
@@ -85,6 +91,18 @@ impl Overlay {
         self.roll_layout_check
             .as_ref()
             .is_some_and(|check| check.sanctified.get().is_some() && check.mutated.get().is_some())
+    }
+
+    pub(crate) fn unidentified_controls_fit(&self) -> bool {
+        self.roll_layout_check.as_ref().is_some_and(|check| {
+            check.unique_picker.get().is_some() && check.identified.get().is_some()
+        })
+    }
+
+    pub(crate) fn legacy_exclusion_control_fits(&self) -> bool {
+        self.roll_layout_check
+            .as_ref()
+            .is_some_and(|check| check.legacy_exclusion.get().is_some())
     }
 
     pub(super) fn roll_slider(

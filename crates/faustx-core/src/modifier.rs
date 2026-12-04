@@ -280,6 +280,66 @@ fn resolve_group<'a>(
                 MatchMode::GuaranteedChance,
             )
         })
+        .or_else(|| {
+            if !candidates.last()?.contains('(') {
+                return None;
+            }
+            let stripped: Vec<_> = candidates
+                .iter()
+                .map(|text| without_option_ranges(text))
+                .collect();
+            let alternatives: Vec<_> = stripped
+                .iter()
+                .map(|text| {
+                    text.as_deref()
+                        .map(without_locality_marker)
+                        .into_iter()
+                        .collect()
+                })
+                .collect();
+            resolve(
+                &alternatives,
+                item,
+                matcher,
+                kind,
+                marked,
+                MatchMode::Direct,
+            )
+        })
+}
+
+fn without_option_ranges(text: &str) -> Option<String> {
+    let mut stripped = String::new();
+    let mut copied_through = 0;
+    for (start, _) in text.match_indices('(') {
+        if start < copied_through
+            || !text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphabetic)
+        {
+            continue;
+        }
+        let Some((range, rest)) = text[start + 1..].split_once(')') else {
+            break;
+        };
+        let Some((first, last)) = range.split_once(['-', '–', '−', '~']) else {
+            continue;
+        };
+        if [first, last].iter().all(|part| !part.trim().is_empty())
+            && !range
+                .chars()
+                .any(|ch| ch.is_numeric() || matches!(ch, '(' | '\n'))
+        {
+            stripped.push_str(&text[copied_through..start]);
+            copied_through = text.len() - rest.len();
+        }
+    }
+    if copied_through == 0 {
+        return None;
+    }
+    stripped.push_str(&text[copied_through..]);
+    Some(stripped)
 }
 
 fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {

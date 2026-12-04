@@ -211,6 +211,12 @@ pub(super) fn property_controls(
         return controls;
     }
     controls
+        .when(selection.item.is_unidentified_unique(), |row| {
+            row.children(unidentified_unique_controls(selection, locale, check, cx))
+        })
+        .when(!selection.other_mage_legacies.is_empty(), |row| {
+            row.child(legacy_exclusion_control(selection, locale, check, cx))
+        })
         .children(not_catalysed_control(selection, locale, check, cx))
         .when(selection.item.game == GameVersion::Poe1, |row| {
             row.children(selection.item.flags.influences.iter().enumerate().map(
@@ -233,6 +239,114 @@ pub(super) fn property_controls(
             ))
         })
         .child(item_state_controls(selection, locale, check, cx))
+}
+
+fn unidentified_unique_controls(
+    selection: &ItemSelection,
+    locale: Locale,
+    check: Option<&Rc<LayoutCheck>>,
+    cx: &Context<Overlay>,
+) -> [Div; 2] {
+    let all = tr(locale, "すべての候補", "All uniques");
+    let selected = selection.options.selected_unique_identity.clone();
+    let choices = std::iter::once((None, all.to_owned())).chain(
+        selection.unique_candidates.iter().map(|(id, name)| {
+            let translated = name.get(locale);
+            let label = if translated.is_empty() {
+                &name.en
+            } else {
+                translated
+            };
+            (Some(id.clone()), label.to_owned())
+        }),
+    );
+    let fallback = selected.clone().filter(|id| {
+        !selection
+            .unique_candidates
+            .iter()
+            .any(|(candidate, _)| candidate == id)
+    });
+    let unique = trade_choice(
+        cx,
+        (
+            "unique-identity",
+            tr(locale, "ユニークの候補を選択", "Choose a unique"),
+        ),
+        selected,
+        choices.chain(fallback.map(|id| (Some(id.clone()), id))),
+        false,
+        Anchor::TopLeft,
+        ItemSelection::select_unique,
+    );
+    let identified = trade_choice(
+        cx,
+        (
+            "identified",
+            tr(locale, "鑑定状態を選択", "Choose an identification state"),
+        ),
+        selection.options.identified,
+        [
+            (Some(false), tr(locale, "未鑑定のみ", "Unidentified only")),
+            (
+                None,
+                tr(locale, "鑑定状態: 指定なし", "Identification: Any"),
+            ),
+            (Some(true), tr(locale, "鑑定済みのみ", "Identified only")),
+        ],
+        false,
+        Anchor::TopLeft,
+        ItemSelection::set_identification_filter,
+    );
+    [
+        div()
+            .relative()
+            .min_w_0()
+            .max_w_full()
+            .child(unique)
+            .children(check.map(|check| check.probe(|check| &check.unique_picker))),
+        div()
+            .relative()
+            .min_w_0()
+            .max_w_full()
+            .child(identified)
+            .children(check.map(|check| check.probe(|check| &check.identified))),
+    ]
+}
+
+fn legacy_exclusion_control(
+    selection: &ItemSelection,
+    locale: Locale,
+    check: Option<&Rc<LayoutCheck>>,
+    cx: &Context<Overlay>,
+) -> Div {
+    let label = tr(
+        locale,
+        "他の Mage's Legacy を除外",
+        "No other Mage's Legacies",
+    );
+    div()
+        .relative()
+        .max_w_full()
+        .child(
+            Checkbox::new("exclude-mage-legacies")
+                .label(label)
+                .accessibility_label(label)
+                .checked(!selection.options.excluded_stats.is_empty())
+                .on_click(cx.listener(|overlay, checked, _, cx| {
+                    overlay.update_model(cx, |model| {
+                        model.update_trade_filters(|item| {
+                            if *checked {
+                                item.options
+                                    .excluded_stats
+                                    .clone_from(&item.other_mage_legacies);
+                            } else {
+                                item.options.excluded_stats.clear();
+                            }
+                        });
+                    });
+                })),
+        )
+        .children(check.map(|check| check.probe(|check| &check.legacy_exclusion)))
 }
 
 fn item_state_controls(

@@ -9,6 +9,89 @@ use crate::{
 
 use super::ready_model;
 
+const UNIQUE_FILTERS_CATALOG: &[u8] =
+    include_bytes!("../../../../faustx-core/tests/fixtures/unique_filters_catalog.json");
+
+#[test]
+fn unidentified_unique_picker_defaults_and_restores_both_games() {
+    let catalog = Catalog::read_json(UNIQUE_FILTERS_CATALOG).unwrap();
+    for (game, initial, choice, expected_name) in [
+        (GameVersion::Poe1, None, "bisco", "Bisco's Leash"),
+        (
+            GameVersion::Poe2,
+            Some("headhunter"),
+            "headhunter",
+            "Headhunter",
+        ),
+    ] {
+        let item = faustx_core::parse_item_text(
+            "アイテムクラス: ベルト\nレアリティ: ユニーク\nヘビーベルト\n--------\n未鑑定",
+            &catalog,
+            Some(game),
+        )
+        .unwrap();
+        let mut selection = ItemSelection::new(item, Some(&catalog));
+        let initial_query = selection.query();
+        assert_eq!(initial_query.item_identity.as_deref(), initial);
+        assert_eq!(initial_query.identified, Some(false));
+        selection.select_unique(None);
+        let payload = selection.query().to_official_payload(&catalog);
+        assert_eq!(payload["query"]["type"], "Heavy Belt");
+        assert!(payload["query"].get("name").is_none());
+        selection.set_scope_base(false);
+        selection.select_unique(Some(choice.into()));
+        selection.set_identification_filter(Some(true));
+        let saved: SavedAppraisal =
+            serde_json::from_value(serde_json::to_value(selection.snapshot()).unwrap()).unwrap();
+        let mut restored = ItemSelection::from_snapshot(saved, Some(&catalog));
+        let payload = restored.query().to_official_payload(&catalog);
+        assert_eq!(payload["query"]["name"], expected_name);
+        assert_eq!(
+            payload["query"]["filters"]["misc_filters"]["filters"]["identified"],
+            json!({"option": "true"})
+        );
+        restored.set_identification_filter(None);
+        assert!(restored.query().identified.is_none());
+    }
+}
+
+#[test]
+fn mageblood_groups_copied_legacies_and_excludes_the_other_twelve() {
+    let catalog = Catalog::read_json(UNIQUE_FILTERS_CATALOG).unwrap();
+    let text = "Item Class: Belts\nRarity: Unique\nMageblood\nUtility Belt\n--------\n{ Unique Modifier }\nLegacy of Quicksilver\n{ Unique Modifier }\nLegacy of Quicksilver\n{ Unique Modifier }\nLegacy of Quicksilver\n{ Unique Modifier }\nLegacy of Gold";
+    let item = faustx_core::parse_item_text(text, &catalog, Some(GameVersion::Poe2)).unwrap();
+    let mut selection = ItemSelection::new(item, Some(&catalog));
+    selection.margin = 85;
+    assert_eq!(selection.selectable_filter_count(), 2);
+    assert_eq!(selection.mage_legacy_count(ModRow::Modifier(0)), Some(3));
+    selection.set_all_filters(false);
+    assert!(selection.query().stats.is_empty());
+    selection.set_all_filters(true);
+    let query = selection.query();
+    let payload = query.to_official_payload(&catalog);
+    let stats = &payload["query"]["stats"];
+    assert_eq!(
+        stats[0]["filters"],
+        json!([
+            {"id": "explicit.stat_264262054|5", "value": {"min": 1.}},
+            {"id": "explicit.stat_264262054|8", "value": {"min": 3.}},
+        ])
+    );
+    let others: Vec<_> = (1..=14)
+        .filter(|id| ![5, 8].contains(id))
+        .map(|id| json!({"id": format!("explicit.stat_264262054|{id}")}))
+        .collect();
+    let filters = stats[1]["filters"].as_array().unwrap();
+    assert_eq!(stats[1]["type"], "not");
+    assert_eq!(filters.len(), 12);
+    assert!(others.iter().all(|filter| filters.contains(filter)));
+    let snapshot = selection.snapshot();
+    let mut restored = ItemSelection::from_snapshot(snapshot, Some(&catalog));
+    assert_eq!(restored.query(), query);
+    restored.options.excluded_stats.clear();
+    assert!(restored.query().to_official_payload(&catalog)["query"]["stats"][1].is_null());
+}
+
 #[test]
 fn poe2_trials_and_logbooks_use_appraisal_with_an_editable_area_level() {
     let catalog = Catalog::default();

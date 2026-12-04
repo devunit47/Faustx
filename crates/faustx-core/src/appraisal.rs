@@ -124,6 +124,7 @@ impl AppraisalConditions {
         }
         if base_only {
             query.rarity = None;
+            query.excluded_stats.clear();
             if item.rarity == ItemRarity::Unique {
                 query.item_identity = None;
                 query.name = None;

@@ -51,7 +51,7 @@ Windows の MSVC ツールチェーンで `cargo build -p faustx-mcp` を実行�
 
 ## 検索条件の作成、保存、取り込み
 
-- `build_trade_query` の `game_hint` はコピー解析の補助、`locale` はリンクの言語指定（既定は `en`）です。`options` には `status`（`instant`、`available`、`online`、`any`）を指定でき、`text` から作る場合は `match_base_type`（既定 `true`）、`min_margin`（0〜1）、`selected_stat_ids` も指定できます。
+- `build_trade_query` の `game_hint` はコピー解析の補助、`locale` はリンクの言語指定（既定は `en`）です。`options` には `status`（`instant`、`available`、`online`、`any`）を指定でき、`text` から作る場合は `match_base_type`（既定 `true`）、`min_margin`（0〜1）、`selected_stat_ids`、`identified`、`selected_unique_identity`、`excluded_stats` も指定できます。
 - 複数候補がある Mod の条件は `stat_id` と任意の `alternate_stat_ids` で返ります。`save_trade_bookmark` の構造化クエリでも同じ形式を使えます。既存の保存データはスキーマ v1 のまま読み込めます。
 - `save_trade_bookmark` の保存先は `folder_id` または `folder_title` で指定でき、省略時は `MCP` フォルダを使います。`tags`、`note`、`target_price_note` も指定できます。
 - `import_trade_url` は `game`、`league`、`title`、`folder_id` または `folder_title`、`tags`、`note` を指定できます。ゲームやリーグの情報が入力にも引数にもない場合は、それぞれ PoE 1、`Standard` を記録します。[取り込める URL の形式](guide/saved-trades.md)

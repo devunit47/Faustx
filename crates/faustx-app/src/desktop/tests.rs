@@ -25,6 +25,7 @@ fn every_used_icon_is_available() -> gpui_kit::Result<()> {
     let icons = [
         IconName::Pin,
         IconName::Check,
+        IconName::Plus,
         IconName::Minus,
         IconName::ClipboardPaste,
         IconName::BookmarkPlus,

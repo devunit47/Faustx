@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 
+use faustx_data::CatalogView;
 use serde_json::{Value, json};
 
 use crate::TempleRoomPriority;
 use crate::appraisal::AppraisalRows;
 use crate::model::{
-    AutoBoundMode, ItemRarity, ParsedItem, PseudoStat, RangeFilter, StatFilter, TradeQuery,
+    AutoBoundMode, FracturedFilter, GameVersion, ItemRarity, ParsedItem, PseudoStat, RangeFilter,
+    StatFilter, TradeQuery,
 };
 
 use super::QueryOptions;
@@ -102,7 +104,10 @@ fn selected_modifier(
             || options.selected_stat_ids.as_ref().map_or_else(
                 || {
                     room.map_or(
-                        matches!(rarity, ItemRarity::Magic | ItemRarity::Rare),
+                        matches!(rarity, ItemRarity::Magic | ItemRarity::Rare)
+                            || matched_ids.iter().any(|id| {
+                                id.starts_with(crate::ParsedModifier::MAGE_LEGACY_PREFIX)
+                            }),
                         |room| room == TempleRoomPriority::Selected,
                     )
                 },
@@ -161,6 +166,11 @@ pub(crate) fn collect_stats(
             && has_overrides
             && let Some(bounds) = bounds
         {
+            let bounds = if modifier.mage_legacy_id().is_some() {
+                RangeFilter::default()
+            } else {
+                bounds
+            };
             group.add_override(bounds, roll, options.min_margin, modifier.negated, mode);
         }
     }
@@ -211,19 +221,43 @@ pub(crate) fn collect_stats(
 }
 
 impl TradeQuery {
-    pub(super) fn stat_groups(&self) -> Vec<Value> {
+    pub(super) fn stat_groups(&self, catalog: &dyn CatalogView) -> Vec<Value> {
+        let explicit_ids = self.matching_explicit_ids(catalog);
+        let resolve_id = |id| {
+            self.explicit_variant(id)
+                .and_then(|explicit| explicit_ids.get(&explicit))
+                .map_or(id, String::as_str)
+        };
         let mut and_filters = Vec::new();
         let mut groups = vec![Value::Null];
         for stat in &self.stats {
-            if stat.alternate_stat_ids.is_empty() {
-                and_filters.push(stat_payload(&stat.stat_id, stat));
+            let mut ids: Vec<_> = std::iter::once(stat.stat_id.as_str())
+                .chain(stat.alternate_stat_ids.iter().map(String::as_str))
+                .map(resolve_id)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let filter = |id| stat_payload(id, stat);
+            if let [id] = ids.as_slice()
+                && (stat.alternate_stat_ids.is_empty() || explicit_ids.contains(*id))
+            {
+                let next = filter(id);
+                if explicit_ids.contains(*id)
+                    && let Some(current) = and_filters
+                        .iter_mut()
+                        .find(|entry: &&mut Value| entry["id"].as_str() == Some(id))
+                {
+                    intersect_stat_bounds(current, &next);
+                } else {
+                    and_filters.push(next);
+                }
             } else {
-                let mut ids = vec![stat.stat_id.as_str()];
-                ids.extend(stat.alternate_stat_ids.iter().map(String::as_str));
-                ids.sort_unstable();
-                ids.dedup();
-                let filters: Vec<_> = ids.into_iter().map(|id| stat_payload(id, stat)).collect();
-                groups.push(json!({ "type": "count", "value": { "min": 1 }, "filters": filters }));
+                let mapped = ids.iter().any(|id| explicit_ids.contains(*id));
+                let filters: Vec<_> = ids.into_iter().map(filter).collect();
+                let group = json!({ "type": "count", "value": { "min": 1 }, "filters": filters });
+                if !mapped || !groups.contains(&group) {
+                    groups.push(group);
+                }
             }
         }
         for (id, min) in [
@@ -243,7 +277,61 @@ impl TradeQuery {
             }
         }
         groups[0] = json!({ "type": "and", "filters": and_filters });
+        if !self.excluded_stats.is_empty() {
+            let mut seen = HashSet::new();
+            let filters: Vec<_> = self
+                .excluded_stats
+                .iter()
+                .filter(|id| seen.insert(*id))
+                .map(|id| json!({ "id": id }))
+                .collect();
+            groups.push(json!({ "type": "not", "filters": filters }));
+        }
         groups
+    }
+
+    fn explicit_variant(&self, id: &str) -> Option<String> {
+        if self.game != GameVersion::Poe2 {
+            return None;
+        }
+        let (kind, hash) = id.split_once(".stat_")?;
+        match kind {
+            "fractured" if self.fractured == FracturedFilter::Yes => None,
+            "fractured" | "desecrated" | "crafted" => Some(format!("explicit.stat_{hash}")),
+            _ => None,
+        }
+    }
+
+    fn matching_explicit_ids(&self, catalog: &dyn CatalogView) -> HashSet<String> {
+        let mut pending: HashSet<_> = self
+            .stats
+            .iter()
+            .flat_map(|stat| std::iter::once(&stat.stat_id).chain(&stat.alternate_stat_ids))
+            .filter_map(|id| self.explicit_variant(id))
+            .collect();
+        let mut found = HashSet::new();
+        if !pending.is_empty() {
+            for stat in catalog.stats().filter(|stat| stat.game == self.game) {
+                if let Some(id) = pending.take(stat.stat_id) {
+                    found.insert(id);
+                    if pending.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+fn intersect_stat_bounds(current: &mut Value, next: &Value) {
+    for (bound, stricter) in [("min", f64::max as fn(f64, f64) -> f64), ("max", f64::min)] {
+        if let Some(next) = next["value"][bound].as_f64() {
+            let value = current["value"][bound]
+                .as_f64()
+                .map_or(next, |current| stricter(current, next));
+            current["value"][bound] = json!(value);
+        }
     }
 }
 

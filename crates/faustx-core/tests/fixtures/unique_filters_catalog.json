@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "items": [
+    {"game":"poe1","id":"mageblood-poe1","kind":"unique","category":"accessory.belt","name":{"ja":"メイジブラッド","en":"Mageblood"},"base_type":{"ja":"ヘビーベルト","en":"Heavy Belt"}},
+    {"game":"poe1","id":"bisco","kind":"unique","category":"accessory.belt","name":{"ja":"","en":"Bisco's Leash"},"base_type":{"ja":"","en":"Heavy Belt"}},
+    {"game":"poe1","id":"mageblood-duplicate","kind":"unique","category":"accessory.belt","name":{"ja":"","en":"Mageblood"},"base_type":{"ja":"","en":"Heavy Belt"},"discriminator":"legacy"},
+    {"game":"poe2","id":"headhunter","kind":"unique","category":"accessory.belt","name":{"ja":"ヘッドハンター","en":"Headhunter"},"base_type":{"ja":"ヘビーベルト","en":"Heavy Belt"}},
+    {"game":"poe2","id":"mageblood-poe2","kind":"unique","category":"accessory.belt","name":{"ja":"メイジブラッド","en":"Mageblood"},"base_type":{"ja":"実用的なベルト","en":"Utility Belt"}}
+  ],
+  "stats": [
+    {"game":"poe2","stat_id":"explicit.stat_264262054|1","kind":"explicit","template":{"ja":"アメジストの遺産","en":"Legacy of Amethyst"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|2","kind":"explicit","template":{"ja":"バサルトの遺産","en":"Legacy of Basalt"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|3","kind":"explicit","template":{"ja":"ビスマスの遺産","en":"Legacy of Bismuth"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|4","kind":"explicit","template":{"ja":"ダイアモンドの遺産","en":"Legacy of Diamond"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|5","kind":"explicit","template":{"ja":"金の遺産","en":"Legacy of Gold"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|6","kind":"explicit","template":{"ja":"グラナイトの遺産","en":"Legacy of Granite"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|7","kind":"explicit","template":{"ja":"ヒスイの遺産","en":"Legacy of Jade"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|8","kind":"explicit","template":{"ja":"水銀の遺産","en":"Legacy of Quicksilver"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|9","kind":"explicit","template":{"ja":"ルビーの遺産","en":"Legacy of Ruby"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|10","kind":"explicit","template":{"ja":"サファイアの遺産","en":"Legacy of Sapphire"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|11","kind":"explicit","template":{"ja":"シルバーの遺産","en":"Legacy of Silver"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|12","kind":"explicit","template":{"ja":"スティブナイトの遺産","en":"Legacy of Stibnite"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|13","kind":"explicit","template":{"ja":"硫黄の遺産","en":"Legacy of Sulphur"}},
+    {"game":"poe2","stat_id":"explicit.stat_264262054|14","kind":"explicit","template":{"ja":"トパーズの遺産","en":"Legacy of Topaz"}}
+  ],
+  "currencies": []
+}

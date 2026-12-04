@@ -32,8 +32,8 @@ Path of Exile 1 / Path of Exile 2 向けの、超軽量・日英両対応の Win
 
 ### プライスチェック（`Alt+D`）
 
-- 公式 Trade の出品と、Currency Exchange や poe.ninja の参考相場を表示します。
-- 主要 Mod を自動選択し、ロール調整バーで下限を変えられます。マップやウェイストーンの危険 Mod には印を付けられます。
+- 公式 Trade の出品と、Currency Exchange や poe.ninja の参考相場を表示します。出品一覧は実勢レート換算で並べ替えられ、列ヘッダー（価格・ilvl／経験値・出品日時）でのソートや、隠れた主力通貨出品の自動追加検索に対応します。
+- 主要 Mod を自動選択し、ロール調整バーで下限を変えられます。マップやウェイストーンの危険 Mod には印を付けられ、未鑑定ユニークの候補選択や PoE 1 / PoE 2 固有のアイテム状態フィルタにも対応します。
 - 価格行から購入ウィスパーをコピーできます。「直接送信」を有効にするとボタンから送信でき、「個別」の出品ではホバーでアイテムカードを確認できます。
 - 通貨には専用のレートカードを表示します。検索履歴から再検索やお気に入り登録ができます。
 
@@ -62,7 +62,7 @@ Path of Exile 1 / Path of Exile 2 向けの、超軽量・日英両対応の Win
 
 - ゲームプロセスと独立して動作し、ゲームメモリの読み取り・書き換え、コード注入、パケット傍受は行いません。
 - ゲームへのキー入力は、アイテムをコピーする価格チェックと、ボタンやホットキーでユーザーが実行するチャット操作に限ります。チャットの直接送信は 1 操作につき 1 件で、既定は「コピーのみ」です。
-- 出品の検索・取得は公式 Trade サイトの経路を使い、応答のレート制限と再試行間隔に従います。この経路は公開開発者 API リファレンスの掲載対象外です。疑似ライブサーチ（定期巡回）を有効にすると、公式 Trade を約60秒ごとに1件ずつ巡回検索します。WebSocket は使いません。[GGG API Reference](https://www.pathofexile.com/developer/docs/reference)
+- 出品の検索・取得は公式 Trade サイトの経路を使い、応答のレート制限・再試行間隔に加えてアプリ側でも連続送信のペースを制御します。この経路は公開開発者 API リファレンスの掲載対象外です。疑似ライブサーチ（定期巡回）を有効にすると、公式 Trade を約60秒ごとに1件ずつ巡回検索します。WebSocket は使いません。[GGG API Reference](https://www.pathofexile.com/developer/docs/reference)
 
 Faustx は非公式ツールです。Grinding Gear Games との提携、同社による承認・推奨はありません。
 
@@ -80,11 +80,9 @@ Faustx は非公式ツールです。Grinding Gear Games との提携、同社�
 | `faustx-win32` | トレイ、ホットキー、クリップボード、ゲーム検知、ログ監視 |
 | `faustx-mcp` | 解析・辞書・相場・保存トレードを公開する stdio サーバー |
 
-[設計・ロードマップ](docs/architecture.md) · [UI デザイン規約](docs/ui-design.md)
-
 ### ビルドと実行
 
-Windows の MSVC ツールチェーンを使用します。通常起動は `cargo run -p faustx-app` です。
+Windows の MSVC ツールチェーンを使用します。通常起動は `cargo run -p faustx-app` です。開発・テストビルド（`[profile.dev]`）は行番号テーブルのみ・インクリメンタル無効（依存クレートはデバッグ情報なし）として `target/` の肥大化を抑えています。
 
 | オプション | 用途 |
 | --- | --- |
@@ -112,7 +110,6 @@ cargo build --workspace --bins
 - プロパティテストは通常のテストに含まれ、単独では `cargo test --workspace prop_` で実行できます。テスト専用依存の `proptest` は各性質を既定で 256 ケース検証します。ケース数は `PROPTEST_CASES`、再現用シードは `PROPTEST_RNG_SEED` で指定できます。[proptest 設定](https://proptest-rs.github.io/proptest/proptest/tutorial/config.html)
 - 失敗入力は自動縮小され、`crates/*/proptest-regressions/`（`tests/` の統合テストはその下の `integration/`）に保存されます。保存済みシードは通常のテストで再実行されます。原因を確認し、修正と一緒にシードも管理します。
 - 辞書照合の回帰テストには、報告されたアビスジュエルと追い剥ぎの詳細コピー、必要な辞書データを同梱しています。UI の配置・ホバー操作と OS の実動作は、既存テストと `--self-test` で確認します。
-- 修正コミット、検証する性質、未対応範囲は台帳に記録しています。全バグのプロパティテスト化とコード量の半減は未達です。[回帰テスト対応表](docs/regression-properties.json)
 - `pwsh -File scripts/prune-worktrees.ps1` でマージ済み・変更なしの worktree を確認し、`-Apply` で削除できます。ブランチ先頭が main と同じものや実行中プロセスが使用中のものは対象外で、ブランチは残ります。
 
 ### MCP サーバー

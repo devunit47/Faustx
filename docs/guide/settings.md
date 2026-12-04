@@ -96,7 +96,8 @@
 
 - `%LOCALAPPDATA%\Faustx\logs\faustx-YYYYMMDD.log` に UTC 日付で記録します。起動時に 7 日を超えたログを削除し、合計 20 MB を超える場合は古い順に削除します。設定からログフォルダを開けます。
 - Rust の panic は同じフォルダの `crash-*.txt` に記録し、次回起動時に通知します。[Windows リリース手順とクラッシュ解析](../release.md)
-- プレイヤー名、キャラクター名、ウィスパー本文、`FAUSTX_GGG_CONTACT`、HTTP のクエリは記録しません。Windows のユーザーフォルダのパス接頭辞は `%USERPROFILE%` または `%LOCALAPPDATA%` に置き換えます。
+- プレイヤー名、キャラクター名、ウィスパー本文、`FAUSTX_GGG_CONTACT`、HTTP のクエリ、プロキシの認証情報やホスト名は記録しません。Windows のユーザーフォルダのパス接頭辞は `%USERPROFILE%` または `%LOCALAPPDATA%` に置き換えます。
+- 通信時はリクエスト前に Windows のシステムプロキシ設定（`ProxyEnable`・`ProxyServer`・`ProxyOverride`）を確認し、VPN やプロキシの切り替え時に自動で追従します。ログにはプロキシの有効状態と適用有無のみ記録します。
 - 既定のログレベルは INFO です。設定の「詳細ログ」を有効にすると DEBUG になり、解析できたアイテムの本文が記録されます。報告用に採取した後は設定を戻せます。
 
 ### 開発時のコンソールとセルフテスト

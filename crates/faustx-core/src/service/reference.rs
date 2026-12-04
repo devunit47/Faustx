@@ -57,13 +57,16 @@ pub fn unidentified_unique_candidates<'a>(
     catalog: &'a dyn CatalogView,
     item: &ParsedItem,
 ) -> Vec<ItemRef<'a>> {
-    let copied_base = normalize(&item.base_type);
-    if !item.is_unidentified_unique() || copied_base.is_empty() {
+    if !item.is_unidentified_unique() {
         return Vec::new();
     }
-    let english_base = if item.source_locale == Locale::En {
-        Some(copied_base.clone())
-    } else {
+    let copied_base = normalize(&item.base_type);
+    let localized = item
+        .localized_base_type
+        .as_ref()
+        .map(|base| (normalize(&base.en), normalize(&base.ja)))
+        .unwrap_or_default();
+    let english_base = if item.source_locale == Locale::Ja && localized.0.is_empty() {
         catalog
             .items()
             .filter(|entry| entry.game == item.game)
@@ -73,20 +76,24 @@ pub fn unidentified_unique_candidates<'a>(
                     ItemKind::Unique => entry.base_type?,
                     _ => return None,
                 };
-                (normalize(base.ja) == copied_base && !base.en.is_empty())
+                (!copied_base.is_empty() && normalize(base.ja) == copied_base)
                     .then(|| normalize(base.en))
             })
+            .unwrap_or_default()
+    } else {
+        localized.0
     };
+    let same_base =
+        |actual: &str, expected: &str| !expected.is_empty() && normalize(actual) == expected;
     let mut candidates: Vec<_> = catalog
         .items()
         .filter(|entry| {
             entry.game == item.game
                 && entry.kind == ItemKind::Unique
                 && entry.base_type.as_ref().is_some_and(|base| {
-                    english_base
-                        .as_ref()
-                        .is_some_and(|english| normalize(base.en) == *english)
-                        || normalize(base.get(item.source_locale)) == copied_base
+                    same_base(base.en, &english_base)
+                        || same_base(base.ja, &localized.1)
+                        || same_base(base.get(item.source_locale), &copied_base)
                 })
         })
         .collect();
@@ -95,6 +102,8 @@ pub fn unidentified_unique_candidates<'a>(
             .en
             .cmp(b.name.en)
             .then_with(|| a.name.ja.is_empty().cmp(&b.name.ja.is_empty()))
+            .then_with(|| a.discriminator.is_some().cmp(&b.discriminator.is_some()))
+            .then_with(|| a.id.cmp(b.id))
     });
     candidates.dedup_by(|a, b| a.name.en == b.name.en);
     candidates

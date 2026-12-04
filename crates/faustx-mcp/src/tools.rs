@@ -552,7 +552,10 @@ pub(super) fn definitions() -> Vec<Value> {
                     "status":{"enum":["instant","available","online","any"]},
                     "match_base_type":{"type":"boolean","default":true},
                     "min_margin":{"type":"number","minimum":0,"maximum":1},
-                    "selected_stat_ids":{"type":"array","items":string}
+                    "selected_stat_ids":{"type":"array","items":string},
+                    "identified":boolean,
+                    "selected_unique_identity":string,
+                    "excluded_stats":{"type":"array","items":string}
                 }}}),
                 &["league"],
             ),

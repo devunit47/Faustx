@@ -18,6 +18,8 @@ use crate::{
 
 use super::{Desktop, OpenOverlay, Surface, viewport_matches};
 
+mod item_filters;
+
 pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp) -> bool {
     let loaded = desktop.model.update(cx, |model, cx| {
         model.dictionary = Some(faustx_core::CoreService::default().dictionary());
@@ -69,6 +71,7 @@ pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp
         });
     let roll_ok = verify_roll_slider(desktop, cx).await;
     let poe2_item_states_ok = verify_poe2_item_states(desktop, cx).await;
+    let unique_filters_ok = item_filters::verify_unique_filters(desktop, cx).await;
     let special_minimums_ok = verify_special_minimums(desktop, cx).await;
     let listing_hover_ok = verify_listing_hover_presets(desktop, cx).await;
     let pin_ok = verify_price_watch(desktop, native, cx).await;
@@ -89,6 +92,7 @@ pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp
         && roll_ok
         && special_minimums_ok
         && poe2_item_states_ok
+        && unique_filters_ok
         && listing_hover_ok
         && destroyed
         && main_preserved

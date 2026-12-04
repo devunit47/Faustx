@@ -218,7 +218,7 @@ pub(crate) fn poe1_special_name(name: &str) -> Option<(&'static str, &'static st
 }
 
 fn finish_item(item: &mut ParsedItem, catalog: &dyn CatalogView, affix_count: u32) {
-    if item.has_tiered_unidentified_base() {
+    if item.is_unidentified_unique() {
         item.localized_base_type = find_item(
             catalog,
             item.game,
@@ -227,7 +227,13 @@ fn finish_item(item: &mut ParsedItem, catalog: &dyn CatalogView, affix_count: u3
             &item.base_type,
             &item.base_type,
         )
-        .map(|base| base.name.to_owned());
+        .map(|base| base.name.to_owned())
+        .or_else(|| {
+            crate::unidentified_unique_candidates(catalog, item)
+                .first()
+                .and_then(|entry| entry.base_type)
+                .map(faustx_data::TextRef::to_owned)
+        });
     }
     item.metrics = EquipmentMetrics::from_item(item);
     item.pseudos = calculate_pseudos(item, catalog);
