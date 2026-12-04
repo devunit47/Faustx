@@ -75,7 +75,7 @@ pub enum Job {
     TradeRateLimited(u64),
     TradeResponse(Option<u64>, Result<Output, JobError>),
     LiveResponse(LiveResponse),
-    MajorRate(MarketScope),
+    MajorRate(MarketScope, u64),
     WatchedRates {
         market: MarketScope,
         currency_ids: BTreeSet<String>,
@@ -140,6 +140,7 @@ pub enum Event {
     LeaguesSynced(GameVersion, Vec<String>),
     MajorRate {
         market: MarketScope,
+        request_id: u64,
         price: Option<ReferencePrice>,
         observed_leagues: BTreeSet<String>,
     },
@@ -382,13 +383,14 @@ fn run_jobs(
                 }
                 deliver_result(events, &mut workflow, id, result)
             }
-            Ok(Job::MajorRate(market)) => {
+            Ok(Job::MajorRate(market, request_id)) => {
                 let (price, observed_leagues) = directory
                     .and_then(|_| major_rate(&mut service, &market).ok())
                     .unwrap_or_default();
                 events
                     .unbounded_send(Event::MajorRate {
                         market,
+                        request_id,
                         price,
                         observed_leagues,
                     })
@@ -497,7 +499,7 @@ fn execute(
         | Job::Leagues(_)
         | Job::TradeResponse(..)
         | Job::LiveResponse(_)
-        | Job::MajorRate(_)
+        | Job::MajorRate(..)
         | Job::ActiveLeagues(_) => Err(JobError::Detail("Unexpected background job".into())),
         Job::WatchedRates {
             market,

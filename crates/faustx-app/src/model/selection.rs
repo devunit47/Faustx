@@ -2,7 +2,7 @@ mod rolls;
 
 use faustx_core::{
     AutoBoundMode, CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, ParsedItem,
-    QueryOptions, RangeFilter, SavedAppraisalQueryShape, StatKind, TradeQuery,
+    QueryOptions, RangeFilter, SavedAppraisalQueryShape, StatKind, TempleRoomPriority, TradeQuery,
 };
 use faustx_data::CatalogView;
 
@@ -54,6 +54,7 @@ pub enum HiddenModReason {
     MapRoll,
     ReflectedInEquipment,
     RedundantMetric,
+    TempleRoom,
 }
 
 fn classify_modifiers(
@@ -80,6 +81,11 @@ fn classify_modifiers(
     item.modifiers
         .iter()
         .map(|modifier| match modifier.kind {
+            StatKind::Pseudo
+                if modifier.temple_room_priority() == Some(TempleRoomPriority::Hidden) =>
+            {
+                Some(HiddenModReason::TempleRoom)
+            }
             StatKind::Explicit
                 if unique
                     && modifier.auto_bound_mode() != AutoBoundMode::ExactMax
@@ -159,17 +165,11 @@ fn hide_aggregated_modifiers(
     }
 }
 
-fn parse_minimum(filter: MinimumFilter, text: &str) -> Result<Option<u32>, ()> {
-    match text.trim() {
-        "" => Ok(None),
-        digits if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
-            let value = digits.parse().map_err(|_| ())?;
-            if matches!(filter, MinimumFilter::UnidentifiedTier) && value == 0 {
-                return Err(());
-            }
-            Ok(Some(value))
-        }
-        _ => Err(()),
+fn parse_minimum(filter: MinimumFilter, text: &str) -> Result<Option<u64>, ()> {
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        filter.parse_minimum(text).map(Some).ok_or(())
     }
 }
 
@@ -220,6 +220,7 @@ impl ItemSelection {
                 min_quality: item
                     .quality
                     .filter(|&quality| item.rarity == ItemRarity::Gem && quality > 0),
+                not_catalysed: item.can_filter_not_catalysed(),
                 ..QueryOptions::default()
             },
             scope_base_override: None,
@@ -239,12 +240,24 @@ impl ItemSelection {
         if selection.item.is_viscera() {
             selection.select_viscera_implicits();
         }
+        selection.select_temple_rooms();
+        for filter in [MinimumFilter::AreaLevel, MinimumFilter::StoredExperience] {
+            if selection.minimum_text(filter).is_some() {
+                selection.set_minimum_enabled(filter, true);
+            }
+        }
         selection
     }
 
     pub fn scope_base(&self) -> bool {
         self.scope_base_override
             .unwrap_or_else(|| default_scope_base(&self.item))
+    }
+
+    pub(crate) fn uses_currency_panel(&self) -> bool {
+        self.item.rarity == ItemRarity::Currency
+            && !self.item.is_atzoatl_chronicle()
+            && self.item.stored_experience.is_none()
     }
 
     pub fn set_scope_base(&mut self, scope_base: bool) {
@@ -275,6 +288,7 @@ impl ItemSelection {
                 .resize(item.pseudos.len(), ModBounds::default());
             self.equipment = equipment;
             self.item = item;
+            self.select_temple_rooms();
             if self.item.is_viscera() {
                 self.select_viscera_implicits();
             } else if auto_select_key_mods {
@@ -381,6 +395,22 @@ impl ItemSelection {
             .chain((0..self.equipment.len()).map(ModRow::Equipment))
     }
 
+    fn select_temple_rooms(&mut self) {
+        if self.item.is_atzoatl_chronicle() {
+            for (selected, modifier) in self.mods.iter_mut().zip(&self.item.modifiers) {
+                *selected = modifier.temple_room_priority() == Some(TempleRoomPriority::Selected);
+            }
+        }
+    }
+
+    pub fn is_temple_room(&self, row: ModRow) -> bool {
+        matches!(row, ModRow::Modifier(index) if self.item.modifiers[index].temple_room_priority().is_some())
+    }
+
+    fn is_excluded_temple_room(&self, row: ModRow) -> bool {
+        matches!(row, ModRow::Modifier(index) if self.item.modifiers[index].temple_room_priority() == Some(TempleRoomPriority::Excluded))
+    }
+
     pub fn row_roll(&self, row: ModRow) -> (Option<f64>, bool) {
         match row {
             ModRow::Modifier(index) => {
@@ -456,13 +486,22 @@ impl ItemSelection {
     }
 
     pub fn is_row_visible(&self, row: ModRow) -> bool {
-        self.show_hidden_mods || self.row_selected(row) || self.hidden_reason(row).is_none()
+        !self.is_excluded_temple_room(row)
+            && (self.show_hidden_mods
+                || self.row_selected(row)
+                || self.hidden_reason(row).is_none())
     }
 
     // Count unchecked low-priority rows in either toggle state.
     pub fn hidden_filter_count(&self) -> usize {
         self.rows()
             .filter(|&row| self.hidden_reason(row).is_some() && !self.row_selected(row))
+            .count()
+    }
+
+    pub fn candidate_filter_count(&self) -> usize {
+        self.rows()
+            .filter(|&row| !self.is_excluded_temple_room(row))
             .count()
     }
 
@@ -495,6 +534,9 @@ impl ItemSelection {
     }
 
     pub fn set_row_selected(&mut self, row: ModRow, selected: bool) {
+        if self.is_excluded_temple_room(row) {
+            return;
+        }
         self.mod_selection_source = ModSelectionSource::Edited;
         self.assign_row_selected(row, selected);
     }
@@ -537,6 +579,11 @@ impl ItemSelection {
 }
 
 fn is_confirmed_item(item: &ParsedItem) -> bool {
+    if item.is_atzoatl_chronicle()
+        || (item.game == GameVersion::Poe1 && item.stored_experience.is_some())
+    {
+        return true;
+    }
     match item.rarity {
         ItemRarity::Currency => false,
         ItemRarity::Unique => !item.is_unidentified_unique(),

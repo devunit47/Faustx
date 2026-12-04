@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use faustx_core::{GameVersion, Locale, ReferencePrice, ReferenceSource};
 
@@ -256,7 +257,7 @@ fn divine_quote(base_amount: f64) -> ReferencePrice {
 }
 
 #[test]
-fn major_rate_requests_are_isolated_and_deduplicated_per_market() -> std::io::Result<()> {
+fn major_rate_retries_after_four_minutes_and_keeps_success() -> std::io::Result<()> {
     let directory = crate::settings::tests::TestDirectory::new()?;
     let (mut model, jobs) = ready_model();
     let original = model.market.clone();
@@ -267,15 +268,19 @@ fn major_rate_requests_are_isolated_and_deduplicated_per_market() -> std::io::Re
     model.data_dir = Some(directory.0.clone());
     model.busy = true;
     let status = model.status.text(Locale::En).to_owned();
-    model.ensure_major_currency_rate();
-    model.ensure_major_currency_rate();
-    assert!(matches!(jobs.try_recv(), Ok(Job::MajorRate(market)) if market == original));
+    let now = Instant::now();
+    model.ensure_major_currency_rate_at(now);
+    model.ensure_major_currency_rate_at(now);
+    let (market, request_id) = take_major_rate_job(&jobs);
+    assert_eq!(market, original);
     assert!(jobs.try_recv().is_err());
-    model.receive(Event::MajorRate {
-        market: original.clone(),
-        price: None,
-        observed_leagues: ["Current".to_owned(), "Other (PL88398)".to_owned()].into(),
-    });
+    model.apply_major_rate(
+        &market,
+        request_id,
+        None,
+        ["Current".to_owned(), "Other (PL88398)".to_owned()].into(),
+        now,
+    );
     assert!(model.available_leagues().contains(&"Current".into()));
     assert!(
         !model
@@ -284,30 +289,74 @@ fn major_rate_requests_are_isolated_and_deduplicated_per_market() -> std::io::Re
             .any(|league| league.contains("PL88398"))
     );
     assert!(model.major_currency_rate().is_none());
-    model.ensure_major_currency_rate();
+    model.ensure_major_currency_rate_at(now + Duration::from_secs(239));
     assert!(jobs.try_recv().is_err());
+    let retry_at = now + Duration::from_secs(240);
+    model.ensure_major_currency_rate_at(retry_at);
+    let (market, retry_id) = take_major_rate_job(&jobs);
+    assert_eq!(market, original);
+    assert_ne!(retry_id, request_id);
     let quote = divine_quote(120.);
     model.receive(Event::MajorRate {
-        market: original.clone(),
+        market,
+        request_id: retry_id,
         price: Some(quote.clone()),
         observed_leagues: BTreeSet::new(),
     });
     assert_eq!(model.major_currency_rate(), Some(&quote));
     assert!(model.busy);
     assert_eq!(model.status.text(Locale::En), status);
+    model.ensure_major_currency_rate_at(retry_at + Duration::from_secs(240));
+    assert!(jobs.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn changing_market_resets_major_rate_and_rejects_previous_requests() -> std::io::Result<()> {
+    let directory = crate::settings::tests::TestDirectory::new()?;
+    let (mut model, jobs) = ready_model();
+    model.data_dir = Some(directory.0.clone());
+    let original = model.market.clone();
+    model.update_leagues(original.game, ["Current".into()]);
+    let now = Instant::now();
+    model.ensure_major_currency_rate_at(now);
+    let (_, failed_id) = take_major_rate_job(&jobs);
+    model.apply_major_rate(&original, failed_id, None, BTreeSet::new(), now);
 
     model.select_league("Current".into());
-    assert!(model.major_currency_rate().is_none());
-    model.ensure_major_currency_rate();
-    assert!(matches!(jobs.try_recv(), Ok(Job::MajorRate(market)) if market == model.market));
+    model.ensure_major_currency_rate_at(now);
+    let (market, old_id) = take_major_rate_job(&jobs);
+    assert_eq!(market, model.market);
+    assert_ne!(market, original);
+    model.select_league(original.league.clone());
+    model.select_league(market.league.clone());
+    model.ensure_major_currency_rate_at(now);
+    let (_, current_id) = take_major_rate_job(&jobs);
+
+    let quote = divine_quote(120.);
     model.receive(Event::MajorRate {
-        market: original,
-        price: Some(quote),
+        market: market.clone(),
+        request_id: old_id,
+        price: Some(quote.clone()),
         observed_leagues: ["Outdated".into()].into(),
     });
     assert!(model.major_currency_rate().is_none());
     assert!(!model.available_leagues().contains(&"Outdated".into()));
+    model.receive(Event::MajorRate {
+        market,
+        request_id: current_id,
+        price: Some(quote.clone()),
+        observed_leagues: BTreeSet::new(),
+    });
+    assert_eq!(model.major_currency_rate(), Some(&quote));
     Ok(())
+}
+
+fn take_major_rate_job(jobs: &std::sync::mpsc::Receiver<Job>) -> (faustx_core::MarketScope, u64) {
+    let Ok(Job::MajorRate(market, request_id)) = jobs.try_recv() else {
+        unreachable!("expected a major rate request");
+    };
+    (market, request_id)
 }
 
 #[test]
@@ -324,11 +373,7 @@ fn watched_refresh_updates_major_rate_without_watching_divine() {
     );
     let market = model.market.clone();
     let initial_quote = divine_quote(120.);
-    model.receive(Event::MajorRate {
-        market: market.clone(),
-        price: Some(initial_quote),
-        observed_leagues: BTreeSet::new(),
-    });
+    model.set_major_rate(Some(initial_quote));
     let refreshed_quote = divine_quote(130.);
     model.receive(Event::Complete(Ok(Output::WatchedRates(Box::new(
         WatchedRatesOutput {

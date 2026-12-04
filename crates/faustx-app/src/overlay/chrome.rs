@@ -1,4 +1,4 @@
-use std::{cell::Cell, collections::BTreeSet, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use faustx_core::ReferencePrice;
 use faustx_data::{GameVersion, Locale};
@@ -25,7 +25,7 @@ use crate::{
     model::{Message, Model},
     settings::{CloseBehavior, MajorCurrency, MinimizeBehavior, is_private_league},
     theme,
-    worker::{Event, Job},
+    worker::Job,
 };
 
 use super::{
@@ -143,24 +143,20 @@ impl Overlay {
             view.update_model(cx, |model| {
                 model.market.league = "Long Private Challenge League (PL1234567890)".into();
                 model.select_font_size(Some(theme::MAX_FONT_SIZE));
-                model.receive(Event::MajorRate {
-                    market: model.market.clone(),
-                    price: Some(ReferencePrice {
-                        name: "Divine Orb".into(),
-                        source: faustx_core::ReferenceSource::PoeNinja,
-                        base_amount: 492.3,
-                        base_currency: MajorCurrency::Base.id(model.market.game).into(),
-                        divine_amount: Some(1.),
-                        change_7d_percent: None,
-                        trend_currency: None,
-                        listing_count: None,
-                        icon_url: None,
-                        fetched_at_unix_secs: None,
-                        sparkline_7d: Vec::new(),
-                        related: Vec::new(),
-                    }),
-                    observed_leagues: BTreeSet::new(),
-                });
+                model.set_major_rate(Some(ReferencePrice {
+                    name: "Divine Orb".into(),
+                    source: faustx_core::ReferenceSource::PoeNinja,
+                    base_amount: 492.3,
+                    base_currency: MajorCurrency::Base.id(model.market.game).into(),
+                    divine_amount: Some(1.),
+                    change_7d_percent: None,
+                    trend_currency: None,
+                    listing_count: None,
+                    icon_url: None,
+                    fetched_at_unix_secs: None,
+                    sparkline_7d: Vec::new(),
+                    related: Vec::new(),
+                }));
             });
         });
         let mut fits = true;
@@ -180,11 +176,7 @@ impl Overlay {
                 model.market.league = league;
                 model.select_font_size(font_size);
                 model.select_locale(locale);
-                model.receive(Event::MajorRate {
-                    market: model.market.clone(),
-                    price,
-                    observed_leagues: BTreeSet::new(),
-                });
+                model.set_major_rate(price);
             });
         });
         fits

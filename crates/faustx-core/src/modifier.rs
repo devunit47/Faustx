@@ -553,6 +553,16 @@ fn without_locality_marker(text: &str) -> &str {
 }
 
 fn stat_locality(entry: StatRef<'_>, item: &ParsedItem) -> Option<bool> {
+    let stat = entry
+        .stat_id
+        .split_once(".stat_")
+        .map_or("", |(_, stat)| stat);
+    if matches!(stat, "2481353198" | "4253454700") {
+        return Some(matches!(
+            item.category.as_deref(),
+            Some("armour" | "armour.shield" | "armour.buckler")
+        ));
+    }
     let local_suffix = entry
         .template
         .en
@@ -560,10 +570,6 @@ fn stat_locality(entry: StatRef<'_>, item: &ParsedItem) -> Option<bool> {
         .to_ascii_lowercase()
         .ends_with("(local)")
         || entry.template.ja.trim_end().ends_with("(ローカル)");
-    let stat = entry
-        .stat_id
-        .split_once(".stat_")
-        .map_or("", |(_, stat)| stat);
     let (family, local_only) = match (item.game, stat) {
         (_, "210067635")
         | (
@@ -686,6 +692,57 @@ pub(super) fn stat_value(values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shield_block_stats_are_local_only_on_shield_categories() {
+        use faustx_data::{Catalog, LocalizedText, StatEntry};
+
+        for game in [GameVersion::Poe1, GameVersion::Poe2] {
+            let catalog = Catalog {
+                stats: [
+                    (
+                        "2481353198",
+                        "ブロック率が#%増加する",
+                        "#% increased Chance to Block",
+                    ),
+                    ("4253454700", "ブロック率 +#%", "+#% Chance to Block"),
+                ]
+                .map(|(id, ja, en)| StatEntry {
+                    game,
+                    stat_id: format!("explicit.stat_{id}"),
+                    kind: StatKind::Explicit,
+                    template: LocalizedText::new(ja, en),
+                    local_categories: Vec::new(),
+                })
+                .into(),
+                ..Catalog::default()
+            };
+            for (en, ja, local) in [
+                ("Shields", "盾", true),
+                ("Bucklers", "バックラー", true),
+                ("Rings", "指輪", false),
+                ("Amulets", "アミュレット", false),
+                ("Jewels", "ジュエル", false),
+                ("Wands", "ワンド", false),
+            ] {
+                for text in [
+                    format!(
+                        "Item Class: {en}\nRarity: Rare\nStorm Guard\nBase\n--------\n10% increased Chance to Block\n+5% Chance to Block"
+                    ),
+                    format!(
+                        "アイテムクラス: {ja}\nレアリティ: レア\n嵐の守護\nベース\n--------\nブロック率が10%増加する\nブロック率 +5%"
+                    ),
+                ] {
+                    let parsed = crate::parse_item_text(&text, &catalog, Some(game)).unwrap();
+                    assert_eq!(parsed.modifiers.len(), 2, "{text}");
+                    for (modifier, entry) in parsed.modifiers.iter().zip(&catalog.stats) {
+                        assert_eq!(modifier.stat_id.as_deref(), Some(entry.stat_id.as_str()));
+                        assert_eq!(modifier.is_local, local, "{text}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn strips_mutated_tags_from_matching_text_in_both_widths() {

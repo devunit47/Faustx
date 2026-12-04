@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use faustx_core::{MarketScope, ReferencePrice, exchange::PriceTrend};
 use faustx_data::{CatalogView, CurrencyRef};
@@ -9,11 +10,15 @@ use crate::{
     worker::{Job, WatchedRatesOutput},
 };
 
+const MAJOR_RATE_RETRY_DELAY: Duration = Duration::from_secs(240);
+
 #[derive(Default)]
 pub(super) struct CurrencyRates {
     pub(super) prices: HashMap<String, ReferencePrice>,
     major_rate: Option<ReferencePrice>,
-    major_rate_requested: Option<MarketScope>,
+    major_rate_request_id: u64,
+    major_rate_in_flight: bool,
+    major_rate_retry_at: Option<Instant>,
     trends: HashMap<String, PriceTrend>,
     latest_hour: Option<u64>,
     visible: bool,
@@ -54,15 +59,28 @@ impl Model {
     }
 
     pub fn ensure_major_currency_rate(&mut self) {
+        self.ensure_major_currency_rate_at(Instant::now());
+    }
+
+    pub(super) fn ensure_major_currency_rate_at(&mut self, now: Instant) {
+        let rates = &mut self.currency_rates;
+        let request_id = rates.major_rate_request_id.wrapping_add(1);
+        let can_request = !rates.major_rate_in_flight
+            && rates
+                .major_rate_retry_at
+                .is_none_or(|retry_at| now >= retry_at);
         if self.data_dir.is_some()
+            && can_request
             && self.major_currency_rate().is_none()
-            && self.currency_rates.major_rate_requested.as_ref() != Some(&self.market)
-            && self
-                .jobs
-                .as_ref()
-                .is_some_and(|sender| sender.send(Job::MajorRate(self.market.clone())).is_ok())
+            && self.jobs.as_ref().is_some_and(|sender| {
+                sender
+                    .send(Job::MajorRate(self.market.clone(), request_id))
+                    .is_ok()
+            })
         {
-            self.currency_rates.major_rate_requested = Some(self.market.clone());
+            self.currency_rates.major_rate_request_id = request_id;
+            self.currency_rates.major_rate_in_flight = true;
+            self.currency_rates.major_rate_retry_at = None;
         }
     }
 
@@ -150,7 +168,8 @@ impl Model {
 
     pub(super) fn clear_watched_prices(&mut self) {
         self.currency_rates.major_rate = None;
-        self.currency_rates.major_rate_requested = None;
+        self.currency_rates.major_rate_in_flight = false;
+        self.currency_rates.major_rate_retry_at = None;
         self.clear_watched_rows();
     }
 
@@ -193,13 +212,28 @@ impl Model {
     pub(super) fn apply_major_rate(
         &mut self,
         market: &MarketScope,
+        request_id: u64,
         price: Option<ReferencePrice>,
         observed_leagues: BTreeSet<String>,
+        now: Instant,
     ) {
-        if &self.market == market {
+        if &self.market == market
+            && self.currency_rates.major_rate_in_flight
+            && self.currency_rates.major_rate_request_id == request_id
+        {
             self.update_observed_exchange_leagues(market, observed_leagues);
-            self.currency_rates.major_rate = price;
+            self.currency_rates.major_rate_in_flight = false;
+            if let Some(price) = price {
+                self.set_major_rate(Some(price));
+            } else if self.major_currency_rate().is_none() {
+                self.currency_rates.major_rate_retry_at = Some(now + MAJOR_RATE_RETRY_DELAY);
+            }
         }
+    }
+
+    pub(crate) fn set_major_rate(&mut self, price: Option<ReferencePrice>) {
+        self.currency_rates.major_rate = price;
+        self.currency_rates.major_rate_retry_at = None;
     }
 
     fn update_observed_exchange_leagues(
@@ -244,7 +278,7 @@ impl Model {
         prices.retain(|id, _| self.watched_rates().iter().any(|pair| &pair.from_id == id));
         let divine = MajorCurrency::Divine.id(market.game);
         if let Some(price) = major_rate.or_else(|| prices.get(divine).cloned()) {
-            self.currency_rates.major_rate = Some(price);
+            self.set_major_rate(Some(price));
         }
         trends.retain(|id, _| {
             id == divine || self.watched_rates().iter().any(|pair| &pair.from_id == id)

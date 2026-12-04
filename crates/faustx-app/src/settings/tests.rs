@@ -139,6 +139,48 @@ use std::{
 };
 
 use super::*;
+
+#[test]
+fn legacy_client_log_paths_keep_schema_v1_and_are_only_reused_for_the_right_game()
+-> serde_json::Result<()> {
+    let mut settings: Settings = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "client_log_path": r"C:\Games\PATH OF EXILE 2\logs\Client.txt",
+    }))?;
+    let old = settings.client_log_path.clone();
+    assert_eq!(settings.client_log_path(GameVersion::Poe1), None);
+    assert_eq!(settings.client_log_path(GameVersion::Poe2), old.as_deref());
+    assert!(
+        serde_json::to_value(&settings)?
+            .get("client_log_paths")
+            .is_none()
+    );
+
+    let custom = "custom/Client.txt";
+    settings.set_client_log_path(GameVersion::Poe1, custom);
+    let json = serde_json::to_value(&settings)?;
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["client_log_path"], custom);
+    assert_eq!(
+        json["client_log_paths"],
+        serde_json::json!({"poe1": custom, "poe2": old})
+    );
+    let mut restored: Settings = serde_json::from_value(json)?;
+    assert_eq!(restored.client_log_path(GameVersion::Poe1), Some(custom));
+    assert_eq!(restored.client_log_path(GameVersion::Poe2), old.as_deref());
+    restored.set_client_log_path(GameVersion::Poe1, "");
+    assert_eq!(restored.client_log_path(GameVersion::Poe1), None);
+    assert_eq!(restored.client_log_path(GameVersion::Poe2), old.as_deref());
+
+    let legacy_custom: Settings = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "client_log_path": custom,
+    }))?;
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        assert_eq!(legacy_custom.client_log_path(game), Some(custom));
+    }
+    Ok(())
+}
 use proptest::prelude::*;
 
 proptest! {

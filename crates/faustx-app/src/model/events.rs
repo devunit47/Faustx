@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::{InFlightTradeRequest, Message, Model, PendingResult};
 use crate::worker::{Event, HISTORY_FILE, Job, JobError, Output};
 
@@ -43,7 +45,11 @@ impl Model {
         self.in_flight_trade = None;
         self.appraisal_requests.trade = false;
         self.appraisal_requests.reference = false;
+        let log_was_locked = self.workflow.log_path_locked();
         self.workflow.stop_monitors();
+        if log_was_locked {
+            self.restore_client_log_path();
+        }
         self.status = Message::new("ワーカーの接続が終了しました", "Worker disconnected");
     }
 
@@ -76,10 +82,11 @@ impl Model {
             }
             Event::MajorRate {
                 market,
+                request_id,
                 price,
                 observed_leagues,
             } => {
-                self.apply_major_rate(&market, price, observed_leagues);
+                self.apply_major_rate(&market, request_id, price, observed_leagues, Instant::now());
                 return;
             }
             Event::CatalogSynced(game, dictionary, report, warning) => {
@@ -133,6 +140,12 @@ impl Model {
     }
 
     fn finish_job(&mut self, result: Result<Output, JobError>) {
+        if let Some(game) = self.workflow.log_starting_for.take()
+            && result.is_err()
+            && game != self.market.game
+        {
+            self.restore_client_log_path();
+        }
         self.in_flight_trade = None;
         self.busy = false;
         if result.is_err() && self.pending_result == Some(PendingResult::WatchedRates) {

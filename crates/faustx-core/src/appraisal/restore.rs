@@ -130,7 +130,9 @@ fn query_options(
         min_item_level: query.min_item_level,
         min_gem_level: query.min_gem_level,
         min_quality: query.min_quality,
+        not_catalysed: query.not_catalysed,
         min_memory_strands: query.min_memory_strands,
+        min_stored_experience: query.min_stored_experience,
         min_empty_prefixes: query.min_empty_prefixes,
         min_empty_suffixes: query.min_empty_suffixes,
         equipment,
@@ -250,6 +252,7 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
         localized_base_type,
         item_level: None,
         memory_strands: None,
+        stored_experience: None,
         quality: None,
         sockets: None,
         properties: entry
@@ -307,7 +310,8 @@ fn add_stat_row(
         |stat| stat.kind,
     );
     let template = stat.map(|stat| stat.template.to_owned());
-    if kind == StatKind::Pseudo || rule.is_some() {
+    let room = crate::TempleRoomPriority::from_stat_id(&filter.stat_id).is_some();
+    if !room && (kind == StatKind::Pseudo || rule.is_some()) {
         let index = item.pseudos.len();
         item.pseudos.push(PseudoStat {
             stat_id: filter.stat_id.clone(),
@@ -322,6 +326,14 @@ fn add_stat_row(
             alternate_stat_ids: filter.alternate_stat_ids.clone(),
         };
     }
+    let template = if room {
+        template.map(|text| {
+            use crate::parser::atzoatl::room_label;
+            LocalizedText::new(room_label(&text.ja), room_label(&text.en))
+        })
+    } else {
+        template
+    };
     let index = item.modifiers.len();
     item.modifiers.push(ParsedModifier {
         raw_text: template

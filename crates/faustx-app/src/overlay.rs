@@ -27,9 +27,9 @@ use faustx_data::{GameVersion, LookupKind};
 use faustx_win32::{Command, MemoryUsage, OverlayWindow};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{
-    Context, Entity, EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window,
     base::InteractiveElementExt,
     component::{input::InputState, scroll::ScrollableElement, theme::ActiveTheme},
     deferred, div, point,
@@ -220,6 +220,7 @@ pub struct Overlay {
     saved_view: SavedView,
     client_log_candidates: Option<Vec<workflow::ClientLogCandidate>>,
     browsing_client_log: bool,
+    synced_client_log: (GameVersion, u64),
     settings_section: preferences::SettingsSection,
     sound_controls: Option<preferences::SoundControls>,
     lookup_kind: Option<LookupKind>,
@@ -267,15 +268,7 @@ impl Overlay {
                 subscriptions.push(Self::observe_price_activation(native, window, cx));
             }
         }
-        for (index, input) in inputs.iter().enumerate() {
-            subscriptions.push(
-                cx.observe_in(input, window, move |overlay, input, window, cx| {
-                    let value = input.read(cx).value();
-                    let marked = input.update(cx, |state, cx| state.marked_text_range(window, cx));
-                    overlay.input_changed(index, value, marked, cx);
-                }),
-            );
-        }
+        subscriptions.extend(Self::observe_fields(&inputs, info.surface, window, cx));
         let mut values: [SharedString; FIELDS] = Default::default();
         values[Field::ClientLogPath as usize] = log_path;
         let focus = cx.focus_handle();
@@ -284,6 +277,7 @@ impl Overlay {
         let frame_border = active_palette(state).window_border;
         let volume = state.settings.alert_sound_volume;
         let game = state.market.game;
+        let synced_client_log = (game, state.workflow.log_path_revision);
         let sound_controls = (info.surface == Surface::Main).then(|| {
             let (controls, subscription) = preferences::SoundControls::new(volume, cx);
             subscriptions.push(subscription);
@@ -326,6 +320,7 @@ impl Overlay {
             saved_view: SavedView::Bookmarks,
             client_log_candidates: None,
             browsing_client_log: false,
+            synced_client_log,
             settings_section: preferences::SettingsSection::default(),
             sound_controls,
             lookup_kind: None,

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use super::{Response, StaticEntry, TradeItem};
+use super::{GameVersion, Response, StaticEntry, TradeItem, static_currency_ja};
 
 pub(super) fn unique_values<K: Eq + Hash, V>(
     rows: impl Iterator<Item = (K, V)>,
@@ -19,6 +19,7 @@ pub(super) fn unique_values<K: Eq + Hash, V>(
 pub(super) type NameMap<'a> = HashMap<&'a str, Option<&'a str>>;
 
 pub(super) fn static_translations<'a>(
+    game: GameVersion,
     en: &'a Response<StaticEntry>,
     ja: &'a Response<StaticEntry>,
 ) -> NameMap<'a> {
@@ -36,10 +37,11 @@ pub(super) fn static_translations<'a>(
     }
     let ja = unique_values(labels(ja));
     let en = unique_values(labels(en));
-    bijective_names(
-        en.into_iter()
-            .filter_map(|(id, en)| Some((en?, ja.get(&id).copied().flatten()?))),
-    )
+    bijective_names(en.into_iter().filter_map(|(key @ (_, id), en)| {
+        let en = en?;
+        let ja = static_currency_ja(game, id, en, ja.get(&key).copied().unwrap_or(Some(""))?);
+        (!ja.is_empty()).then_some((en, ja))
+    }))
 }
 
 // Identical evidence can occur on several variants. Conflicting evidence is unusable.

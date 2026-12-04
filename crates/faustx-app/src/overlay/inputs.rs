@@ -1,7 +1,8 @@
 use faustx_data::Locale;
 use gpui_kit::{
-    App, AppContext, Context, Entity, EntityInputHandler, Focusable, SharedString, Window,
-    component::input::InputState,
+    App, AppContext, Context, Entity, EntityInputHandler, Focusable, SharedString, Subscription,
+    Window,
+    component::input::{InputEvent, InputState},
 };
 
 use crate::{desktop::Surface, model::Model, theme};
@@ -43,6 +44,32 @@ impl Overlay {
         inputs
     }
 
+    pub(super) fn observe_fields(
+        inputs: &[Entity<InputState>; FIELDS],
+        surface: Surface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        let mut subscriptions = Vec::with_capacity(FIELDS + 1);
+        for (index, input) in inputs.iter().enumerate() {
+            subscriptions.push(
+                cx.observe_in(input, window, move |overlay, input, window, cx| {
+                    let value = input.read(cx).value();
+                    let marked = input.update(cx, |state, cx| state.marked_text_range(window, cx));
+                    overlay.input_changed(index, value, marked, cx);
+                }),
+            );
+        }
+        if surface == Surface::Main {
+            subscriptions.push(Self::observe_client_log_input(
+                &inputs[Field::ClientLogPath as usize],
+                window,
+                cx,
+            ));
+        }
+        subscriptions
+    }
+
     pub(super) fn model_changed(
         &mut self,
         model: &Entity<Model>,
@@ -75,6 +102,7 @@ impl Overlay {
         } else {
             self.sync_currency_registration(model.read(cx).market.game, window, cx);
             self.sync_hotkey_inputs(model, window, cx);
+            self.sync_client_log_input(model, window, cx);
             let locale = model.read(cx).locale;
             for (field, label) in [
                 (Field::BookmarkFilter, Self::bookmark_filter_label(locale)),
@@ -110,6 +138,51 @@ impl Overlay {
             }
         }
         cx.notify();
+    }
+
+    fn sync_client_log_input(
+        &mut self,
+        model: &Entity<Model>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = model.read(cx);
+        let revision = (model.market.game, model.workflow.log_path_revision);
+        if self.synced_client_log == revision {
+            return;
+        }
+        let index = Field::ClientLogPath as usize;
+        let value = SharedString::from(model.workflow.log_path.clone());
+        self.synced_client_log = revision;
+        if self.values[index] != value || self.preedit[index].is_some() {
+            self.values[index] = value.clone();
+            self.preedit[index] = None;
+            self.inputs[index].update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+    }
+
+    fn observe_client_log_input(
+        input: &Entity<InputState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(input, window, |overlay, input, event, window, cx| {
+            if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
+                || input.update(cx, |state, cx| {
+                    state.marked_text_range(window, cx).is_some()
+                })
+            {
+                return;
+            }
+            let path = input.read(cx).value();
+            let model = overlay.model.read(cx);
+            if model.market.game == overlay.synced_client_log.0
+                && !model.workflow.log_path_locked()
+                && path.as_ref() != model.workflow.log_path
+            {
+                overlay.update_model(cx, |model| model.set_client_log_path(&path));
+            }
+        })
     }
 
     fn sync_hotkey_inputs(
@@ -168,10 +241,6 @@ impl Overlay {
             self.preedit[index] = preedit;
             if index == Field::WatchCurrency as usize {
                 self.currency_registration.selected = None;
-            }
-            if index == Field::ClientLogPath as usize && self.preedit[index].is_none() {
-                let path = self.value(Field::ClientLogPath);
-                self.update_model(cx, |model| path.clone_into(&mut model.workflow.log_path));
             }
             cx.notify();
         }

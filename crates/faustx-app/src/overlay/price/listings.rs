@@ -21,6 +21,7 @@ pub(super) struct ListingRow<'a> {
     pub oldest: Option<i64>,
     pub newest: Option<i64>,
     levels: Option<(u32, u32)>,
+    experiences: Option<(u64, u64)>,
 }
 
 impl ListingRow<'_> {
@@ -69,6 +70,20 @@ impl ListingRow<'_> {
         }
     }
 
+    pub fn experience_label(&self) -> Option<String> {
+        let (min, max) = self.experiences?;
+        let (min, max) = (min / 1_000_000, max / 1_000_000);
+        Some(if min == max {
+            min.to_string()
+        } else {
+            format!("{min}–{max}")
+        })
+    }
+
+    pub fn has_experience(&self) -> bool {
+        self.experiences.is_some()
+    }
+
     pub fn indexed_label(&self, now: i64, locale: Locale) -> String {
         let Some(oldest) = self.oldest else {
             return "—".into();
@@ -93,6 +108,10 @@ pub(super) fn listing_rows<'a>(
         let has_afk = show_seller_status && listing.seller_status == SellerStatus::Afk;
         let has_offline = show_seller_status && listing.seller_status == SellerStatus::Offline;
         let indexed_at = listing.indexed_at.as_deref().and_then(parse_timestamp);
+        let experience = listing
+            .item_details
+            .as_ref()
+            .and_then(ListingItemDetails::stored_experience);
         // Key by the exact amount to avoid merging distinct fractional prices.
         let key = (listing.currency.as_str(), listing.amount.to_bits());
         if grouped && let Some(position) = index.get(&key).copied() {
@@ -105,6 +124,12 @@ pub(super) fn listing_rows<'a>(
                 row.levels = Some(row.levels.map_or((level, level), |(min, max)| {
                     (min.min(level), max.max(level))
                 }));
+            }
+            if let Some(xp) = experience {
+                row.experiences = Some(
+                    row.experiences
+                        .map_or((xp, xp), |(min, max)| (min.min(xp), max.max(xp))),
+                );
             }
             if let Some(time) = indexed_at {
                 row.oldest = Some(row.oldest.map_or(time, |oldest| oldest.min(time)));
@@ -126,6 +151,7 @@ pub(super) fn listing_rows<'a>(
                 oldest: indexed_at,
                 newest: indexed_at,
                 levels: listing.item_level.map(|level| (level, level)),
+                experiences: experience.map(|xp| (xp, xp)),
             });
         }
     }
@@ -419,6 +445,7 @@ mod tests {
                 oldest: Some(1),
                 newest: Some(5),
                 levels: Some((83, 85)),
+                experiences: None,
             }
         );
         assert_eq!(rows.len(), 3);
@@ -434,6 +461,26 @@ mod tests {
         assert_eq!(rows[2].level_label(), "85");
         assert!(rows[2].has_afk && !rows[2].has_offline && !rows[2].tab_wide_price);
         assert!(!rows[4].has_afk && rows[4].has_offline && rows[4].tab_wide_price);
+    }
+
+    #[test]
+    fn lens_rows_show_million_units_individually_and_as_grouped_range() {
+        let listing = |experience: &str| {
+            serde_json::from_value::<PriceListing>(serde_json::json!({
+                "id": experience,
+                "amount": 50,
+                "currency": "chaos",
+                "item_name": "Facetor's Lens",
+                "item_details": {"properties": [{"type": 31, "values": [[experience, 0]]}]}
+            }))
+            .unwrap()
+        };
+        let listings = [listing("123,456,789"), listing("750,999,999")];
+        let grouped = listing_rows(&listings, true, TradeStatus::Any);
+        assert_eq!(grouped[0].experience_label().as_deref(), Some("123–750"));
+        let individual = listing_rows(&listings, false, TradeStatus::Any);
+        assert_eq!(individual[0].experience_label().as_deref(), Some("123"));
+        assert_eq!(individual[1].experience_label().as_deref(), Some("750"));
     }
 
     #[test]

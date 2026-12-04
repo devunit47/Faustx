@@ -200,6 +200,10 @@ fn tracks_outgoing_requests_and_the_latest_matching_purchase_reply() {
 
 #[test]
 fn identifies_standard_install_log_paths_and_allows_custom_paths() {
+    use std::path::Path;
+
+    use crate::settings::game_for_log;
+
     assert_eq!(
         game_for_log(Path::new(r"C:\GameLibrary\PATH OF EXILE 2\logs\Client.txt")),
         Some(GameVersion::Poe2)

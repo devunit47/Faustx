@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use faustx_core::{CoreService, GameVersion, Locale};
 use faustx_data::Catalog;
@@ -68,6 +69,63 @@ fn catalog_sync_reparses_open_item_and_preserves_checked_filters() {
     assert!(selection.show_hidden_mods);
     selection.set_all_filters(true);
     assert_eq!(selection.mods, [true, true]);
+}
+
+#[test]
+fn clipboard_catalog_miss_limits_automatic_sync_to_one_attempt_per_game() -> std::io::Result<()> {
+    let directory = crate::settings::tests::TestDirectory::new()?;
+    let (mut model, jobs) = ready_model();
+    let unknown = "アイテムクラス: 指輪\nレアリティ: ノーマル\n未知の指輪";
+    let first = GameVersion::Poe1;
+    let second = GameVersion::Poe2;
+    assert_eq!(
+        model.parse_clipboard(unknown.into(), Some(first), false),
+        ClipboardLoad::New
+    );
+    assert!(!jobs.try_iter().any(|job| matches!(job, Job::Catalog(_))));
+    model.data_dir = Some(directory.0.clone());
+    model.trade_retry_at = Some(Instant::now() + Duration::from_secs(600));
+    model.parse_clipboard(unknown.into(), Some(first), false);
+    assert!(!jobs.try_iter().any(|job| matches!(job, Job::Catalog(_))));
+
+    model.trade_retry_at = None;
+    for text in [
+        ITEM,
+        "アイテムクラス: 指輪\nレアリティ: ノーマル\n二つ石の指輪",
+        "アイテムクラス: 臓器\nテンプラーの旗",
+        "アイテムクラス: 臓器\nテンプラーの旗\n--------\n腕",
+    ] {
+        assert_eq!(
+            model.parse_clipboard(text.into(), Some(first), false),
+            ClipboardLoad::New
+        );
+        assert!(
+            !jobs.try_iter().any(|job| matches!(job, Job::Catalog(_))),
+            "{text}"
+        );
+    }
+
+    for game in [first, second] {
+        // Switch offline so the seed catalog's normal startup sync does not mask the miss.
+        let data_dir = model.data_dir.take();
+        model.switch_game(game);
+        model.data_dir = data_dir;
+        assert_eq!(
+            model.parse_clipboard(unknown.into(), Some(game), false),
+            ClipboardLoad::New
+        );
+        assert!(
+            jobs.try_iter()
+                .any(|job| matches!(job, Job::Catalog(g) if g == game))
+        );
+        model.receive(Event::CatalogSyncFailed(
+            game,
+            JobError::Detail("fixture".into()),
+        ));
+        model.parse_clipboard(unknown.replace("未知", "新種"), Some(game), false);
+        assert!(!jobs.try_iter().any(|job| matches!(job, Job::Catalog(_))));
+    }
+    Ok(())
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use gpui_kit::{AssetSource, Bounds, Pixels, point, px, size};
+use gpui_kit::{AssetSource, Bounds, DisplayId, Pixels, point, px, size};
 
 use crate::{
     model::{ClipboardLoad, Model},
@@ -9,7 +9,10 @@ use crate::{
 
 use super::{
     AppAssets, HEADER_ICON,
-    bounds::{fit_restored_bounds, fit_saved_bounds, near_cursor_bounds, toast_bounds},
+    bounds::{
+        fit_restored_bounds, fit_saved_bounds, near_cursor_bounds, restore_on_best_display,
+        toast_bounds,
+    },
     hotkeys::{HotkeyAction, hotkey_action},
     toast::toast_height,
 };
@@ -178,6 +181,58 @@ fn restored_main_bounds_use_current_preset_and_fit_the_work_area() {
         fit_restored_bounds(saved, preferred, rect(1000., 0., 640., 480.)),
         None
     );
+}
+
+#[test]
+fn restored_bounds_choose_the_display_with_the_largest_overlap_area() {
+    let left = DisplayId::new(1);
+    let right = DisplayId::new(2);
+    let displays = [
+        (left, rect(0., 0., 800., 300.)),
+        (right, rect(800., 0., 800., 600.)),
+    ];
+    let saved = rect(500., 100., 600., 400.);
+    // Both overlaps are 300px wide. The right display covers twice the height.
+    let expected = rect(800., 100., 600., 400.);
+    assert_eq!(
+        restore_on_best_display(saved, saved.size, displays, Some(left)),
+        Some((expected, right))
+    );
+}
+
+#[test]
+fn restored_bounds_reject_the_empty_corner_of_an_l_shaped_display_layout() {
+    let top = DisplayId::new(1);
+    let bottom_left = DisplayId::new(2);
+    let displays = [
+        (top, rect(0., 0., 1600., 600.)),
+        (bottom_left, rect(0., 600., 800., 600.)),
+    ];
+    let saved = rect(800., 600., 600., 400.);
+    assert_eq!(
+        restore_on_best_display(saved, saved.size, displays, Some(top)),
+        None
+    );
+}
+
+#[test]
+fn restored_bounds_prefer_the_last_display_for_equal_areas() {
+    let left = DisplayId::new(1);
+    let right = DisplayId::new(2);
+    let displays = [
+        (left, rect(0., 0., 800., 600.)),
+        (right, rect(800., 0., 800., 600.)),
+    ];
+    let saved = rect(500., 100., 600., 400.);
+    for (last, expected) in [
+        (left, rect(200., 100., 600., 400.)),
+        (right, rect(800., 100., 600., 400.)),
+    ] {
+        assert_eq!(
+            restore_on_best_display(saved, saved.size, displays, Some(last)),
+            Some((expected, last))
+        );
+    }
 }
 
 #[test]

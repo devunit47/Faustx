@@ -92,8 +92,9 @@ impl Overlay {
                     .children(load_more_listings(prices, model, cx)),
             );
         }
-        section = section.child(result_columns(locale, cx));
         let rows = listing_rows(listings, grouped, model.price_search_status);
+        let show_experience = rows.iter().any(ListingRow::has_experience);
+        section = section.child(result_columns(locale, show_experience, cx));
         let amount_width = listing_amount_width(rows.iter().map(|row| row.amount));
         for (index, listing) in rows.into_iter().enumerate() {
             let has_card = listing.first_detailed_item().is_some();
@@ -108,8 +109,13 @@ impl Overlay {
                     !has_card,
                 )
                 .children(listing_whisper_button(&listing, model, game, cx)),
-                div().child(listing.level_label()),
+                div().child(if show_experience {
+                    listing.experience_label().unwrap_or_else(|| "—".into())
+                } else {
+                    listing.level_label()
+                }),
                 hint(cx, listing.indexed_label(now, locale)),
+                show_experience,
             )
             .relative()
             .children(
@@ -454,21 +460,41 @@ fn listing_price_cell(
         })
 }
 
-fn result_columns(locale: Locale, cx: &Context<Overlay>) -> Div {
+fn result_columns(locale: Locale, show_experience: bool, cx: &Context<Overlay>) -> Div {
     result_cells(
         cx,
         hint(cx, tr(locale, "価格", "Price")),
-        hint(cx, "ilvl"),
+        hint(
+            cx,
+            if show_experience {
+                tr(locale, "経験値 (百万)", "XP (M)")
+            } else {
+                "ilvl"
+            },
+        ),
         hint(cx, tr(locale, "出品日時", "Listed")),
+        show_experience,
     )
     .bg(cx.theme().secondary)
     .text_xs()
 }
 
-fn result_cells(cx: &Context<Overlay>, price: Div, level: Div, indexed: Div) -> Div {
+fn result_cells(
+    cx: &Context<Overlay>,
+    price: Div,
+    level: Div,
+    indexed: Div,
+    show_experience: bool,
+) -> Div {
     table_row(cx)
         .child(price.flex_1().min_w_0())
-        .child(level.w(px(62.)).flex_shrink_0().text_right())
+        .child(
+            level
+                .w(px(if show_experience { 124. } else { 62. }))
+                .flex_shrink_0()
+                .truncate()
+                .text_right(),
+        )
         .child(indexed.w(px(124.)).flex_shrink_0().text_right())
 }
 

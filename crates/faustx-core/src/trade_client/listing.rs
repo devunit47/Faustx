@@ -179,6 +179,13 @@ impl ListingItemDetails {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+
+    #[must_use]
+    pub fn stored_experience(&self) -> Option<u64> {
+        self.properties
+            .iter()
+            .find_map(ListingProperty::stored_experience)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -193,6 +200,24 @@ pub struct ListingProperty {
         deserialize_with = "from_json_or_default"
     )]
     pub display_mode: u8,
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "from_json_or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub type_id: Option<u32>,
+}
+
+impl ListingProperty {
+    #[must_use]
+    pub fn stored_experience(&self) -> Option<u64> {
+        if self.type_id != Some(31) {
+            return None;
+        }
+        let (value, _) = self.values.first()?;
+        crate::model::parse_stored_experience(value)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

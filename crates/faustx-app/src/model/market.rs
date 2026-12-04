@@ -1,8 +1,6 @@
-use faustx_core::{
-    GameVersion, ItemRarity, Locale, MarketScope, trade_client::is_trade_league_name,
-};
+use faustx_core::{GameVersion, Locale, MarketScope, trade_client::is_trade_league_name};
 
-use super::Model;
+use super::{ItemSelection, Model};
 use crate::{
     settings::{CATALOG_STALE_SECS, game_key, trade_leagues},
     worker::{Dictionary, Job, catalog_needs_sync, now},
@@ -15,6 +13,10 @@ impl Model {
                 game,
                 league: self.settings.resolved_league(game).into(),
             };
+            if !self.workflow.log_path_locked() {
+                self.restore_client_log_path();
+                self.workflow.log_error = None;
+            }
             self.editing_bookmark = None;
             self.set_item(None);
             self.clipboard_pending = None;
@@ -103,7 +105,7 @@ impl Model {
         if self
             .item
             .as_ref()
-            .is_some_and(|selection| selection.item.rarity != ItemRarity::Currency)
+            .is_some_and(|selection| !selection.uses_currency_panel())
         {
             self.price_filters_dirty = true;
         }
@@ -139,7 +141,7 @@ impl Model {
                 if self
                     .item
                     .as_ref()
-                    .is_some_and(|selection| selection.item.rarity == ItemRarity::Currency)
+                    .is_some_and(ItemSelection::uses_currency_panel)
                 {
                     self.appraisal_requests.reference = true;
                     self.run_pending_appraisal();

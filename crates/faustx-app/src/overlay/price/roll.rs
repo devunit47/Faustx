@@ -15,6 +15,8 @@ pub(in crate::overlay) struct LayoutCheck {
     slider_index: usize,
     pub(super) heading: Cell<Option<Pixels>>,
     pub(super) checkbox: Cell<Option<Pixels>>,
+    pub(super) not_catalysed: Cell<Option<Pixels>>,
+    pub(super) special_minimum: Cell<Option<Pixels>>,
     track: Cell<Option<(Bounds<Pixels>, f64)>>,
 }
 
@@ -49,6 +51,8 @@ impl Overlay {
             slider_index,
             heading: Cell::default(),
             checkbox: Cell::default(),
+            not_catalysed: Cell::default(),
+            special_minimum: Cell::default(),
             track: Cell::default(),
         }));
         cx.notify();
@@ -59,6 +63,18 @@ impl Overlay {
         ((check.heading.get()? - check.checkbox.get()?).abs() <= px(1.))
             .then(|| check.track.get())
             .flatten()
+    }
+
+    pub(crate) fn not_catalysed_control_fits(&self) -> bool {
+        self.roll_layout_check
+            .as_ref()
+            .is_some_and(|check| check.not_catalysed.get().is_some())
+    }
+
+    pub(crate) fn special_minimum_control_fits(&self) -> bool {
+        self.roll_layout_check
+            .as_ref()
+            .is_some_and(|check| check.special_minimum.get().is_some())
     }
 
     pub(super) fn roll_slider(

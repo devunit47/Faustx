@@ -138,11 +138,12 @@ fn card_body(details: &ListingItemDetails, level: Option<u32>, locale: Locale, s
         .flex_shrink_0()
         .px_2()
         .children((!details.properties.is_empty()).then(|| {
-            section().children(details.properties.iter().map(|property| {
-                let mut line = ColoredLine::default();
-                line.property(property, false);
-                div().child(line.styled())
-            }))
+            section().children(
+                details
+                    .properties
+                    .iter()
+                    .map(|property| div().child(listing_property_line(property, locale).styled())),
+            )
         }))
         .children(level_and_requirements(level, &details.requirements, locale))
         .children(
@@ -160,6 +161,20 @@ fn card_body(details: &ListingItemDetails, level: Option<u32>, locale: Locale, s
                 .as_ref()
                 .map(|note| section().text_color(rgb(LABEL)).child(note.clone())),
         )
+}
+
+fn listing_property_line(property: &ListingProperty, locale: Locale) -> ColoredLine {
+    let mut line = ColoredLine::default();
+    if property.stored_experience().is_some()
+        && let Some(value) = property.values.first()
+    {
+        line.push(tr(locale, "蓄積経験値", "Stored Experience"), LABEL);
+        line.push(": ", LABEL);
+        line.value(value);
+    } else {
+        line.property(property, false);
+    }
+    line
 }
 
 fn section() -> Div {
@@ -390,11 +405,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hover_card_shows_exact_experience_with_a_localized_label() {
+        let property = ListingProperty {
+            values: vec![("123,456,789".into(), 0)],
+            type_id: Some(31),
+            ..ListingProperty::default()
+        };
+        assert_eq!(
+            listing_property_line(&property, Locale::Ja).text,
+            "蓄積経験値: 123,456,789"
+        );
+        assert_eq!(
+            listing_property_line(&property, Locale::En).text,
+            "Stored Experience: 123,456,789"
+        );
+    }
+
+    #[test]
     fn formats_indexed_property_values_with_their_own_colors() {
         let property = ListingProperty {
             name: "{1} と {0}".into(),
             values: vec![("+20%".into(), 1), ("37".into(), 0)],
             display_mode: 3,
+            type_id: None,
         };
         let mut line = ColoredLine::default();
         line.property(&property, false);

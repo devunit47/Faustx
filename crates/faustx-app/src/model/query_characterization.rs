@@ -72,7 +72,7 @@ fn rare_ring_cases(seed: &Catalog, cases: &mut Cases) -> ItemSelection {
         "poe1_rare_unchecked_en",
         json!({
             "mcp": {"text": RING, "game_hint": "poe1", "league": "Standard", "locale": "en",
-                "options": {"selected_stat_ids": []}},
+                "options": {"selected_stat_ids": [], "not_catalysed": true}},
             "output": output(&ring.query(), seed, Locale::En),
         }),
     );
@@ -106,7 +106,8 @@ fn rare_ring_cases(seed: &Catalog, cases: &mut Cases) -> ItemSelection {
                 "options": {
                     "match_base_type": false, "status": ring.options.status,
                     "min_item_level": 84,
-                    "min_quality": 20, "min_memory_strands": 3, "fractured": ring.options.fractured,
+                    "min_quality": 20, "not_catalysed": true, "min_memory_strands": 3,
+                    "fractured": ring.options.fractured,
                     "min_empty_prefixes": 1, "min_empty_suffixes": 2,
                     "equipment": ring.options.equipment, "price_currency": "divine",
                     "price_range": ring.options.price_range, "influences": ["elder"],

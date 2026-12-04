@@ -10,6 +10,7 @@ use crate::model::{
 mod browser;
 mod item_states;
 mod maps;
+mod special_items;
 mod viscera;
 
 const OLD_QUERY: &str =
@@ -250,6 +251,7 @@ fn legacy_query_ignores_removed_filter_and_defaults_optional_fields() -> serde_j
     assert_eq!(query.min_item_level, None);
     assert_eq!(query.min_gem_level, None);
     assert_eq!(query.min_quality, None);
+    assert!(!query.not_catalysed);
     let options: QueryOptions = serde_json::from_str("{}")?;
     assert_eq!(options, QueryOptions::default());
     let serialized = [
@@ -259,6 +261,7 @@ fn legacy_query_ignores_removed_filter_and_defaults_optional_fields() -> serde_j
     for value in serialized {
         assert!(value.get("min_gem_level").is_none());
         assert!(value.get("min_quality").is_none());
+        assert!(value.get("not_catalysed").is_none());
         assert!(value.get("price_range").is_none());
         assert!(value.get("min_empty_prefixes").is_none());
         assert!(value.get("min_empty_suffixes").is_none());
@@ -269,6 +272,39 @@ fn legacy_query_ignores_removed_filter_and_defaults_optional_fields() -> serde_j
         json!({"type_filters":{"filters":{"rarity":{"option":"rare"}}}})
     );
     Ok(())
+}
+
+#[test]
+fn not_catalysed_uses_poe1_quality_maximum_unless_a_minimum_is_set() {
+    let catalog = Catalog::default();
+    let text = "Item Class: Amulets\nRarity: Normal\nAmber Amulet";
+    let item = crate::parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+    let mut options = QueryOptions {
+        not_catalysed: true,
+        ..QueryOptions::default()
+    };
+    let query = build_trade_query(&item, &options);
+    let quality = |query: &TradeQuery| {
+        query.to_official_payload(&catalog)["query"]["filters"]["misc_filters"]["filters"]
+            ["quality"]
+            .clone()
+    };
+    assert_eq!(quality(&query), json!({"max": 0}));
+    let saved = crate::SavedAppraisal::restore(&query, "Amber Amulet", None, Some(&catalog));
+    assert_eq!(saved.unwrap().build_query(), query);
+
+    options.min_quality = Some(0);
+    assert_eq!(
+        quality(&build_trade_query(&item, &options)),
+        json!({"min": 0})
+    );
+
+    let mut poe2 = query;
+    poe2.game = GameVersion::Poe2;
+    let filters = &poe2.to_official_payload(&catalog)["query"]["filters"];
+    for group in ["misc_filters", "type_filters"] {
+        assert!(filters[group]["filters"].get("quality").is_none());
+    }
 }
 
 #[test]

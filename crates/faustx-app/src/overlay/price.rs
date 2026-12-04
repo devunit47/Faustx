@@ -16,7 +16,7 @@ mod search;
 
 use std::{rc::Rc, time::Duration};
 
-use faustx_core::{ItemRarity, Locale};
+use faustx_core::Locale;
 use faustx_win32::CopyMode;
 use gpui_kit::{
     Context, Div, Entity, ParentElement, Pixels, Point, SharedString, Styled,
@@ -42,7 +42,7 @@ pub(super) use search::ExternalConditions;
 impl Overlay {
     pub(super) fn price_panel(&self, model: &Model, palette: Palette, cx: &Context<Self>) -> Div {
         if let Some(selection) = &model.item
-            && selection.item.rarity == ItemRarity::Currency
+            && selection.uses_currency_panel()
         {
             return self.currency_panel(&selection.item, model, palette, cx);
         }
@@ -70,6 +70,7 @@ impl Overlay {
                         selection,
                         &self.bound_inputs,
                         model.locale,
+                        self.roll_layout_check.as_ref(),
                         cx,
                     ))
             }));

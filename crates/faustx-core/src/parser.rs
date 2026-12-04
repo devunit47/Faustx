@@ -10,6 +10,7 @@ use crate::equipment::EquipmentMetrics;
 use crate::model::{GameVersion, ItemFlags, ItemRarity, ParsedItem, PseudoStat};
 use crate::modifier::annotation_text;
 
+pub(crate) mod atzoatl;
 mod header;
 pub(crate) mod maps;
 mod sections;
@@ -27,6 +28,17 @@ use sections::parse_section;
 pub(super) struct ClipboardLine<'a> {
     pub(super) clean: &'a str,
     pub(super) original: &'a str,
+}
+
+fn clipboard_lines<'a>(clean: &'a str, original: &'a str) -> Vec<ClipboardLine<'a>> {
+    clean
+        .lines()
+        .zip(original.lines())
+        .map(|(line, original)| ClipboardLine {
+            clean: trim_line(line),
+            original: trim_line(original),
+        })
+        .collect()
 }
 
 fn without_zero_width_spaces(text: &str) -> Cow<'_, str> {
@@ -62,7 +74,7 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Parses a normal or advanced clipboard copy. A hint takes priority over text inference,
-/// except for the dedicated `PoE1` Viscera class.
+/// except for the dedicated `PoE1` Viscera class and supported `PoE1` special item names.
 ///
 /// # Errors
 /// Returns an error for missing headers/name or when the game cannot be inferred.
@@ -72,14 +84,7 @@ pub fn parse_item_text(
     game_hint: Option<GameVersion>,
 ) -> Result<ParsedItem, ParseError> {
     let clean = without_zero_width_spaces(text);
-    let sections = clean
-        .lines()
-        .zip(text.lines())
-        .map(|(line, original)| ClipboardLine {
-            clean: trim_line(line),
-            original: trim_line(original),
-        })
-        .collect::<Vec<_>>();
+    let sections = clipboard_lines(&clean, text);
     let mut sections =
         sections.split(|line| line.clean.len() >= 8 && line.clean.bytes().all(|ch| ch == b'-'));
     let header = sections.next().unwrap_or_default();
@@ -93,9 +98,10 @@ pub fn parse_item_text(
         viscera_grade,
     } = parse_header(header)?;
     let viscera = is_viscera_class(item_class);
+    let special_name = poe1_special_name(name).or_else(|| poe1_special_name(base_type));
     let poe1_map_class = category_for_class(GameVersion::Poe1, item_class) == Some("map")
         && category_for_class(GameVersion::Poe2, item_class) != Some("map.waystone");
-    let game = viscera
+    let game = (viscera || special_name.is_some())
         .then_some(GameVersion::Poe1)
         .or(game_hint)
         .or_else(|| detect_game_version_clean(&clean))
@@ -103,12 +109,16 @@ pub fn parse_item_text(
         .or_else(|| infer_game(catalog, locale, rarity, name, base_type))
         .ok_or(ParseError::AmbiguousGame)?;
     let class_category = category_for_class(game, item_class);
-    let map_blight = (game == GameVersion::Poe1 && poe1_map_class)
+    let map_blight = (game == GameVersion::Poe1 && poe1_map_class && special_name.is_none())
         .then(|| maps::blight_state(name, base_type, sections.clone().flatten()))
         .flatten();
     let area = map_blight.and_then(|_| maps::map_area(name, base_type, sections.clone().flatten()));
     let entry = if let Some(blight) = map_blight {
         maps::find_blighted_item(catalog, locale, blight, area.as_deref())
+    } else if let Some((english, _)) = special_name {
+        catalog
+            .items()
+            .find(|item| item.game == game && item.name.en == english)
     } else {
         find_item(catalog, game, locale, rarity, name, base_type)
             .filter(|item| !viscera || item.category.split('.').next() == Some("viscera"))
@@ -135,9 +145,11 @@ pub fn parse_item_text(
         item_identity: entry.map(|item| item.id.to_owned()),
         localized_name: entry.map(|item| item.name.to_owned()),
         localized_base_type: entry
-            .and_then(|item| item.base_type.map(faustx_data::TextRef::to_owned)),
+            .and_then(|item| item.base_type.map(faustx_data::TextRef::to_owned))
+            .or_else(|| special_name.map(|(en, ja)| faustx_data::LocalizedText::new(ja, en))),
         item_level: None,
         memory_strands: None,
+        stored_experience: None,
         quality: None,
         sockets: None,
         properties: BTreeMap::new(),
@@ -170,6 +182,16 @@ pub fn parse_item_text(
     finish_item(&mut item, catalog, affix_count);
     log_parsed_item(&item, class_category, &clean);
     Ok(item)
+}
+
+pub(crate) fn poe1_special_name(name: &str) -> Option<(&'static str, &'static str)> {
+    if atzoatl::chronicle_name(name) {
+        Some(("Chronicle of Atzoatl", "アッツォアトルの歴史書"))
+    } else if name.eq_ignore_ascii_case("Facetor's Lens") || name == "ファセターのレンズ" {
+        Some(("Facetor's Lens", "ファセターのレンズ"))
+    } else {
+        None
+    }
 }
 
 fn finish_item(item: &mut ParsedItem, catalog: &dyn CatalogView, affix_count: u32) {

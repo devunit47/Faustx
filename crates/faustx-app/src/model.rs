@@ -131,6 +131,7 @@ pub struct Model {
     currency_rates: CurrencyRates,
     jobs: Option<Jobs>,
     catalog_syncing: HashSet<GameVersion>,
+    catalog_miss_refreshed: HashSet<GameVersion>,
     clipboard_pending: Option<(String, Option<GameVersion>, bool)>,
     appraisal_requests: AppraisalRequests,
     last_trade_request_id: u64,
@@ -159,7 +160,10 @@ impl Model {
             log::warn!("custom theme load warnings={}", themes.warnings.len());
         }
         let mut workflow = WorkflowModel::default();
-        workflow.log_path = settings.client_log_path.clone().unwrap_or_default();
+        workflow.log_path = settings
+            .client_log_path(settings.game)
+            .unwrap_or_default()
+            .into();
         workflow.active_leagues = settings.active_leagues();
         let status = if jobs.is_some() {
             Message::new("ローカルデータを読み込み中…", "Loading local data…")
@@ -215,6 +219,7 @@ impl Model {
             currency_rates: CurrencyRates::default(),
             jobs,
             catalog_syncing: HashSet::new(),
+            catalog_miss_refreshed: HashSet::new(),
             clipboard_pending: None,
             appraisal_requests: AppraisalRequests::default(),
             last_trade_request_id: 0,

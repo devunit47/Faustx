@@ -155,11 +155,12 @@ impl ItemSelection {
     }
 
     pub fn set_bounds(&mut self, row: ModRow, bounds: ModBounds) -> bool {
-        if !(RangeFilter {
-            min: bounds.min,
-            max: bounds.max,
-        })
-        .is_valid()
+        if self.is_temple_room(row)
+            || !(RangeFilter {
+                min: bounds.min,
+                max: bounds.max,
+            })
+            .is_valid()
         {
             return false;
         }

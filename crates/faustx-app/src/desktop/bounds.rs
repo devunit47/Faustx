@@ -59,15 +59,37 @@ impl Desktop {
         cx: &App,
     ) -> Option<(Bounds<Pixels>, DisplayId)> {
         let bounds = remembered.and_then(SavedWindowBounds::bounds)?;
-        let mut displays = cx.displays();
         // Window coordinates on Windows are scaled for the window's display.
-        displays.sort_by_key(|display| Some(display.id()) != self.last_display[surface as usize]);
-        displays.into_iter().find_map(|display| {
-            let area = display.visible_bounds();
-            let fitted = fit_restored_bounds(bounds, preferred, area)?;
-            Some((fitted, display.id()))
-        })
+        restore_on_best_display(
+            bounds,
+            preferred,
+            cx.displays()
+                .into_iter()
+                .map(|display| (display.id(), display.visible_bounds())),
+            self.last_display[surface as usize],
+        )
     }
+}
+
+pub(super) fn restore_on_best_display(
+    saved: Bounds<Pixels>,
+    preferred: Size<Pixels>,
+    displays: impl IntoIterator<Item = (DisplayId, Bounds<Pixels>)>,
+    last_display: Option<DisplayId>,
+) -> Option<(Bounds<Pixels>, DisplayId)> {
+    let (id, work_area, _) = displays
+        .into_iter()
+        .filter_map(|(id, work_area)| {
+            let overlap = saved.intersect(&work_area).size;
+            let area = f64::from(f32::from(overlap.width)) * f64::from(f32::from(overlap.height));
+            (area > 0.).then_some((id, work_area, area))
+        })
+        .min_by(|(left_id, _, left), (right_id, _, right)| {
+            right.total_cmp(left).then_with(|| {
+                (Some(*right_id) == last_display).cmp(&(Some(*left_id) == last_display))
+            })
+        })?;
+    Some((fit_restored_bounds(saved, preferred, work_area)?, id))
 }
 
 pub(super) fn fit_restored_bounds(

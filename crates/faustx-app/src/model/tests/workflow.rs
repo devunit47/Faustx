@@ -361,7 +361,7 @@ fn restored_settings_keep_both_leagues_and_start_monitors_off() -> std::io::Resu
     model.update_leagues(GameVersion::Poe2, ["League Two".into()]);
     model.select_league("League Two".into());
     model.locale = Locale::En;
-    model.workflow.log_path = "fixtures/Client.txt".into();
+    model.set_client_log_path("fixtures/Client.txt");
     model.workflow.monitoring_log = true;
     model.workflow.periodic = true;
     model.select_theme("tokyo-night");
@@ -383,6 +383,57 @@ fn restored_settings_keep_both_leagues_and_start_monitors_off() -> std::io::Resu
         ["League One", "New League", "Standard"]
     );
     Ok(())
+}
+
+#[test]
+fn monitor_keeps_its_path_across_game_switch_and_restores_the_selected_game_on_stop() {
+    let (mut model, jobs) = ready_model();
+    let first = r"C:\Games\Path of Exile\logs\Client.txt";
+    let second = r"C:\Games\Path of Exile 2\logs\Client.txt";
+    model.set_client_log_path(first);
+    model.set_client_log_path(second);
+    assert_eq!(
+        model.settings.client_log_path(GameVersion::Poe1),
+        Some(first)
+    );
+    assert_eq!(
+        model.settings.client_log_path(GameVersion::Poe2),
+        Some(second)
+    );
+    model.switch_game(GameVersion::Poe2);
+    assert_eq!(model.workflow.log_path, second);
+    model.switch_game(GameVersion::Poe1);
+    assert_eq!(model.workflow.log_path, first);
+
+    model.monitor_log(second);
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::Workflow(WorkflowJob::MonitorLog(Some(path))))
+            if path == std::path::Path::new(second)
+    ));
+    model.switch_game(GameVersion::Poe2);
+    model.switch_game(GameVersion::Poe1);
+    assert!(model.workflow.log_path_locked());
+    assert_eq!(model.workflow.log_path, second);
+    model.receive(Event::Complete(Ok(Output::Workflow(
+        WorkflowUpdate::MonitoringLog(true),
+    ))));
+    model.switch_game(GameVersion::Poe2);
+    model.switch_game(GameVersion::Poe1);
+    model.set_client_log_path("other/Client.txt");
+    assert_eq!(model.workflow.log_path, second);
+    assert_eq!(model.workflow.log_game, Some(GameVersion::Poe2));
+
+    model.monitor_log("");
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::Workflow(WorkflowJob::MonitorLog(None)))
+    ));
+    model.receive(Event::Complete(Ok(Output::Workflow(
+        WorkflowUpdate::MonitoringLog(false),
+    ))));
+    assert!(!model.workflow.log_path_locked());
+    assert_eq!(model.workflow.log_path, first);
 }
 
 #[test]

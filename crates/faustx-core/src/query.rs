@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::appraisal::AppraisalConditions;
 use crate::model::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, Influence, ItemRarity, Locale, MapFilters,
-    ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeRarity, TradeStatus, VisceraGrade,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, ItemRarity, Locale,
+    MapFilters, ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeRarity, TradeStatus,
+    VisceraGrade,
 };
 
 mod browser;
@@ -36,7 +37,11 @@ pub struct QueryOptions {
     pub min_gem_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_quality: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_catalysed: bool,
     pub min_memory_strands: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_stored_experience: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_empty_prefixes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,7 +74,9 @@ impl Default for QueryOptions {
             min_item_level: None,
             min_gem_level: None,
             min_quality: None,
+            not_catalysed: false,
             min_memory_strands: None,
+            min_stored_experience: None,
             min_empty_prefixes: None,
             min_empty_suffixes: None,
             equipment: EquipmentFilters::default(),
@@ -101,6 +108,14 @@ pub(crate) fn build_item_query(
         && item.item_identity.is_none()
         && item.map_blight.is_none();
     let viscera = item.is_viscera();
+    let chronicle = item.is_atzoatl_chronicle();
+    let special_base = (exact && item.game == GameVersion::Poe1 && item.item_identity.is_none())
+        .then(|| {
+            crate::parser::poe1_special_name(&item.name)
+                .or_else(|| crate::parser::poe1_special_name(&item.base_type))
+                .map(|(english, _)| english)
+        })
+        .flatten();
     let unidentified_base = item.has_tiered_unidentified_base();
     let base_type = (exact && unidentified_base)
         .then(|| {
@@ -110,6 +125,7 @@ pub(crate) fn build_item_query(
         })
         .flatten()
         .filter(|base| !base.is_empty())
+        .or(special_base)
         .or_else(|| {
             ((english || (exact && viscera && item.item_identity.is_none()))
                 && !item.base_type.is_empty()
@@ -123,7 +139,7 @@ pub(crate) fn build_item_query(
         item_identity: item.item_identity.clone().filter(|_| exact),
         category: item.category.clone(),
         rarity: match item.rarity {
-            _ if viscera => None,
+            _ if viscera || chronicle => None,
             ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare => {
                 Some(TradeRarity::NonUnique)
             }
@@ -138,7 +154,9 @@ pub(crate) fn build_item_query(
         min_item_level: options.min_item_level,
         min_gem_level: options.min_gem_level,
         min_quality: options.min_quality,
+        not_catalysed: options.not_catalysed && item.can_filter_not_catalysed(),
         min_memory_strands: options.min_memory_strands,
+        min_stored_experience: options.min_stored_experience,
         min_empty_prefixes: options.min_empty_prefixes,
         min_empty_suffixes: options.min_empty_suffixes,
         equipment: options.equipment.clone(),

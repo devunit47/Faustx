@@ -1,4 +1,4 @@
-use faustx_core::{GameVersion, ItemRarity, ParsedItem, parse_item_text};
+use faustx_core::{GameVersion, ItemRarity, Locale, ParsedItem, parse_item_text};
 use faustx_data::CatalogView;
 
 use super::{ItemSelection, Message, MinimumFilter, Model, PendingResult};
@@ -185,6 +185,14 @@ impl Model {
         match parse_item_text(&text, catalog, Some(game)) {
             Ok(item) => {
                 self.switch_game(item.game);
+                let game = item.game;
+                let catalog_miss = item.source_locale == Locale::Ja
+                    && item.item_identity.is_none()
+                    && item
+                        .category
+                        .as_deref()
+                        .and_then(|category| category.split('.').next())
+                        != Some("viscera");
                 self.set_item(Some(item));
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");
@@ -193,7 +201,7 @@ impl Model {
                     let item = &selection.item;
                     item.is_unidentified_unique()
                         || match item.rarity {
-                            ItemRarity::Currency => {
+                            ItemRarity::Currency if selection.uses_currency_panel() => {
                                 !automatic || self.settings.auto_search_on_hotkey
                             }
                             ItemRarity::Unique | ItemRarity::DivinationCard | ItemRarity::Gem => {
@@ -203,6 +211,13 @@ impl Model {
                         }
                 });
                 self.run_pending_appraisal();
+                if catalog_miss
+                    && self.can_sync_catalog(game)
+                    && !self.trade_rate_limited()
+                    && self.catalog_miss_refreshed.insert(game)
+                {
+                    self.sync_catalog(game);
+                }
                 self.ensure_major_currency_rate();
                 ClipboardLoad::New
             }

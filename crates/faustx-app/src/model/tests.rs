@@ -8,6 +8,7 @@ mod prices;
 mod properties;
 mod rolls;
 mod saved;
+mod special_items;
 mod workflow;
 
 use std::{

@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    model::{ModBounds, ModRow, Model},
+    model::{MinimumFilter, ModBounds, ModRow, Model},
     overlay::Overlay,
     settings::{PriceWindowHeight, PriceWindowSizePreset},
     worker::{Event, Job, Output, Search},
@@ -68,6 +68,7 @@ pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp
             })
         });
     let roll_ok = verify_roll_slider(desktop, cx).await;
+    let special_minimums_ok = verify_special_minimums(desktop, cx).await;
     let listing_hover_ok = verify_listing_hover_presets(desktop, cx).await;
     let pin_ok = verify_price_watch(desktop, native, cx).await;
     cx.background_executor()
@@ -85,9 +86,87 @@ pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp
         && pin_ok
         && inputs_ok
         && roll_ok
+        && special_minimums_ok
         && listing_hover_ok
         && destroyed
         && main_preserved
+}
+
+async fn verify_special_minimums(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    use faustx_core::Locale::{En, Ja};
+
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let font_size = cx.update(|cx| desktop.model.read(cx).settings.font_size);
+    let mut passed = true;
+    for (locale, chronicle, lens) in [
+        (
+            Ja,
+            "レアリティ: カレンシー\nアッツォアトルの年代記\n--------\nエリアレベル: 84",
+            "レアリティ: カレンシー\nファセターのレンズ\n--------\n蓄積経験値: 123,456,789",
+        ),
+        (
+            En,
+            "Rarity: Currency\nChronicle of Atzoatl\n--------\nArea Level: 84",
+            "Rarity: Currency\nFacetor's Lens\n--------\nStored Experience: 123,456,789",
+        ),
+    ] {
+        for (text, filter, initial, edited) in [
+            (chronicle, MinimumFilter::AreaLevel, "84", "83"),
+            (lens, MinimumFilter::StoredExperience, "123", "125"),
+        ] {
+            open.view.update(cx, |view, cx| {
+                view.start_roll_layout_check(0, cx);
+                view.update_model(cx, |model| {
+                    model.locale = locale;
+                    model.select_font_size(Some(crate::theme::MAX_FONT_SIZE));
+                    model.settings.price_window_size = Some(PriceWindowSizePreset::Compact);
+                    model.settings.price_window_height = PriceWindowHeight::Standard;
+                    model.load_manual_clipboard(Ok(Some(text.to_owned())));
+                });
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let (fitted, edited_input) = open
+                .window
+                .update(cx, |_, window, cx| {
+                    open.view.update(cx, |view, cx| {
+                        (
+                            view.special_minimum_control_fits(),
+                            view.self_test_edit_special_minimum(
+                                filter, initial, edited, window, cx,
+                            ),
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            let changed = cx.update(|cx| {
+                desktop.model.read(cx).item.as_ref().is_some_and(|item| {
+                    let query = item.query();
+                    match filter {
+                        MinimumFilter::AreaLevel => query.map_filters.min_area_level == Some(83),
+                        MinimumFilter::StoredExperience => {
+                            query.min_stored_experience == Some(125_000_000)
+                        }
+                        _ => false,
+                    }
+                })
+            });
+            println!(
+                "price Compact {filter:?} minimum at 24px ({locale:?}): fits {fitted}, input {edited_input}, query {changed}"
+            );
+            passed &= fitted && edited_input && changed;
+        }
+    }
+    open.view.update(cx, |view, cx| {
+        view.update_model(cx, |model| {
+            model.locale = Ja;
+            model.select_font_size(font_size);
+        });
+    });
+    passed
 }
 
 async fn verify_roll_slider(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
@@ -119,6 +198,7 @@ async fn verify_roll_slider(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
         return false;
     };
     let mut layouts_ok = true;
+    let catalyst_fits = verify_compact_catalyst_control(desktop, open, index, cx).await;
     for preset in PriceWindowSizePreset::ALL {
         for height in PriceWindowHeight::ALL {
             open.view
@@ -141,7 +221,41 @@ async fn verify_roll_slider(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
     println!(
         "Highwayman roll slider and unclipped heading/checkbox at all presets: {layouts_ok}, pointer and min input sync: {interactions_ok}"
     );
-    layouts_ok && interactions_ok
+    catalyst_fits && layouts_ok && interactions_ok
+}
+
+async fn verify_compact_catalyst_control(
+    desktop: &Desktop,
+    open: &OpenOverlay,
+    index: usize,
+    cx: &mut AsyncApp,
+) -> bool {
+    let font_size = cx.update(|cx| desktop.model.read(cx).settings.font_size);
+    let mut fits = true;
+    for locale in [faustx_data::Locale::Ja, faustx_data::Locale::En] {
+        open.view.update(cx, |view, cx| {
+            view.start_roll_layout_check(index, cx);
+            view.update_model(cx, |model| {
+                model.locale = locale;
+                model.select_font_size(Some(crate::theme::MAX_FONT_SIZE));
+                model.settings.price_window_size = Some(PriceWindowSizePreset::Compact);
+                model.settings.price_window_height = PriceWindowHeight::Standard;
+            });
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        let fits_locale = cx.update(|cx| open.view.read(cx).not_catalysed_control_fits());
+        println!("price Compact Not Catalysed checkbox at 24px ({locale:?}): {fits_locale}");
+        fits &= fits_locale;
+    }
+    open.view.update(cx, |view, cx| {
+        view.update_model(cx, |model| {
+            model.locale = faustx_data::Locale::Ja;
+            model.select_font_size(font_size);
+        });
+    });
+    fits
 }
 
 async fn verify_listing_hover_presets(desktop: &Desktop, cx: &mut AsyncApp) -> bool {

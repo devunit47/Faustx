@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn poe1_new_currency_fallbacks_fill_untranslated_static_data_and_keep_official_names()
+-> serde_json::Result<()> {
+    let en: Response<StaticEntry> = serde_json::from_str(
+        r#"{"result":[{"id":"Currency","entries":[
+            {"id":"primordial-exalted-orb","text":"Primordial Exalted Orb"},
+            {"id":"originators-exalted-orb","text":"Originator's Exalted Orb"}
+        ]}]}"#,
+    )?;
+    let ja: Response<StaticEntry> = serde_json::from_str(
+        r#"{"result":[{"id":"Currency","entries":[
+            {"id":"primordial-exalted-orb","text":""},
+            {"id":"originators-exalted-orb","text":"Originator's Exalted Orb"}
+        ]}]}"#,
+    )?;
+    let poe1 = import_currencies(GameVersion::Poe1, &en, &ja);
+    assert_eq!(poe1[0].name.ja, "原初の高貴なオーブ");
+    assert_eq!(poe1[1].name.ja, "オリジネーターの高貴なオーブ");
+    let names = static_translations(GameVersion::Poe1, &en, &ja);
+    for entry in &poe1 {
+        assert_eq!(
+            names.get(entry.name.en.as_str()),
+            Some(&Some(entry.name.ja.as_str()))
+        );
+    }
+
+    let poe2 = import_currencies(GameVersion::Poe2, &en, &ja);
+    assert!(poe2[0].name.ja.is_empty());
+    assert_eq!(poe2[1].name.ja, poe2[1].name.en);
+    assert_eq!(static_translations(GameVersion::Poe2, &en, &ja).len(), 1);
+
+    let official: Response<StaticEntry> = serde_json::from_str(
+        r#"{"result":[{"id":"Currency","entries":[
+            {"id":"primordial-exalted-orb","text":"公式の原初オーブ"},
+            {"id":"originators-exalted-orb","text":"公式の創始者オーブ"}
+        ]}]}"#,
+    )?;
+    let imported = import_currencies(GameVersion::Poe1, &en, &official);
+    assert_eq!(imported[0].name.ja, "公式の原初オーブ");
+    assert_eq!(imported[1].name.ja, "公式の創始者オーブ");
+    let names = static_translations(GameVersion::Poe1, &en, &official);
+    for entry in &imported {
+        assert_eq!(
+            names.get(entry.name.en.as_str()),
+            Some(&Some(entry.name.ja.as_str()))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn imports_currency_icon_and_accepts_catalogs_without_it() -> serde_json::Result<()> {
     let static_data: Response<StaticEntry> = serde_json::from_str(
         r#"{"result":[{"id":"Currency","entries":[{"id":"alchemy","text":"Orb of Alchemy","image":"/gen/image/token/Alchemy.png"}]}]}"#,

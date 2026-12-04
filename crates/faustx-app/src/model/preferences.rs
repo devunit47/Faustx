@@ -18,6 +18,9 @@ impl Model {
     }
 
     pub fn persist_settings(&mut self) {
+        if self.settings.game != self.market.game {
+            self.settings.remember_legacy_client_log_path();
+        }
         self.settings.game = self.market.game;
         self.settings.locale = self.locale;
         if self.settings.league(self.market.game) != self.market.league {
@@ -36,8 +39,6 @@ impl Model {
                 drop(jobs.send(Job::ActiveLeagues(leagues)));
             }
         }
-        self.settings.client_log_path =
-            (!self.workflow.log_path.is_empty()).then(|| self.workflow.log_path.clone());
         self.save_settings();
         self.run_pending_watched_rates();
     }

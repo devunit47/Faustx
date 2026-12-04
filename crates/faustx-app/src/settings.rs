@@ -47,6 +47,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub watched_currency_rates: BTreeMap<String, Vec<WatchedCurrencyRate>>,
     pub client_log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub client_log_paths: BTreeMap<String, String>,
     #[serde(default)]
     pub hotkey: Option<String>,
     #[serde(default)]
@@ -120,6 +122,7 @@ impl Default for Settings {
             catalog_synced_at: BTreeMap::new(),
             watched_currency_rates: BTreeMap::new(),
             client_log_path: None,
+            client_log_paths: BTreeMap::new(),
             hotkey: None,
             unpinned_hotkey: None,
             main_window_hotkey: None,
@@ -163,6 +166,44 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn client_log_path(&self, game: GameVersion) -> Option<&str> {
+        self.client_log_paths
+            .get(game_key(game))
+            .map(String::as_str)
+            .or_else(|| {
+                let path = self.client_log_path.as_deref()?;
+                game_for_log(Path::new(path))
+                    .is_none_or(|detected| detected == game)
+                    .then_some(path)
+            })
+    }
+
+    pub fn set_client_log_path(&mut self, game: GameVersion, path: &str) {
+        self.remember_legacy_client_log_path();
+        let target = game_for_log(Path::new(path)).unwrap_or(game);
+        let key = game_key(target);
+        if path.is_empty() {
+            self.client_log_paths.remove(key);
+            self.client_log_path = None;
+        } else {
+            self.client_log_paths.insert(key.into(), path.into());
+            self.client_log_path = Some(path.into());
+        }
+    }
+
+    pub(crate) fn remember_legacy_client_log_path(&mut self) {
+        if self.client_log_paths.is_empty()
+            && let Some(path) = self
+                .client_log_path
+                .as_ref()
+                .filter(|path| !path.is_empty())
+        {
+            let game = game_for_log(Path::new(path)).unwrap_or(self.game);
+            self.client_log_paths
+                .insert(game_key(game).into(), path.clone());
+        }
+    }
+
     pub fn initial_price_pin(&self, hotkey_pinned: Option<bool>) -> bool {
         hotkey_pinned.unwrap_or(!self.auto_hide_on_blur)
     }
@@ -392,4 +433,17 @@ pub fn game_key(game: GameVersion) -> &'static str {
         GameVersion::Poe1 => "poe1",
         GameVersion::Poe2 => "poe2",
     }
+}
+
+pub(crate) fn game_for_log(path: &Path) -> Option<GameVersion> {
+    path.ancestors().skip(1).find_map(|parent| {
+        let directory = parent.file_name()?.to_str()?;
+        if directory.eq_ignore_ascii_case("Path of Exile 2") {
+            Some(GameVersion::Poe2)
+        } else if directory.eq_ignore_ascii_case("Path of Exile") {
+            Some(GameVersion::Poe1)
+        } else {
+            None
+        }
+    })
 }

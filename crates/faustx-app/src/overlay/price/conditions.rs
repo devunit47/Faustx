@@ -44,7 +44,7 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
-        let total = selection.rows().count();
+        let total = selection.candidate_filter_count();
         let mut section = section_card(palette).child(condition_toolbar(
             selection,
             self.roll_layout_check.as_ref(),
@@ -202,7 +202,9 @@ impl Overlay {
                     .min_w_0()
                     .children(self.roll_slider(selection, row, locale, cx)),
             )
-            .child(self.mod_bounds_controls(row, matched, locale))
+            .when(!selection.is_temple_room(row), |line| {
+                line.child(self.mod_bounds_controls(row, matched, locale))
+            })
     }
 
     fn mod_bounds_controls(&self, row: ModRow, matched: bool, locale: Locale) -> Div {
@@ -256,6 +258,11 @@ fn mod_kind(
             tr(locale, "ルーン", "Rune"),
             tr(locale, "ルーン", "Rune"),
             colors.rune,
+        ),
+        (StatKind::Pseudo, _) if modifier.temple_room_priority().is_some() => (
+            tr(locale, "部屋", "Room"),
+            tr(locale, "アッツォアトルの部屋", "Temple room"),
+            colors.pseudo,
         ),
         (_, Some(AffixKind::Prefix)) => {
             ("P", tr(locale, "プレフィックス", "Prefix"), colors.prefix)
@@ -322,6 +329,7 @@ fn hidden_reason_text(reason: HiddenModReason, locale: Locale) -> &'static str {
             tr(locale, "装備性能に反映済み", "In equipment stats")
         }
         HiddenModReason::RedundantMetric => tr(locale, "合計 DPS と同じ", "Same as Total DPS"),
+        HiddenModReason::TempleRoom => tr(locale, "低優先の部屋", "Low-priority room"),
     }
 }
 
@@ -395,7 +403,7 @@ fn condition_toolbar(
                 .children(layout_check.map(|check| check.probe(|check| &check.heading))),
         )
         .child(pill_badge(
-            format!("{active} / {}", selection.rows().count()),
+            format!("{active} / {}", selection.candidate_filter_count()),
             palette.highlight,
             palette,
         ))

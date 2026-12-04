@@ -316,6 +316,112 @@ fn gem_and_equipment_quality_minimums_start_with_expected_selection() {
 }
 
 #[test]
+fn poe1_accessories_without_quality_default_to_not_catalysed() {
+    let catalog = Catalog::default();
+    for (en, ja) in [
+        ("Rings", "指輪"),
+        ("Amulets", "アミュレット"),
+        ("Belts", "ベルト"),
+        ("Wands", "ワンド"),
+    ] {
+        for (text, quality_label) in [
+            (
+                format!("Item Class: {en}\nRarity: Rare\nStorm Coil\nBase"),
+                "Quality (Attribute Modifiers)",
+            ),
+            (
+                format!("アイテムクラス: {ja}\nレアリティ: ユニーク\n嵐の輪\nベース"),
+                "品質（能力値モッド）",
+            ),
+        ] {
+            for game in [GameVersion::Poe1, GameVersion::Poe2] {
+                for quality in [None, Some(0), Some(20)] {
+                    let text = quality.map_or_else(
+                        || text.clone(),
+                        |value| format!("{text}\n--------\n{quality_label}: +{value}%"),
+                    );
+                    let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+                    assert_eq!(item.quality, quality, "{text}");
+                    let expected = game == GameVersion::Poe1 && quality.is_none() && en != "Wands";
+                    let selection = ItemSelection::new(item, None);
+                    assert_eq!(selection.options.not_catalysed, expected, "{text}");
+                    let payload = selection.query().to_official_payload(&catalog);
+                    let filters = &payload["query"]["filters"];
+                    assert_eq!(
+                        filters["misc_filters"]["filters"].get("quality"),
+                        expected.then(|| serde_json::json!({"max": 0})).as_ref(),
+                        "{text}"
+                    );
+                    assert!(filters["type_filters"]["filters"].get("quality").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn not_catalysed_toggle_researches_and_saves_and_old_appraisals_restore_off() {
+    use faustx_core::SavedAppraisal;
+    use serde_json::{json, to_value};
+
+    let (mut model, jobs) = ready_model();
+    assert_eq!(
+        model.parse_clipboard(ITEM.into(), Some(GameVersion::Poe1), false),
+        ClipboardLoad::New
+    );
+    let initial = model.item.as_ref().unwrap().snapshot();
+    let mut saved = to_value(&initial).unwrap();
+    assert_eq!(saved["options"]["not_catalysed"], true);
+    let restored =
+        ItemSelection::from_snapshot(serde_json::from_value(saved.clone()).unwrap(), None);
+    assert!(restored.query().not_catalysed);
+    saved["options"]
+        .as_object_mut()
+        .unwrap()
+        .remove("not_catalysed");
+    let legacy: SavedAppraisal = serde_json::from_value(saved).unwrap();
+    assert!(
+        !ItemSelection::from_snapshot(legacy, None)
+            .query()
+            .not_catalysed
+    );
+
+    model.update_trade_filters(|item| item.options.not_catalysed = false);
+    assert!(model.can_hover_search(false, false));
+    model.search_prices();
+    let Job::Prices(search, _, _) = jobs.try_recv().unwrap() else {
+        unreachable!("expected a price search");
+    };
+    assert!(!search.query.not_catalysed);
+    let payload = search.query.to_official_payload(&Catalog::default());
+    assert!(
+        payload["query"]["filters"]["misc_filters"]["filters"]
+            .get("quality")
+            .is_none()
+    );
+    assert!(
+        to_value(&search.query)
+            .unwrap()
+            .get("not_catalysed")
+            .is_none()
+    );
+    model.receive(crate::worker::Event::Complete(Err(
+        crate::worker::JobError::Detail("fixture".into()),
+    )));
+
+    model.update_trade_filters(|item| item.options.not_catalysed = true);
+    model.save_prices();
+    let Job::Saved(crate::worker::SavedAction::Add(search, _)) = jobs.try_recv().unwrap() else {
+        unreachable!("expected a save job");
+    };
+    assert!(search.query.not_catalysed);
+    assert_eq!(
+        to_value(search.appraisal).unwrap()["options"]["not_catalysed"],
+        json!(true)
+    );
+}
+
+#[test]
 fn socket_minimum_edits_apply() {
     let catalog = Catalog::builtin_seed();
     for (game, property, cases) in [
@@ -349,6 +455,8 @@ fn socket_minimum_edits_apply() {
                     | MinimumFilter::MemoryStrands
                     | MinimumFilter::EmptyPrefixes
                     | MinimumFilter::UnidentifiedTier
+                    | MinimumFilter::AreaLevel
+                    | MinimumFilter::StoredExperience
                     | MinimumFilter::EmptySuffixes => unreachable!(),
                 }
             };
@@ -380,11 +488,8 @@ fn equipment_bounds_are_retained_when_deselected() {
     selection.select_key_mods(Some(&catalog));
     let total = ModRow::Equipment(0);
     let physical = ModRow::Equipment(1);
-    assert_eq!(
-        selection.hidden_reason(physical),
-        Some(HiddenModReason::RedundantMetric)
-    );
-    assert!(!selection.is_row_visible(physical));
+    assert_eq!(selection.hidden_reason(physical), None);
+    assert!(selection.is_row_visible(physical));
     assert_eq!(
         selection.hidden_reason(ModRow::Modifier(0)),
         Some(HiddenModReason::ReflectedInEquipment)
@@ -401,7 +506,7 @@ fn equipment_bounds_are_retained_when_deselected() {
     let query = selection.query();
     assert_eq!(query.equipment.dps.min, Some(270.0));
     assert_eq!(query.equipment.aps.min, Some(1.8));
-    assert!(query.equipment.pdps.is_empty());
+    assert_eq!(query.equipment.pdps.min, Some(270.0));
     selection.set_all_filters(false);
     assert!(!selection.row_selected(total));
     assert!(!selection.edit_bounds(total, "310", "300"));
@@ -412,14 +517,50 @@ fn equipment_bounds_are_retained_when_deselected() {
         max: Some(340.0),
     };
     assert_eq!(selection.query().equipment.dps, bounds);
-    selection.show_hidden_mods = true;
     selection.set_row_selected(physical, true);
-    selection.show_hidden_mods = false;
-    assert!(selection.is_row_visible(physical));
     selection.set_row_selected(total, false);
     assert!(selection.query().equipment.dps.is_empty());
     selection.set_row_selected(total, true);
     assert_eq!(selection.query().equipment.dps, bounds);
+}
+
+#[test]
+fn physical_wands_show_both_dps_rows_but_only_auto_select_total() {
+    use faustx_core::{Locale, SavedEquipmentMetric};
+
+    let catalog = Catalog::default();
+    for (locale, text, label) in [
+        (
+            Locale::En,
+            "Item Class: Wands\nRarity: Rare\nStorm Needle\nWand\n--------\nPhysical Damage: 100-200\nAttacks per Second: 2",
+            "Physical DPS",
+        ),
+        (
+            Locale::Ja,
+            "アイテムクラス: ワンド\nレアリティ: レア\n嵐の針\nワンド\n--------\n物理ダメージ: 100-200\n秒間アタック回数: 2",
+            "物理 DPS",
+        ),
+    ] {
+        let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(item.category.as_deref(), Some("weapon.wand"));
+        let mut selection = ItemSelection::new(item, None);
+        selection.select_key_mods(None);
+        let (index, physical) = selection
+            .equipment
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.metric == SavedEquipmentMetric::Pdps)
+            .unwrap();
+        let row = ModRow::Equipment(index);
+        assert_eq!(physical.label(locale), label);
+        assert_eq!(physical.hidden, None);
+        assert!(selection.is_row_visible(row));
+        let query = selection.query();
+        assert_eq!(query.equipment.dps.min, Some(270.0));
+        assert!(query.equipment.pdps.is_empty());
+        selection.set_row_selected(row, true);
+        assert_eq!(selection.query().equipment.pdps.min, Some(270.0));
+    }
 }
 
 #[test]

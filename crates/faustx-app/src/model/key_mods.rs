@@ -7,7 +7,7 @@ use super::{ItemSelection, ModBounds, ModRow};
 
 impl ItemSelection {
     pub(super) fn select_key_mods(&mut self, catalog: Option<&dyn CatalogView>) {
-        if self.item.is_viscera() {
+        if self.item.is_viscera() || self.item.is_atzoatl_chronicle() {
             return;
         }
         let category = self.item.category.as_deref().unwrap_or_default();

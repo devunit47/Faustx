@@ -73,22 +73,17 @@ pub(super) fn equipment_rows_with(
         }
     };
     let no_damage = |dps: Option<f64>| dps.is_none_or(|value| value <= 0.0);
-    let show_split_dps = |other_dps| {
-        metrics.total_dps.is_none() || !no_damage(metrics.chaos_dps) || !no_damage(other_dps)
-    };
+    let show_elemental_dps = metrics.total_dps.is_none()
+        || !no_damage(metrics.chaos_dps)
+        || !no_damage(metrics.physical_dps);
     let manual = Some(0);
     add(Metric::Dps, true, ("合計 DPS", "Total DPS"), Some(140));
-    add(
-        Metric::Pdps,
-        true,
-        ("物理 DPS", "Physical DPS"),
-        show_split_dps(metrics.elemental_dps).then_some(139),
-    );
+    add(Metric::Pdps, true, ("物理 DPS", "Physical DPS"), Some(139));
     add(
         Metric::Edps,
         true,
         ("元素 DPS", "Elemental DPS"),
-        show_split_dps(metrics.physical_dps).then_some(0),
+        show_elemental_dps.then_some(0),
     );
     add(
         Metric::Aps,

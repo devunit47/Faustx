@@ -70,6 +70,7 @@ impl Overlay {
     pub(super) fn whisper_monitor(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let active = model.workflow.monitoring_log;
+        let path_locked = model.workflow.log_path_locked();
         let palette = active_palette(model);
         let path = Field::ClientLogPath;
         let label = tr(locale, "Client.txt ファイルパス", "Client.txt file path");
@@ -112,7 +113,7 @@ impl Overlay {
                     .child(actions),
             )
         } else {
-            let chips = self.client_log_chips(active, locale, cx);
+            let chips = self.client_log_chips(path_locked, locale, cx);
             card = card.child(
                 section_header(palette)
                     .child(heading(tr(
@@ -132,7 +133,7 @@ impl Overlay {
                                 Input::new(self.input(path))
                                     .small()
                                     .aria_label(label)
-                                    .disabled(active),
+                                    .disabled(path_locked),
                             ),
                         )
                         .child(self.browse_client_log_button(model, cx))
@@ -156,15 +157,16 @@ impl Overlay {
         Button::new("browse-client-log")
             .small()
             .label(tr(model.locale, "参照", "Browse"))
-            .disabled(model.workflow.monitoring_log || self.browsing_client_log)
+            .disabled(model.workflow.log_path_locked() || self.browsing_client_log)
             .on_click(cx.listener(|overlay, _, window, cx| {
-                if overlay.browsing_client_log || overlay.model.read(cx).workflow.monitoring_log {
+                let model = overlay.model.read(cx);
+                if overlay.browsing_client_log || model.workflow.log_path_locked() {
                     return;
                 }
+                let (locale, game) = (model.locale, model.market.game);
                 overlay.focus_overlay(window, cx);
                 overlay.browsing_client_log = true;
                 cx.notify();
-                let locale = overlay.model.read(cx).locale;
                 let selection = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
                     directories: false,
@@ -173,16 +175,16 @@ impl Overlay {
                 });
                 cx.spawn_in(window, async move |overlay, cx| {
                     let result = selection.await;
-                    drop(overlay.update_in(cx, |overlay, window, cx| {
+                    drop(overlay.update_in(cx, |overlay, _, cx| {
                         overlay.browsing_client_log = false;
-                        let monitoring = overlay.model.read(cx).workflow.monitoring_log;
-                        match client_log_selection(result, monitoring) {
+                        let model = overlay.model.read(cx);
+                        let selection_obsolete =
+                            model.workflow.log_path_locked() || model.market.game != game;
+                        match client_log_selection(result, selection_obsolete) {
                             Ok(Some(path)) => {
-                                let value = SharedString::from(path.to_string_lossy().into_owned());
-                                overlay.input(Field::ClientLogPath).update(cx, |state, cx| {
-                                    state.set_value(value, window, cx);
+                                overlay.update_model(cx, |model| {
+                                    model.set_client_log_path(&path.to_string_lossy());
                                 });
-                                overlay.update_model(cx, |model| model.workflow.log_error = None);
                             }
                             Err(message) => overlay.update_model(cx, |model| {
                                 model.workflow.log_error = Some(message);
@@ -254,7 +256,12 @@ impl Overlay {
         }
     }
 
-    fn client_log_chips(&self, active: bool, locale: Locale, cx: &Context<Self>) -> Option<Div> {
+    fn client_log_chips(
+        &self,
+        path_locked: bool,
+        locale: Locale,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         self.client_log_candidates
             .as_ref()
             .filter(|paths| !paths.is_empty())
@@ -273,12 +280,12 @@ impl Overlay {
                             .ghost()
                             .label(format!("{} · {source}", game_label(candidate.game)))
                             .tooltip(path.clone())
-                            .disabled(active)
+                            .disabled(path_locked)
                             .highlight_selected(self.value(Field::ClientLogPath) == path.as_ref())
                             .on_click(cx.listener(move |overlay, _, window, cx| {
                                 overlay.focus_overlay(window, cx);
-                                overlay.input(Field::ClientLogPath).update(cx, |state, cx| {
-                                    state.set_value(path.clone(), window, cx);
+                                overlay.update_model(cx, |model| {
+                                    model.set_client_log_path(&path);
                                 });
                             }))
                     }),
@@ -327,10 +334,13 @@ pub(super) fn client_log_setup_hint(locale: Locale, has_candidates: bool) -> &'s
 
 pub(super) fn client_log_selection(
     result: Result<gpui_kit::Result<Option<Vec<PathBuf>>>, Canceled>,
-    monitoring: bool,
+    selection_obsolete: bool,
 ) -> Result<Option<PathBuf>, Message> {
+    if selection_obsolete {
+        return Ok(None);
+    }
     match result {
-        Ok(Ok(Some(paths))) if !monitoring => Ok(paths.into_iter().next()),
+        Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
         Ok(Err(error)) => Err(Message::new(
             format!("ファイル選択ダイアログを開けませんでした · {error}"),
             format!("Could not open the file picker. · {error}"),

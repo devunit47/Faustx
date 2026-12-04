@@ -336,6 +336,26 @@ impl BoundInputs {
 }
 
 impl Overlay {
+    pub(crate) fn self_test_edit_special_minimum(
+        &self,
+        filter: MinimumFilter,
+        initial: &str,
+        edited: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(input) = self.bound_inputs.minimum(filter) else {
+            return false;
+        };
+        if input.state.read(cx).value().as_ref() != initial {
+            return false;
+        }
+        input.state.update(cx, |state, cx| {
+            state.set_value(edited.to_owned(), window, cx);
+        });
+        true
+    }
+
     pub(crate) fn self_test_roll_min(
         &self,
         row: ModRow,

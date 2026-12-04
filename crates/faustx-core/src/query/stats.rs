@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 
+use crate::TempleRoomPriority;
 use crate::appraisal::AppraisalRows;
 use crate::model::{
     AutoBoundMode, ItemRarity, ParsedItem, PseudoStat, RangeFilter, StatFilter, TradeQuery,
@@ -88,6 +89,27 @@ impl StatGroup {
     }
 }
 
+fn selected_modifier(
+    matched_ids: &[&str],
+    room: Option<TempleRoomPriority>,
+    rarity: ItemRarity,
+    options: &QueryOptions,
+    explicit_rows: bool,
+) -> bool {
+    !matched_ids.is_empty()
+        && room != Some(TempleRoomPriority::Excluded)
+        && (explicit_rows
+            || options.selected_stat_ids.as_ref().map_or_else(
+                || {
+                    room.map_or(
+                        matches!(rarity, ItemRarity::Magic | ItemRarity::Rare),
+                        |room| room == TempleRoomPriority::Selected,
+                    )
+                },
+                |ids| ids.iter().any(|id| matched_ids.contains(&id.as_str())),
+            ))
+}
+
 pub(crate) fn collect_stats(
     item: &ParsedItem,
     options: &QueryOptions,
@@ -113,16 +135,8 @@ pub(crate) fn collect_stats(
             continue;
         }
         let matched_ids = modifier.matched_stat_ids();
-        if matched_ids.is_empty()
-            || (rows.is_none()
-                && !options.selected_stat_ids.as_ref().map_or_else(
-                    || matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare),
-                    |ids| {
-                        ids.iter()
-                            .any(|selected| matched_ids.contains(&selected.as_str()))
-                    },
-                ))
-        {
+        let room = modifier.temple_room_priority();
+        if !selected_modifier(&matched_ids, room, item.rarity, options, rows.is_some()) {
             continue;
         }
         if rows.is_some()
@@ -143,7 +157,10 @@ pub(crate) fn collect_stats(
             roll,
             modifier.negated,
         );
-        if has_overrides && let Some(bounds) = bounds {
+        if room.is_none()
+            && has_overrides
+            && let Some(bounds) = bounds
+        {
             group.add_override(bounds, roll, options.min_margin, modifier.negated, mode);
         }
     }
@@ -237,6 +254,9 @@ fn stat_payload(id: &str, stat: &StatFilter) -> Value {
         id
     };
     let mut filter = json!({ "id": id });
+    if TempleRoomPriority::from_stat_id(id).is_some() {
+        return filter;
+    }
     if let Some(min) = stat.min.filter(|value| value.is_finite()) {
         filter["value"]["min"] = json!(min);
     }

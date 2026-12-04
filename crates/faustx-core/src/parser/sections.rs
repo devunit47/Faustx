@@ -5,7 +5,7 @@ use faustx_data::{CatalogView, normalize};
 use crate::model::{GameVersion, Influence, ItemRarity, Locale, ParsedItem, VisceraSlot};
 use crate::modifier::{ModifierMatcher, has_modifier_marker, parse_modifiers, take_decimal};
 
-use super::ClipboardLine;
+use super::{ClipboardLine, atzoatl};
 
 pub(super) fn parse_section<'a>(
     section: &[ClipboardLine<'_>],
@@ -14,6 +14,7 @@ pub(super) fn parse_section<'a>(
     matcher: &OnceCell<ModifierMatcher<'a>>,
     detailed: bool,
 ) -> u32 {
+    let section = atzoatl::parse_room_section(section, item, catalog);
     let mut mods = Vec::new();
     let mut requirements = false;
     let mut augment = false;
@@ -282,6 +283,9 @@ fn property_key(label: &str) -> Option<&'static str> {
         "Stack Size" | "スタック数" | "スタックサイズ" => "stack_size",
         "Map Area" | "マップエリア" => "map_area",
         "Area Level" | "エリアレベル" => "area_level",
+        "Stored Experience" | "蓄積経験値" | "貯蔵経験値" | "保存経験値" => {
+            "stored_experience"
+        }
         "Item Quantity" | "アイテム数量" => "map_quantity",
         "Atlas Drops" | "アトラスドロップ" => "map_atlas_drops",
         "Item Rarity" | "アイテムレアリティ" => "map_rarity",
@@ -317,6 +321,10 @@ fn record_property(key: &str, value: &str, item: &mut ParsedItem) {
     match key {
         "item_level" => item.item_level = number(),
         "memory_strands" => item.memory_strands = number(),
+        "stored_experience" => {
+            item.stored_experience = crate::model::parse_stored_experience(value);
+            return;
+        }
         "quality" => item.quality = number(),
         "sockets" => item.sockets = Some(value.to_owned()),
         _ => {}

@@ -7,11 +7,10 @@ use faustx_core::{
 };
 use faustx_win32::{AlertSound, AlertSoundError, Command, mute_alert_sound};
 
-use super::{
-    LiveNotice, Message, NOTIFICATION_LIMIT, WHISPER_LIMIT, WhisperRow, WorkflowModel, game_for_log,
-};
+use super::{LiveNotice, Message, NOTIFICATION_LIMIT, WHISPER_LIMIT, WhisperRow, WorkflowModel};
 use crate::{
     model::Model,
+    settings::game_for_log,
     worker::{
         Job, JobError,
         workflow::{LiveRun, LiveUpdate, WorkflowJob, WorkflowUpdate},
@@ -19,6 +18,24 @@ use crate::{
 };
 
 impl Model {
+    pub fn set_client_log_path(&mut self, path: &str) {
+        if !self.workflow.log_path_locked() {
+            let path = path.trim().trim_matches('"').trim();
+            path.clone_into(&mut self.workflow.log_path);
+            self.workflow.log_path_revision = self.workflow.log_path_revision.wrapping_add(1);
+            self.settings.set_client_log_path(self.market.game, path);
+            self.workflow.log_error = None;
+        }
+    }
+
+    pub(in crate::model) fn restore_client_log_path(&mut self) {
+        self.settings
+            .client_log_path(self.market.game)
+            .unwrap_or_default()
+            .clone_into(&mut self.workflow.log_path);
+        self.workflow.log_path_revision = self.workflow.log_path_revision.wrapping_add(1);
+    }
+
     pub fn play_notification_sound(&self, sound: AlertSound) {
         if !cfg!(test) && self.data_dir.is_some() {
             sound.play(
@@ -120,7 +137,8 @@ impl Model {
             if path.is_empty() {
                 return;
             }
-            path.clone_into(&mut self.workflow.log_path);
+            self.set_client_log_path(path);
+            self.save_settings();
             let standard_game = game_for_log(Path::new(path));
             let path_kind = if standard_game.is_some() {
                 "standard"
@@ -136,6 +154,9 @@ impl Model {
             Job::Workflow(WorkflowJob::MonitorLog(path)),
             Message::new("ログ監視を設定中…", "Updating log monitoring…"),
         );
+        if self.busy && !self.workflow.monitoring_log {
+            self.workflow.log_starting_for = Some(self.market.game);
+        }
     }
 
     pub fn whisper_command(&self, id: usize, action: WhisperAction) -> Option<String> {
@@ -282,6 +303,7 @@ impl Model {
                 if active {
                     Message::new("Client.txt の監視を開始しました", "Watching Client.txt")
                 } else {
+                    self.restore_client_log_path();
                     Message::new(
                         "Client.txt の監視を停止しました",
                         "Stopped watching Client.txt",
@@ -302,6 +324,7 @@ impl Model {
             }
             WorkflowUpdate::LogStopped(error) => {
                 self.workflow.monitoring_log = false;
+                self.restore_client_log_path();
                 self.workflow.present_players.clear();
                 self.workflow.reset_chat_contacts();
                 self.workflow.log_error = Some(Message::new(

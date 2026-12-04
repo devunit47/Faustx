@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use faustx_data::CatalogView;
 use serde::{Deserialize, Serialize};
 
+use crate::model::EXPERIENCE_PER_MILLION;
 use crate::{
     AutoBoundMode, EquipmentFilters, EquipmentMetrics, GameVersion, ItemRarity, Locale, MapFilters,
     ParsedItem, QueryOptions, RangeFilter, StatFilter, TradeQuery, TradeRarity,
@@ -74,6 +75,9 @@ impl AppraisalConditions {
             collect_stats(item, &self.options, self.rows.as_ref())
         };
         let mut query = build_item_query(item, &self.options, stats);
+        if !base_only && self.rows.is_none() && self.options.map_filters.is_none() {
+            query.map_filters.min_area_level = item.chronicle_area_level_minimum();
+        }
         if item.is_poe1_map() && self.options.map_filters.is_none() {
             let minimum = |key| RangeFilter {
                 min: (!base_only).then(|| property_value(item, key)).flatten(),
@@ -85,6 +89,7 @@ impl AppraisalConditions {
                 rarity: minimum("map_rarity"),
                 pack_size: minimum("map_pack_size"),
                 blight: item.map_blight,
+                ..MapFilters::default()
             };
         }
         if base_only {
@@ -431,10 +436,12 @@ pub enum AppraisalMinimum {
     EmptyPrefixes,
     EmptySuffixes,
     UnidentifiedTier,
+    AreaLevel,
+    StoredExperience,
 }
 
 impl AppraisalMinimum {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::ItemLevel,
         Self::GemLevel,
         Self::Quality,
@@ -445,6 +452,8 @@ impl AppraisalMinimum {
         Self::EmptyPrefixes,
         Self::EmptySuffixes,
         Self::UnidentifiedTier,
+        Self::AreaLevel,
+        Self::StoredExperience,
     ];
 
     #[must_use]
@@ -465,6 +474,12 @@ impl AppraisalMinimum {
             (Self::Links, GameVersion::Poe1) => item.max_links().filter(|&n| n >= 2),
             (Self::RuneSockets, GameVersion::Poe2) => item.rune_socket_count().filter(|&n| n > 0),
             (Self::MemoryStrands, GameVersion::Poe1) => item.memory_strands,
+            (Self::AreaLevel, GameVersion::Poe1) => item.chronicle_area_level_minimum(),
+            (Self::StoredExperience, GameVersion::Poe1) => {
+                return item
+                    .stored_experience
+                    .map(|xp| (xp / EXPERIENCE_PER_MILLION).to_string());
+            }
             (Self::UnidentifiedTier, GameVersion::Poe1) => {
                 item.unidentified_tier.filter(|&tier| tier > 0)
             }
@@ -479,8 +494,8 @@ impl AppraisalMinimum {
     }
 
     #[must_use]
-    pub fn minimum(self, options: &QueryOptions) -> Option<u32> {
-        match self {
+    pub fn minimum(self, options: &QueryOptions) -> Option<u64> {
+        let value = match self {
             Self::ItemLevel => options.min_item_level,
             Self::GemLevel => options.min_gem_level,
             Self::Quality => options.min_quality,
@@ -491,10 +506,38 @@ impl AppraisalMinimum {
             Self::EmptyPrefixes => options.min_empty_prefixes,
             Self::EmptySuffixes => options.min_empty_suffixes,
             Self::UnidentifiedTier => options.unidentified_tier,
+            Self::AreaLevel => options.map_filters?.min_area_level,
+            Self::StoredExperience => {
+                return options
+                    .min_stored_experience
+                    .map(|xp| xp / EXPERIENCE_PER_MILLION);
+            }
+        };
+        value.map(u64::from)
+    }
+
+    /// Returns a valid non-empty minimum in the unit shown in the appraisal UI.
+    #[must_use]
+    pub fn parse_minimum(self, text: &str) -> Option<u64> {
+        let digits = text.trim();
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let value = digits.parse::<u64>().ok()?;
+        match self {
+            Self::StoredExperience => (value <= u64::MAX / EXPERIENCE_PER_MILLION).then_some(value),
+            Self::UnidentifiedTier if value == 0 => None,
+            _ => u32::try_from(value).ok().map(u64::from),
         }
     }
 
-    pub fn set_minimum(self, options: &mut QueryOptions, value: Option<u32>) {
+    pub fn set_minimum(self, options: &mut QueryOptions, value: Option<u64>) {
+        if matches!(self, Self::StoredExperience) {
+            options.min_stored_experience =
+                value.and_then(|xp| xp.checked_mul(EXPERIENCE_PER_MILLION));
+            return;
+        }
+        let value = value.and_then(|value| u32::try_from(value).ok());
         match self {
             Self::ItemLevel => options.min_item_level = value,
             Self::GemLevel => options.min_gem_level = value,
@@ -506,6 +549,13 @@ impl AppraisalMinimum {
             Self::EmptyPrefixes => options.min_empty_prefixes = value,
             Self::EmptySuffixes => options.min_empty_suffixes = value,
             Self::UnidentifiedTier => options.unidentified_tier = value,
+            Self::AreaLevel => {
+                let mut map = options.map_filters.unwrap_or_default();
+                map.min_area_level = value;
+                // An explicit empty set keeps the clipboard's default minimum disabled.
+                options.map_filters = Some(map);
+            }
+            Self::StoredExperience => {}
         }
     }
 
@@ -522,6 +572,8 @@ impl AppraisalMinimum {
             Self::EmptyPrefixes => "empty_prefixes",
             Self::EmptySuffixes => "empty_suffixes",
             Self::UnidentifiedTier => "unidentified_tier",
+            Self::AreaLevel => "area_level",
+            Self::StoredExperience => "stored_experience",
         }
     }
 }

@@ -86,8 +86,17 @@ impl ItemSelection {
         selection.set_scope_base(snapshot.scope_base);
         selection.price_currency = snapshot.price_currency;
         selection.price_range_texts = snapshot.price_range_texts;
-        selection.minimum_texts =
-            MinimumFilter::ALL.map(|filter| snapshot.minimum_texts.remove(filter.key()));
+        selection.minimum_texts = MinimumFilter::ALL.map(|filter| {
+            snapshot
+                .minimum_texts
+                .remove(filter.key())
+                .or_else(|| match filter {
+                    MinimumFilter::AreaLevel | MinimumFilter::StoredExperience => {
+                        filter.initial_text(&selection.item)
+                    }
+                    _ => None,
+                })
+        });
         selection.show_hidden_mods = snapshot.show_hidden_mods;
         selection.conditions_collapsed = snapshot.conditions_collapsed;
         selection.mod_selection_source = ModSelectionSource::Edited;

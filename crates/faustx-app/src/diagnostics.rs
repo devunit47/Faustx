@@ -403,6 +403,7 @@ mod tests {
     fn settings_mask_hides_free_text_and_repo_but_keeps_diagnostic_preferences() -> io::Result<()> {
         let mut settings: Settings = serde_json::from_value(serde_json::json!({
             "client_log_path": r"C:\User\PrivateCharacter\Client.txt",
+            "client_log_paths": {"poe2": r"D:\OtherUser\Client.txt"},
             "chat_shortcuts": [{
                 "name": "PrivateCharacter", "command": "@PrivateCharacter hello"
             }],
@@ -413,6 +414,7 @@ mod tests {
         let result = settings_json(&settings, &PathMask::new(Some(r"C:\User"), None))?;
         assert!(result.contains("%USERPROFILE%[redacted path]"));
         assert!(!result.contains("PrivateCharacter"));
+        assert!(!result.contains("OtherUser"));
         assert!(!result.contains("Client.txt"));
         assert!(result.contains("\"verbose_log\": true"));
         assert!(result.contains("\"schema_version\": 1"));

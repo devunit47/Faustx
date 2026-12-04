@@ -158,6 +158,31 @@ fn fetch_supports_identified_and_duplicated_item_flags() {
 }
 
 #[test]
+fn fetch_reads_experience_from_property_type_31() {
+    for (name, value) in [
+        ("Stored Experience", "4,123,456,789"),
+        ("蓄積経験値", "4 123 456 789"),
+        ("", "4.123.456.789"),
+    ] {
+        let listing = fetched_item(&serde_json::json!({
+            "typeLine": "Facetor's Lens",
+            "properties": [
+                {"type": 6, "name": "Stored Experience", "values": [["999", 0]]},
+                {"type": 31, "name": name, "values": [[value, 0]]}
+            ]
+        }));
+        assert_eq!(
+            listing.item_details.unwrap().stored_experience(),
+            Some(4_123_456_789)
+        );
+    }
+    let listing = fetched_item(&serde_json::json!({
+        "properties": [{"type": 31, "values": [["18446744073709551616", 0]]}]
+    }));
+    assert_eq!(listing.item_details.unwrap().stored_experience(), None);
+}
+
+#[test]
 fn fetch_parses_item_card_fields_from_structured_trade_response() {
     let listing = fetched_item(&serde_json::json!({
         "frameType": 2,
@@ -203,11 +228,13 @@ fn fetch_parses_item_card_fields_from_structured_trade_response() {
                 name: "Energy Shield".into(),
                 values: vec![("7".into(), 1)],
                 display_mode: 0,
+                type_id: None,
             },
             ListingProperty {
                 name: "Quality: {0}".into(),
                 values: vec![("+20%".into(), 1)],
                 display_mode: 3,
+                type_id: None,
             },
         ]
     );
@@ -217,6 +244,7 @@ fn fetch_parses_item_card_fields_from_structured_trade_response() {
             name: "Level".into(),
             values: vec![("16".into(), 0)],
             display_mode: 0,
+            type_id: None,
         }]
     );
     assert_eq!(
@@ -334,6 +362,7 @@ fn malformed_item_card_fields_do_not_discard_valid_fields_or_break_fetch() {
             name: "{0} and {1}".into(),
             values: vec![(String::new(), 0), ("37".into(), 0)],
             display_mode: 3,
+            type_id: None,
         }]
     );
     assert_eq!(

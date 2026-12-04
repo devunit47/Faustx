@@ -183,7 +183,7 @@ pub(crate) fn item_id(
 
 fn import_items(game: GameVersion, en: &Snapshot, ja: &Snapshot) -> (Vec<ItemEntry>, usize) {
     let ja_groups = unique_values(ja.items.result.iter().map(|group| (&group.id, group)));
-    let static_names = static_translations(&en.static_data, &ja.static_data);
+    let static_names = static_translations(game, &en.static_data, &ja.static_data);
     let mut items = Vec::new();
     let mut unpaired = 0;
     for group in &en.items.result {
@@ -329,10 +329,15 @@ fn import_currencies(
                         .map(str::to_owned),
                     icon_path: entry.image.clone(),
                     name: LocalizedText::new(
-                        translations
-                            .get(&(group.id.as_str(), id))
-                            .copied()
-                            .unwrap_or_default(),
+                        static_currency_ja(
+                            game,
+                            id,
+                            name,
+                            translations
+                                .get(&(group.id.as_str(), id))
+                                .copied()
+                                .unwrap_or_default(),
+                        ),
                         name,
                     ),
                     aliases: Vec::new(),
@@ -340,6 +345,18 @@ fn import_currencies(
             })
         })
         .collect()
+}
+
+fn static_currency_ja<'a>(game: GameVersion, id: &str, en: &str, ja: &'a str) -> &'a str {
+    if game == GameVersion::Poe1 && (ja.trim().is_empty() || ja.trim() == en) {
+        match id {
+            "primordial-exalted-orb" => "原初の高貴なオーブ",
+            "originators-exalted-orb" => "オリジネーターの高貴なオーブ",
+            _ => ja,
+        }
+    } else {
+        ja
+    }
 }
 
 fn exchange_icon_stem(image: &str) -> Option<&str> {

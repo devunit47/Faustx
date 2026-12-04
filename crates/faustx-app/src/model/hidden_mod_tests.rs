@@ -234,6 +234,45 @@ fn rare_local_mods_hide_only_when_their_equipment_metrics_are_present() {
 }
 
 #[test]
+fn rare_shield_block_mods_are_reflected_in_the_block_row() {
+    let catalog = Catalog {
+        stats: [
+            (
+                "explicit.stat_2481353198",
+                "ブロック率が#%増加する",
+                "#% increased Chance to Block",
+            ),
+            (
+                "explicit.stat_4253454700",
+                "ブロック率 +#%",
+                "+#% Chance to Block",
+            ),
+        ]
+        .map(|(id, ja, en)| StatEntry {
+            template: LocalizedText::new(ja, en),
+            ..stat(id, StatKind::Explicit, ja)
+        })
+        .into(),
+        ..Catalog::default()
+    };
+    for text in [
+        "Item Class: Shields\nRarity: Rare\nStorm Guard\nShield\n--------\nChance to Block: 30%\n--------\n10% increased Chance to Block\n+5% Chance to Block",
+        "アイテムクラス: 盾\nレアリティ: レア\n嵐の守護\n盾\n--------\nブロック率: 30%\n--------\nブロック率が10%増加する\nブロック率 +5%",
+    ] {
+        let selection = select(text, &catalog);
+        assert_eq!(
+            selection.equipment[0].metric,
+            faustx_core::SavedEquipmentMetric::Block
+        );
+        assert_eq!(selection.equipment[0].value, Some(30.0));
+        assert_eq!(
+            selection.mod_hidden,
+            [Some(HiddenModReason::ReflectedInEquipment); 2]
+        );
+    }
+}
+
+#[test]
 fn flask_only_hides_automation_enchants() {
     for text in [
         "Item Class: Utility Flasks\nRarity: Magic\nGranite Flask\n--------\n\

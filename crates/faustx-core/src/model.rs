@@ -350,6 +350,8 @@ pub struct ParsedItem {
     pub item_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_strands: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_experience: Option<u64>,
     pub quality: Option<u32>,
     pub sockets: Option<String>,
     pub properties: BTreeMap<String, String>,
@@ -368,6 +370,31 @@ pub struct ParsedItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viscera_grade: Option<VisceraGrade>,
     pub raw_text: String,
+}
+
+pub(crate) const EXPERIENCE_PER_MILLION: u64 = 1_000_000;
+
+pub(crate) fn parse_stored_experience(text: &str) -> Option<u64> {
+    if let Some((first, rest)) = text.trim().split_once('.')
+        && (first.is_empty()
+            || first.len() > 3
+            || rest
+                .split('.')
+                .any(|group| group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return None;
+    }
+    text.chars()
+        .filter(|&ch| !matches!(ch, ',' | '，' | '.') && !ch.is_whitespace())
+        .try_fold((0u64, false), |(value, _), digit| {
+            Some((
+                value
+                    .checked_mul(10)?
+                    .checked_add(u64::from(digit.to_digit(10)?))?,
+                true,
+            ))
+        })
+        .and_then(|(value, has_digits)| has_digits.then_some(value))
 }
 
 impl ParsedItem {
@@ -397,7 +424,19 @@ impl ParsedItem {
 
     #[must_use]
     pub fn is_poe1_map(&self) -> bool {
-        self.game == GameVersion::Poe1 && self.category.as_deref() == Some("map")
+        self.game == GameVersion::Poe1
+            && self.category.as_deref() == Some("map")
+            && !self.is_atzoatl_chronicle()
+    }
+
+    #[must_use]
+    pub fn can_filter_not_catalysed(&self) -> bool {
+        self.game == GameVersion::Poe1
+            && self.quality.is_none()
+            && matches!(
+                self.category.as_deref(),
+                Some("accessory.ring" | "accessory.amulet" | "accessory.belt")
+            )
     }
 
     #[must_use]
@@ -592,6 +631,8 @@ pub enum TradeRarity {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct MapFilters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_area_level: Option<u32>,
     #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
     pub bonus: RangeFilter,
     #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
@@ -607,7 +648,9 @@ pub struct MapFilters {
 impl MapFilters {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.blight.is_none() && self.ranges().into_iter().all(|(_, range)| range.is_empty())
+        self.blight.is_none()
+            && self.min_area_level.is_none()
+            && self.ranges().into_iter().all(|(_, range)| range.is_empty())
     }
 
     pub(crate) fn ranges(self) -> [(&'static str, RangeFilter); 4] {
@@ -643,8 +686,12 @@ pub struct TradeQuery {
     pub min_gem_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_quality: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_catalysed: bool,
     #[serde(default)]
     pub min_memory_strands: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_stored_experience: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_empty_prefixes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -689,7 +736,9 @@ impl TradeQuery {
             min_item_level: None,
             min_gem_level: None,
             min_quality: None,
+            not_catalysed: false,
             min_memory_strands: None,
+            min_stored_experience: None,
             min_empty_prefixes: None,
             min_empty_suffixes: None,
             equipment: EquipmentFilters::default(),

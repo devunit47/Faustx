@@ -205,33 +205,7 @@ impl TradeQuery {
             query["filters"]["trade_filters"]["filters"]["price"] = price;
         }
         if self.game == GameVersion::Poe1 {
-            self.apply_map_filters(query);
-            if let Some(tier) = self.unidentified_tier.filter(|&tier| tier > 0) {
-                let misc = &mut query["filters"]["misc_filters"]["filters"];
-                misc["identified"] = json!({ "option": "false" });
-                misc["unidentified_tier"] = json!({ "min": tier, "max": tier });
-            }
-            if self.corrupted == CorruptedFilter::Yes
-                && let Some(twice) = self.twice_corrupted
-            {
-                query["filters"]["misc_filters"]["filters"]["twice_corrupted"] =
-                    json!({ "option": if twice { "true" } else { "false" } });
-            }
-            if let Some(level) = self.min_memory_strands {
-                query["filters"]["misc_filters"]["filters"]["memory_level"] =
-                    json!({ "min": level });
-            }
-            for influence in &self.influences {
-                let key = match influence {
-                    Influence::Shaper => "shaper_item",
-                    Influence::Elder => "elder_item",
-                    Influence::Crusader => "crusader_item",
-                    Influence::Hunter => "hunter_item",
-                    Influence::Redeemer => "redeemer_item",
-                    Influence::Warlord => "warlord_item",
-                };
-                query["filters"]["misc_filters"]["filters"][key] = json!({ "option": "true" });
-            }
+            self.apply_poe1_filters(query);
         }
         let corrupted = match self.corrupted {
             CorruptedFilter::Any => None,
@@ -264,9 +238,48 @@ impl TradeQuery {
                 query["filters"][group]["filters"][key] = json!({ "min": min });
             }
         }
+        if self.game == GameVersion::Poe1 && self.not_catalysed && self.min_quality.is_none() {
+            query["filters"]["misc_filters"]["filters"]["quality"] = json!({ "max": 0 });
+        }
+    }
+
+    fn apply_poe1_filters(&self, query: &mut Value) {
+        self.apply_map_filters(query);
+        if let Some(min) = self.min_stored_experience {
+            query["filters"]["misc_filters"]["filters"]["stored_experience"] =
+                json!({ "min": min });
+        }
+        if let Some(tier) = self.unidentified_tier.filter(|&tier| tier > 0) {
+            let misc = &mut query["filters"]["misc_filters"]["filters"];
+            misc["identified"] = json!({ "option": "false" });
+            misc["unidentified_tier"] = json!({ "min": tier, "max": tier });
+        }
+        if self.corrupted == CorruptedFilter::Yes
+            && let Some(twice) = self.twice_corrupted
+        {
+            query["filters"]["misc_filters"]["filters"]["twice_corrupted"] =
+                json!({ "option": if twice { "true" } else { "false" } });
+        }
+        if let Some(level) = self.min_memory_strands {
+            query["filters"]["misc_filters"]["filters"]["memory_level"] = json!({ "min": level });
+        }
+        for influence in &self.influences {
+            let key = match influence {
+                Influence::Shaper => "shaper_item",
+                Influence::Elder => "elder_item",
+                Influence::Crusader => "crusader_item",
+                Influence::Hunter => "hunter_item",
+                Influence::Redeemer => "redeemer_item",
+                Influence::Warlord => "warlord_item",
+            };
+            query["filters"]["misc_filters"]["filters"][key] = json!({ "option": "true" });
+        }
     }
 
     fn apply_map_filters(&self, query: &mut Value) {
+        if let Some(min) = self.map_filters.min_area_level {
+            query["filters"]["map_filters"]["filters"]["area_level"] = json!({ "min": min });
+        }
         for (key, range) in self.map_filters.ranges() {
             if !range.is_empty() && range.is_valid() {
                 query["filters"]["map_filters"]["filters"][key] = json!(range);

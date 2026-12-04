@@ -4,7 +4,6 @@ mod tests;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::Path,
     time::{Duration, Instant},
 };
 
@@ -84,8 +83,10 @@ pub struct LiveNotice {
 #[derive(Default)]
 pub struct WorkflowModel {
     pub log_path: String,
+    pub log_path_revision: u64,
     pub active_leagues: ActiveLeagues,
     pub monitoring_log: bool,
+    pub(super) log_starting_for: Option<GameVersion>,
     pub whispers: VecDeque<WhisperRow>,
     pub purchases: VecDeque<PurchaseRow>,
     pub log_game: Option<GameVersion>,
@@ -109,6 +110,10 @@ pub struct WorkflowModel {
 }
 
 impl WorkflowModel {
+    pub fn log_path_locked(&self) -> bool {
+        self.monitoring_log || self.log_starting_for.is_some()
+    }
+
     pub fn player_in_area(&self, player: &str) -> bool {
         self.present_players.contains(&player.to_lowercase())
     }
@@ -182,6 +187,7 @@ impl WorkflowModel {
             run.cancel();
         }
         self.monitoring_log = false;
+        self.log_starting_for = None;
         self.periodic = false;
         self.checking_live = false;
         self.present_players.clear();
@@ -320,16 +326,6 @@ impl WorkflowModel {
     }
 }
 
-fn game_for_log(path: &Path) -> Option<GameVersion> {
-    let directory = path.parent()?.parent()?.file_name()?.to_str()?;
-    if directory.eq_ignore_ascii_case("Path of Exile 2") {
-        Some(GameVersion::Poe2)
-    } else if directory.eq_ignore_ascii_case("Path of Exile") {
-        Some(GameVersion::Poe1)
-    } else {
-        None
-    }
-}
 pub(crate) fn chat_error_message(error: ChatError) -> Message {
     match error {
         ChatError::InvalidCommand => Message::new(

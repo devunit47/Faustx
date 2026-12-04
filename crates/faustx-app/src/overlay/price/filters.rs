@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use faustx_core::{CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, TradeStatus};
 use gpui_kit::{
     Anchor, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -17,7 +19,10 @@ use gpui_kit::{
     px, rems,
 };
 
-use super::bounds::{Bound, BoundInputs, FilterInput};
+use super::{
+    bounds::{Bound, BoundInputs, FilterInput},
+    roll::LayoutCheck,
+};
 use crate::{
     model::{ItemSelection, MinimumFilter, Model},
     overlay::{Overlay, SelectionButton, hint, tr},
@@ -90,6 +95,20 @@ fn minimum_labels(filter: MinimumFilter, locale: Locale) -> (&'static str, &'sta
             tr(locale, "未鑑定アイテムの Tier", "Unidentified item tier"),
             50.,
         ),
+        MinimumFilter::AreaLevel => (
+            tr(locale, "エリア Lv", "Area Lv"),
+            tr(locale, "エリアレベルの下限", "Minimum area level"),
+            50.,
+        ),
+        MinimumFilter::StoredExperience => (
+            tr(locale, "蓄積経験値 (百万)", "Stored XP (M)"),
+            tr(
+                locale,
+                "蓄積経験値の下限（百万単位）",
+                "Minimum stored experience (millions)",
+            ),
+            72.,
+        ),
     }
 }
 
@@ -98,6 +117,7 @@ fn minimum_controls(
     filter: MinimumFilter,
     input: &FilterInput,
     locale: Locale,
+    layout_check: Option<&Rc<LayoutCheck>>,
     cx: &Context<Overlay>,
 ) -> Div {
     let invalid = selection.invalid_minimum(filter);
@@ -106,6 +126,17 @@ fn minimum_controls(
         .flex()
         .items_center()
         .gap_1()
+        .when(
+            matches!(
+                filter,
+                MinimumFilter::AreaLevel | MinimumFilter::StoredExperience
+            ),
+            |control| {
+                control
+                    .relative()
+                    .children(layout_check.map(|check| check.probe(|check| &check.special_minimum)))
+            },
+        )
         .child(
             Checkbox::new(("minimum-toggle", filter as usize))
                 .label(format!("{name}:"))
@@ -158,6 +189,7 @@ pub(super) fn property_controls(
     selection: &ItemSelection,
     inputs: &BoundInputs,
     locale: Locale,
+    check: Option<&Rc<LayoutCheck>>,
     cx: &Context<Overlay>,
 ) -> Div {
     let controls = div()
@@ -168,7 +200,9 @@ pub(super) fn property_controls(
         .gap_y_1p5()
         .children(MinimumFilter::ALL.into_iter().filter_map(|filter| {
             let input = inputs.minimum(filter)?;
-            Some(minimum_controls(selection, filter, input, locale, cx))
+            Some(minimum_controls(
+                selection, filter, input, locale, check, cx,
+            ))
         }));
     if selection.item.is_viscera() {
         return controls;
@@ -178,6 +212,7 @@ pub(super) fn property_controls(
             && selection.options.corrupted == CorruptedFilter::Yes
     });
     controls
+        .children(not_catalysed_control(selection, locale, check, cx))
         .when(selection.item.game == GameVersion::Poe1, |row| {
             row.children(selection.item.flags.influences.iter().enumerate().map(
                 |(index, influence)| {
@@ -253,6 +288,36 @@ pub(super) fn property_controls(
                     },
                 ),
         )
+}
+
+fn not_catalysed_control(
+    selection: &ItemSelection,
+    locale: Locale,
+    layout_check: Option<&Rc<LayoutCheck>>,
+    cx: &Context<Overlay>,
+) -> Option<Div> {
+    if !selection.item.can_filter_not_catalysed() {
+        return None;
+    }
+    let label = tr(locale, "未 Catalyst", "Not Catalysed");
+    Some(
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                Checkbox::new("not-catalysed")
+                    .label(label)
+                    .accessibility_label(label)
+                    .checked(selection.options.not_catalysed)
+                    .on_click(cx.listener(|overlay, checked, _, cx| {
+                        overlay.update_model(cx, |model| {
+                            model
+                                .update_trade_filters(|item| item.options.not_catalysed = *checked);
+                        });
+                    })),
+            )
+            .children(layout_check.map(|check| check.probe(|check| &check.not_catalysed))),
+    )
 }
 
 fn corruption_choices(
