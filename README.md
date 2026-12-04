@@ -2,6 +2,8 @@
 
 Path of Exile 1 / Path of Exile 2 向けの、超軽量・日英両対応の Windows 用トレード支援ツールです。
 
+> **English summary**: Faustx is a lightweight, native Rust Windows trade companion and bilingual (Japanese/English) price-check overlay for Path of Exile 1 and 2 — built without WebView/Electron. Official Windows binaries are built exclusively via GitHub Actions. See [Code Signing & Privacy Policy](CODE_SIGNING_POLICY.md) and [Security Policy](SECURITY.md).
+
 ![Faustx の動作デモ](docs/assets/faustx-demo.webp)
 
 ## 特長
@@ -121,8 +123,10 @@ cargo build --workspace --bins
 
 配布 ZIP の作成、シンボルの保管、クラッシュ記録の解析は [Windows リリース手順](docs/release.md) を参照してください。
 
-## ライセンス
+## ライセンス・ポリシー
 
 `MIT OR Apache-2.0` のデュアルライセンスで提供します。[MIT License](LICENSE-MIT) · [Apache License, Version 2.0](LICENSE-APACHE)
 
-サードパーティクレートと公開データの出典は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+- サードパーティクレートと公開データの出典: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- コード署名・プライバシーポリシー: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
+- セキュリティ・脆弱性報告: [SECURITY.md](SECURITY.md)
