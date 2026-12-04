@@ -207,6 +207,76 @@ fn memory_strands_edit_updates_poe1_payload() {
 }
 
 #[test]
+fn unidentified_tier_is_enabled_and_editable_for_poe1_items() {
+    let filter = MinimumFilter::UnidentifiedTier;
+    let catalog = Catalog::builtin_seed();
+    let text = "Rarity: Rare\nStorm Coil\nRuby Ring\n--------\nUnidentified (Tier: 3)";
+    let item = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+    let mut selection = ItemSelection::new(item, Some(&catalog));
+    assert_eq!(selection.minimum_text(filter), Some("3"));
+    assert_eq!(selection.query().unidentified_tier, Some(3));
+    assert!(selection.edit_minimum(filter, "04"));
+    for invalid in ["0", "-1", "4.5", "５", "4294967296"] {
+        assert!(!selection.edit_minimum(filter, invalid));
+        assert!(selection.has_uncommitted_minimum());
+        assert_eq!(selection.query().unidentified_tier, Some(4));
+    }
+    assert!(selection.edit_minimum(filter, "04"));
+    assert!(!selection.has_uncommitted_minimum());
+    assert_eq!(selection.item.unidentified_tier, Some(3));
+    let payload = selection.query().to_official_payload(&catalog);
+    let misc = &payload["query"]["filters"]["misc_filters"]["filters"];
+    assert_eq!(misc["identified"]["option"], "false");
+    assert_eq!(
+        misc["unidentified_tier"],
+        serde_json::json!({"min":4,"max":4})
+    );
+
+    selection.set_minimum_enabled(filter, false);
+    let value = serde_json::to_value(selection.snapshot()).unwrap();
+    let snapshot = serde_json::from_value(value).unwrap();
+    let mut restored = ItemSelection::from_snapshot(snapshot, Some(&catalog));
+    assert_eq!(restored.query().unidentified_tier, None);
+    assert_eq!(restored.minimum_text(filter), Some("04"));
+    let payload = restored.query().to_official_payload(&catalog);
+    let misc = &payload["query"]["filters"]["misc_filters"]["filters"];
+    assert!(misc.get("identified").is_none());
+    assert!(misc.get("unidentified_tier").is_none());
+    restored.set_minimum_enabled(filter, true);
+    assert_eq!(restored.query().unidentified_tier, Some(4));
+
+    let poe2 = parse_item_text(text, &catalog, Some(GameVersion::Poe2)).unwrap();
+    let selection = ItemSelection::new(poe2, Some(&catalog));
+    assert_eq!(selection.minimum_text(filter), None);
+    assert_eq!(selection.query().unidentified_tier, None);
+}
+
+#[test]
+fn corruption_choices_are_item_filters_and_survive_appraisal_restore() {
+    use faustx_core::CorruptedFilter::{Any, No, Yes};
+
+    let catalog = Catalog::builtin_seed();
+    for (state, twice) in [("Corrupted", false), ("Twice Corrupted", true)] {
+        let text = format!("Rarity: Normal\nRuby Ring\n--------\n{state}");
+        let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        let mut selection = ItemSelection::new(item, Some(&catalog));
+        assert_eq!(selection.item.flags.twice_corrupted, twice);
+        assert_eq!(selection.query().corrupted, Any);
+        selection.set_corruption_filter((Yes, Some(twice)));
+        let mut restored = ItemSelection::from_snapshot(selection.snapshot(), Some(&catalog));
+        let payload = restored.query().to_official_payload(&catalog);
+        let misc = &payload["query"]["filters"]["misc_filters"]["filters"];
+        assert_eq!(misc["corrupted"]["option"], "true");
+        assert_eq!(misc["twice_corrupted"]["option"], twice.to_string());
+        restored.set_corruption_filter((No, None));
+        let payload = restored.query().to_official_payload(&catalog);
+        let misc = &payload["query"]["filters"]["misc_filters"]["filters"];
+        assert_eq!(misc["corrupted"]["option"], "false");
+        assert!(misc.get("twice_corrupted").is_none());
+    }
+}
+
+#[test]
 fn gem_and_equipment_quality_minimums_start_with_expected_selection() {
     let catalog = Catalog::default();
     for game in [GameVersion::Poe1, GameVersion::Poe2] {
@@ -278,6 +348,7 @@ fn socket_minimum_edits_apply() {
                     | MinimumFilter::Quality
                     | MinimumFilter::MemoryStrands
                     | MinimumFilter::EmptyPrefixes
+                    | MinimumFilter::UnidentifiedTier
                     | MinimumFilter::EmptySuffixes => unreachable!(),
                 }
             };

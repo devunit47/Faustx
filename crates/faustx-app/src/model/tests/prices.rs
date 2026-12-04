@@ -229,6 +229,7 @@ fn more_prices_keeps_candidates_on_retry_and_ignores_a_replaced_search() {
         search_id,
         ids,
         locale,
+        ..
     } = jobs.try_recv().unwrap()
     else {
         unreachable!("additional fetch job");

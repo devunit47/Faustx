@@ -34,15 +34,8 @@ pub(super) fn minimum_input_hint(locale: Locale) -> &'static str {
     )
 }
 
-fn minimum_controls(
-    selection: &ItemSelection,
-    filter: MinimumFilter,
-    input: &FilterInput,
-    locale: Locale,
-    cx: &Context<Overlay>,
-) -> Div {
-    let invalid = selection.invalid_minimum(filter);
-    let (name, label, width) = match filter {
+fn minimum_labels(filter: MinimumFilter, locale: Locale) -> (&'static str, &'static str, f32) {
+    match filter {
         MinimumFilter::ItemLevel => (
             "ilvl",
             tr(locale, "アイテムレベルの下限", "Minimum item level"),
@@ -92,7 +85,23 @@ fn minimum_controls(
             tr(locale, "空きサフィックス数の下限", "Minimum empty suffixes"),
             46.,
         ),
-    };
+        MinimumFilter::UnidentifiedTier => (
+            tr(locale, "未鑑定 Tier", "Unidentified Tier"),
+            tr(locale, "未鑑定アイテムの Tier", "Unidentified item tier"),
+            50.,
+        ),
+    }
+}
+
+fn minimum_controls(
+    selection: &ItemSelection,
+    filter: MinimumFilter,
+    input: &FilterInput,
+    locale: Locale,
+    cx: &Context<Overlay>,
+) -> Div {
+    let invalid = selection.invalid_minimum(filter);
+    let (name, label, width) = minimum_labels(filter, locale);
     div()
         .flex()
         .items_center()
@@ -124,7 +133,16 @@ fn minimum_controls(
                 .w(px(width))
                 .when(invalid, |field| {
                     field.tooltip(move |window, cx| {
-                        Tooltip::new(minimum_input_hint(locale)).build(window, cx)
+                        Tooltip::new(if matches!(filter, MinimumFilter::UnidentifiedTier) {
+                            tr(
+                                locale,
+                                "Tier を 1 以上の半角整数で入力してください",
+                                "Enter a tier of 1 or higher using digits 0–9",
+                            )
+                        } else {
+                            minimum_input_hint(locale)
+                        })
+                        .build(window, cx)
                     })
                 })
                 .child(
@@ -142,7 +160,7 @@ pub(super) fn property_controls(
     locale: Locale,
     cx: &Context<Overlay>,
 ) -> Div {
-    div()
+    let controls = div()
         .flex()
         .flex_wrap()
         .items_center()
@@ -151,7 +169,15 @@ pub(super) fn property_controls(
         .children(MinimumFilter::ALL.into_iter().filter_map(|filter| {
             let input = inputs.minimum(filter)?;
             Some(minimum_controls(selection, filter, input, locale, cx))
-        }))
+        }));
+    if selection.item.is_viscera() {
+        return controls;
+    }
+    let twice = selection.options.twice_corrupted.filter(|_| {
+        selection.item.game == GameVersion::Poe1
+            && selection.options.corrupted == CorruptedFilter::Yes
+    });
+    controls
         .when(selection.item.game == GameVersion::Poe1, |row| {
             row.children(selection.item.flags.influences.iter().enumerate().map(
                 |(index, influence)| {
@@ -188,16 +214,11 @@ pub(super) fn property_controls(
                             "Choose a corruption filter",
                         ),
                     ),
-                    selection.options.corrupted,
-                    [
-                        CorruptedFilter::Any,
-                        CorruptedFilter::No,
-                        CorruptedFilter::Yes,
-                    ]
-                    .map(|value| (value, corruption_label(value, locale))),
+                    (selection.options.corrupted, twice),
+                    corruption_choices(selection.item.game, locale),
                     false,
                     Anchor::TopRight,
-                    |item, value| item.options.corrupted = value,
+                    ItemSelection::set_corruption_filter,
                 ))
                 .when(
                     !matches!(
@@ -234,12 +255,38 @@ pub(super) fn property_controls(
         )
 }
 
-fn corruption_label(value: CorruptedFilter, locale: Locale) -> &'static str {
-    match value {
-        CorruptedFilter::Any => tr(locale, "コラプト: 指定なし", "Corruption: Any"),
-        CorruptedFilter::No => tr(locale, "非コラプト", "Not corrupted"),
-        CorruptedFilter::Yes => tr(locale, "コラプトのみ", "Corrupted only"),
-    }
+fn corruption_choices(
+    game: GameVersion,
+    locale: Locale,
+) -> impl Iterator<Item = ((CorruptedFilter, Option<bool>), &'static str)> {
+    use CorruptedFilter::{Any, No, Yes};
+
+    let poe1 = game == GameVersion::Poe1;
+    [
+        (
+            (Any, None),
+            tr(locale, "コラプト: 指定なし", "Corruption: Any"),
+        ),
+        ((No, None), tr(locale, "非コラプト", "Not corrupted")),
+        (
+            (Yes, None),
+            if poe1 {
+                tr(locale, "コラプト全般", "Any corrupted")
+            } else {
+                tr(locale, "コラプトのみ", "Corrupted only")
+            },
+        ),
+        (
+            (Yes, Some(false)),
+            tr(locale, "コラプトのみ", "Corrupted only"),
+        ),
+        (
+            (Yes, Some(true)),
+            tr(locale, "二重コラプト", "Twice corrupted"),
+        ),
+    ]
+    .into_iter()
+    .filter(move |((_, twice), _)| poe1 || twice.is_none())
 }
 
 fn fractured_label(value: FracturedFilter, locale: Locale) -> &'static str {

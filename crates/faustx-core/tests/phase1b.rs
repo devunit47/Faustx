@@ -17,7 +17,7 @@ use faustx_core::trade_client::{
 use faustx_core::{
     ConvertCurrencyRequest, CoreService, GameVersion, Locale, MarketScope, PriceCheckRequest,
     SavedTradeBookmark, SavedTradeFolder, SavedTradeStore, SyncExchangeRequest, TradeQuery,
-    TradeStatus,
+    TradeStatus, VisceraGrade,
 };
 use faustx_data::{Catalog, CrossLocaleIndex};
 use serde_json::{Value, json};
@@ -421,6 +421,92 @@ fn query(game: GameVersion) -> TradeQuery {
     TradeQuery {
         base_type: Some("Example Base".to_owned()),
         ..TradeQuery::empty(game)
+    }
+}
+
+#[test]
+fn viscera_search_and_additional_pages_exclude_other_grades_before_summarizing() {
+    let game = GameVersion::Poe1;
+    let catalog = Arc::new(Catalog::default());
+    for (locale, host, selector, base_row, type_row, other_row) in [
+        (
+            Locale::En,
+            EN,
+            "Templar Banner",
+            "Greater Templar Banner",
+            "Lesser Templar Banner",
+            "Templar Banner",
+        ),
+        (
+            Locale::Ja,
+            JA,
+            "テンプラーの旗",
+            "テンプラーの旗（上級）",
+            "テンプラーの旗 (下級)",
+            "テンプラーの旗",
+        ),
+    ] {
+        for (grade, expected_id, expected_price, more_id, more_price) in [
+            (VisceraGrade::Greater, "g", 10., "g2", 14.),
+            (VisceraGrade::Lesser, "l", 1., "l2", 3.),
+        ] {
+            let query = TradeQuery {
+                base_type: Some(selector.into()),
+                category: Some("viscera.body".into()),
+                viscera_grade: Some(grade),
+                ..TradeQuery::empty(game)
+            };
+            let listing = |id: &str, amount: f64, item: Value| json!({"id":id, "listing":{"price":{"amount": amount,"currency":"chaos"}}, "item":item});
+            let mock = Mock::new([
+                Expected::post(
+                    format!("{host}/api/trade/search/Standard"),
+                    query.to_official_payload(&*catalog),
+                    &json!({"id":"search", "result":["g","l","g2","l2","ungraded"], "total":5}),
+                ),
+                Expected::get(
+                    format!("{host}/api/trade/fetch/g,l?query=search"),
+                    &json!({"result":[
+                        listing("l", 1., json!({"baseType":selector, "typeLine":type_row})),
+                        listing("g", 10., json!({"baseType":base_row})),
+                    ]}),
+                ),
+                Expected::get(
+                    format!("{host}/api/trade/fetch/g2,l2,ungraded?query=search"),
+                    &json!({"result":[
+                        listing("l2", 3., json!({"baseType":type_row})),
+                        listing("ungraded", 100., json!({"typeLine":other_row})),
+                        listing("g2", 14., json!({"baseType":selector, "typeLine":base_row})),
+                    ]}),
+                ),
+            ]);
+            let client = TradeClient::new(mock.clone(), catalog.clone());
+            let mut result = client.search_prices(&query, STANDARD, locale, 2).unwrap();
+            assert!(result.official_trade_url.starts_with(host));
+            assert_eq!(result.listings.len(), 1);
+            assert_eq!(result.listings[0].id, expected_id);
+            assert!((result.summary.by_currency["chaos"].median - expected_price).abs() < 1e-9);
+            let more = client
+                .fetch_more_listings_with_grade(
+                    game,
+                    &result.search_id,
+                    &result.remaining_ids,
+                    locale,
+                    query.viscera_grade,
+                )
+                .unwrap();
+            assert_eq!(more.len(), 1);
+            assert_eq!(more[0].id, more_id);
+            result.append_listings(more, 3);
+            assert_eq!(result.summary.count, 2);
+            assert!(
+                (result.summary.by_currency["chaos"].median
+                    - f64::midpoint(expected_price, more_price))
+                .abs()
+                    < 1e-9
+            );
+            assert!(result.remaining_ids.is_empty());
+            mock.done();
+        }
     }
 }
 

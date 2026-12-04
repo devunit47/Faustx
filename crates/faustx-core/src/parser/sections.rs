@@ -2,27 +2,38 @@ use std::cell::OnceCell;
 
 use faustx_data::{CatalogView, normalize};
 
-use crate::model::{GameVersion, Influence, ItemFlags, ItemRarity, Locale, ParsedItem};
+use crate::model::{GameVersion, Influence, ItemRarity, Locale, ParsedItem, VisceraSlot};
 use crate::modifier::{ModifierMatcher, has_modifier_marker, parse_modifiers, take_decimal};
 
+use super::ClipboardLine;
+
 pub(super) fn parse_section<'a>(
-    section: &[&str],
+    section: &[ClipboardLine<'_>],
     item: &mut ParsedItem,
     catalog: &'a dyn CatalogView,
     matcher: &OnceCell<ModifierMatcher<'a>>,
     detailed: bool,
-) {
+) -> u32 {
     let mut mods = Vec::new();
     let mut requirements = false;
     let mut augment = false;
+    let poe1_map = item.is_poe1_map();
+    let viscera = item.is_viscera();
     let has_flask_properties = item.category.as_deref().is_some_and(|category| {
         matches!(
             category.split('.').next(),
             Some("flask" | "tincture" | "charm")
         )
     });
-    for &line in section {
-        if line.is_empty() || record_flag(line, &mut item.flags) {
+    for clipboard_line in section {
+        let line = clipboard_line.clean;
+        if line.is_empty() || record_flag(line, item) {
+            continue;
+        }
+        if viscera && let Some(slot) = VisceraSlot::from_line(line) {
+            let (category, key) = slot.names();
+            item.category = Some(category.into());
+            record_property("viscera_slot", key, item);
             continue;
         }
         if line == "アビス" || line.eq_ignore_ascii_case("Abyss") {
@@ -58,18 +69,20 @@ pub(super) fn parse_section<'a>(
             item.rarity,
             ItemRarity::Currency | ItemRarity::DivinationCard | ItemRarity::Quest | ItemRarity::Gem
         ) && !requirements
-            && !is_instruction(line)
+            && !is_instruction(line, poe1_map, viscera)
         {
-            mods.push(line);
+            mods.push(clipboard_line);
         }
     }
     let default_kind = if augment {
         faustx_data::StatKind::Rune
+    } else if viscera {
+        faustx_data::StatKind::Implicit
     } else {
         faustx_data::StatKind::Explicit
     };
-    let parsed = if mods.is_empty() {
-        Vec::new()
+    let (parsed, affix_count) = if mods.is_empty() {
+        (Vec::new(), 0)
     } else {
         parse_modifiers(
             &mods,
@@ -81,9 +94,9 @@ pub(super) fn parse_section<'a>(
     let unique_tail = item.rarity == ItemRarity::Unique && !item.modifiers.is_empty() && !augment;
     if (detailed || unique_tail)
         && !parsed.iter().any(crate::ParsedModifier::is_matched)
-        && !mods.iter().any(|line| has_modifier_marker(line))
+        && !mods.iter().any(|line| has_modifier_marker(line.clean))
     {
-        return;
+        return 0;
     }
     if item.game == GameVersion::Poe2
         && (augment
@@ -97,6 +110,7 @@ pub(super) fn parse_section<'a>(
         .iter()
         .any(|modifier| modifier.kind == faustx_data::StatKind::Fractured);
     item.modifiers.extend(parsed);
+    affix_count
 }
 
 fn flask_property_key(line: &str, locale: Locale) -> Option<&'static str> {
@@ -181,7 +195,7 @@ pub(super) fn is_augment_heading(line: &str) -> bool {
     )
 }
 
-fn is_instruction(line: &str) -> bool {
+fn is_instruction(line: &str, poe1_map: bool, viscera: bool) -> bool {
     let line = normalize(line);
     line.starts_with("note:")
         || line.starts_with("メモ:")
@@ -198,6 +212,9 @@ fn is_instruction(line: &str) -> bool {
         || line.starts_with("use this item in a personal map device")
         || line.starts_with("このマップに移動するには")
         || line.starts_with("このアイテムをマップデバイス")
+        || (poe1_map && line.starts_with("自身のマップデバイスで使用することで"))
+        || (viscera
+            && (line.starts_with("take this to the wickerman") || line.contains("ウィッカーマン")))
         || line.starts_with("can only hold charges while in belt")
         || line.starts_with("can be refilled at wells")
         || line.starts_with("you cannot use this item")
@@ -263,6 +280,22 @@ fn property_key(label: &str) -> Option<&'static str> {
         "Dex" | "Dexterity" | "器用さ" => "dexterity",
         "Int" | "Intelligence" | "知性" => "intelligence",
         "Stack Size" | "スタック数" | "スタックサイズ" => "stack_size",
+        "Map Area" | "マップエリア" => "map_area",
+        "Area Level" | "エリアレベル" => "area_level",
+        "Item Quantity" | "アイテム数量" => "map_quantity",
+        "Atlas Drops" | "アトラスドロップ" => "map_atlas_drops",
+        "Item Rarity" | "アイテムレアリティ" => "map_rarity",
+        "Monster Pack Size" | "モンスターパックサイズ" => "map_pack_size",
+        "Monster Level" | "モンスターレベル" => "monster_level",
+        "More Maps" | "追加マップ" | "マップ量が上昇" => "map_more_maps",
+        "More Scarabs" | "追加スカラベ" | "スカラベ量が上昇" => "map_more_scarabs",
+        "More Threads" | "スレッド量が上昇" => "map_more_threads",
+        "More Currency" | "追加カレンシー" | "カレンシー量が上昇" => {
+            "map_more_currency"
+        }
+        "More Divination Cards" | "追加占いカード" | "占いカード増加" => {
+            "map_more_divination_cards"
+        }
         "Map Tier"
         | "Waystone Tier"
         | "マップティア"
@@ -291,14 +324,41 @@ fn record_property(key: &str, value: &str, item: &mut ParsedItem) {
     item.properties.insert(key.to_owned(), value.to_owned());
 }
 
-fn record_flag(line: &str, flags: &mut ItemFlags) -> bool {
-    match normalize(line).as_str() {
-        "corrupted"
-        | "コラプト済み"
-        | "コラプト済"
-        | "コラプト状態"
-        | "ダブルコラプト状態"
-        | "コラプト" => flags.corrupted = true,
+fn record_flag(line: &str, item: &mut ParsedItem) -> bool {
+    let flags = &mut item.flags;
+    let normalized = normalize(line);
+    if let Some((state, tier)) = normalized.split_once('(')
+        && matches!(state.trim_end(), "unidentified" | "未鑑定")
+        && let Some(tier) = tier.strip_suffix(')')
+        && let Some(digits) = tier
+            .trim_start()
+            .strip_prefix("tier")
+            .or_else(|| tier.trim_start().strip_prefix("ティア"))
+        && (digits.starts_with(':') || digits.starts_with(' '))
+    {
+        flags.unidentified = true;
+        let digits = digits.trim_start().trim_start_matches(':').trim();
+        if let Ok(tier) = digits.parse::<u32>()
+            && tier > 0
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            item.unidentified_tier = Some(tier);
+        }
+        return true;
+    }
+    match normalized.as_str() {
+        "corrupted" | "コラプト済み" | "コラプト済" | "コラプト状態" | "コラプト" =>
+        {
+            flags.corrupted = true;
+        }
+        "twice corrupted" | "二重コラプト" | "ダブルコラプト状態" => {
+            flags.corrupted = true;
+            flags.twice_corrupted = true;
+        }
+        "unmodifiable" | "変更不可" => {
+            flags.corrupted = true;
+            flags.unmodifiable = true;
+        }
         "mirrored" | "ミラー済み" | "ミラー済" | "ミラー化" | "ミラー品" | "ミラー状態" =>
         {
             flags.mirrored = true;

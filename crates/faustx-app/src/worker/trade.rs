@@ -65,9 +65,16 @@ fn request_trade(client: &TradeClient, job: Job) -> Result<Output, JobError> {
             search_id,
             ids,
             locale,
+            viscera_grade,
             ..
         } => {
-            let listings = client.fetch_more_listings(game, &search_id, &ids, locale)?;
+            let listings = client.fetch_more_listings_with_grade(
+                game,
+                &search_id,
+                &ids,
+                locale,
+                viscera_grade,
+            )?;
             Ok(Output::MorePrices {
                 search_id,
                 listings,

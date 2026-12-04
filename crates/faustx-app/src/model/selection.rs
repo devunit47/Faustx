@@ -1,8 +1,8 @@
 mod rolls;
 
 use faustx_core::{
-    AutoBoundMode, FracturedFilter, GameVersion, ItemRarity, Locale, ParsedItem, QueryOptions,
-    RangeFilter, SavedAppraisalQueryShape, StatKind, TradeQuery,
+    AutoBoundMode, CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, ParsedItem,
+    QueryOptions, RangeFilter, SavedAppraisalQueryShape, StatKind, TradeQuery,
 };
 use faustx_data::CatalogView;
 
@@ -90,7 +90,9 @@ fn classify_modifiers(
             {
                 Some(HiddenModReason::UniqueFixed)
             }
-            StatKind::Explicit if map && !unique => Some(HiddenModReason::MapRoll),
+            StatKind::Explicit if map && !unique && !(item.is_poe1_map() && modifier.rare_only) => {
+                Some(HiddenModReason::MapRoll)
+            }
             StatKind::Explicit if reflected && modifier.is_local => {
                 Some(HiddenModReason::ReflectedInEquipment)
             }
@@ -157,11 +159,15 @@ fn hide_aggregated_modifiers(
     }
 }
 
-fn parse_minimum(text: &str) -> Result<Option<u32>, ()> {
+fn parse_minimum(filter: MinimumFilter, text: &str) -> Result<Option<u32>, ()> {
     match text.trim() {
         "" => Ok(None),
         digits if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
-            digits.parse().map(Some).map_err(|_| ())
+            let value = digits.parse().map_err(|_| ())?;
+            if matches!(filter, MinimumFilter::UnidentifiedTier) && value == 0 {
+                return Err(());
+            }
+            Ok(Some(value))
         }
         _ => Err(()),
     }
@@ -196,11 +202,11 @@ impl ItemSelection {
         let equipment = equipment_rows(&item);
         let mut mod_hidden = classify_modifiers(&item, &equipment);
         hide_aggregated_modifiers(&item, catalog, &mut mod_hidden);
-        Self {
+        let mut selection = Self {
             mods: vec![false; item.modifiers.len()],
             pseudos: vec![false; item.pseudos.len()],
             equipment,
-            margin: 10,
+            margin: if item.is_viscera() { 0 } else { 10 },
             options: QueryOptions {
                 fractured: if item.flags.fractured {
                     FracturedFilter::Yes
@@ -208,6 +214,9 @@ impl ItemSelection {
                     FracturedFilter::Any
                 },
                 min_gem_level: item.gem_level(),
+                unidentified_tier: item
+                    .unidentified_tier
+                    .filter(|&tier| item.game == GameVersion::Poe1 && tier > 0),
                 min_quality: item
                     .quality
                     .filter(|&quality| item.rarity == ItemRarity::Gem && quality > 0),
@@ -226,7 +235,11 @@ impl ItemSelection {
             mod_selection_source: ModSelectionSource::Initial,
             query_shape: None,
             item,
+        };
+        if selection.item.is_viscera() {
+            selection.select_viscera_implicits();
         }
+        selection
     }
 
     pub fn scope_base(&self) -> bool {
@@ -262,7 +275,9 @@ impl ItemSelection {
                 .resize(item.pseudos.len(), ModBounds::default());
             self.equipment = equipment;
             self.item = item;
-            if auto_select_key_mods {
+            if self.item.is_viscera() {
+                self.select_viscera_implicits();
+            } else if auto_select_key_mods {
                 self.select_key_mods(catalog);
             }
             return true;
@@ -322,7 +337,9 @@ impl ItemSelection {
             (GameVersion::Poe2, Some("chaos_divine")) => Some("exalted_divine".into()),
             (_, currency) => currency.map(str::to_owned),
         };
-        self.margin = settings.saved_mod_margin.min(100);
+        if !self.item.is_viscera() {
+            self.margin = settings.saved_mod_margin.min(100);
+        }
     }
 
     pub(super) fn save_trade_filters(&self, settings: &mut Settings) {
@@ -330,7 +347,9 @@ impl ItemSelection {
         settings
             .saved_price_currency
             .clone_from(&self.price_currency);
-        settings.saved_mod_margin = self.margin;
+        if !self.item.is_viscera() {
+            settings.saved_mod_margin = self.margin;
+        }
     }
     pub fn edit_price_range(&mut self, min: &str, max: &str) -> bool {
         let [min_text, max_text] = &mut self.price_range_texts;
@@ -387,7 +406,7 @@ impl ItemSelection {
             return false;
         };
         text.clone_into(stored);
-        let Ok(minimum) = parse_minimum(text) else {
+        let Ok(minimum) = parse_minimum(filter, text) else {
             return false;
         };
         filter.set_minimum(&mut self.options, minimum);
@@ -396,7 +415,7 @@ impl ItemSelection {
 
     pub fn set_minimum_enabled(&mut self, filter: MinimumFilter, enabled: bool) {
         let value = self.minimum_text(filter).and_then(|text| {
-            parse_minimum(text)
+            parse_minimum(filter, text)
                 .ok()
                 .flatten()
                 .or_else(|| filter.initial_text(&self.item)?.parse().ok())
@@ -406,7 +425,12 @@ impl ItemSelection {
 
     pub fn invalid_minimum(&self, filter: MinimumFilter) -> bool {
         self.minimum_text(filter)
-            .is_some_and(|text| parse_minimum(text).is_err())
+            .is_some_and(|text| parse_minimum(filter, text).is_err())
+    }
+
+    pub fn set_corruption_filter(&mut self, (corrupted, twice): (CorruptedFilter, Option<bool>)) {
+        self.options.corrupted = corrupted;
+        self.options.twice_corrupted = twice;
     }
 
     pub fn has_uncommitted_minimum(&self) -> bool {
@@ -487,13 +511,17 @@ impl ItemSelection {
         self.rows().any(|row| self.row_selected(row))
             || (self.scope_base()
                 && (self.item.item_identity.is_some()
-                    || (matches!(self.item.rarity, ItemRarity::Normal | ItemRarity::Rare)
-                        && self.item.source_locale == Locale::En
-                        && !self.item.base_type.is_empty())))
+                    || (!self.item.base_type.is_empty()
+                        && (self.item.is_viscera()
+                            || (matches!(
+                                self.item.rarity,
+                                ItemRarity::Normal | ItemRarity::Rare
+                            ) && self.item.source_locale == Locale::En)))))
     }
 
     pub(super) fn can_auto_search(&self, rare_enabled: bool) -> bool {
         is_confirmed_item(&self.item)
+            || (self.item.is_viscera() && self.has_auto_search_filters())
             || match self.item.rarity {
                 ItemRarity::Normal => self.has_auto_search_filters(),
                 ItemRarity::Rare | ItemRarity::Magic => {

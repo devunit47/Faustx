@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Catalog, GameVersion, ItemKind, LocalizedText, TextRef};
 
-/// Folds ASCII case, width variants, Japanese kana voicing and whitespace.
+/// Folds ASCII case, width variants, Japanese kana voicing and whitespace, and ignores ZWSP.
 #[must_use]
 pub fn normalize(text: &str) -> String {
     const HALF_WIDTH: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
     let mut folded = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
+            '\u{200b}' => {}
             '\u{ff01}'..='\u{ff5e}' => folded.push(
                 char::from_u32(u32::from(ch) - 0xfee0)
                     .unwrap_or(ch)
@@ -360,6 +361,23 @@ mod tests {
         assert_eq!(compiled.lookup_with_count(request), editable);
         assert_eq!(compiled.to_catalog(), *catalog);
         editable
+    }
+
+    #[test]
+    fn ignores_zero_width_spaces_when_normalizing_search_text() {
+        for (text, expected) in [
+            (
+                "\u{200b}  Ｆｉｒｅ\u{200b}ｂａｌｌ\tＳｋｉｌｌ\u{200b}  ",
+                "fireball skill",
+            ),
+            (
+                "\u{200b}ﾌｧｲｱﾎ\u{200b}ﾞｰﾙ　シ\u{200b}\u{3099}ェム",
+                "ファイアボール ジェム",
+            ),
+            ("\u{200b}\t", ""),
+        ] {
+            assert_eq!(normalize(text), expected);
+        }
     }
 
     #[test]

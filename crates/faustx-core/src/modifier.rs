@@ -1,6 +1,9 @@
+use std::borrow::Cow;
+
 use faustx_data::{CatalogView, StatRef, normalize};
 
 use crate::model::{AffixKind, GameVersion, Locale, ParsedItem, ParsedModifier, StatKind};
+use crate::parser::ClipboardLine;
 
 #[derive(Clone, Debug, Default)]
 struct Annotation {
@@ -8,6 +11,7 @@ struct Annotation {
     tier: Option<u32>,
     affix: Option<String>,
     affix_kind: Option<AffixKind>,
+    rare_only: bool,
     quality_effect_percent: Option<f64>,
 }
 
@@ -38,7 +42,7 @@ impl<'a> ModifierMatcher<'a> {
             .filter_map(|entry| {
                 let raw = entry.template.get(item.source_locale);
                 let lines = raw.lines().count();
-                let normalized = normalize(raw);
+                let normalized = normalize(&without_display_placeholders(raw));
                 let template = without_locality_marker(&normalized);
                 if template.is_empty() {
                     return None;
@@ -65,49 +69,59 @@ impl<'a> ModifierMatcher<'a> {
 }
 
 pub(super) fn parse_modifiers(
-    lines: &[&str],
+    lines: &[&ClipboardLine<'_>],
     item: &ParsedItem,
     matcher: &ModifierMatcher<'_>,
     default_kind: StatKind,
-) -> Vec<ParsedModifier> {
+) -> (Vec<ParsedModifier>, u32) {
     let mut modifiers = Vec::new();
+    let mut affix_count = 0;
+    let mut has_annotation = false;
+    let mut counted_annotation = false;
+    let count_affixes = item.is_poe1_map();
     let mut annotation = Annotation {
         kind: default_kind,
         ..Annotation::default()
     };
     let mut index = 0;
     while let Some(line) = lines.get(index) {
-        if let Some(inner) = annotation_text(line) {
+        if let Some(inner) = annotation_text(line.clean) {
             annotation = parse_annotation(inner, default_kind);
+            has_annotation = true;
+            counted_annotation = false;
             index += 1;
             continue;
         }
-        let mut group = Vec::new();
-        for &line in lines[index..].iter().take(matcher.max_lines) {
-            if line.starts_with('{') {
+        let mut kind = None;
+        let mut joined = String::new();
+        let mut candidates = Vec::new();
+        for line in lines[index..].iter().take(matcher.max_lines) {
+            if line.clean.starts_with('{') {
                 break;
             }
-            let (text, kind) = modifier_text(line, annotation.kind);
-            if group.first().is_some_and(|(_, previous)| *previous != kind) {
+            let cleaned = without_display_placeholders(line.clean);
+            let (text, line_kind) = modifier_text(cleaned.trim_end(), annotation.kind);
+            if kind.is_some_and(|previous| previous != line_kind) {
                 break;
             }
-            group.push((text, kind));
+            kind = Some(line_kind);
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(text);
+            candidates.push(normalize(&joined));
         }
-        let Some(&(_, kind)) = group.first() else {
+        let Some(kind) = kind else {
             index += 1;
             continue;
         };
-        let mut joined = String::new();
-        let candidates: Vec<_> = group
-            .iter()
-            .map(|(line, _)| {
-                if !joined.is_empty() {
-                    joined.push(' ');
-                }
-                joined.push_str(line);
-                normalize(&joined)
-            })
-            .collect();
+        if count_affixes
+            && matches!(kind, StatKind::Explicit | StatKind::Fractured)
+            && !counted_annotation
+        {
+            affix_count += 1;
+            counted_annotation = has_annotation;
+        }
         let mut resolved = resolve_group(&candidates, item, matcher, kind);
         let consumed = resolved.as_ref().map_or(1, |result| result.lines);
         let numbers = resolved.as_mut().map_or_else(
@@ -121,7 +135,7 @@ pub(super) fn parse_modifiers(
         modifiers.push(ParsedModifier {
             raw_text: lines[index..index + consumed]
                 .iter()
-                .map(|line| without_unscalable_suffix(line))
+                .map(|line| without_unscalable_suffix(line.original))
                 .collect::<Vec<_>>()
                 .join("\n"),
             kind,
@@ -130,6 +144,7 @@ pub(super) fn parse_modifiers(
             tier: annotation.tier,
             affix: annotation.affix.clone(),
             affix_kind: annotation.affix_kind,
+            rare_only: annotation.rare_only,
             quality_effect_percent: annotation.quality_effect_percent,
             roll_ranges: if roll_min.is_some() {
                 numbers.iter().map(|number| number.roll).collect()
@@ -154,7 +169,7 @@ pub(super) fn parse_modifiers(
         });
         index += consumed;
     }
-    modifiers
+    (modifiers, affix_count)
 }
 
 fn resolve_group<'a>(
@@ -209,7 +224,7 @@ fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {
                 .next()
         })
         .and_then(|tier| tier.parse().ok());
-    let affix = [
+    let affix_parts = [
         ('"', '"'),
         ('「', '」'),
         ('“', '”'),
@@ -219,14 +234,16 @@ fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {
     .into_iter()
     .find_map(|(open, close)| {
         let (_, rest) = text.split_once(open)?;
-        let (name, _) = rest.split_once(close)?;
-        Some(name.to_owned())
+        rest.split_once(close)
     });
     let header = lower
         .split(['"', '「', '“', '『'])
         .next()
         .unwrap_or_default();
     let contains = |labels: &[&str]| labels.iter().any(|label| header.contains(label));
+    let is_rare_only = |text: &str| text.contains("rare-only") || text.contains("レアのみ");
+    let rare_only = is_rare_only(header)
+        || affix_parts.is_some_and(|(_, tail)| is_rare_only(&tail.to_ascii_lowercase()));
     let affix_kind = if contains(&["prefix", "プレフィックス", "接頭"]) {
         Some(AffixKind::Prefix)
     } else if contains(&["suffix", "サフィックス", "接尾"]) {
@@ -245,10 +262,15 @@ fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {
         take_decimal(number).map(|(value, _)| value)
     });
     Annotation {
-        kind: kind_marker(header).unwrap_or(default_kind),
+        kind: kind_marker(header).unwrap_or(if rare_only {
+            StatKind::Explicit
+        } else {
+            default_kind
+        }),
         tier,
-        affix,
+        affix: affix_parts.map(|(name, _)| name.to_owned()),
         affix_kind,
+        rare_only,
         quality_effect_percent,
     }
 }
@@ -287,6 +309,29 @@ fn kind_marker(text: &str) -> Option<StatKind> {
     })
 }
 
+fn without_display_placeholders(text: &str) -> Cow<'_, str> {
+    let mut cleaned = String::new();
+    let mut copied_through = 0;
+    for (start, open) in text.match_indices(['(', '（']) {
+        let close = if open == "(" { ')' } else { '）' };
+        let content = text[start + open.len()..].trim_start();
+        let after_ellipsis = content
+            .strip_prefix("...")
+            .or_else(|| content.strip_prefix('…'))
+            .unwrap_or(content);
+        if let Some(rest) = after_ellipsis.trim_start().strip_prefix(close) {
+            cleaned.push_str(&text[copied_through..start]);
+            copied_through = text.len() - rest.len();
+        }
+    }
+    if copied_through == 0 {
+        Cow::Borrowed(text)
+    } else {
+        cleaned.push_str(&text[copied_through..]);
+        Cow::Owned(cleaned)
+    }
+}
+
 pub(super) fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKind) {
     let mut kind = None;
     loop {
@@ -317,7 +362,11 @@ pub(super) fn annotation_text(line: &str) -> Option<&str> {
 }
 
 pub(super) fn has_modifier_marker(line: &str) -> bool {
-    annotation_text(line).is_some() || trailing_tag(without_unscalable_suffix(line)).is_some()
+    annotation_text(line).is_some()
+        || trailing_tag(without_unscalable_suffix(
+            without_display_placeholders(line).trim_end(),
+        ))
+        .is_some()
 }
 
 fn trailing_tag(line: &str) -> Option<(&str, StatKind)> {
@@ -338,7 +387,8 @@ fn trailing_tag(line: &str) -> Option<(&str, StatKind)> {
 }
 
 pub(super) fn is_augment_marker(line: &str) -> bool {
-    let line = line.trim();
+    let cleaned = without_display_placeholders(line);
+    let line = cleaned.trim();
     modifier_text(line, StatKind::Explicit).1 == StatKind::Rune
         || line.strip_prefix('{').is_some_and(|header| {
             parse_annotation(header, StatKind::Explicit).kind == StatKind::Rune

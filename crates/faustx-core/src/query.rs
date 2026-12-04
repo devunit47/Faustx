@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::appraisal::AppraisalConditions;
 use crate::model::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, Influence, ItemRarity, Locale, ParsedItem,
-    RangeFilter, StatFilter, TradeQuery, TradeRarity, TradeStatus,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, Influence, ItemRarity, Locale, MapFilters,
+    ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeRarity, TradeStatus, VisceraGrade,
 };
 
 mod browser;
@@ -24,6 +24,11 @@ pub(crate) use stats::collect_stats;
 pub struct QueryOptions {
     pub status: TradeStatus,
     pub corrupted: CorruptedFilter,
+    /// Restricts corrupted `PoE1` items to single or double corruption when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twice_corrupted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unidentified_tier: Option<u32>,
     #[serde(default)]
     pub fractured: FracturedFilter,
     pub min_item_level: Option<u32>,
@@ -37,6 +42,10 @@ pub struct QueryOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_empty_suffixes: Option<u32>,
     pub equipment: EquipmentFilters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_filters: Option<MapFilters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscera_grade: Option<VisceraGrade>,
     pub match_base_type: bool,
     pub price_currency: Option<String>,
     #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
@@ -54,6 +63,8 @@ impl Default for QueryOptions {
         Self {
             status: TradeStatus::Available,
             corrupted: CorruptedFilter::Any,
+            twice_corrupted: None,
+            unidentified_tier: None,
             fractured: FracturedFilter::Any,
             min_item_level: None,
             min_gem_level: None,
@@ -62,6 +73,8 @@ impl Default for QueryOptions {
             min_empty_prefixes: None,
             min_empty_suffixes: None,
             equipment: EquipmentFilters::default(),
+            map_filters: None,
+            viscera_grade: None,
             match_base_type: true,
             price_currency: None,
             price_range: RangeFilter::default(),
@@ -83,13 +96,34 @@ pub(crate) fn build_item_query(
     stats: Vec<StatFilter>,
 ) -> TradeQuery {
     let exact = options.match_base_type || item.category.is_none();
-    let english = exact && item.source_locale == Locale::En && item.item_identity.is_none();
+    let english = exact
+        && item.source_locale == Locale::En
+        && item.item_identity.is_none()
+        && item.map_blight.is_none();
+    let viscera = item.is_viscera();
+    let unidentified_base = item.has_tiered_unidentified_base();
+    let base_type = (exact && unidentified_base)
+        .then(|| {
+            item.localized_base_type
+                .as_ref()
+                .map(|name| name.en.as_str())
+        })
+        .flatten()
+        .filter(|base| !base.is_empty())
+        .or_else(|| {
+            ((english || (exact && viscera && item.item_identity.is_none()))
+                && !item.base_type.is_empty()
+                && item.rarity != ItemRarity::Magic)
+                .then_some(item.base_type.as_str())
+        })
+        .map(str::to_owned);
     TradeQuery {
         raw_official_payload: None,
         game: item.game,
         item_identity: item.item_identity.clone().filter(|_| exact),
         category: item.category.clone(),
         rarity: match item.rarity {
+            _ if viscera => None,
             ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare => {
                 Some(TradeRarity::NonUnique)
             }
@@ -98,6 +132,8 @@ pub(crate) fn build_item_query(
         },
         status: options.status,
         corrupted: options.corrupted,
+        twice_corrupted: options.twice_corrupted,
+        unidentified_tier: options.unidentified_tier,
         fractured: options.fractured,
         min_item_level: options.min_item_level,
         min_gem_level: options.min_gem_level,
@@ -106,13 +142,15 @@ pub(crate) fn build_item_query(
         min_empty_prefixes: options.min_empty_prefixes,
         min_empty_suffixes: options.min_empty_suffixes,
         equipment: options.equipment.clone(),
+        map_filters: options.map_filters.unwrap_or_default(),
+        viscera_grade: options.viscera_grade.or(item.viscera_grade),
         price_currency: options.price_currency.clone(),
         price_range: options.price_range,
         influences: options.influences.clone(),
         stats,
-        base_type: (english && !item.base_type.is_empty() && item.rarity != ItemRarity::Magic)
-            .then(|| item.base_type.clone()),
-        name: (english && item.rarity == ItemRarity::Unique).then(|| item.name.clone()),
+        base_type,
+        name: (english && item.rarity == ItemRarity::Unique && !unidentified_base)
+            .then(|| item.name.clone()),
     }
 }
 

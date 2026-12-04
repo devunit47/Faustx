@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,14 +11,35 @@ use crate::model::{GameVersion, ItemFlags, ItemRarity, ParsedItem, PseudoStat};
 use crate::modifier::annotation_text;
 
 mod header;
+pub(crate) mod maps;
 mod sections;
 #[cfg(test)]
 mod tests;
 
 pub use header::{detect_game_version, detect_locale};
 
-use header::{category_for_class, find_item, infer_game, parse_header};
+use header::{
+    ItemHeader, category_for_class, detect_game_version_clean, find_item, infer_game,
+    is_viscera_class, locale_from_lines, parse_header,
+};
 use sections::parse_section;
+
+pub(super) struct ClipboardLine<'a> {
+    pub(super) clean: &'a str,
+    pub(super) original: &'a str,
+}
+
+fn without_zero_width_spaces(text: &str) -> Cow<'_, str> {
+    if text.contains('\u{200b}') {
+        Cow::Owned(text.replace('\u{200b}', ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn trim_line(line: &str) -> &str {
+    line.trim().trim_start_matches('\u{feff}')
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,7 +61,8 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Parses a normal or advanced clipboard copy. A hint takes priority over text inference.
+/// Parses a normal or advanced clipboard copy. A hint takes priority over text inference,
+/// except for the dedicated `PoE1` Viscera class.
 ///
 /// # Errors
 /// Returns an error for missing headers/name or when the game cannot be inferred.
@@ -48,20 +71,48 @@ pub fn parse_item_text(
     catalog: &dyn CatalogView,
     game_hint: Option<GameVersion>,
 ) -> Result<ParsedItem, ParseError> {
-    let sections = text
+    let clean = without_zero_width_spaces(text);
+    let sections = clean
         .lines()
-        .map(|line| line.trim().trim_start_matches('\u{feff}'))
+        .zip(text.lines())
+        .map(|(line, original)| ClipboardLine {
+            clean: trim_line(line),
+            original: trim_line(original),
+        })
         .collect::<Vec<_>>();
-    let mut sections = sections.split(|line| line.len() >= 8 && line.bytes().all(|ch| ch == b'-'));
+    let mut sections =
+        sections.split(|line| line.clean.len() >= 8 && line.clean.bytes().all(|ch| ch == b'-'));
     let header = sections.next().unwrap_or_default();
-    let locale = detect_locale(&header.join("\n")).ok_or(ParseError::MissingRarity)?;
-    let (item_class, rarity, name, base_type) = parse_header(header)?;
-    let game = game_hint
-        .or_else(|| detect_game_version(text))
-        .or_else(|| infer_game(catalog, locale, rarity, &name, &base_type))
+    let header = header.iter().map(|line| line.clean);
+    let locale = locale_from_lines(header.clone()).ok_or(ParseError::MissingRarity)?;
+    let ItemHeader {
+        item_class,
+        rarity,
+        name,
+        base_type,
+        viscera_grade,
+    } = parse_header(header)?;
+    let viscera = is_viscera_class(item_class);
+    let poe1_map_class = category_for_class(GameVersion::Poe1, item_class) == Some("map")
+        && category_for_class(GameVersion::Poe2, item_class) != Some("map.waystone");
+    let game = viscera
+        .then_some(GameVersion::Poe1)
+        .or(game_hint)
+        .or_else(|| detect_game_version_clean(&clean))
+        .or_else(|| poe1_map_class.then_some(GameVersion::Poe1))
+        .or_else(|| infer_game(catalog, locale, rarity, name, base_type))
         .ok_or(ParseError::AmbiguousGame)?;
-    let entry = find_item(catalog, game, locale, rarity, &name, &base_type);
-    let class_category = category_for_class(game, &item_class);
+    let class_category = category_for_class(game, item_class);
+    let map_blight = (game == GameVersion::Poe1 && poe1_map_class)
+        .then(|| maps::blight_state(name, base_type, sections.clone().flatten()))
+        .flatten();
+    let area = map_blight.and_then(|_| maps::map_area(name, base_type, sections.clone().flatten()));
+    let entry = if let Some(blight) = map_blight {
+        maps::find_blighted_item(catalog, locale, blight, area.as_deref())
+    } else {
+        find_item(catalog, game, locale, rarity, name, base_type)
+            .filter(|item| !viscera || item.category.split('.').next() == Some("viscera"))
+    };
     let category = match entry {
         Some(item) if !item.category.is_empty() => class_category
             .filter(|class| {
@@ -76,11 +127,11 @@ pub fn parse_item_text(
     let mut item = ParsedItem {
         game,
         source_locale: locale,
-        item_class,
+        item_class: item_class.to_owned(),
         category: (!category.is_empty()).then(|| category.to_owned()),
         rarity,
-        name,
-        base_type,
+        name: name.to_owned(),
+        base_type: base_type.to_owned(),
         item_identity: entry.map(|item| item.id.to_owned()),
         localized_name: entry.map(|item| item.name.to_owned()),
         localized_base_type: entry
@@ -95,6 +146,9 @@ pub fn parse_item_text(
         modifiers: Vec::new(),
         pseudos: Vec::new(),
         flags: ItemFlags::default(),
+        unidentified_tier: None,
+        map_blight,
+        viscera_grade,
         raw_text: text.to_owned(),
     };
     if rarity == ItemRarity::Magic
@@ -105,13 +159,37 @@ pub fn parse_item_text(
     let detailed = sections
         .clone()
         .flatten()
-        .any(|line| annotation_text(line).is_some());
+        .any(|line| annotation_text(line.clean).is_some());
     let matcher = OnceCell::new();
-    for section in sections {
-        parse_section(section, &mut item, catalog, &matcher, detailed);
+    let affix_count = sections
+        .map(|section| parse_section(section, &mut item, catalog, &matcher, detailed))
+        .sum();
+    if let Some(area) = area {
+        item.properties.insert("map_area".into(), area);
     }
-    item.metrics = EquipmentMetrics::from_item(&item);
-    item.pseudos = calculate_pseudos(&item, catalog);
+    finish_item(&mut item, catalog, affix_count);
+    log_parsed_item(&item, class_category, &clean);
+    Ok(item)
+}
+
+fn finish_item(item: &mut ParsedItem, catalog: &dyn CatalogView, affix_count: u32) {
+    if item.has_tiered_unidentified_base() {
+        item.localized_base_type = find_item(
+            catalog,
+            item.game,
+            item.source_locale,
+            ItemRarity::Normal,
+            &item.base_type,
+            &item.base_type,
+        )
+        .map(|base| base.name.to_owned());
+    }
+    item.metrics = EquipmentMetrics::from_item(item);
+    item.pseudos = calculate_pseudos(item, catalog);
+    maps::add_map_pseudos(item, affix_count);
+}
+
+fn log_parsed_item(item: &ParsedItem, class_category: Option<&str>, clean: &str) {
     if log::log_enabled!(log::Level::Info) {
         let class = class_category.map_or("unknown", |_| item.item_class.as_str());
         let unmatched = item
@@ -120,13 +198,14 @@ pub fn parse_item_text(
             .filter(|modifier| modifier.stat_id.is_none())
             .count();
         log::info!(
-            "item parsed game={game:?} rarity={rarity:?} class={class} unmatched_mods={unmatched}"
+            "item parsed game={:?} rarity={:?} class={class} unmatched_mods={unmatched}",
+            item.game,
+            item.rarity,
         );
     }
     if log::log_enabled!(log::Level::Debug) {
-        log::debug!("item text: {}", item_text_for_log(text));
+        log::debug!("item text: {}", item_text_for_log(clean));
     }
-    Ok(item)
 }
 
 fn item_text_for_log(text: &str) -> String {

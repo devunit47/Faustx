@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use crate::http::{HttpError, HttpTransport};
-use crate::model::{GameVersion, Locale, TradeQuery};
+use crate::model::{GameVersion, Locale, TradeQuery, VisceraGrade};
 use crate::query::encode_segment;
 use crate::rate_limit::GggHost;
 
@@ -328,13 +328,14 @@ impl TradeClient {
         let result: SearchResponse =
             self.request(search_policy, url, Some(&payload), options, decode_json)?;
         let fetched_id_count = result.result.len().min(max_fetch).min(LISTINGS_PER_FETCH);
+        let ids = &result.result[..fetched_id_count];
         let listings = self.fetch_listings_with_fallback(
             query.game,
-            fetch_host,
-            search_host,
+            (fetch_host, search_host),
             &result.id,
-            &result.result[..fetched_id_count],
+            ids,
             options,
+            query.viscera_grade,
         )?;
         if result.result.len() > fetched_id_count {
             // Keep the search host as the fallback for later pages.
@@ -382,6 +383,21 @@ impl TradeClient {
         ids: &[String],
         result_locale: Locale,
     ) -> Result<Vec<PriceListing>, TradeClientError> {
+        self.fetch_more_listings_with_grade(game, search_id, ids, result_locale, None)
+    }
+
+    /// Fetches another page using the same client-side Viscera grade as the search.
+    ///
+    /// # Errors
+    /// Returns an error if listing retrieval fails or sends invalid data.
+    pub fn fetch_more_listings_with_grade(
+        &self,
+        game: GameVersion,
+        search_id: &str,
+        ids: &[String],
+        result_locale: Locale,
+        grade: Option<VisceraGrade>,
+    ) -> Result<Vec<PriceListing>, TradeClientError> {
         let ids = &ids[..ids.len().min(LISTINGS_PER_FETCH)];
         let search_host = self
             .state
@@ -393,11 +409,11 @@ impl TradeClient {
             .map_or(EN_HOST, |(_, _, host)| *host);
         let mut listings = self.fetch_listings_with_fallback(
             game,
-            locale_host(result_locale),
-            search_host,
+            (locale_host(result_locale), search_host),
             search_id,
             ids,
             RequestOptions::default(),
+            grade,
         )?;
         listings.retain(|listing| ids.contains(&listing.id));
         Ok(listings)
@@ -406,17 +422,17 @@ impl TradeClient {
     fn fetch_listings_with_fallback(
         &self,
         game: GameVersion,
-        fetch_host: &str,
-        search_host: &str,
+        (fetch_host, search_host): (&str, &str),
         search_id: &str,
         ids: &[String],
         options: RequestOptions<'_>,
+        grade: Option<VisceraGrade>,
     ) -> Result<Vec<PriceListing>, TradeClientError> {
-        match self.fetch_listings(game, fetch_host, search_id, ids, options) {
+        match self.fetch_listings(game, fetch_host, search_id, ids, options, grade) {
             Err(TradeClientError::Api {
                 status: 400 | 404, ..
             }) if fetch_host != search_host => {
-                self.fetch_listings(game, search_host, search_id, ids, options)
+                self.fetch_listings(game, search_host, search_id, ids, options, grade)
             }
             result => result,
         }
@@ -429,6 +445,7 @@ impl TradeClient {
         search_id: &str,
         ids: &[String],
         options: RequestOptions<'_>,
+        grade: Option<VisceraGrade>,
     ) -> Result<Vec<PriceListing>, TradeClientError> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -450,6 +467,7 @@ impl TradeClient {
             .result
             .into_iter()
             .flatten()
+            .filter(|listing| grade.is_none_or(|grade| listing.viscera_grade() == Some(grade)))
             .filter_map(FetchedListing::priced)
             .collect();
         // Fetch returns item details. Search supplies their ranked order.

@@ -1,14 +1,20 @@
-use faustx_core::{AutoBoundMode, ItemRarity, ParsedModifier, StatKind};
+use faustx_core::{AutoBoundMode, ItemRarity, ParsedModifier, PseudoStat, StatKind};
 #[cfg(test)]
 use faustx_data::Catalog;
 use faustx_data::CatalogView;
 
-use super::{ItemSelection, ModRow};
+use super::{ItemSelection, ModBounds, ModRow};
 
 impl ItemSelection {
     pub(super) fn select_key_mods(&mut self, catalog: Option<&dyn CatalogView>) {
+        if self.item.is_viscera() {
+            return;
+        }
         let category = self.item.category.as_deref().unwrap_or_default();
         if matches!(category, "map" | "map.waystone") {
+            if self.item.is_poe1_map() {
+                self.select_map_key_mods();
+            }
             return;
         }
         for index in 0..self.item.modifiers.len() {
@@ -85,6 +91,50 @@ impl ItemSelection {
             self.assign_row_selected(row, true);
         }
     }
+
+    pub(super) fn select_viscera_implicits(&mut self) {
+        for (index, modifier) in self.item.modifiers.iter().enumerate() {
+            if modifier.kind == StatKind::Implicit && modifier.is_matched() {
+                let value = modifier.trade_value();
+                self.mods[index] = true;
+                self.mod_bounds[index] = ModBounds {
+                    min: value,
+                    max: value,
+                };
+            }
+        }
+    }
+
+    fn select_map_key_mods(&mut self) {
+        for (index, modifier) in self.item.modifiers.iter().enumerate() {
+            if self.mod_hidden[index].is_none()
+                && modifier.is_matched()
+                && (modifier.rare_only || is_guardian_implicit(modifier))
+            {
+                self.mods[index] = true;
+            }
+        }
+        for (selected, pseudo) in self.pseudos.iter_mut().zip(&self.item.pseudos) {
+            if matches!(
+                pseudo.stat_id.as_str(),
+                PseudoStat::MAP_AFFIX_COUNT | PseudoStat::MAP_MORE_SCARABS
+            ) {
+                *selected = true;
+            }
+        }
+    }
+}
+
+fn is_guardian_implicit(modifier: &ParsedModifier) -> bool {
+    modifier.kind == StatKind::Implicit
+        && modifier.matched_stat_ids().into_iter().any(|id| {
+            matches!(
+                id.split('|').next().unwrap_or(id),
+                "implicit.stat_1792283443"
+                    | "implicit.stat_3624393862"
+                    | "implicit.stat_2563183002"
+            )
+        })
 }
 
 fn rank(top: &mut [Option<(u8, ModRow)>], score: u8, row: ModRow) {
@@ -209,6 +259,149 @@ mod tests {
         let mut selection = ItemSelection::new(item, Some(catalog));
         selection.select_key_mods(Some(catalog));
         selection
+    }
+
+    const GUARDIAN_IDS: [&str; 3] = [
+        "implicit.stat_1792283443",
+        "implicit.stat_3624393862|4",
+        "implicit.stat_2563183002|1",
+    ];
+
+    fn map_catalog() -> Catalog {
+        use faustx_data::{LocalizedText, StatEntry};
+
+        Catalog {
+            stats: [
+                (
+                    GUARDIAN_IDS[0],
+                    StatKind::Implicit,
+                    "エリアはシェイパーの影響下にある",
+                    "Area is influenced by The Shaper",
+                ),
+                (
+                    GUARDIAN_IDS[1],
+                    StatKind::Implicit,
+                    "浄化者がマップを占拠している",
+                    "Map is occupied by The Purifier",
+                ),
+                (
+                    GUARDIAN_IDS[2],
+                    StatKind::Implicit,
+                    "マップにバランの城塞が含まれる",
+                    "Map contains Baran's Citadel",
+                ),
+                (
+                    "explicit.map_rare",
+                    StatKind::Explicit,
+                    "希少効果 +#",
+                    "Rare effect +#",
+                ),
+                (
+                    "explicit.map_roll",
+                    StatKind::Explicit,
+                    "通常効果 +#",
+                    "Regular effect +#",
+                ),
+                (
+                    "fractured.map_roll",
+                    StatKind::Fractured,
+                    "固定効果 +#",
+                    "Fixed effect +#",
+                ),
+            ]
+            .into_iter()
+            .map(|(stat_id, kind, ja, en)| StatEntry {
+                game: GameVersion::Poe1,
+                stat_id: stat_id.into(),
+                template: LocalizedText::new(ja, en),
+                kind,
+                local_categories: Vec::new(),
+            })
+            .collect(),
+            ..Catalog::default()
+        }
+    }
+
+    #[test]
+    fn poe1_maps_select_guardians_rare_only_and_key_pseudos() {
+        let catalog = map_catalog();
+        for (header, implicits, rare, fractured, common, count) in [
+            (
+                "Item Class: Maps\nRarity: Rare\nTest\nStrand Map\n--------\nMore Threads: +112%\nMore Currency: +50%",
+                "{ Implicit Modifier }\nArea (...) is influenced by The Shaper\nMap is occupied by The Purifier (...)\nMap contains Baran's Citadel",
+                "{ Rare-only Suffix Modifier }\nRare effect +12",
+                "{ Fractured Prefix Modifier }\nFixed effect +10",
+                "{ Prefix Modifier }\nRegular effect +8\n",
+                8,
+            ),
+            (
+                "アイテムクラス: マップ\nレアリティ: レア\n試験\n浜辺マップ\n--------\nスレッド量が上昇：+112%\n追加カレンシー：+50%",
+                "{ 暗黙モッド }\nエリアは（…）シェイパーの影響下にある\n浄化者がマップを占拠している（...）\nマップにバランの城塞が含まれる",
+                "{ レアのみ プレフィックスモッド }\n希少効果 +12",
+                "{ フラクチャー サフィックスモッド }\n固定効果 +10",
+                "{ サフィックスモッド }\n通常効果 +8\n",
+                9,
+            ),
+        ] {
+            let text = format!(
+                "{header}\n--------\n{implicits}\n--------\n{rare}\n{fractured}\n{}",
+                common.repeat(count - 2)
+            );
+            let selection = select(&text, &catalog);
+            assert_eq!(&selection.mods[..5], [true, true, true, true, false]);
+            assert!(selection.mods[5..].iter().all(|enabled| !enabled));
+            assert_eq!(selection.hidden_reason(ModRow::Modifier(3)), None);
+            assert_eq!(
+                selection.hidden_reason(ModRow::Modifier(5)),
+                Some(HiddenModReason::MapRoll)
+            );
+            assert_eq!(selection.pseudos, [true, false, true]);
+            let query = selection.query();
+            assert_eq!(query.stats.len(), 6);
+            for id in GUARDIAN_IDS
+                .into_iter()
+                .chain(["explicit.map_rare", PseudoStat::MAP_MORE_SCARABS])
+            {
+                assert!(query.stats.iter().any(|stat| stat.stat_id == id), "{id}");
+            }
+            let count = f64::from(u32::try_from(count).unwrap());
+            let affixes = query
+                .stats
+                .iter()
+                .find(|stat| stat.stat_id == PseudoStat::MAP_AFFIX_COUNT)
+                .unwrap();
+            assert_eq!(affixes.min, Some(count));
+        }
+    }
+
+    #[test]
+    fn poe2_waystones_keep_explicit_rolls_hidden_and_unselected() {
+        use faustx_data::{LocalizedText, StatEntry};
+
+        let catalog = Catalog {
+            stats: vec![StatEntry {
+                game: GameVersion::Poe2,
+                stat_id: "explicit.test_waystone".into(),
+                template: LocalizedText::new("通常効果 +#", "Regular effect +#"),
+                kind: StatKind::Explicit,
+                local_categories: Vec::new(),
+            }],
+            ..Catalog::default()
+        };
+        let item = parse_item_text(
+            "Item Class: Waystones\nRarity: Rare\nTest\nWaystone\n--------\n{ Rare-only }\nRegular effect +7",
+            &catalog,
+            Some(GameVersion::Poe2),
+        )
+        .unwrap();
+        let mut selection = ItemSelection::new(item, Some(&catalog));
+        selection.select_key_mods(Some(&catalog));
+        assert_eq!(selection.mods, [false]);
+        assert_eq!(
+            selection.hidden_reason(ModRow::Modifier(0)),
+            Some(HiddenModReason::MapRoll)
+        );
+        assert!(selection.query().stats.is_empty());
     }
 
     #[test]

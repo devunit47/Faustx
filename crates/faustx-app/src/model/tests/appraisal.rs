@@ -1,14 +1,103 @@
 use faustx_core::{
     CoreService, GameVersion, ItemRarity, Locale, ReferenceError, ReferencePriceResult, StatKind,
-    TradeRarity,
+    TradeRarity, VisceraGrade,
 };
 use faustx_data::Catalog;
 
 use super::{ITEM, empty_result, ready_model};
 use crate::{
-    model::ClipboardLoad,
+    model::{ClipboardLoad, ModBounds, ModRow},
     worker::{Event, Job, JobError, Output, PricesOutput},
 };
+
+#[test]
+fn viscera_hotkey_uses_exact_implicit_bounds_and_keeps_grade_for_more_results() {
+    use faustx_data::{LocalizedText, StatEntry};
+
+    const ID: &str = "implicit.stat_3374165039";
+    let mut catalog = Catalog::builtin_seed();
+    catalog.stats.push(StatEntry {
+        game: GameVersion::Poe1,
+        stat_id: ID.into(),
+        template: LocalizedText::new(
+            "トーテム設置スピードが#%増加する",
+            "#% increased Totem Placement Speed",
+        ),
+        kind: StatKind::Implicit,
+        local_categories: vec![],
+    });
+    let dictionary = CoreService::new(catalog).dictionary();
+    for (text, locale, base, title, grade) in [
+        (
+            "アイテムクラス: 臓器\n彫刻された臀部 (低級)\n--------\n足\n--------\n\
+             { 暗黙モッド }\nトーテム設置スピードが13(10-15)%増加する",
+            Locale::Ja,
+            "彫刻された臀部",
+            "彫刻された臀部 (低級)",
+            VisceraGrade::Lesser,
+        ),
+        (
+            "Item Class: Viscera\nGreater Carved Haunch\n--------\nLower Limb\n--------\n\
+             13(10-15)% increased Totem Placement Speed",
+            Locale::En,
+            "Carved Haunch",
+            "Greater Carved Haunch",
+            VisceraGrade::Greater,
+        ),
+    ] {
+        let (mut model, jobs) = ready_model();
+        model.dictionary = Some(dictionary.clone());
+        model.locale = locale;
+        model.settings.saved_mod_margin = 20;
+        model.settings.auto_select_key_mods = false;
+        assert_eq!(
+            model.parse_clipboard(text.into(), None, true),
+            ClipboardLoad::New
+        );
+        let item = model.item.as_ref().unwrap();
+        assert_eq!(item.item.source_locale, locale);
+        assert_eq!(item.margin, 0);
+        assert_eq!(item.mods, [true]);
+        assert_eq!(
+            item.bounds(ModRow::Modifier(0)),
+            ModBounds {
+                min: Some(13.),
+                max: Some(13.)
+            },
+        );
+        let Job::Prices(search, _, id) = jobs.try_recv().unwrap() else {
+            unreachable!("expected a Viscera price check");
+        };
+        assert_eq!(search.title, title);
+        assert_eq!(search.query.category.as_deref(), Some("viscera.leg"));
+        assert_eq!(search.query.base_type.as_deref(), Some(base));
+        assert_eq!(search.query.viscera_grade, Some(grade));
+        let [stat] = search.query.stats.as_slice() else {
+            unreachable!("expected the exact Viscera implicit");
+        };
+        assert_eq!(stat.stat_id, ID);
+        assert_eq!((stat.min, stat.max), (Some(13.), Some(13.)));
+
+        let mut prices = empty_result();
+        prices.remaining_ids = vec!["next".into()];
+        model.receive(Event::TradeComplete(
+            id,
+            Ok(Output::Prices(Box::new(PricesOutput {
+                search,
+                prices,
+                history: vec![],
+                history_warning: None,
+            }))),
+        ));
+        model.fetch_more_prices();
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::FetchMorePrices { viscera_grade: Some(value), .. }) if value == grade
+        ));
+        model.update_trade_filters(|_| {});
+        assert_eq!(model.settings.saved_mod_margin, 20);
+    }
+}
 
 #[test]
 fn reports_hotkey_copy_failure_and_recognized_item_parse_errors() {

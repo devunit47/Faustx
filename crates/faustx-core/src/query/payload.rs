@@ -2,8 +2,8 @@ use faustx_data::{CatalogView, CurrencyRef, ItemKind, ItemRef};
 use serde_json::{Value, json};
 
 use crate::model::{
-    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, RangeFilter,
-    TradeQuery, TradeRarity,
+    CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, MapBlight,
+    RangeFilter, TradeQuery, TradeRarity,
 };
 
 pub(crate) fn valid_raw_official_payload(payload: &Value) -> bool {
@@ -84,6 +84,11 @@ impl TradeQuery {
                 .ranges()
                 .into_iter()
                 .flatten()
+                .all(|(_, range)| range.is_valid())
+            && self
+                .map_filters
+                .ranges()
+                .into_iter()
                 .all(|(_, range)| range.is_valid())
     }
 
@@ -200,6 +205,18 @@ impl TradeQuery {
             query["filters"]["trade_filters"]["filters"]["price"] = price;
         }
         if self.game == GameVersion::Poe1 {
+            self.apply_map_filters(query);
+            if let Some(tier) = self.unidentified_tier.filter(|&tier| tier > 0) {
+                let misc = &mut query["filters"]["misc_filters"]["filters"];
+                misc["identified"] = json!({ "option": "false" });
+                misc["unidentified_tier"] = json!({ "min": tier, "max": tier });
+            }
+            if self.corrupted == CorruptedFilter::Yes
+                && let Some(twice) = self.twice_corrupted
+            {
+                query["filters"]["misc_filters"]["filters"]["twice_corrupted"] =
+                    json!({ "option": if twice { "true" } else { "false" } });
+            }
             if let Some(level) = self.min_memory_strands {
                 query["filters"]["misc_filters"]["filters"]["memory_level"] =
                     json!({ "min": level });
@@ -246,6 +263,21 @@ impl TradeQuery {
             if let Some(min) = minimum {
                 query["filters"][group]["filters"][key] = json!({ "min": min });
             }
+        }
+    }
+
+    fn apply_map_filters(&self, query: &mut Value) {
+        for (key, range) in self.map_filters.ranges() {
+            if !range.is_empty() && range.is_valid() {
+                query["filters"]["map_filters"]["filters"][key] = json!(range);
+            }
+        }
+        if let Some(blight) = self.map_filters.blight {
+            let key = match blight {
+                MapBlight::Blighted => "map_blighted",
+                MapBlight::Uberblighted => "map_uberblighted",
+            };
+            query["filters"]["map_filters"]["filters"][key] = json!({ "option": "true" });
         }
     }
 }

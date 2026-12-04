@@ -37,6 +37,10 @@ pub enum Influence {
 )]
 pub struct ItemFlags {
     pub corrupted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub twice_corrupted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unmodifiable: bool,
     pub mirrored: bool,
     pub unidentified: bool,
     pub fractured: bool,
@@ -74,6 +78,8 @@ pub struct ParsedModifier {
     pub affix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affix_kind: Option<AffixKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rare_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_effect_percent: Option<f64>,
     /// Each entry corresponds to the value at the same index.
@@ -92,6 +98,7 @@ pub struct ParsedModifier {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AutoBoundMode {
     MinWithMargin,
+    ExactMin,
     MaxWithMargin,
     ExactMax,
 }
@@ -99,13 +106,17 @@ pub enum AutoBoundMode {
 impl AutoBoundMode {
     #[must_use]
     pub fn automatic_min(self, value: f64, margin_fraction: f64) -> Option<f64> {
-        (!self.uses_max()).then(|| value - value.abs() * margin_fraction)
+        match self {
+            Self::MinWithMargin => Some(value - value.abs() * margin_fraction),
+            Self::ExactMin => Some(value),
+            Self::MaxWithMargin | Self::ExactMax => None,
+        }
     }
 
     #[must_use]
     pub fn automatic_max(self, value: f64, margin_fraction: f64) -> Option<f64> {
         match self {
-            Self::MinWithMargin => None,
+            Self::MinWithMargin | Self::ExactMin => None,
             Self::MaxWithMargin => Some(value + value.abs() * margin_fraction),
             Self::ExactMax => Some(value),
         }
@@ -113,7 +124,7 @@ impl AutoBoundMode {
 
     #[must_use]
     pub fn uses_max(self) -> bool {
-        self != Self::MinWithMargin
+        matches!(self, Self::MaxWithMargin | Self::ExactMax)
     }
 
     fn for_stat_id(id: &str) -> Self {
@@ -220,6 +231,109 @@ pub struct PseudoStat {
     pub value: f64,
 }
 
+impl PseudoStat {
+    pub const MAP_AFFIX_COUNT: &str = "pseudo.pseudo_number_of_affix_mods";
+    pub const MAP_MORE_SCARABS: &str = "pseudo.pseudo_map_more_scarab_drops";
+    pub(crate) const MAP_MORE_DIVINATION_CARDS: &str =
+        "pseudo.pseudo_map_more_divination_card_drops";
+    pub(crate) const OFFICIAL_MAP_MORE_CARDS: &str = "pseudo.pseudo_map_more_card_drops";
+
+    #[must_use]
+    pub fn auto_bound_mode(&self) -> AutoBoundMode {
+        if self.stat_id == Self::MAP_AFFIX_COUNT {
+            AutoBoundMode::ExactMin
+        } else {
+            AutoBoundMode::MinWithMargin
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapBlight {
+    Blighted,
+    Uberblighted,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisceraGrade {
+    Greater,
+    Lesser,
+}
+
+impl VisceraGrade {
+    pub(crate) fn split_from(text: &str) -> (&str, Option<Self>) {
+        let text = text.trim();
+        if let Some((prefix, base)) = text.split_once(char::is_whitespace) {
+            let grade = if prefix.eq_ignore_ascii_case("greater") {
+                Some(Self::Greater)
+            } else if prefix.eq_ignore_ascii_case("lesser") {
+                Some(Self::Lesser)
+            } else {
+                None
+            };
+            if grade.is_some() && !base.trim().is_empty() {
+                return (base.trim_start(), grade);
+            }
+        }
+        for (suffix, grade) in [
+            ("(上級)", Self::Greater),
+            ("（上級）", Self::Greater),
+            ("(低級)", Self::Lesser),
+            ("（低級）", Self::Lesser),
+            ("(下級)", Self::Lesser),
+            ("（下級）", Self::Lesser),
+        ] {
+            if let Some(base) = text.strip_suffix(suffix)
+                && !base.trim_end().is_empty()
+            {
+                return (base.trim_end(), Some(grade));
+            }
+        }
+        (text, None)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VisceraSlot {
+    Head,
+    Arm,
+    Body,
+    Leg,
+}
+
+impl VisceraSlot {
+    pub(crate) fn from_line(line: &str) -> Option<Self> {
+        match line {
+            "頭部" | "頭" => Some(Self::Head),
+            "腕" => Some(Self::Arm),
+            "胴体" => Some(Self::Body),
+            "脚" | "足" => Some(Self::Leg),
+            en if en.eq_ignore_ascii_case("Head") => Some(Self::Head),
+            en if en.eq_ignore_ascii_case("Upper Limb") || en.eq_ignore_ascii_case("Arm") => {
+                Some(Self::Arm)
+            }
+            en if en.eq_ignore_ascii_case("Torso") || en.eq_ignore_ascii_case("Body") => {
+                Some(Self::Body)
+            }
+            en if en.eq_ignore_ascii_case("Lower Limb") || en.eq_ignore_ascii_case("Leg") => {
+                Some(Self::Leg)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Head => ("viscera.head", "head"),
+            Self::Arm => ("viscera.arm", "arm"),
+            Self::Body => ("viscera.body", "body"),
+            Self::Leg => ("viscera.leg", "leg"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ParsedItem {
     pub game: GameVersion,
@@ -247,10 +361,45 @@ pub struct ParsedItem {
     pub modifiers: Vec<ParsedModifier>,
     pub pseudos: Vec<PseudoStat>,
     pub flags: ItemFlags,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unidentified_tier: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_blight: Option<MapBlight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscera_grade: Option<VisceraGrade>,
     pub raw_text: String,
 }
 
 impl ParsedItem {
+    #[must_use]
+    pub fn is_viscera(&self) -> bool {
+        self.game == GameVersion::Poe1
+            && self
+                .category
+                .as_deref()
+                .and_then(|category| category.split('.').next())
+                == Some("viscera")
+    }
+
+    #[must_use]
+    pub fn viscera_slot(&self) -> Option<VisceraSlot> {
+        if !self.is_viscera() {
+            return None;
+        }
+        match self.category.as_deref()? {
+            "viscera.head" => Some(VisceraSlot::Head),
+            "viscera.arm" => Some(VisceraSlot::Arm),
+            "viscera.body" => Some(VisceraSlot::Body),
+            "viscera.leg" => Some(VisceraSlot::Leg),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_poe1_map(&self) -> bool {
+        self.game == GameVersion::Poe1 && self.category.as_deref() == Some("map")
+    }
+
     #[must_use]
     pub fn stack_size(&self) -> Option<u32> {
         let value = self.properties.get("stack_size")?;
@@ -265,6 +414,14 @@ impl ParsedItem {
     #[must_use]
     pub fn is_unidentified_unique(&self) -> bool {
         self.rarity == ItemRarity::Unique && self.flags.unidentified
+    }
+
+    pub(crate) fn has_tiered_unidentified_base(&self) -> bool {
+        self.game == GameVersion::Poe1
+            && self.unidentified_tier.is_some_and(|tier| tier > 0)
+            && self.is_unidentified_unique()
+            && self.name == self.base_type
+            && self.item_identity.is_none()
     }
 
     #[must_use]
@@ -432,6 +589,37 @@ pub enum TradeRarity {
     NonUnique,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct MapFilters {
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub bonus: RangeFilter,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub quantity: RangeFilter,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub rarity: RangeFilter,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub pack_size: RangeFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blight: Option<MapBlight>,
+}
+
+impl MapFilters {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.blight.is_none() && self.ranges().into_iter().all(|(_, range)| range.is_empty())
+    }
+
+    pub(crate) fn ranges(self) -> [(&'static str, RangeFilter); 4] {
+        [
+            ("map_bonus", self.bonus),
+            ("map_iiq", self.quantity),
+            ("map_iir", self.rarity),
+            ("map_packsize", self.pack_size),
+        ]
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TradeQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,6 +631,10 @@ pub struct TradeQuery {
     pub status: TradeStatus,
     #[serde(default)]
     pub corrupted: CorruptedFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twice_corrupted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unidentified_tier: Option<u32>,
     #[serde(default)]
     pub fractured: FracturedFilter,
     #[serde(default)]
@@ -459,6 +651,11 @@ pub struct TradeQuery {
     pub min_empty_suffixes: Option<u32>,
     #[serde(default)]
     pub equipment: EquipmentFilters,
+    #[serde(default, skip_serializing_if = "MapFilters::is_empty")]
+    pub map_filters: MapFilters,
+    /// Client-side listing filter. The official search payload has no grade field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscera_grade: Option<VisceraGrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_currency: Option<String>,
     #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
@@ -466,10 +663,10 @@ pub struct TradeQuery {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub influences: Vec<Influence>,
     pub stats: Vec<StatFilter>,
-    /// English base name for equipment outside the catalog.
+    /// Base name for items outside the catalog.
     #[serde(default)]
     pub base_type: Option<String>,
-    /// English unique name for items outside the catalog.
+    /// Unique name for items outside the catalog.
     #[serde(default)]
     pub name: Option<String>,
 }
@@ -486,6 +683,8 @@ impl TradeQuery {
             rarity: None,
             status: TradeStatus::default(),
             corrupted: CorruptedFilter::default(),
+            twice_corrupted: None,
+            unidentified_tier: None,
             fractured: FracturedFilter::default(),
             min_item_level: None,
             min_gem_level: None,
@@ -494,6 +693,8 @@ impl TradeQuery {
             min_empty_prefixes: None,
             min_empty_suffixes: None,
             equipment: EquipmentFilters::default(),
+            map_filters: MapFilters::default(),
+            viscera_grade: None,
             price_currency: None,
             price_range: RangeFilter::default(),
             influences: Vec::new(),

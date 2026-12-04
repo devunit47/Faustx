@@ -171,6 +171,19 @@ impl Model {
                     ids: prices.remaining_ids[..prices.remaining_ids.len().min(LISTINGS_PER_FETCH)]
                         .to_vec(),
                     locale: self.locale,
+                    viscera_grade: self.item.as_ref().map_or_else(
+                        || {
+                            self.external_search
+                                .as_ref()
+                                .and_then(|search| search.query.viscera_grade)
+                        },
+                        |selection| {
+                            selection
+                                .options
+                                .viscera_grade
+                                .or(selection.item.viscera_grade)
+                        },
+                    ),
                 },
                 Message::new("追加の出品を取得中…", "Loading more listings…"),
             );

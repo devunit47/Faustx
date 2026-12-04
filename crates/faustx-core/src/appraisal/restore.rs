@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 use faustx_data::{CatalogView, ItemKind, ItemRef, LocalizedText, normalize};
 
 use crate::{
-    EquipmentFilters, ItemFlags, ItemRarity, Locale, ParsedItem, ParsedModifier, PseudoStat,
-    QueryOptions, RangeFilter, SavedAppraisal, SavedAppraisalPreset, SavedAppraisalQueryShape,
-    SavedAppraisalStatRow, SavedEquipmentFilter, SavedEquipmentMetric, StatFilter, StatKind,
-    TradeQuery, TradeRarity, trade_category_names,
+    CorruptedFilter, EquipmentFilters, GameVersion, ItemFlags, ItemRarity, ParsedItem,
+    ParsedModifier, PseudoStat, QueryOptions, RangeFilter, SavedAppraisal, SavedAppraisalPreset,
+    SavedAppraisalQueryShape, SavedAppraisalStatRow, SavedEquipmentFilter, SavedEquipmentMetric,
+    StatFilter, StatKind, TradeQuery, TradeRarity, VisceraGrade, trade_category_names,
 };
 
 use super::AppraisalMinimum;
+use crate::parser::maps::named_area;
 
 impl SavedAppraisal {
     pub(super) fn from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -> Self {
@@ -123,6 +124,8 @@ fn query_options(
     QueryOptions {
         status: query.status,
         corrupted: query.corrupted,
+        twice_corrupted: query.twice_corrupted,
+        unidentified_tier: query.unidentified_tier,
         fractured: query.fractured,
         min_item_level: query.min_item_level,
         min_gem_level: query.min_gem_level,
@@ -131,6 +134,8 @@ fn query_options(
         min_empty_prefixes: query.min_empty_prefixes,
         min_empty_suffixes: query.min_empty_suffixes,
         equipment,
+        map_filters: (!query.map_filters.is_empty()).then_some(query.map_filters),
+        viscera_grade: query.viscera_grade,
         match_base_type: scope_base,
         price_currency: query.price_currency.clone(),
         price_range: query.price_range,
@@ -209,7 +214,7 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
         .name
         .clone()
         .or_else(|| localized_name.as_ref().map(|text| text.en.clone()))
-        .unwrap_or_else(|| title.to_owned());
+        .unwrap_or_else(|| restored_title(query, title).to_owned());
     let base_type = query
         .base_type
         .clone()
@@ -220,9 +225,15 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
             .map(|entry| entry.category.to_owned())
             .filter(|category| !category.is_empty())
     });
+    let unidentified_tier = query
+        .unidentified_tier
+        .filter(|&tier| query.game == GameVersion::Poe1 && tier > 0);
+    let corrupted = query.game == GameVersion::Poe1
+        && query.corrupted == CorruptedFilter::Yes
+        && query.twice_corrupted.is_some();
     ParsedItem {
         game: query.game,
-        source_locale: Locale::En,
+        source_locale: query.official_payload_locale(),
         item_class: category
             .as_deref()
             .and_then(|category| trade_category_names(query.game, category))
@@ -241,16 +252,37 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
         memory_strands: None,
         quality: None,
         sockets: None,
-        properties: BTreeMap::new(),
+        properties: entry
+            .filter(|entry| matches!(entry.discriminator, Some("blighted" | "uberblighted")))
+            .and_then(|entry| named_area(entry.name.en))
+            .map(|area| ("map_area".into(), area.into()))
+            .into_iter()
+            .collect(),
         metrics: None,
         augment_sections: 0,
         modifiers: Vec::new(),
         pseudos: Vec::new(),
         flags: ItemFlags {
+            corrupted,
+            twice_corrupted: corrupted && query.twice_corrupted == Some(true),
+            unidentified: unidentified_tier.is_some(),
             influences: query.influences.clone(),
             ..ItemFlags::default()
         },
+        unidentified_tier,
+        map_blight: (query.game == GameVersion::Poe1)
+            .then_some(query.map_filters.blight)
+            .flatten(),
+        viscera_grade: query.viscera_grade,
         raw_text: String::new(),
+    }
+}
+
+fn restored_title<'a>(query: &TradeQuery, title: &'a str) -> &'a str {
+    if query.viscera_grade.is_some() {
+        VisceraGrade::split_from(title).0
+    } else {
+        title
     }
 }
 
@@ -259,9 +291,14 @@ fn add_stat_row(
     filter: &StatFilter,
     catalog: &dyn CatalogView,
 ) -> SavedAppraisalStatRow {
+    let stat_id = if filter.stat_id == PseudoStat::MAP_MORE_DIVINATION_CARDS {
+        PseudoStat::OFFICIAL_MAP_MORE_CARDS
+    } else {
+        &filter.stat_id
+    };
     let stat = catalog
         .stats()
-        .find(|stat| stat.game == item.game && stat.stat_id == filter.stat_id);
+        .find(|stat| stat.game == item.game && stat.stat_id == stat_id);
     let rule = catalog
         .pseudo_rules()
         .find(|rule| rule.game == item.game && rule.pseudo_stat_id == filter.stat_id);
@@ -296,6 +333,7 @@ fn add_stat_row(
         tier: None,
         affix: None,
         affix_kind: None,
+        rare_only: false,
         quality_effect_percent: None,
         roll_ranges: Vec::new(),
         roll_min: None,

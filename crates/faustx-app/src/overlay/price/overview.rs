@@ -1,6 +1,8 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use faustx_core::{EquipmentMetrics, GameVersion, ItemRarity, Locale, ParsedItem};
+use faustx_core::{
+    EquipmentMetrics, GameVersion, ItemRarity, Locale, MapBlight, ParsedItem, VisceraSlot,
+};
 use faustx_win32::CopyMode;
 use gpui_kit::{
     AsyncApp, Context, Div, Entity, InteractiveElement, ParentElement, StatefulInteractiveElement,
@@ -11,7 +13,6 @@ use gpui_kit::{
     component::{
         Icon, Sizable,
         button::{Button, ButtonVariants},
-        theme::ActiveTheme,
         tooltip::Tooltip,
     },
     div,
@@ -21,8 +22,11 @@ use gpui_kit::{
 
 use super::{filters::segment_button, reference::reference_control};
 use crate::{
-    model::{ItemSelection, Model, display_base_type, display_item_name, unknown_base_type},
-    overlay::{Overlay, badge, heading, hint, pill_badge, segment, tr},
+    model::{
+        ItemSelection, Model, display_base_type, display_item_name, unknown_base_type,
+        viscera_grade_label,
+    },
+    overlay::{Overlay, heading, hint, pill_badge, segment, tr},
     settings::SECONDS_PER_DAY,
     theme::Palette,
     worker::now,
@@ -247,7 +251,7 @@ pub(super) fn item_heading(
         ItemRarity::DivinationCard => categories.divination,
         _ => categories.equipment,
     };
-    let exact_label = if item.rarity == ItemRarity::Unique {
+    let exact_label = if item.rarity == ItemRarity::Unique || item.is_viscera() {
         display_item_name(item, locale)
     } else {
         display_base_type(item, locale)
@@ -310,7 +314,11 @@ pub(super) fn item_heading(
         .gap_1()
         .child(name)
         .child(pill_badge(
-            rarity_name(item.rarity, locale),
+            if item.is_viscera() {
+                tr(locale, "臓器", "Viscera")
+            } else {
+                rarity_name(item.rarity, locale)
+            },
             rarity_color,
             palette,
         ))
@@ -348,7 +356,7 @@ pub(super) fn item_metadata(
                         .children(
                             flags
                                 .into_iter()
-                                .map(|flag| badge(flag, cx.theme().muted_foreground)),
+                                .map(|flag| pill_badge(flag, palette.text_soft, palette)),
                         )
                         .children(metrics),
                 )
@@ -420,6 +428,40 @@ mod category_label_tests {
     use super::*;
 
     #[test]
+    fn map_area_and_blight_state_are_in_the_overview_metadata() {
+        let item = parse_item_text(
+            "アイテムクラス: マップ\nレアリティ: ノーマル\nブライト荒廃マップ\n--------\nマップエリア: 浜辺",
+            &Catalog::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            item_flags(&item, Locale::Ja),
+            ["ブライト荒廃マップ", "エリア 浜辺"]
+        );
+        assert_eq!(
+            item_flags(&item, Locale::En),
+            ["Blight-ravaged Map", "Area 浜辺"]
+        );
+    }
+
+    #[test]
+    fn viscera_metadata_uses_localized_slot_and_grade() {
+        let catalog = Catalog::default();
+        for (slot, ja, en) in [
+            ("Head", "頭部", "Head"),
+            ("Upper Limb", "腕", "Upper Limb"),
+            ("Torso", "胴体", "Torso"),
+            ("Lower Limb", "脚", "Lower Limb"),
+        ] {
+            let text = format!("Item Class: Viscera\nGreater Templar Banner\n--------\n{slot}");
+            let item = parse_item_text(&text, &catalog, None).unwrap();
+            assert_eq!(item_flags(&item, Locale::Ja), [ja, "上級"]);
+            assert_eq!(item_flags(&item, Locale::En), [en, "Greater"]);
+        }
+    }
+
+    #[test]
     fn flask_labels_follow_the_trade_category_in_both_locales() {
         for (game, class, category, ja, en) in [
             (
@@ -472,9 +514,19 @@ fn utility_button(button: Button, icon: IconName) -> Button {
 fn item_flags(item: &ParsedItem, locale: Locale) -> Vec<String> {
     let flags = &item.flags;
     let states = [
-        (flags.corrupted, "コラプト状態", "Corrupted"),
+        (
+            flags.corrupted && !flags.twice_corrupted,
+            "コラプト状態",
+            "Corrupted",
+        ),
+        (flags.twice_corrupted, "二重コラプト", "Twice corrupted"),
+        (flags.unmodifiable, "変更不可", "Unmodifiable"),
         (flags.mirrored, "ミラー済み", "Mirrored"),
-        (flags.unidentified, "未鑑定", "Unidentified"),
+        (
+            flags.unidentified && item.unidentified_tier.is_none(),
+            "未鑑定",
+            "Unidentified",
+        ),
         (flags.fractured, "フラクチャー", "Fractured"),
         (flags.synthesised, "シンセサイズ", "Synthesised"),
         (flags.split, "分割済み", "Split"),
@@ -483,6 +535,35 @@ fn item_flags(item: &ParsedItem, locale: Locale) -> Vec<String> {
         .into_iter()
         .filter(|(flag, _, _)| *flag)
         .map(|(_, ja, en)| tr(locale, ja, en).to_owned())
+        .chain(item.unidentified_tier.map(|tier| match locale {
+            Locale::Ja => format!("未鑑定 (Tier {tier})"),
+            Locale::En => format!("Unidentified (Tier {tier})"),
+        }))
+        .chain(item.map_blight.map(|state| match state {
+            MapBlight::Blighted => tr(locale, "ブライトマップ", "Blighted Map").to_owned(),
+            MapBlight::Uberblighted => {
+                tr(locale, "ブライト荒廃マップ", "Blight-ravaged Map").to_owned()
+            }
+        }))
+        .chain(
+            item.properties
+                .get("map_area")
+                .filter(|area| item.is_poe1_map() && !area.is_empty())
+                .map(|area| format!("{} {area}", tr(locale, "エリア", "Area"))),
+        )
+        .chain(item.viscera_slot().map(|slot| {
+            match slot {
+                VisceraSlot::Head => tr(locale, "頭部", "Head"),
+                VisceraSlot::Arm => tr(locale, "腕", "Upper Limb"),
+                VisceraSlot::Body => tr(locale, "胴体", "Torso"),
+                VisceraSlot::Leg => tr(locale, "脚", "Lower Limb"),
+            }
+            .to_owned()
+        }))
+        .chain(
+            item.viscera_grade
+                .map(|grade| viscera_grade_label(grade, locale).to_owned()),
+        )
         .collect()
 }
 
@@ -517,6 +598,24 @@ fn dictionary_update_age_days(item: &ParsedItem, model: &Model, now: u64) -> Opt
 mod tests {
     use super::*;
     use faustx_data::Catalog;
+
+    #[test]
+    fn item_state_badges_show_the_copied_states_in_both_locales() {
+        let item = faustx_core::parse_item_text(
+            "Rarity: Rare\nStorm Coil\nRuby Ring\n--------\nUnidentified (Tier: 3)\nTwice Corrupted\nUnmodifiable",
+            &Catalog::builtin_seed(),
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        assert_eq!(
+            item_flags(&item, Locale::Ja),
+            ["二重コラプト", "変更不可", "未鑑定 (Tier 3)"]
+        );
+        assert_eq!(
+            item_flags(&item, Locale::En),
+            ["Twice corrupted", "Unmodifiable", "Unidentified (Tier 3)"]
+        );
+    }
 
     #[test]
     fn unmatched_modifier_recommends_sync_after_seven_days() {

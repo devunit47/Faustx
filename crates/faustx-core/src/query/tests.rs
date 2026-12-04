@@ -8,6 +8,9 @@ use crate::model::{
 };
 
 mod browser;
+mod item_states;
+mod maps;
+mod viscera;
 
 const OLD_QUERY: &str =
     r#"{"game":"poe1","rarity":"rare","status":"available","stats":[],"listed_within":"one_week"}"#;

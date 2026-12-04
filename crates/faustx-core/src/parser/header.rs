@@ -1,26 +1,44 @@
 use faustx_data::{CatalogView, ItemKind, ItemRef, normalize};
 
-use crate::model::{GameVersion, ItemRarity, Locale};
+use crate::model::{GameVersion, ItemRarity, Locale, VisceraGrade};
 use crate::modifier::is_augment_marker;
 
-use super::ParseError;
 use super::sections::{field, influence, is_augment_heading};
+use super::{ParseError, without_zero_width_spaces};
 
-/// Uses the rarity header so a Japanese item name alone cannot classify the copy.
+/// Uses the rarity header or the dedicated Viscera item class.
 #[must_use]
 pub fn detect_locale(text: &str) -> Option<Locale> {
-    text.lines()
-        .filter_map(field)
-        .find_map(|(label, _)| match label {
-            "Rarity" => Some(Locale::En),
-            "レアリティ" => Some(Locale::Ja),
-            _ => None,
-        })
+    locale_from_lines(without_zero_width_spaces(text).lines())
+}
+
+pub(super) fn locale_from_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Locale> {
+    let mut viscera = None;
+    for (label, value) in lines.filter_map(field) {
+        match label {
+            "Rarity" => return Some(Locale::En),
+            "レアリティ" => return Some(Locale::Ja),
+            _ => viscera = viscera.or_else(|| viscera_class_locale(label, value)),
+        }
+    }
+    viscera
+}
+
+fn viscera_class_locale(label: &str, class: &str) -> Option<Locale> {
+    match label {
+        "Item Class" if class.eq_ignore_ascii_case("Viscera") => Some(Locale::En),
+        "アイテムクラス" if class == "臓器" => Some(Locale::Ja),
+        _ => None,
+    }
 }
 
 /// Recognizes game-specific fields and influence markers. Shared formats are ambiguous.
 #[must_use]
 pub fn detect_game_version(text: &str) -> Option<GameVersion> {
+    detect_game_version_clean(&without_zero_width_spaces(text))
+}
+
+pub(super) fn detect_game_version_clean(text: &str) -> Option<GameVersion> {
     let poe2 = text.lines().any(|line| {
         field(line).is_some_and(|(label, _)| {
             matches!(
@@ -39,7 +57,11 @@ pub fn detect_game_version(text: &str) -> Option<GameVersion> {
         }) || is_augment_marker(line)
             || is_augment_heading(line)
     });
-    let poe1 = text.lines().any(|line| influence(line.trim()).is_some());
+    let poe1 = text.lines().any(|line| {
+        influence(line.trim()).is_some()
+            || field(line)
+                .is_some_and(|(label, value)| viscera_class_locale(label, value).is_some())
+    });
     match (poe1, poe2) {
         (true, false) => Some(GameVersion::Poe1),
         (false, true) => Some(GameVersion::Poe2),
@@ -47,29 +69,60 @@ pub fn detect_game_version(text: &str) -> Option<GameVersion> {
     }
 }
 
-pub(super) fn parse_header(
-    header: &[&str],
-) -> Result<(String, ItemRarity, String, String), ParseError> {
+pub(super) struct ItemHeader<'a> {
+    pub(super) item_class: &'a str,
+    pub(super) rarity: ItemRarity,
+    pub(super) name: &'a str,
+    pub(super) base_type: &'a str,
+    pub(super) viscera_grade: Option<VisceraGrade>,
+}
+
+pub(super) fn parse_header<'a>(
+    header: impl Iterator<Item = &'a str>,
+) -> Result<ItemHeader<'a>, ParseError> {
     let mut item_class = "";
     let mut rarity = None;
     let mut names = Vec::new();
-    for &line in header {
+    for line in header {
         match field(line) {
             Some(("Item Class" | "アイテムクラス", value)) => item_class = value,
             Some(("Rarity" | "レアリティ", value)) => rarity = Some(value),
-            _ if rarity.is_some() && !line.is_empty() && !line.starts_with('{') => names.push(line),
+            _ if (rarity.is_some() || is_viscera_class(item_class))
+                && !line.is_empty()
+                && !line.starts_with('{') =>
+            {
+                names.push(line);
+            }
             _ => {}
         }
     }
-    let rarity = parse_rarity(rarity.ok_or(ParseError::MissingRarity)?, item_class);
-    let name = *names.first().ok_or(ParseError::MissingName)?;
-    let base = names.get(1).copied().unwrap_or(name);
-    Ok((
-        item_class.to_owned(),
+    let rarity = if let Some(rarity) = rarity {
+        parse_rarity(rarity, item_class)
+    } else if is_viscera_class(item_class) {
+        ItemRarity::Unknown
+    } else {
+        return Err(ParseError::MissingRarity);
+    };
+    let name_line = *names.first().ok_or(ParseError::MissingName)?;
+    let base_line = names.get(1).copied().unwrap_or(name_line);
+    let (name, base_type, viscera_grade) = if is_viscera_class(item_class) {
+        let (name, name_grade) = VisceraGrade::split_from(name_line);
+        let (base, base_grade) = VisceraGrade::split_from(base_line);
+        (name, base, base_grade.or(name_grade))
+    } else {
+        (name_line, base_line, None)
+    };
+    Ok(ItemHeader {
+        item_class,
         rarity,
-        name.to_owned(),
-        base.to_owned(),
-    ))
+        name,
+        base_type,
+        viscera_grade,
+    })
+}
+
+pub(super) fn is_viscera_class(class: &str) -> bool {
+    class == "臓器" || class.eq_ignore_ascii_case("Viscera")
 }
 
 fn parse_rarity(text: &str, class: &str) -> ItemRarity {
@@ -250,6 +303,7 @@ pub(super) fn category_for_class(game: GameVersion, class: &str) -> Option<&'sta
         | "未加工のサポートジェム"
         | "未加工のスピリットジェム" => "gem",
         "divination cards" | "占いカード" => "card",
+        "viscera" | "臓器" => "viscera",
         _ => return None,
     };
     Some(root)

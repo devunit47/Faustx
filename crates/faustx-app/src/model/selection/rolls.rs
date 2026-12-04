@@ -66,7 +66,8 @@ impl ItemSelection {
     pub fn row_auto_bound_mode(&self, row: ModRow) -> AutoBoundMode {
         match row {
             ModRow::Modifier(index) => self.item.modifiers[index].auto_bound_mode(),
-            ModRow::Pseudo(_) | ModRow::Equipment(_) => AutoBoundMode::MinWithMargin,
+            ModRow::Pseudo(index) => self.item.pseudos[index].auto_bound_mode(),
+            ModRow::Equipment(_) => AutoBoundMode::MinWithMargin,
         }
     }
 

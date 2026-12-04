@@ -19,7 +19,7 @@ use std::{
 use faustx_core::{
     BookmarkPatch, CoreService, GameSavedTrades, GameVersion, ImportSummary, MarketScope,
     ParsedItem, ReferenceError, ReferencePrice, ReferencePriceResult, ReferenceTarget,
-    SavedAppraisal, SearchHistoryEntry, SyncExchangeRequest, TradeQuery,
+    SavedAppraisal, SearchHistoryEntry, SyncExchangeRequest, TradeQuery, VisceraGrade,
     exchange::PriceTrend,
     live_search::BookmarkKey,
     service::LookupHit,
@@ -63,6 +63,7 @@ pub enum Job {
         search_id: String,
         ids: Vec<String>,
         locale: Locale,
+        viscera_grade: Option<VisceraGrade>,
     },
     ReferencePrice {
         market: MarketScope,

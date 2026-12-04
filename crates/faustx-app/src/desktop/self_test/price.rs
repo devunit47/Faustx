@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use faustx_core::SavedTradeBookmark;
+use faustx_core::{QueryOptions, SavedTradeBookmark, build_trade_query, parse_item_text};
 use faustx_win32::{Command, OverlayWindow, Resident};
 use gpui_kit::{
     AsyncApp, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
@@ -161,9 +161,17 @@ async fn verify_listing_hover_presets(desktop: &Desktop, cx: &mut AsyncApp) -> b
         if preset == PriceWindowSizePreset::Compact {
             let toolbar_fits = Overlay::verify_compact_toolbar(&open.view, cx).await;
             println!("price Compact toolbar with long league at 24px (Ja/En): {toolbar_fits}");
-            let actions_fit = verify_bookmark_actions(desktop, open, cx).await;
+            let actions_fit = verify_bookmark_actions(desktop, open, None, cx).await;
             println!("price Compact bookmark actions at 24px (Ja/En): {actions_fit}");
-            passed &= toolbar_fits && actions_fit;
+            let viscera_fits = verify_bookmark_actions(
+                desktop,
+                open,
+                Some("アイテムクラス: 臓器\n彫刻された臀部（低級）\n--------\n足"),
+                cx,
+            )
+            .await;
+            println!("price Compact Viscera bookmark actions at 24px (Ja/En): {viscera_fits}");
+            passed &= toolbar_fits && actions_fit && viscera_fits;
         }
         passed &= viewport_matches(open, preset.size(PriceWindowHeight::Standard), cx);
         passed &= Overlay::verify_listing_hover(&open.view, open.window, preset, cx).await;
@@ -171,10 +179,20 @@ async fn verify_listing_hover_presets(desktop: &Desktop, cx: &mut AsyncApp) -> b
     passed
 }
 
-async fn verify_bookmark_actions(desktop: &Desktop, open: &OpenOverlay, cx: &mut AsyncApp) -> bool {
+async fn verify_bookmark_actions(
+    desktop: &Desktop,
+    open: &OpenOverlay,
+    clipboard: Option<&str>,
+    cx: &mut AsyncApp,
+) -> bool {
     let (sender, jobs) = mpsc::channel();
     let original = desktop.model.update(cx, |model, cx| {
-        let query = model.item.as_ref()?.query();
+        let query = if let Some(clipboard) = clipboard {
+            let item = parse_item_text(clipboard, model.dictionary.as_deref()?, None).ok()?;
+            build_trade_query(&item, &QueryOptions::default())
+        } else {
+            model.item.as_ref()?.query()
+        };
         let mut fixture =
             Model::with_settings(Some(Arc::new(sender)), None, (model.settings.clone(), None));
         fixture.dictionary.clone_from(&model.dictionary);

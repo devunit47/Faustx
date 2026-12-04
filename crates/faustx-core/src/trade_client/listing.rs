@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+use crate::VisceraGrade;
+
 #[cfg(test)]
 mod tests;
 
@@ -513,6 +515,16 @@ struct ItemData {
 }
 
 impl FetchedListing {
+    pub(super) fn viscera_grade(&self) -> Option<VisceraGrade> {
+        [
+            self.item.base_type.as_deref(),
+            self.item.details.type_line.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|text| VisceraGrade::split_from(text).1)
+    }
+
     pub(super) fn priced(self) -> Option<PriceListing> {
         let price = self.listing.price?;
         if !price.amount.is_finite() || price.amount <= 0.0 || price.currency.is_empty() {

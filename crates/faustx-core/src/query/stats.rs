@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::appraisal::AppraisalRows;
-use crate::model::{AutoBoundMode, ItemRarity, ParsedItem, RangeFilter, StatFilter, TradeQuery};
+use crate::model::{
+    AutoBoundMode, ItemRarity, ParsedItem, PseudoStat, RangeFilter, StatFilter, TradeQuery,
+};
 
 use super::QueryOptions;
 
@@ -164,7 +166,7 @@ pub(crate) fn collect_stats(
             continue;
         }
         let group = selected.entry(vec![id]).or_default();
-        let mode = AutoBoundMode::MinWithMargin;
+        let mode = pseudo.auto_bound_mode();
         let roll = Some(pseudo.value);
         // For an unedited filter the last pseudo with the same ID takes precedence.
         group.automatic = StatBounds::default();
@@ -229,6 +231,11 @@ impl TradeQuery {
 }
 
 fn stat_payload(id: &str, stat: &StatFilter) -> Value {
+    let id = if id == PseudoStat::MAP_MORE_DIVINATION_CARDS {
+        PseudoStat::OFFICIAL_MAP_MORE_CARDS
+    } else {
+        id
+    };
     let mut filter = json!({ "id": id });
     if let Some(min) = stat.min.filter(|value| value.is_finite()) {
         filter["value"]["min"] = json!(min);

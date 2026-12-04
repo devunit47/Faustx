@@ -184,7 +184,7 @@ impl Model {
         };
         match parse_item_text(&text, catalog, Some(game)) {
             Ok(item) => {
-                self.switch_game(game);
+                self.switch_game(item.game);
                 self.set_item(Some(item));
                 self.clear_prices();
                 self.status = Message::new("アイテムを読み込みました", "Item loaded");

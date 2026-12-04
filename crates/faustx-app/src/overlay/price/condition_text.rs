@@ -332,6 +332,7 @@ mod tests {
             tier: None,
             affix: None,
             affix_kind: None,
+            rare_only: false,
             quality_effect_percent: None,
             roll_ranges: Vec::new(),
             roll_min: None,

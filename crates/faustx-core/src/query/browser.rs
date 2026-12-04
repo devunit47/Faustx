@@ -23,7 +23,9 @@ impl TradeQuery {
             };
         }
         let mut payload = self.to_official_payload(catalog);
-        if locale == Locale::Ja && self.localize_selector(catalog, &mut payload["query"]) {
+        if self.official_payload_locale() == Locale::Ja
+            || (locale == Locale::Ja && self.localize_selector(catalog, &mut payload["query"]))
+        {
             return official_trade_query_url(self.game, Locale::Ja, league, &payload);
         }
         if let Some(id) = en_search_id.filter(|id| !id.trim().is_empty()) {
@@ -33,18 +35,19 @@ impl TradeQuery {
     }
 
     pub(crate) fn official_payload_locale(&self) -> Locale {
-        self.raw_official_payload
-            .as_ref()
-            .and_then(|payload| {
-                ["name", "type"].into_iter().find_map(|key| {
-                    crate::trade_import::selector(&payload["query"][key]).filter(|text| {
-                        text.chars().any(
-                            |ch| matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'),
-                        )
-                    })
-                })
-            })
-            .map_or(Locale::En, |_| Locale::Ja)
+        let selectors = if let Some(payload) = &self.raw_official_payload {
+            ["name", "type"].map(|key| crate::trade_import::selector(&payload["query"][key]))
+        } else {
+            [self.name.as_deref(), self.base_type.as_deref()]
+        };
+        if selectors.into_iter().flatten().any(|text| {
+            text.chars()
+                .any(|ch| matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
+        }) {
+            Locale::Ja
+        } else {
+            Locale::En
+        }
     }
 
     fn localize_selector(&self, catalog: &dyn CatalogView, query: &mut Value) -> bool {

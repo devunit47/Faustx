@@ -6,8 +6,9 @@ use faustx_data::CatalogView;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AutoBoundMode, EquipmentFilters, EquipmentMetrics, GameVersion, ItemRarity, Locale, ParsedItem,
-    QueryOptions, RangeFilter, StatFilter, TradeQuery, TradeRarity,
+    AutoBoundMode, EquipmentFilters, EquipmentMetrics, GameVersion, ItemRarity, Locale, MapFilters,
+    ParsedItem, QueryOptions, RangeFilter, StatFilter, TradeQuery, TradeRarity,
+    parser::maps::property_value,
     query::{build_item_query, collect_stats},
 };
 
@@ -73,6 +74,19 @@ impl AppraisalConditions {
             collect_stats(item, &self.options, self.rows.as_ref())
         };
         let mut query = build_item_query(item, &self.options, stats);
+        if item.is_poe1_map() && self.options.map_filters.is_none() {
+            let minimum = |key| RangeFilter {
+                min: (!base_only).then(|| property_value(item, key)).flatten(),
+                max: None,
+            };
+            query.map_filters = MapFilters {
+                bonus: minimum("map_atlas_drops"),
+                quantity: minimum("map_quantity"),
+                rarity: minimum("map_rarity"),
+                pack_size: minimum("map_pack_size"),
+                blight: item.map_blight,
+            };
+        }
         if base_only {
             query.rarity = None;
             if item.rarity == ItemRarity::Unique {
@@ -416,10 +430,11 @@ pub enum AppraisalMinimum {
     MemoryStrands,
     EmptyPrefixes,
     EmptySuffixes,
+    UnidentifiedTier,
 }
 
 impl AppraisalMinimum {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ItemLevel,
         Self::GemLevel,
         Self::Quality,
@@ -429,6 +444,7 @@ impl AppraisalMinimum {
         Self::MemoryStrands,
         Self::EmptyPrefixes,
         Self::EmptySuffixes,
+        Self::UnidentifiedTier,
     ];
 
     #[must_use]
@@ -449,6 +465,9 @@ impl AppraisalMinimum {
             (Self::Links, GameVersion::Poe1) => item.max_links().filter(|&n| n >= 2),
             (Self::RuneSockets, GameVersion::Poe2) => item.rune_socket_count().filter(|&n| n > 0),
             (Self::MemoryStrands, GameVersion::Poe1) => item.memory_strands,
+            (Self::UnidentifiedTier, GameVersion::Poe1) => {
+                item.unidentified_tier.filter(|&tier| tier > 0)
+            }
             (Self::EmptyPrefixes | Self::EmptySuffixes, _)
                 if matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare) =>
             {
@@ -471,6 +490,7 @@ impl AppraisalMinimum {
             Self::MemoryStrands => options.min_memory_strands,
             Self::EmptyPrefixes => options.min_empty_prefixes,
             Self::EmptySuffixes => options.min_empty_suffixes,
+            Self::UnidentifiedTier => options.unidentified_tier,
         }
     }
 
@@ -485,6 +505,7 @@ impl AppraisalMinimum {
             Self::MemoryStrands => options.min_memory_strands = value,
             Self::EmptyPrefixes => options.min_empty_prefixes = value,
             Self::EmptySuffixes => options.min_empty_suffixes = value,
+            Self::UnidentifiedTier => options.unidentified_tier = value,
         }
     }
 
@@ -500,6 +521,7 @@ impl AppraisalMinimum {
             Self::MemoryStrands => "memory_strands",
             Self::EmptyPrefixes => "empty_prefixes",
             Self::EmptySuffixes => "empty_suffixes",
+            Self::UnidentifiedTier => "unidentified_tier",
         }
     }
 }

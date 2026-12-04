@@ -291,6 +291,9 @@ fn modifier_condition_text(
         localized.unwrap_or_else(|| format_modifier_label(modifier, source, hide_roll_ranges));
     let details = [
         translation,
+        modifier
+            .rare_only
+            .then_some(tr(locale, "レアのみ", "Rare-only")),
         modifier.is_local.then_some("Local"),
         (!modifier.is_matched()).then_some(tr(locale, "辞書未照合", "Unmatched")),
         (!modifier.ambiguous_stat_ids.is_empty()).then_some(tr(
@@ -596,5 +599,24 @@ mod tests {
             modifier_condition_text(&modifier, Locale::Ja, Locale::En, false, Some("In pseudo"));
         assert_eq!(text.label, "Adds 10 to 20 Lightning Damage");
         assert_eq!(details, "Local · In pseudo");
+    }
+
+    #[test]
+    fn rare_only_modifier_details_follow_the_ui_language() {
+        let item = parse_item_text(
+            "Item Class: Maps\nRarity: Rare\nTest\nStrand Map\n--------\n{ Rare-only }\nRare effect",
+            &Catalog::default(),
+            Some(GameVersion::Poe1),
+        )
+        .unwrap();
+        let modifier = &item.modifiers[0];
+        assert_eq!(
+            modifier_condition_text(modifier, Locale::En, Locale::Ja, false, None).1,
+            "レアのみ · 辞書未照合"
+        );
+        assert_eq!(
+            modifier_condition_text(modifier, Locale::En, Locale::En, false, None).1,
+            "Rare-only · Unmatched"
+        );
     }
 }

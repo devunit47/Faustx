@@ -41,6 +41,7 @@ use crate::{
 use currency_rates::CurrencyRates;
 pub use currency_rates::WatchPairError;
 pub(crate) use display::bilingual_name;
+pub(crate) use display::viscera_grade_label;
 pub use display::{Message, display_base_type, display_item_name, unknown_base_type};
 pub use faustx_core::{AppraisalMinimum as MinimumFilter, RangeFilter as ModBounds};
 pub use item::ClipboardLoad;
