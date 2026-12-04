@@ -1,21 +1,29 @@
 use faustx_data::Locale;
 use faustx_win32::Command;
 use gpui_kit::{
-    Context, Div, ParentElement, Styled,
+    Context, Div, IntoElement, ParentElement, SharedString, Styled,
     base::Disableable,
     component::{
         Sizable,
         button::{Button, ButtonVariants},
     },
-    div,
+    div, rems,
 };
 
-use super::{Model, Overlay, setting_hint, setting_row, tr};
+use super::{Model, Overlay, setting_hint, setting_row, setting_row_with_label_width, tr};
 use crate::{
     desktop::resize_overlay,
-    overlay::{SelectionButton, segment},
-    settings::{CloseBehavior, MinimizeBehavior, OverlayPositionMode, WindowSizePreset},
+    overlay::{SelectionButton, main_fixture::MainLayout, segment},
+    settings::{
+        CloseBehavior, MinimizeBehavior, OverlayPositionMode, StartupBehavior, WindowSizePreset,
+    },
 };
+
+fn window_setting_row(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
+    setting_row_with_label_width(label, None, control, rems(4.))
+        .gap_x_2()
+        .gap_y_0p5()
+}
 
 impl Overlay {
     pub(super) fn window_position_controls(model: &Model, cx: &Context<Self>) -> Div {
@@ -71,22 +79,65 @@ impl Overlay {
         )
     }
 
-    pub(super) fn minimize_behavior_controls(model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn startup_behavior_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         setting_row(
+            tr(locale, "起動時の動作", "On startup"),
+            Some(setting_hint(
+                cx,
+                tr(
+                    locale,
+                    "初回起動時はメイン画面を表示します",
+                    "The main window opens automatically on first launch",
+                ),
+            )),
+            segment(cx).gap_0p5().children(
+                [
+                    (
+                        StartupBehavior::Tray,
+                        "startup-tray",
+                        tr(locale, "タスクトレイに格納", "Start in system tray"),
+                    ),
+                    (
+                        StartupBehavior::ShowMain,
+                        "startup-show",
+                        tr(locale, "メイン画面を表示", "Show main window"),
+                    ),
+                ]
+                .map(|(behavior, id, label)| {
+                    Self::model_button(cx, id, label, move |model| {
+                        model.settings.startup_behavior = behavior;
+                    })
+                    .compact()
+                    .ghost()
+                    .highlight_selected(model.settings.startup_behavior == behavior)
+                }),
+            ),
+        )
+        .gap_y_0p5()
+        .relative()
+        .children(
+            self.main_fixture
+                .as_ref()
+                .map(MainLayout::startup_behavior_probe),
+        )
+    }
+
+    pub(super) fn minimize_behavior_controls(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        window_setting_row(
             tr(locale, "最小化したとき", "When minimized"),
-            None,
             segment(cx).children(
                 [
                     (
                         MinimizeBehavior::Taskbar,
                         "minimize-taskbar",
-                        tr(locale, "タスクバーに残す", "Keep on taskbar"),
+                        tr(locale, "タスクバーに残す", "Taskbar"),
                     ),
                     (
                         MinimizeBehavior::Tray,
                         "minimize-tray",
-                        tr(locale, "タスクトレイに格納", "Minimize to system tray"),
+                        tr(locale, "タスクトレイに格納", "System tray"),
                     ),
                 ]
                 .map(|(behavior, id, label)| {
@@ -102,9 +153,8 @@ impl Overlay {
 
     pub(super) fn close_behavior_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        setting_row(
+        window_setting_row(
             tr(locale, "×ボタンで閉じたとき", "When closed"),
-            None,
             segment(cx).children(
                 [
                     (
@@ -137,9 +187,8 @@ impl Overlay {
     pub(super) fn window_size_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let settings = &model.settings;
-        setting_row(
+        window_setting_row(
             tr(locale, "メイン画面のサイズ", "Main window size"),
-            None,
             segment(cx).children(
                 [
                     (
@@ -184,9 +233,8 @@ impl Overlay {
 
     pub(super) fn language_controls(model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
-        setting_row(
+        window_setting_row(
             tr(locale, "表示言語", "Display language"),
-            None,
             segment(cx).children(
                 [(Locale::Ja, "JA", "日本語"), (Locale::En, "EN", "English")].map(
                     |(choice, id, label)| {

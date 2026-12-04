@@ -13,10 +13,16 @@ Path of Exile 1 / Path of Exile 2 向けの、超軽量・日英両対応の Win
 
 ## はじめ方
 
-**動作環境**は Windows 10 / 11（64-bit）です。[GitHub Releases](https://github.com/devunit47/Faustx/releases) から ZIP をダウンロードして展開し、`faustx-app.exe` を起動します。起動するとタスクトレイに常駐します。
+**動作環境**は Windows 10 / 11（64-bit）です。公式リリースの ZIP をダウンロードして展開し、`faustx-app.exe` を起動します。初回はメイン画面が開きます。 [GitHub Releases](https://github.com/devunit47/Faustx/releases)
+
+未署名版で Microsoft Defender SmartScreen の「Windows によって PC が保護されました」が出る場合は、公式リリースの ZIP であることを確認してください。同じリリースの `SHA256SUMS.txt` を開き、`Get-FileHash -Algorithm SHA256 -LiteralPath .\Faustx-vX.Y.Z-windows-x64.zip` のハッシュが ZIP 名に対応する行と一致することを確認します。`X.Y.Z` はダウンロードした版に置き換えてください。
+
+- 展開前なら、ZIP を右クリックして「プロパティ」を開き、「許可する」にチェックを入れて適用します。PowerShell では `Unblock-File -LiteralPath .\Faustx-vX.Y.Z-windows-x64.zip` でも解除できます。
+- 実行時にダイアログが出た場合は「詳細情報」から「実行」を選びます。
 
 - ゲーム内でアイテムにカーソルを合わせて **`Alt+D`** を押すと、コピーとプライスチェックを実行します。
 - トレイアイコンを左クリックすると、4 タブのメイン画面が開きます。
+- 2 回目以降は既定でタスクトレイに常駐します。「設定 → 一般 → 起動時の動作」でメイン画面を開くように変更できます。起動中に exe をもう一度開くと、実行中の Faustx のメイン画面が前面に出ます。
 - 右上の歯車から設定を開き、`JA | EN` で表示言語を切り替えられます。ホットキーやテーマも変更できます。
 - 終了するには、トレイの右クリックメニューか、設定最下部の「Faustx を終了」を使います。
 
@@ -82,6 +88,7 @@ Windows の MSVC ツールチェーンを使用します。通常起動は `carg
 | --- | --- |
 | `--show` | メイン画面を表示 |
 | `--price-check` | プライスチェック画面を直接表示 |
+| `--tray` | 今回は画面を開かずにタスクトレイに常駐 |
 | `--console` | 親コンソールにもログを出力 |
 | `--self-test` | ウィンドウとホットキーのセルフテストを実行して終了 |
 

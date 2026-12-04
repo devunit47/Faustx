@@ -4,7 +4,12 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../target/dist'),
     [string]$Version,
     [ValidatePattern('\A[0-9a-fA-F]{7,40}\z')]
-    [string]$Commit
+    [string]$Commit,
+    [string]$SignPfxPath,
+    [ValidatePattern('\A[0-9a-fA-F]{40}\z')]
+    [string]$SignCertThumbprint,
+    [string]$SignTimestampUrl = 'http://timestamp.digicert.com',
+    [string]$SignToolPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,15 +36,53 @@ function Get-PathForms([string]$Path) {
     $Path.Replace('/', '\')
 }
 
+function Find-SignTool([string]$ExplicitPath) {
+    if ($ExplicitPath) { return (Get-Item -LiteralPath $ExplicitPath -ErrorAction Stop).FullName }
+    $command = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+    $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+    $tool = Get-ChildItem -LiteralPath $sdk -Directory -ErrorAction SilentlyContinue |
+        Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' |
+        Sort-Object { [version]$_.Name } -Descending |
+        ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
+    if (-not $tool) { throw 'SignTool was not found. Install the Windows SDK or specify -SignToolPath.' }
+    return $tool
+}
+
+function Set-ReleaseSignature([string]$File, [string]$Tool, [string]$PfxPassword) {
+    $signArguments = @('sign', '/fd', 'SHA256', '/tr', $SignTimestampUrl, '/td', 'SHA256')
+    if ($SignPfxPath) {
+        $signArguments += '/f', $SignPfxPath
+        if ($PfxPassword) { $signArguments += '/p', $PfxPassword }
+    } else {
+        $signArguments += '/sha1', $SignCertThumbprint
+    }
+    $PSNativeCommandUseErrorActionPreference = $false
+    # Keep native diagnostics out of logs because the command line contains the PFX password.
+    & $Tool @signArguments $File *> $null
+    if ($LASTEXITCODE -ne 0) { throw "SignTool failed for $(Split-Path -Leaf $File) (exit $LASTEXITCODE)." }
+    $signature = Get-AuthenticodeSignature -LiteralPath $File
+    if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+        throw "Signature or timestamp validation failed for $(Split-Path -Leaf $File) ($($signature.Status))."
+    }
+    Write-Host "Authenticode signature verified: $(Split-Path -Leaf $File)"
+}
+
 if (-not $IsWindows) { throw 'Packaging requires Windows and the MSVC toolchain.' }
+if ($SignPfxPath -and $SignCertThumbprint) { throw 'Specify either -SignPfxPath or -SignCertThumbprint.' }
+if ($SignPfxPath) { $SignPfxPath = (Get-Item -LiteralPath $SignPfxPath -ErrorAction Stop).FullName }
+$signTool = if ($SignPfxPath -or $SignCertThumbprint) { Find-SignTool $SignToolPath }
 $savedEnvironment = @{}
-foreach ($name in 'CARGO_TARGET_DIR', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'FAUSTX_BUILD_COMMIT') {
+foreach ($name in 'CARGO_TARGET_DIR', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'FAUSTX_BUILD_COMMIT', 'FAUSTX_SIGN_PFX_PASSWORD') {
     $savedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 
 Push-Location -LiteralPath $root
 $scratch = $null
 try {
+    Remove-Item Env:FAUSTX_SIGN_PFX_PASSWORD -ErrorAction SilentlyContinue
     $manifest = Get-Content -LiteralPath Cargo.toml -Raw
     $workspacePackage = [regex]::Match($manifest, '(?ms)^\[workspace\.package\]\s*\r?\n([^\[]*)')
     $workspaceVersion = [regex]::Match($workspacePackage.Groups[1].Value, '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)"').Groups[1].Value
@@ -97,9 +140,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Release build failed ($LASTEXITCODE)." }
 
     $release = Join-Path $env:CARGO_TARGET_DIR "$targetTriple/release"
-    $distributionFiles = @(
+    $executables = @(
         (Join-Path $release 'faustx-app.exe')
         (Join-Path $release 'faustx-mcp.exe')
+    )
+    $distributionFiles = $executables + @(
         'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md', 'README.md' |
             ForEach-Object { Join-Path $root $_ }
     )
@@ -121,6 +166,12 @@ try {
     foreach ($file in ($distributionFiles + $buildInfo)) {
         Assert-NoBuildPaths $file $forbidden
         Write-Host "Build path check passed: $(Split-Path -Leaf $file)"
+    }
+    if ($signTool) {
+        foreach ($file in $executables) {
+            Set-ReleaseSignature $file $signTool $savedEnvironment['FAUSTX_SIGN_PFX_PASSWORD']
+            Assert-NoBuildPaths $file $forbidden
+        }
     }
 
     $baseName = "Faustx-v$Version-windows-x64"

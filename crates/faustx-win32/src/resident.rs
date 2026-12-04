@@ -133,8 +133,8 @@ impl Resident {
         pinned: Option<&str>,
         unpinned: Option<&str>,
         poe_only: bool,
-    ) -> (Self, UnboundedSender<Command>, UnboundedReceiver<Command>) {
-        let (sender, events) = unbounded();
+        sender: &UnboundedSender<Command>,
+    ) -> Self {
         let mut warnings = Vec::new();
         let hook = KeyboardHook::start(sender.clone(), poe_only)
             .map_err(|error| {
@@ -157,9 +157,9 @@ impl Resident {
         });
         let labels =
             shortcuts.map(|pair| (hotkey_label(pair[0].key), Some(hotkey_label(pair[1].key))));
-        let mut resident = Self::with_tray(&sender, hook, None, labels, warnings);
+        let mut resident = Self::with_tray(sender, hook, None, labels, warnings);
         resident.shortcuts = shortcuts;
-        (resident, sender, events)
+        resident
     }
 
     /// Checks native registration with a dedicated test key and leaves the
@@ -674,7 +674,8 @@ mod tests {
     fn reconfigures_and_swaps_resident_shortcuts() -> Result<(), String> {
         let first = "Ctrl+Alt+Shift+F18";
         let second = "Alt+F19";
-        let (mut resident, _, _) = Resident::start_with_hotkeys(Some(first), Some(second), true);
+        let (sender, _events) = unbounded();
+        let mut resident = Resident::start_with_hotkeys(Some(first), Some(second), true, &sender);
         assert_eq!(resident.hotkey.as_deref(), Some(first));
         assert_eq!(resident.unpinned_hotkey.as_deref(), Some(second));
         assert!(resident.set_hotkey(true, Some("Ctrl+")).is_err());

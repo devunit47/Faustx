@@ -1,7 +1,7 @@
 use faustx_data::Locale;
 use faustx_win32::Command;
 use gpui_kit::{
-    Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, Div, InteractiveElement, IntoElement, ParentElement, Rems, SharedString,
     StatefulInteractiveElement, Styled,
     base::StyledExt,
     component::{
@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px, rems, rgb,
 };
 
 use super::{
@@ -73,6 +73,15 @@ fn setting_row(
     detail: Option<Div>,
     control: impl IntoElement,
 ) -> Div {
+    setting_row_with_label_width(label, detail, control, rems(8.))
+}
+
+fn setting_row_with_label_width(
+    label: impl Into<SharedString>,
+    detail: Option<Div>,
+    control: impl IntoElement,
+    label_width: Rems,
+) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -82,7 +91,7 @@ fn setting_row(
         .child(
             div()
                 .flex_1()
-                .min_w_32()
+                .min_w(label_width)
                 .text_sm()
                 .child(label.into())
                 .children(detail),
@@ -201,9 +210,10 @@ impl Overlay {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_0p5()
                     .child(Self::language_controls(model, cx))
                     .child(self.window_size_controls(model, cx))
+                    .child(self.startup_behavior_controls(model, cx))
                     .child(Self::minimize_behavior_controls(model, cx))
                     .child(self.close_behavior_controls(model, cx))
                     .child(Self::window_position_controls(model, cx))

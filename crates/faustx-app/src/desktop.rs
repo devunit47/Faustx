@@ -13,7 +13,10 @@ use faustx_data::GameVersion;
 use faustx_win32::{
     Command, ForegroundWindow, MemoryUsage, OverlayWindow, Resident, process_memory,
 };
-use futures::{StreamExt, channel::mpsc::UnboundedSender};
+use futures::{
+    StreamExt,
+    channel::mpsc::{UnboundedReceiver, UnboundedSender},
+};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, AssetSource, AsyncApp, DisplayId, Entity, QuitMode, Task,
 };
@@ -79,12 +82,15 @@ impl AssetSource for AppAssets {
     }
 }
 
+type Commands = (UnboundedSender<Command>, UnboundedReceiver<Command>);
+
 pub fn run(
-    self_test: bool,
     startup: Option<Surface>,
     data_dir: Option<std::path::PathBuf>,
     settings: (Settings, Option<String>),
+    startup_commands: Option<Commands>,
 ) -> ExitCode {
+    let self_test = startup_commands.is_none();
     let outcome = Rc::new(Cell::new(ExitCode::FAILURE));
     let (watchdog_done, done) = mpsc::channel::<()>();
     if self_test {
@@ -121,13 +127,8 @@ pub fn run(
                     "Faustx previously crashed",
                 ));
             }
-            let pinned = state.settings.hotkey.as_deref();
-            let unpinned = state.settings.unpinned_hotkey.as_deref();
-            let (mut resident, commands, events) = if self_test {
-                Resident::start_for_self_test()
-            } else {
-                Resident::start_with_hotkeys(pinned, unpinned, state.settings.poe_only_hotkey)
-            };
+            let (mut resident, (commands, events)) =
+                start_resident(&state.settings, startup_commands);
             if !self_test {
                 configure_startup_hotkeys(&mut state, &mut resident);
             }
@@ -200,6 +201,21 @@ pub(crate) fn ensure_font_names(entity: &Entity<Model>, cx: &mut App) {
     }
 }
 
+fn start_resident(settings: &Settings, commands: Option<Commands>) -> (Resident, Commands) {
+    if let Some((commands, events)) = commands {
+        let resident = Resident::start_with_hotkeys(
+            settings.hotkey.as_deref(),
+            settings.unpinned_hotkey.as_deref(),
+            settings.poe_only_hotkey,
+            &commands,
+        );
+        (resident, (commands, events))
+    } else {
+        let (resident, commands, events) = Resident::start_for_self_test();
+        (resident, (commands, events))
+    }
+}
+
 fn report_resident(resident: &Resident) {
     log::info!(
         "resident tray={} hotkey_pinned={} hotkey_unpinned={} hotkey_main_window={}",
@@ -218,7 +234,7 @@ fn start_worker(
     initial_game: GameVersion,
 ) -> (
     Option<worker::Jobs>,
-    Option<futures::channel::mpsc::UnboundedReceiver<worker::Event>>,
+    Option<UnboundedReceiver<worker::Event>>,
 ) {
     match worker::start(directory, initial_game) {
         Ok((jobs, updates)) => {
@@ -234,7 +250,7 @@ fn start_worker(
 
 fn observe_worker(
     model: &Entity<Model>,
-    mut updates: futures::channel::mpsc::UnboundedReceiver<worker::Event>,
+    mut updates: UnboundedReceiver<worker::Event>,
     cx: &mut App,
 ) {
     let model = model.downgrade();

@@ -20,6 +20,9 @@ mod input;
 #[cfg(windows)]
 mod resident;
 #[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod single_instance;
+#[cfg(windows)]
 mod sound;
 #[cfg(windows)]
 #[allow(unsafe_code)]

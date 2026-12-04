@@ -2,6 +2,43 @@ use faustx_win32::AlertSound;
 use gpui_kit::{px, size};
 
 use super::types::{UPDATE_INTERVAL_SECS, UPDATE_REPOSITORY, valid_update_repository};
+
+#[test]
+fn first_run_requires_a_missing_settings_file_and_never_overwrites_existing_input() -> io::Result<()>
+{
+    let directory = TestDirectory::new()?;
+    assert!(!Settings::load_with_first_run(None).1);
+    let ((mut settings, warning), first_run) = Settings::load_with_first_run(Some(&directory.0));
+    assert!(first_run);
+    assert_eq!(warning, None);
+    assert_eq!(settings.startup_behavior, StartupBehavior::Tray);
+    settings.startup_behavior = StartupBehavior::ShowMain;
+    settings.save_first_run(&directory.0)?;
+    assert_eq!(
+        Settings::load_with_first_run(Some(&directory.0)),
+        ((settings.clone(), None), false)
+    );
+
+    let file = directory.0.join(FILE);
+    fs::write(&file, br#"{"schema_version":1}"#)?;
+    let ((legacy, warning), first_run) = Settings::load_with_first_run(Some(&directory.0));
+    assert!(!first_run);
+    assert_eq!(warning, None);
+    assert_eq!(legacy.startup_behavior, StartupBehavior::Tray);
+    fs::write(&file, b"corrupt")?;
+    let ((_, warning), first_run) = Settings::load_with_first_run(Some(&directory.0));
+    assert!(!first_run);
+    assert!(warning.is_some());
+    assert_eq!(
+        settings
+            .save_first_run(&directory.0)
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(fs::read(file)?, b"corrupt");
+    Ok(())
+}
 #[test]
 fn tray_guidance_defaults_to_unseen_and_round_trips() -> serde_json::Result<()> {
     let mut settings: Settings = serde_json::from_str(r#"{"schema_version":1}"#)?;

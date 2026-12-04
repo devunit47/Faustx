@@ -9,6 +9,11 @@
 - 起動時は保存済みのキーを優先します。無効なら警告して `Alt+D` を使います。有効なキーは起動ログとトレイのツールチップに表示します。
 - 価格チェックのホットキーはキーを押した時点で動作します。既定では PoE と表示中の Faustx ウィンドウで有効です。他のアプリでも使うには「PoE アクティブ時のみ」を解除します。[チャットコマンドのホットキー](whisper.md#チャットコマンドのホットキー)
 
+## 起動時の動作
+
+- 設定ファイルがない初回はメイン画面が開きます。2 回目以降は「一般 → 起動時の動作」の「タスクトレイに格納」（既定）または「メイン画面を表示」に従います。
+- 起動中に `faustx-app.exe` をもう一度開くと、実行中の Faustx のメイン画面が前面に出ます。`--price-check` を付けると価格チェック画面が開き、`--tray` を付けると画面を開かずに終了します。
+
 ## 価格チェックと表示
 
 | 設定 | 動作 |
@@ -57,7 +62,7 @@
 | --- | --- |
 | `saved-trades-poe1.json`、`saved-trades-poe2.json` | ゲーム別の保存トレード。旧 `saved-trades.json` は移行元です。 |
 | `search-history.json` | 検索履歴 |
-| `settings.json` | アプリ設定（`schema_version: 1`、アトミック保存） |
+| `settings.json` | アプリ設定（`schema_version: 1`）。初回起動時に作成し、その後はアトミックに更新します。 |
 
 読み込みに失敗するとフッターに警告件数、設定に詳細を表示します。辞書は同梱版を使い、読み込めなかったストアは空の状態で起動します。設定が壊れている場合は既定値で起動します。
 
@@ -67,6 +72,7 @@
 | `leagues`、`league_lists` | ゲーム別の選択リーグと取得済み一覧 |
 | `client_log_path` | `Client.txt` のパス |
 | `window_bounds`、`window_size` | ウィンドウの位置・サイズ。サイズは `compact`、`standard`、`wide`。省略時は従来の保存サイズがあれば復元します。 |
+| `startup_behavior` | 2 回目以降の表示。`tray`（既定）または `show_main`。 |
 | `hotkey` | 価格チェックキー。省略時または `null` は `Alt+D`。 |
 | `poe_only_hotkey`、`copy_mode`、`auto_search_on_hotkey`、`auto_hide_on_blur`、`position_mode` | 価格チェックキーの有効範囲、コピー方式、自動検索、自動非表示、表示位置 |
 | `toast_notifications`、`toast_corner` | ミニ通知バー。省略時は `true` と `bottom_right`。他の位置は `top_right`、`bottom_left`、`top_left`。 |
@@ -98,11 +104,12 @@
 ```powershell
 cargo run -p faustx-app -- --show
 cargo run -p faustx-app -- --price-check
+cargo run -p faustx-app -- --tray
 cargo run --release -p faustx-app -- --console
 cargo run --release -p faustx-app -- --self-test
 ```
 
-`--show` はメイン、`--price-check` は専用画面を開きます。`--console` では親コンソールでもログを読めます。`$env:FAUSTX_LOG = 'debug'` のようにログレベル（`error`、`warn`、`info`、`debug`、`trace`）を指定すると設定より優先されます。
+`--show` はメイン、`--price-check` は専用画面を開きます。`--tray` は初回も含め、今回だけ画面を開かずに起動します。`--console` では親コンソールでもログを読めます。`$env:FAUSTX_LOG = 'debug'` のようにログレベル（`error`、`warn`、`info`、`debug`、`trace`）を指定すると設定より優先されます。
 
 `--self-test` は次の項目を確かめて自動終了します。
 

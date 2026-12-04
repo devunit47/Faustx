@@ -51,10 +51,31 @@ jobs:
       - name: Package release and symbols
         env:
           FAUSTX_UPDATE_REPOSITORY: ${{ github.repository }}
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          FAUSTX_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          FAUSTX_SIGN_TIMESTAMP_URL: ${{ vars.FAUSTX_SIGN_TIMESTAMP_URL }}
         run: |
           $env:FAUSTX_BUILD_COMMIT = git rev-parse --short=12 HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the build commit.' }
-          ./scripts/package-release.ps1 -Version $env:RELEASE_TAG.Substring(1) -Commit $env:FAUSTX_BUILD_COMMIT
+          $pfx = $null
+          $sign = @{}
+          try {
+            if ($env:WINDOWS_SIGN_PFX_BASE64 -and $env:FAUSTX_SIGN_PFX_PASSWORD) {
+              $pfx = Join-Path $env:RUNNER_TEMP "faustx-$([guid]::NewGuid()).pfx"
+              try {
+                [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_BASE64))
+              } catch {
+                throw 'Could not restore the signing PFX from the configured secret.'
+              }
+              $sign.SignPfxPath = $pfx
+              if ($env:FAUSTX_SIGN_TIMESTAMP_URL) { $sign.SignTimestampUrl = $env:FAUSTX_SIGN_TIMESTAMP_URL }
+            }
+            Remove-Item Env:WINDOWS_SIGN_PFX_BASE64 -ErrorAction SilentlyContinue
+            ./scripts/package-release.ps1 -Version $env:RELEASE_TAG.Substring(1) -Commit $env:FAUSTX_BUILD_COMMIT @sign
+          } finally {
+            if ($pfx -and (Test-Path -LiteralPath $pfx)) { Remove-Item -LiteralPath $pfx -Force }
+            Remove-Item Env:WINDOWS_SIGN_PFX_BASE64, Env:FAUSTX_SIGN_PFX_PASSWORD -ErrorAction SilentlyContinue
+          }
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}

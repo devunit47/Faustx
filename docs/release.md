@@ -12,6 +12,7 @@
 | `SHA256SUMS.txt` | 2 つの ZIP の SHA-256 |
 
 アイコンと初期辞書は exe のビルドに含まれます。フォントは Windows にインストールされたものを使い、同期した辞書はユーザーのデータディレクトリに保存します。配布版は MSVC の C ランタイムを静的リンクします。
+両 exe に Windows のバージョン情報と、通常権限（`asInvoker`）で起動するアプリケーションマニフェストを埋め込みます。
 
 ## ローカルで同じ手順を実行
 
@@ -27,6 +28,18 @@ Get-FileHash -Algorithm SHA256 -Path target/dist/*.zip
 `-Version` と `-Commit` を省略すると、それぞれワークスペース版と現在の HEAD を使います。配布物のコミット表示とソースを対応させるため、配布用のビルドはコミット済みの状態で実行してください。出力先を省略すると `target/dist` です。
 
 有効な `FAUSTX_UPDATE_REPOSITORY` はビルド時に取り込まれ、設定に `updates.repository` がなければ使われます。設定ファイルに記載したリポジトリが優先され、`null` は配布先を無効にします。環境変数を指定せずにビルドすると配布先の既定値は空です。
+
+## Authenticode 署名と SmartScreen
+
+署名は任意です。証明書を指定しなければ未署名の ZIP を作成します。署名を有効にすると、両 exe に SHA-256 で署名し、タイムスタンプと Windows の署名検証が通ったものを ZIP に収録します。
+
+- **ローカルの PFX**。PowerShell 7.3 以降で `$env:FAUSTX_SIGN_PFX_PASSWORD = Read-Host 'PFX password' -MaskInput` と設定し、`./scripts/package-release.ps1 -SignPfxPath .\release.pfx` を実行します。終了後は `Remove-Item Env:FAUSTX_SIGN_PFX_PASSWORD` で入力を消去します。
+- **Windows 証明書ストア**。現在のユーザーの個人ストアにコード署名証明書と秘密鍵がある場合は `./scripts/package-release.ps1 -SignCertThumbprint <40桁の拇印>` を使います。SignTool を手動指定する場合は `-SignToolPath`、タイムスタンプ先を変更する場合は `-SignTimestampUrl` を指定します。既定のタイムスタンプ先は `http://timestamp.digicert.com` です。
+- **GitHub Actions**。リポジトリの **Settings → Secrets and variables → Actions** で、PFX の Base64 を `WINDOWS_SIGN_PFX_BASE64`、パスワードを `WINDOWS_SIGN_PFX_PASSWORD` に登録します。任意の Actions 変数 `FAUSTX_SIGN_TIMESTAMP_URL` でタイムスタンプ先を上書きできます。両 Secret がある場合のみ署名し、一時 PFX はステップの終了時に削除します。
+
+公開 OSS で署名を継続する場合は、無料コード署名プログラムの条件を確認して申請できます。 [SignPath Foundation の申請ページ](https://signpath.org/apply.html)
+
+SmartScreen が正規リリースを誤検知した場合は、ソフトウェア開発者として提出画面を開き、製品に **Microsoft Defender SmartScreen** を選びます。対象 exe、配布 URL、バージョン、表示された警告、SHA-256 を添えて審査を依頼します。 [Microsoft Security Intelligence の提出フォーム](https://www.microsoft.com/wdsi/filesubmission)
 
 ## ビルドパスの検査
 

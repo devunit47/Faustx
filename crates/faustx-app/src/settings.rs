@@ -15,8 +15,8 @@ use crate::theme::{DEFAULT_ID, MAX_FONT_SIZE, MIN_FONT_SIZE};
 pub use types::{
     AlertSoundPaths, ChatMode, ChatShortcut, CheckedRelease, CloseBehavior, DangerMods,
     DiagnosticsSettings, ListingCardSize, MajorCurrency, MinimizeBehavior, OverlayPositionMode,
-    PriceWindowHeight, PriceWindowSizePreset, SavedWindowBounds, ToastCorner, UpdateSettings,
-    WatchedCurrencyRate, WindowSizePreset,
+    PriceWindowHeight, PriceWindowSizePreset, SavedWindowBounds, StartupBehavior, ToastCorner,
+    UpdateSettings, WatchedCurrencyRate, WindowSizePreset,
 };
 use types::{DEFAULT_ALERT_VOLUME, default_chat_shortcuts, is_default_alert_volume};
 
@@ -68,6 +68,8 @@ pub struct Settings {
     pub auto_select_key_mods: bool,
     pub auto_search_rare_on_hotkey: bool,
     pub auto_hide_on_blur: bool,
+    #[serde(default)]
+    pub startup_behavior: StartupBehavior,
     #[serde(default)]
     pub minimize_behavior: MinimizeBehavior,
     #[serde(default)]
@@ -133,6 +135,7 @@ impl Default for Settings {
             auto_select_key_mods: true,
             auto_search_rare_on_hotkey: true,
             auto_hide_on_blur: true,
+            startup_behavior: StartupBehavior::default(),
             minimize_behavior: MinimizeBehavior::default(),
             close_behavior: CloseBehavior::default(),
             tray_guidance_shown: false,
@@ -165,8 +168,12 @@ impl Settings {
     }
 
     pub fn load(directory: Option<&Path>) -> (Self, Option<String>) {
+        Self::load_with_first_run(directory).0
+    }
+
+    pub fn load_with_first_run(directory: Option<&Path>) -> ((Self, Option<String>), bool) {
         let Some(directory) = directory else {
-            return (Self::default(), None);
+            return ((Self::default(), None), false);
         };
         let result = fs::read(directory.join(FILE)).and_then(|bytes| {
             let mut settings: Self = serde_json::from_slice(&bytes)?;
@@ -180,9 +187,11 @@ impl Settings {
             Ok(settings)
         });
         match result {
-            Ok(settings) => (settings, None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), None),
-            Err(error) => (Self::default(), Some(format!("{FILE} · {error}"))),
+            Ok(settings) => ((settings, None), false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ((Self::default(), None), true)
+            }
+            Err(error) => ((Self::default(), Some(format!("{FILE} · {error}"))), false),
         }
     }
 
@@ -222,10 +231,30 @@ impl Settings {
 
     pub fn save(&self, directory: &Path) -> io::Result<()> {
         fs::create_dir_all(directory)?;
+        faustx_core::atomic_file::write(&directory.join(FILE), &self.to_json()?)
+    }
+
+    pub fn save_first_run(&self, directory: &Path) -> io::Result<()> {
+        fs::create_dir_all(directory)?;
+        let bytes = self.to_json()?;
+        let path = directory.join(FILE);
+        // A file may have appeared since loading. Never replace it on first launch.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if result.is_err() {
+            drop(fs::remove_file(path));
+        }
+        result
+    }
+
+    fn to_json(&self) -> io::Result<Vec<u8>> {
         let mut settings = self.clone();
         settings.normalize();
-        let bytes = serde_json::to_vec_pretty(&settings)?;
-        faustx_core::atomic_file::write(&directory.join(FILE), &bytes)
+        Ok(serde_json::to_vec_pretty(&settings)?)
     }
 
     fn normalize(&mut self) {
