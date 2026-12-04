@@ -504,7 +504,7 @@ fn viscera_search_and_additional_pages_exclude_other_grades_before_summarizing()
                 .abs()
                     < 1e-9
             );
-            assert!(result.remaining_ids.is_empty());
+            assert_eq!(result.remaining_ids, [] as [String; 0]);
             mock.done();
         }
     }

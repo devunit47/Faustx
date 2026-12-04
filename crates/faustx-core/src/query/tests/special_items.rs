@@ -281,7 +281,7 @@ fn matches_game_room_aliases_to_official_japanese_stats() {
             Some(format!("pseudo.pseudo_temple_{suffix}"))
         );
         assert_eq!(modifier.matched_template.as_ref().unwrap().en, suffix);
-        assert!(modifier.values.is_empty());
+        assert_eq!(modifier.values, [] as [f64; 0]);
     }
 }
 
@@ -313,7 +313,7 @@ fn lens_experience_is_a_bilingual_u64_property_and_trade_minimum() {
         let text = format!("{header}\n--------\n{label}： {value}");
         let item = parse_item_text(&text, &catalog, None).unwrap();
         assert_eq!(item.stored_experience, Some(4_123_456_789));
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, [] as [crate::model::ParsedModifier; 0]);
         let query = build_trade_query(
             &item,
             &QueryOptions {

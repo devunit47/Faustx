@@ -14,7 +14,7 @@ fn sanctified_clipboard_flags_are_poe2_signals_and_not_modifiers() {
         assert_eq!(detect_game_version(&text), Some(GameVersion::Poe2));
         let item = parse_item_text(&text, &catalog, None).unwrap();
         assert!(item.flags.sanctified);
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, [] as [crate::model::ParsedModifier; 0]);
     }
 }
 
@@ -151,7 +151,7 @@ fn unidentified_tier_is_parsed_and_searched_as_an_exact_range() {
         .unwrap();
         assert!(item.is_unidentified_unique());
         assert_eq!(item.unidentified_tier, Some(3));
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, [] as [crate::model::ParsedModifier; 0]);
         let payload = build_trade_query(
             &item,
             &QueryOptions {
@@ -180,7 +180,7 @@ fn invalid_unidentified_tiers_keep_the_state_without_creating_a_filter() {
         .unwrap();
         assert!(item.is_unidentified_unique());
         assert_eq!(item.unidentified_tier, None);
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, [] as [crate::model::ParsedModifier; 0]);
     }
     for (game, tier) in [(GameVersion::Poe1, 0), (GameVersion::Poe2, 3)] {
         let mut query = TradeQuery::empty(game);

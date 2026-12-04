@@ -64,8 +64,7 @@ pub fn unidentified_unique_candidates<'a>(
     let localized = item
         .localized_base_type
         .as_ref()
-        .map(|base| (normalize(&base.en), normalize(&base.ja)))
-        .unwrap_or_default();
+        .map_or_default(|base| (normalize(&base.en), normalize(&base.ja)));
     let english_base = if item.source_locale == Locale::Ja && localized.0.is_empty() {
         catalog
             .items()

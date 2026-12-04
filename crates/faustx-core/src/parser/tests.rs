@@ -253,7 +253,7 @@ fn matches_fixed_map_implicits_with_display_ellipses() -> Result<(), ParseError>
         assert_eq!(modifier.kind, StatKind::Implicit);
         assert_eq!(modifier.stat_id.as_deref(), Some(STAT_ID));
         assert_eq!(modifier.raw_text, modifier_text);
-        assert!(modifier.values.is_empty());
+        assert_eq!(modifier.values, [] as [f64; 0]);
     }
     Ok(())
 }

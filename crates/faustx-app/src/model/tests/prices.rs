@@ -52,7 +52,10 @@ fn listing_sort_toggles_resets_for_a_new_search_and_persists_on_append() {
             consumed: 1,
         }),
     ));
-    assert!(model.prices.as_ref().unwrap().remaining_ids.is_empty());
+    assert_eq!(
+        model.prices.as_ref().unwrap().remaining_ids,
+        [] as [String; 0]
+    );
     assert_eq!(
         model.listing_sort,
         ListingSort {

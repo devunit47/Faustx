@@ -27,7 +27,7 @@ fn poe1_new_currency_fallbacks_fill_untranslated_static_data_and_keep_official_n
     }
 
     let poe2 = import_currencies(GameVersion::Poe2, &en, &ja);
-    assert!(poe2[0].name.ja.is_empty());
+    assert_eq!(poe2[0].name.ja, "");
     assert_eq!(poe2[1].name.ja, poe2[1].name.en);
     assert_eq!(static_translations(GameVersion::Poe2, &en, &ja).len(), 1);
 

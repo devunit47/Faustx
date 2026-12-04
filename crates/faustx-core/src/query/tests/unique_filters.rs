@@ -136,7 +136,7 @@ fn parses_option_ranges_in_detailed_bilingual_mageblood_text() {
             modifier.stat_id.as_deref(),
             Some("explicit.stat_264262054|4")
         );
-        assert!(modifier.ambiguous_stat_ids.is_empty());
+        assert_eq!(modifier.ambiguous_stat_ids, [] as [String; 0]);
         assert_eq!(
             build_trade_query(&item, &QueryOptions::default()).stats[0].min,
             Some(1.)

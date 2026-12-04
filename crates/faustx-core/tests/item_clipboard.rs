@@ -441,7 +441,7 @@ fn advanced_copies_keep_rolled_ranges_affix_headers_and_modifier_quality() {
         assert_eq!(row.tier, Some(2));
         check_number(row.quality_effect_percent, 12.0);
         check_number(row.trade_value(), 18.0);
-        assert!(row.effective_values.is_empty());
+        assert_eq!(row.effective_values, [] as [f64; 0]);
         assert_eq!(row.values, [12.0, 24.0]);
         assert_eq!(row.roll_ranges, [Some((10.0, 15.0)), Some((20.0, 28.0))]);
         assert_eq!(row.stat_id.as_deref(), Some("explicit.stat_1940865751"));
@@ -488,7 +488,7 @@ fn detailed_copies_match_displaced_fixed_rolls_and_literal_rolls_in_both_languag
         let tablet = parse_item_text(tablet, &catalog, Some(GameVersion::Poe2)).unwrap();
         let row = &tablet.modifiers[0];
         assert_eq!(row.stat_id.as_deref(), Some("explicit.stat_strongbox"));
-        assert!(row.values.is_empty());
+        assert_eq!(row.values, [] as [f64; 0]);
         assert!(row.trade_value().is_none());
         let query = build_trade_query(&tablet, &QueryOptions::default());
         let filter = &query.to_official_payload(&catalog)["query"]["stats"][0]["filters"][0];

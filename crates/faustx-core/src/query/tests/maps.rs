@@ -107,7 +107,7 @@ fn poe2_waystones_search_exact_tier_and_positive_properties_in_both_languages() 
     ] {
         let mut item = parse_item_text(text, &catalog, None).unwrap();
         assert!(item.is_poe2_waystone());
-        assert!(item.modifiers.is_empty());
+        assert_eq!(item.modifiers, [] as [crate::model::ParsedModifier; 0]);
         assert_eq!(item.properties["map_waystone_drop_chance"], "+50%");
         assert_eq!(item.properties["map_monster_effectiveness"], "+80%");
         assert_eq!(item.properties["map_monster_rarity"], "+60%");
@@ -416,22 +416,18 @@ fn map_affix_count_counts_annotations_not_unmatched_lines() {
         let unique = text
             .replace("Rarity: Rare", "Rarity: Unique")
             .replace("レアリティ: レア", "レアリティ: ユニーク");
-        assert!(
-            parse_item_text(&unique, &catalog, None)
-                .unwrap()
-                .pseudos
-                .is_empty()
+        assert_eq!(
+            parse_item_text(&unique, &catalog, None).unwrap().pseudos,
+            [] as [PseudoStat; 0]
         );
     }
     let short = format!(
         "{MAP_EN}{}",
         "{ Prefix Modifier }\nRegular effect +9\n".repeat(7)
     );
-    assert!(
-        parse_item_text(&short, &catalog, None)
-            .unwrap()
-            .pseudos
-            .is_empty()
+    assert_eq!(
+        parse_item_text(&short, &catalog, None).unwrap().pseudos,
+        [] as [PseudoStat; 0]
     );
     let normal_copy = format!(
         "{MAP_JA}{}--------\n自身のマップデバイスで使用することでこのティアまたはそれよりティアの低いマップに移動する。マップは一度のみ使用できる。",
@@ -439,7 +435,7 @@ fn map_affix_count_counts_annotations_not_unmatched_lines() {
     );
     let item = parse_item_text(&normal_copy, &catalog, None).unwrap();
     assert_eq!(item.modifiers.len(), 7);
-    assert!(item.pseudos.is_empty());
+    assert_eq!(item.pseudos, [] as [PseudoStat; 0]);
 }
 
 #[test]

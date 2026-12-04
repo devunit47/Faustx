@@ -65,7 +65,7 @@ fn mageblood_groups_copied_legacies_and_excludes_the_other_twelve() {
     assert_eq!(selection.selectable_filter_count(), 2);
     assert_eq!(selection.mage_legacy_count(ModRow::Modifier(0)), Some(3));
     selection.set_all_filters(false);
-    assert!(selection.query().stats.is_empty());
+    assert_eq!(selection.query().stats, [] as [faustx_core::StatFilter; 0]);
     selection.set_all_filters(true);
     let query = selection.query();
     let payload = query.to_official_payload(&catalog);
