@@ -2,6 +2,8 @@
 
 Path of Exile 1 / Path of Exile 2 向けの、超軽量・日英両対応の Windows 用トレード支援ツールです。
 
+![Faustx の動作デモ](docs/assets/faustx-demo.webp)
+
 ## 特長
 
 - **超軽量な常駐** — WebView を使わないネイティブ UI で、待機中はタスクトレイとホットキーのみで動作します。
