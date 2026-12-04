@@ -15,7 +15,7 @@ use serde::Deserialize;
 pub const DEFAULT_ID: &str = "vs-dark-plus-2026";
 const TOKYO_ID: &str = "tokyo-night";
 const PURPLE_GUY_ID: &str = "purple-guy";
-const POE_STYLE_ID: &str = "poe-style";
+const TANGERINE_TIDE_ID: &str = "tangerine-tide";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -223,26 +223,26 @@ const PURPLE_GUY: Palette = Palette {
     danger: 0xff_7a_a8,
 };
 
-// PoE2-inspired slate shadows, weathered brass, parchment text, and crimson actions.
-const POE_STYLE: Palette = Palette {
-    canvas: 0x0b_0f_14,
-    panel: 0x15_17_1b,
-    surface: 0x1b_1e_23,
-    selected: 0x25_2c_35,
-    border: 0x3f_38_2e,
-    border_strong: 0x5a_4c_38,
-    window_border: 0x75_62_46,
-    text: 0xf1_e4_c2,
-    text_soft: 0xd2_c7_af,
-    secondary: 0xb6_b6_b6,
-    muted: 0x69_69_69,
-    accent: 0xb5_39_44,
-    accent_hover: 0xc1_3e_49,
-    accent_text: 0xff_f1_d6,
-    highlight: 0xda_c1_8e,
-    success: 0x8d_b7_72,
-    warning: 0xe0_a0_4a,
-    danger: 0xf4_81_76,
+// Deep Sailor Blue surfaces (#0F445C) lit by Tangerine Dream accents (#FF8449).
+const TANGERINE_TIDE: Palette = Palette {
+    canvas: 0x07_21_2d,
+    panel: 0x0b_32_44,
+    surface: 0x0f_44_5c,
+    selected: 0x14_50_6b,
+    border: 0x18_54_6e,
+    border_strong: 0x24_6b_8a,
+    window_border: 0x34_82_a3,
+    text: 0xf2_f7_fa,
+    text_soft: 0xd3_e3_ec,
+    secondary: 0x9c_bd_d0,
+    muted: 0x6a_91_a8,
+    accent: 0xff_84_49,
+    accent_hover: 0xff_9a_68,
+    accent_text: 0x07_21_2d,
+    highlight: 0xff_b0_85,
+    success: 0x5f_d9_b0,
+    warning: 0xf5_c8_69,
+    danger: 0xff_6b_7a,
 };
 
 pub const DEFAULT_FONT_FAMILY: &str = "Yu Gothic UI";
@@ -289,7 +289,7 @@ impl Themes {
                 (DEFAULT_ID, "VS Dark+ 2026", VS_DARK),
                 (TOKYO_ID, "Tokyo Night", TOKYO),
                 (PURPLE_GUY_ID, "Purple Guy", PURPLE_GUY),
-                (POE_STYLE_ID, "PoE Style", POE_STYLE),
+                (TANGERINE_TIDE_ID, "Tangerine Tide", TANGERINE_TIDE),
             ]
             .map(|(id, name, palette)| ThemeChoice {
                 id: id.into(),
@@ -389,7 +389,7 @@ fn parse(json: &str) -> Result<ThemeChoice, String> {
         DEFAULT_ID => VS_DARK,
         TOKYO_ID => TOKYO,
         PURPLE_GUY_ID => PURPLE_GUY,
-        POE_STYLE_ID => POE_STYLE,
+        TANGERINE_TIDE_ID => TANGERINE_TIDE,
         other => return Err(format!("unknown base theme · {other}")),
     };
     let mut window_border = None;
@@ -618,6 +618,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tangerine_tide_replaces_poe_style() -> Result<(), String> {
+        let themes = Themes::load(None);
+        let choice = themes.find("tangerine-tide").expect("built-in theme");
+        assert_eq!(choice.name, "Tangerine Tide");
+        assert_eq!(choice.palette, TANGERINE_TIDE);
+        assert!(themes.find("poe-style").is_none());
+        let custom =
+            parse(r#"{"id":"custom","name":"Custom","base":"tangerine-tide","colors":{}}"#)?;
+        assert_eq!(custom.palette, TANGERINE_TIDE);
+        assert!(
+            parse(r#"{"id":"custom","name":"Custom","base":"poe-style","colors":{}}"#).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn custom_theme_typography_is_optional_and_validated() -> Result<(), String> {
         let legacy = parse(TEMPLATE)?;
         assert_eq!(legacy.font_family, None);
@@ -640,7 +656,7 @@ mod tests {
 
     #[test]
     fn danger_button_is_readable_and_distinct_in_all_builtin_themes() {
-        for palette in [VS_DARK, TOKYO, PURPLE_GUY, POE_STYLE] {
+        for palette in [VS_DARK, TOKYO, PURPLE_GUY, TANGERINE_TIDE] {
             let foreground = readable_text(palette.canvas, palette.danger);
             for fill in [palette.danger, tint(palette.danger, 0xff_ff_ff, 10)] {
                 assert!(contrast(foreground, fill) >= 4.5);
@@ -652,7 +668,7 @@ mod tests {
 
     #[test]
     fn category_colors_remain_distinct_and_readable_in_all_builtin_themes() {
-        for palette in [VS_DARK, TOKYO, PURPLE_GUY, POE_STYLE] {
+        for palette in [VS_DARK, TOKYO, PURPLE_GUY, TANGERINE_TIDE] {
             let c = palette.categories();
             for group in [
                 &[c.rare, c.unique, c.magic, c.currency, c.gem, c.divination][..],
@@ -705,7 +721,7 @@ mod tests {
 
     #[test]
     fn selection_colors_keep_builtin_accents_and_correct_low_contrast_custom_colors() {
-        for palette in [VS_DARK, TOKYO, PURPLE_GUY, POE_STYLE] {
+        for palette in [VS_DARK, TOKYO, PURPLE_GUY, TANGERINE_TIDE] {
             assert_eq!(palette.selection_accent(), palette.accent);
             assert_eq!(
                 readable_text(palette.accent_text, palette.accent),

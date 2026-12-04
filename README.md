@@ -117,7 +117,7 @@ PowerShell から `cargo run --release -p faustx-app -- --console` で起動す�
 
 「外観・テーマ」では文字サイズ（12〜24px）とフォントもその場で変更できます。フォント名でインストール済みの候補を検索でき、選択は `settings.json` の任意項目 `font_size` と `font_family` に保存されます。「既定に戻す」でテーマの指定に戻ります。カスタムテーマ JSON にも同じ項目を追加でき、省略時の既定は 16px と Yu Gothic UI です。指定したフォントが見つからない場合は代替フォントで表示し、「データ・辞書」に警告を表示します。
 
-設定の「外観・テーマ」から、既定の **VS Dark+ 2026**、**Tokyo Night**、**Purple Guy**、**PoE Style** をその場で切り替えられます。「テンプレート書き出し」でデータ保存先の `themes/custom-example.json` を作成します。既存のテンプレートは保持します。編集した `themes/*.json` は「テーマ再読込」または次回起動時に反映されます。
+設定の「外観・テーマ」から、既定の **VS Dark+ 2026**、**Tokyo Night**、**Purple Guy**、**Tangerine Tide** をその場で切り替えられます。「テンプレート書き出し」でデータ保存先の `themes/custom-example.json` を作成します。既存のテンプレートは保持します。編集した `themes/*.json` は「テーマ再読込」または次回起動時に反映されます。
 
 ```json
 {
@@ -128,7 +128,7 @@ PowerShell から `cargo run --release -p faustx-app -- --console` で起動す�
 }
 ```
 
-`id` は一意の英数字・ハイフン・アンダースコア、`name` は表示名です。`base` は `vs-dark-plus-2026`（省略時）、`tokyo-night`、`purple-guy`、`poe-style` のいずれかです。`colors` にはテンプレートにある色名を指定します。未指定色はベースから継承します。読み込めないファイルや ID の重複は設定に警告を表示します。
+`id` は一意の英数字・ハイフン・アンダースコア、`name` は表示名です。`base` は `vs-dark-plus-2026`（省略時）、`tokyo-night`、`purple-guy`、`tangerine-tide` のいずれかです。`colors` にはテンプレートにある色名を指定します。未指定色はベースから継承します。読み込めないファイルや ID の重複は設定に警告を表示します。
 
 `settings.json` は `schema_version: 1` で、`theme_id`、`game`、`locale`、ゲーム別の選択リーグ `leagues` と取得済み一覧 `league_lists`、`client_log_path`、`window_bounds`、`window_size`、`hotkey` と価格チェック設定の `poe_only_hotkey`、`copy_mode`、`auto_search_on_hotkey`、`auto_hide_on_blur`、`position_mode` をアトミック保存します。`window_size` は `compact`、`standard`、`wide` のいずれかです。省略時は従来の保存サイズがあれば復元します。`hotkey` の省略または `null` は `Alt+D` を使います。常駐アプリを終了した後に `"theme_id": "tokyo-night"` や `"hotkey": "Ctrl+Alt+D"` と編集すると、次回起動時に反映されます。設定が壊れている場合は既定値で起動します。
 
