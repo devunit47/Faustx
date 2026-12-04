@@ -191,7 +191,7 @@ impl Model {
         self.workflow.periodic_run = Some(run.clone());
         self.submit(
             Job::Workflow(WorkflowJob::Periodic(Some((self.locale, run)))),
-            Message::new("定期チェックを設定中…", "Updating periodic checks…"),
+            Message::new("定期巡回を設定中…", "Setting up periodic polling…"),
         );
     }
 
@@ -317,9 +317,9 @@ impl Model {
                 self.workflow.periodic = active;
                 self.workflow.live_status = None;
                 if active {
-                    Message::new("定期チェックを開始しました", "Started periodic checks")
+                    Message::new("定期巡回を開始しました", "Started periodic polling")
                 } else {
-                    Message::new("定期チェックを停止しました", "Stopped periodic checks")
+                    Message::new("定期巡回を停止しました", "Stopped periodic polling")
                 }
             }
             WorkflowUpdate::ManualChecking(active) => {
@@ -419,6 +419,6 @@ impl Model {
                 format!("Check complete · {count} new listings"),
             ),
         });
-        Message::new("ライブサーチをチェックしました", "Checked live searches")
+        Message::new("保存トレードを確認しました", "Checked watched trades")
     }
 }

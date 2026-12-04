@@ -91,8 +91,8 @@ impl Overlay {
             .child(setting_toggle(
                 tr(
                     locale,
-                    "ライブサーチで通知音を鳴らす",
-                    "Play sounds for live search",
+                    "定期巡回（疑似ライブ）の通知音",
+                    "Play sounds for periodic search",
                 ),
                 None,
                 Switch::new("live-alert-sound")

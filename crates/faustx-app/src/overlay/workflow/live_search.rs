@@ -45,8 +45,8 @@ impl Overlay {
             .tooltip(move |window, cx| {
                 Tooltip::new(tr(
                     locale,
-                    "PoE 1 と PoE 2 の監視対象の合計です。\n保存行の「監視」で追加できます。",
-                    "Total watched across PoE 1 and PoE 2.\nUse Watch on a saved trade to add it.",
+                    "定期巡回（疑似ライブ）の対象件数です（PoE 1 / PoE 2 の合計）。\n保存行の「監視」で追加できます。",
+                    "Total trades watched for periodic search across PoE 1 and PoE 2.\nUse Watch on a saved trade to add it.",
                 ))
                 .build(window, cx)
             }))
@@ -83,17 +83,17 @@ impl Overlay {
                     cx,
                     "periodic-live",
                     if state.periodic {
-                        tr(locale, "定期監視 ON", "Periodic ON")
+                        tr(locale, "定期巡回 ON", "Polling ON")
                     } else {
-                        tr(locale, "定期監視 OFF", "Periodic OFF")
+                        tr(locale, "定期巡回 OFF", "Polling OFF")
                     },
                     Model::toggle_periodic_live,
                 )
                 .highlight_selected(state.periodic)
                 .tooltip(tr(
                     locale,
-                    "定期監視を切り替えます。ON の間は公式 Trade で\n60秒ごとに1件ずつ確認します。",
-                    "Toggle periodic checks. When on, Faustx checks\none watched trade every 60 seconds via Official Trade.",
+                    "定期巡回（疑似ライブ）を切り替えます。公式 Trade を\n約60秒ごとに1件ずつ検索します。\n非リアルタイムで、WebSocket は使いません。",
+                    "Toggle periodic search. Polls Official Trade for one watched trade\nabout every 60 seconds. No real-time WebSocket connection.",
                 ))
                 .disabled(!(if state.periodic { can_stop } else { can_start })),
             )
@@ -121,18 +121,18 @@ impl Overlay {
                 [
                     tr(
                         locale,
-                        "保存行の「監視」で登録。PoE 1 / PoE 2 の両方を登録でき、それぞれ選択中のリーグを検索します。",
-                        "Use Watch on saved trades from either game. Each game uses its selected league.",
+                        "疑似ライブサーチ（定期巡回）は公式 Trade を約60秒ごとに1件ずつ検索します。非リアルタイムで、WebSocket は使いません。",
+                        "Periodic Search (Polling) checks one watched trade about every 60 seconds via Official Trade. No real-time WebSocket connection.",
                     ),
                     tr(
                         locale,
-                        "「今すぐ確認」は全件を順番に1回確認します。「定期監視」は公式 Trade を60秒ごとに1件ずつ検索します（WebSocket は使いません）。429 で自動停止します。",
-                        "Check now checks each trade once. Periodic monitoring polls Official Trade for one trade every 60 seconds (no WebSocket). A 429 rate limit stops checking.",
+                        "保存行の「監視」で登録し、各ゲームの選択中リーグを検索します。「今すぐ確認」は全件を順に1回確認します。429 で停止します。",
+                        "Watch adds a trade for its game's selected league. Check now checks each trade once in order. HTTP 429 stops checks.",
                     ),
                     tr(
                         locale,
-                        "初回は出品を記録するだけです。2回目以降は新着を一覧に表示し、設定に応じて通知音と定期監視中のミニ通知バーでも知らせます。編集・リーグ変更で基準を取り直します。",
-                        "The first check only records existing listings. Later checks show new listings, with optional sound and a mini notification bar during periodic monitoring. Edits or league changes reset the baseline.",
+                        "初回は出品を記録します。以後は新着を一覧に表示し、設定に応じて通知音と巡回中のミニ通知バーで知らせます。編集・リーグ変更で基準を取り直します。",
+                        "The first check records listings. Later checks show new listings, with optional sound and a mini notification bar during polling. Edits or league changes reset the baseline.",
                     ),
                     tr(
                         locale,

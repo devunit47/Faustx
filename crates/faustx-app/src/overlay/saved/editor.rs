@@ -253,7 +253,7 @@ impl Overlay {
                 "Enter a positive amount and a currency. Clear both fields to remove the target."
             ))))
             .child(Switch::new("alert-only-under-target").small()
-                .label(tr(locale, "ライブサーチで目標価格以下のみ通知", "Live search alerts only at or below target"))
+                .label(tr(locale, "定期巡回（疑似ライブ）で目標価格以下のみ通知", "Periodic search: only alert at or below target"))
                 .checked(self.bookmark_edit.alert_only_under_target)
                 .on_change(cx.listener(|overlay, enabled, _, cx| {
                     overlay.bookmark_edit.alert_only_under_target = *enabled;

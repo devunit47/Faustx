@@ -296,14 +296,14 @@ impl Overlay {
         .tooltip(if watched {
             tr(
                 locale,
-                "この保存トレードを監視対象から外します。",
-                "Remove this saved trade from monitoring.",
+                "この保存トレードを定期巡回と「今すぐ確認」の対象から外します。",
+                "Remove this saved trade from periodic polling and Check now.",
             )
         } else {
             tr(
                 locale,
-                "この保存トレードを選択中のリーグで\n監視対象に追加します。",
-                "Add this saved trade to monitoring\nfor the selected league.",
+                "選択中のリーグで定期巡回と「今すぐ確認」の対象に追加します。",
+                "Add this saved trade to periodic polling and Check now\nfor the selected league.",
             )
         })
         .disabled(

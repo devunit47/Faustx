@@ -176,11 +176,15 @@ impl SoundControls {
         let busy = status.is_some_and(Status::busy);
         let picker_open = self.statuses.contains(&Some(Status::Picking));
         let name = match sound {
-            AlertSound::LiveListing => tr(locale, "ライブサーチ新着", "New live search listing"),
+            AlertSound::LiveListing => tr(
+                locale,
+                "定期巡回（疑似ライブ）の新着",
+                "Periodic search: new listing",
+            ),
             AlertSound::LiveTargetHit => tr(
                 locale,
-                "ライブサーチ目標価格一致",
-                "Live search price target hit",
+                "定期巡回（疑似ライブ）の目標価格以下",
+                "Periodic search: price target hit",
             ),
             AlertSound::Whisper => tr(locale, "ウィスパー", "Whisper"),
         };

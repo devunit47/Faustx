@@ -76,7 +76,7 @@
 | `hotkey` | 価格チェックキー。省略時または `null` は `Alt+D`。 |
 | `poe_only_hotkey`、`copy_mode`、`auto_search_on_hotkey`、`auto_hide_on_blur`、`position_mode` | 価格チェックキーの有効範囲、コピー方式、自動検索、自動非表示、表示位置 |
 | `toast_notifications`、`toast_corner` | ミニ通知バー。省略時は `true` と `bottom_right`。他の位置は `top_right`、`bottom_left`、`top_left`。 |
-| `live_alert_sound`、`whisper_alert_sound` | ライブサーチとウィスパーの通知音。既存の v1 設定でも未指定なら両方 `true`。 |
+| `live_alert_sound`、`whisper_alert_sound` | 疑似ライブサーチ（定期巡回）とウィスパーの通知音。既存の v1 設定でも未指定なら両方 `true`。 |
 
 アプリを終了してから `"theme_id": "tokyo-night"` や `"hotkey": "Ctrl+Alt+D"` に編集すると、次回起動時に反映されます。
 

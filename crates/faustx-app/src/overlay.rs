@@ -85,8 +85,8 @@ const MAIN_TABS: [MainTab; 4] = [
         id: "saved-tab",
         ja: "保存トレード",
         en: "Saved trades",
-        tooltip_ja: "保存した検索条件と価格チェック履歴を管理・ライブ監視",
-        tooltip_en: "Manage saved trade searches, history, and live alerts",
+        tooltip_ja: "保存した検索条件と価格チェック履歴を管理し、定期巡回（疑似ライブ）で新着を確認",
+        tooltip_en: "Manage saved searches and price check history. Check new listings with periodic polling.",
     },
     MainTab {
         tab: Tab::Lookup,

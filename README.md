@@ -43,12 +43,12 @@ Path of Exile 1 / Path of Exile 2 向けの、超軽量・日英両対応の Win
 
 | タブ・機能 | できること |
 | --- | --- |
-| [保存トレードとライブサーチ](docs/guide/saved-trades.md) | 公式 Trade URL を取り込んでフォルダで整理し、定期チェックで新着や目標価格以下の出品を確認 |
+| [保存トレードと疑似ライブサーチ（定期巡回）](docs/guide/saved-trades.md) | 公式 Trade URL をフォルダで整理し、約60秒ごとに1件ずつ検索して新着や目標価格以下の出品を確認 |
 | [辞書検索](docs/guide/dictionary-and-currency.md#辞書検索) | アイテム・Mod・通貨を日英どちらからでも引いて公式 Trade で検索 |
 | [ウィスパーとミニ通知バー](docs/guide/whisper.md) | `Client.txt` の取引ウィスパーとスタッシュ位置を表示し、定型返信や最前面のミニ通知を利用 |
 | [通貨相場](docs/guide/dictionary-and-currency.md#通貨相場) | タイトルバーの Divine 換算レートと、タブ内の通貨ペアの最大 24 時間推移を確認 |
 
-`Client.txt` の監視とライブサーチの定期チェックは毎回の起動時に OFF です。使うときに各タブで有効にします。
+`Client.txt` の監視と疑似ライブサーチ（定期巡回）は毎回の起動時に OFF です。使うときに各タブで有効にします。疑似ライブサーチは非リアルタイムで、WebSocket は使いません。
 
 ### 設定と不具合報告
 
@@ -62,7 +62,7 @@ Path of Exile 1 / Path of Exile 2 向けの、超軽量・日英両対応の Win
 
 - ゲームプロセスと独立して動作し、ゲームメモリの読み取り・書き換え、コード注入、パケット傍受は行いません。
 - ゲームへのキー入力は、アイテムをコピーする価格チェックと、ボタンやホットキーでユーザーが実行するチャット操作に限ります。チャットの直接送信は 1 操作につき 1 件で、既定は「コピーのみ」です。
-- 出品の検索・取得は公式 Trade サイトの経路を使い、応答のレート制限と再試行間隔に従います。この経路は公開開発者 API リファレンスの掲載対象外です。常駐中のログ監視と定期チェックは有効化したときに実行します。[GGG API Reference](https://www.pathofexile.com/developer/docs/reference)
+- 出品の検索・取得は公式 Trade サイトの経路を使い、応答のレート制限と再試行間隔に従います。この経路は公開開発者 API リファレンスの掲載対象外です。疑似ライブサーチ（定期巡回）を有効にすると、公式 Trade を約60秒ごとに1件ずつ巡回検索します。WebSocket は使いません。[GGG API Reference](https://www.pathofexile.com/developer/docs/reference)
 
 Faustx は非公式ツールです。Grinding Gear Games との提携、同社による承認・推奨はありません。
 
