@@ -1550,7 +1550,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "faustx-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "faustx-core",
  "faustx-data",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "faustx-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "faustx-data",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "faustx-data"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "proptest",
  "serde",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "faustx-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "faustx-core",
  "faustx-data",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "faustx-win32"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "faustx-data",
  "futures",
