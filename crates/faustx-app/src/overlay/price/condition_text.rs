@@ -334,6 +334,7 @@ mod tests {
             affix_kind: None,
             rare_only: false,
             quality_effect_percent: None,
+            effective_values: Vec::new(),
             roll_ranges: Vec::new(),
             roll_min: None,
             roll_max: None,

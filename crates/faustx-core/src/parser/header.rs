@@ -1,9 +1,12 @@
 use faustx_data::{CatalogView, ItemKind, ItemRef, normalize};
 
-use crate::model::{GameVersion, ItemRarity, Locale, VisceraGrade};
-use crate::modifier::is_augment_marker;
+use crate::model::{
+    GameVersion, ItemRarity, Locale, VisceraGrade, is_logbook_class, poe2_trial_class,
+    poe2_trial_name_category,
+};
+use crate::modifier::{is_augment_marker, is_mutated_modifier};
 
-use super::sections::{field, influence, is_augment_heading};
+use super::sections::{field, influence, is_augment_heading, is_sanctified_flag};
 use super::{ParseError, without_zero_width_spaces};
 
 /// Uses the rarity header or the dedicated Viscera item class.
@@ -56,6 +59,8 @@ pub(super) fn detect_game_version_clean(text: &str) -> Option<GameVersion> {
             matches!(label, "Item Class" | "アイテムクラス") && poe2_class(value)
         }) || is_augment_marker(line)
             || is_augment_heading(line)
+            || is_sanctified_flag(&normalize(line))
+            || is_mutated_modifier(line)
     });
     let poe1 = text.lines().any(|line| {
         influence(line.trim()).is_some()
@@ -222,7 +227,16 @@ fn contains_base(text: &str, base: &str, locale: Locale) -> bool {
 }
 
 pub(super) fn category_for_class(game: GameVersion, class: &str) -> Option<&'static str> {
-    let root = match normalize(class).as_str() {
+    let class = normalize(class);
+    if game == GameVersion::Poe2 {
+        if let Some(category) = poe2_trial_class(&class) {
+            return Some(category);
+        }
+        if is_logbook_class(&class) {
+            return Some("map.logbook");
+        }
+    }
+    let root = match class.as_str() {
         "belts" | "ベルト" => "accessory.belt",
         "rings" | "指輪" | "リング" => "accessory.ring",
         "amulets" | "アミュレット" => "accessory.amulet",
@@ -309,9 +323,25 @@ pub(super) fn category_for_class(game: GameVersion, class: &str) -> Option<&'sta
     Some(root)
 }
 
+pub(super) fn category_for_item(
+    game: GameVersion,
+    class: &str,
+    base_type: &str,
+    name: &str,
+) -> Option<&'static str> {
+    let category = category_for_class(game, class);
+    if game == GameVersion::Poe2 && matches!(category, None | Some("currency")) {
+        return poe2_trial_name_category(base_type)
+            .or_else(|| poe2_trial_name_category(name))
+            .or(category);
+    }
+    category
+}
+
 fn poe2_class(class: &str) -> bool {
+    let class = normalize(class);
     matches!(
-        normalize(class).as_str(),
+        class.as_str(),
         "waystones"
             | "ウェイストーン"
             | "crossbows"
@@ -343,5 +373,5 @@ fn poe2_class(class: &str) -> bool {
             | "スピリットジェム"
             | "uncut spirit gems"
             | "未加工のスピリットジェム"
-    )
+    ) || poe2_trial_class(&class).is_some()
 }

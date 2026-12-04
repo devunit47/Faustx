@@ -69,7 +69,8 @@ impl HttpTransport for MarketTransport {
         } else if url.ends_with("&type=Currency") {
             json!({
                 "lines":[{"currencyTypeName":"Divine Orb","chaosEquivalent":150.0,
-                    "receive":{"listing_count":50},"receiveSparkLine":{"data":[0.0,4.2],"totalChange":4.2}}],
+                    "receive":{"listing_count":50},"receiveSparkLine":{"data":[0.0,4.2],"totalChange":4.2}},
+                    {"currencyTypeName":"Vaal Orb","chaosEquivalent":2.0}],
                 "currencyDetails":[{"id":1,"name":"Chaos Orb","icon":"https://web.poecdn.com/image/Chaos.png"}]
             })
         } else if url.contains("/stash/current/currency/") && url.ends_with("&type=Fragment") {
@@ -358,6 +359,65 @@ fn prioritizes_synchronized_exchange_over_poe_ninja() {
         150.0,
     );
     assert_eq!(transport.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn listing_rates_resolve_local_quotes_by_game_league_and_trade_id() {
+    let transport = Arc::new(MarketTransport::default());
+    let mut catalog = Catalog::builtin_seed();
+    catalog.currencies.push(CurrencyEntry {
+        game: GameVersion::Poe1,
+        id: "vaal".into(),
+        category: None,
+        metadata_id: "Metadata/Items/Currency/CurrencyCorrupt".into(),
+        exchange_icon_stem: None,
+        icon_path: None,
+        name: LocalizedText::new("ヴァールオーブ", "Vaal Orb"),
+        aliases: Vec::new(),
+    });
+    let mut core = CoreService::with_transport(catalog, transport.clone(), None);
+    let poe1 = market();
+    let poe2 = MarketScope {
+        game: GameVersion::Poe2,
+        ..market()
+    };
+    for (market, base) in [(&poe1, "chaos"), (&poe2, "exalted")] {
+        let cold = core.listing_price_rates_at(market, 7_200);
+        near(cold.get(base).copied(), 1.0);
+        assert_eq!(cold.len(), 1);
+    }
+    assert!(transport.requests.lock().unwrap().is_empty());
+    for (market, expected) in [(&poe1, 150.0), (&poe2, 200.0)] {
+        assert!(
+            core.resolve_reference_price(market, ReferenceTarget::Name("Divine Orb"), false)
+                .is_ok()
+        );
+        let local = core.listing_price_rates_at(market, 7_200);
+        near(local.get("divine").copied(), expected);
+        if market.game == GameVersion::Poe1 {
+            near(local.get("vaal").copied(), 2.0);
+        } else {
+            assert!(!local.contains_key("vaal"));
+        }
+    }
+    core.sync_exchange(&SyncExchangeRequest {
+        market: poe1.clone(),
+        hours: 1,
+        now_unix_secs: 7_200,
+    })
+    .unwrap();
+    let requests = transport.requests.lock().unwrap().len();
+    let official = core.listing_price_rates_at(&poe1, 7_200);
+    near(official.get("divine").copied(), 200.0);
+    near(official.get("vaal").copied(), 2.0);
+    let stale = core.listing_price_rates_at(&poe1, 10_800);
+    near(stale.get("divine").copied(), 150.0);
+    let other = MarketScope {
+        league: "Other League".into(),
+        ..poe1
+    };
+    assert_eq!(core.listing_price_rates_at(&other, 7_200).len(), 1);
+    assert_eq!(transport.requests.lock().unwrap().len(), requests);
 }
 
 #[test]

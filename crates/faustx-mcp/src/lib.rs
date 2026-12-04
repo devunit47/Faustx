@@ -25,7 +25,18 @@ impl McpServer {
     /// # Errors
     /// Returns an error if an existing catalog is unreadable or invalid.
     pub fn new(data_dir: impl Into<PathBuf>) -> io::Result<Self> {
-        Self::with_transport(data_dir, Arc::new(UreqTransport::default()))
+        let transport = UreqTransport::default();
+        #[cfg(windows)]
+        let transport = transport.with_system_proxy(Arc::new(|| {
+            use faustx_core::http::SystemProxySettings;
+
+            faustx_win32::read_system_proxy().map(|settings| SystemProxySettings {
+                enabled: settings.enabled,
+                server: settings.server,
+                override_list: settings.override_list,
+            })
+        }));
+        Self::with_transport(data_dir, Arc::new(transport))
     }
 
     /// Opens the local catalog and installs a caller-provided transport.

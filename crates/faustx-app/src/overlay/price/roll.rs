@@ -17,6 +17,8 @@ pub(in crate::overlay) struct LayoutCheck {
     pub(super) checkbox: Cell<Option<Pixels>>,
     pub(super) not_catalysed: Cell<Option<Pixels>>,
     pub(super) special_minimum: Cell<Option<Pixels>>,
+    pub(super) sanctified: Cell<Option<Pixels>>,
+    pub(super) mutated: Cell<Option<Pixels>>,
     track: Cell<Option<(Bounds<Pixels>, f64)>>,
 }
 
@@ -53,6 +55,8 @@ impl Overlay {
             checkbox: Cell::default(),
             not_catalysed: Cell::default(),
             special_minimum: Cell::default(),
+            sanctified: Cell::default(),
+            mutated: Cell::default(),
             track: Cell::default(),
         }));
         cx.notify();
@@ -75,6 +79,12 @@ impl Overlay {
         self.roll_layout_check
             .as_ref()
             .is_some_and(|check| check.special_minimum.get().is_some())
+    }
+
+    pub(crate) fn poe2_item_state_controls_fit(&self) -> bool {
+        self.roll_layout_check
+            .as_ref()
+            .is_some_and(|check| check.sanctified.get().is_some() && check.mutated.get().is_some())
     }
 
     pub(super) fn roll_slider(

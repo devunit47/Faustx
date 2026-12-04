@@ -13,12 +13,26 @@ struct Annotation {
     affix_kind: Option<AffixKind>,
     rare_only: bool,
     quality_effect_percent: Option<f64>,
+    increased_percent: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Number {
     value: f64,
     roll: Option<(f64, f64)>,
+    precision: usize,
+    line_index: usize,
+}
+
+impl Number {
+    fn scaled_value(self, percent: u32) -> Option<f64> {
+        let scale = [1, 10, 100][self.precision.min(2)];
+        let units = format!("{:.0}", self.value * f64::from(scale))
+            .parse::<i32>()
+            .ok()?;
+        let increased_units = i64::from(units).checked_mul(100 + i64::from(percent))? / 100;
+        Some(f64::from(i32::try_from(increased_units).ok()?) / f64::from(scale))
+    }
 }
 
 pub(super) struct ModifierMatcher<'a> {
@@ -31,6 +45,7 @@ struct PreparedStat<'a> {
     template: String,
     lines: usize,
     placeholders: usize,
+    form: Option<ItemForm>,
 }
 
 impl<'a> ModifierMatcher<'a> {
@@ -42,8 +57,17 @@ impl<'a> ModifierMatcher<'a> {
             .filter_map(|entry| {
                 let raw = entry.template.get(item.source_locale);
                 let lines = raw.lines().count();
-                let normalized = normalize(&without_display_placeholders(raw));
+                let raw = without_display_placeholders(raw);
+                let normalized = if lines == 1 {
+                    normalize(&raw)
+                } else {
+                    raw.lines().map(normalize).collect::<Vec<_>>().join("\n")
+                };
                 let template = without_locality_marker(&normalized);
+                let (template, form) = item_form_marker(template)
+                    .map_or((template, poe2_stat_form(entry)), |(text, form)| {
+                        (without_locality_marker(text), Some(form))
+                    });
                 if template.is_empty() {
                     return None;
                 }
@@ -61,6 +85,7 @@ impl<'a> ModifierMatcher<'a> {
                     template,
                     lines,
                     placeholders,
+                    form,
                 })
             })
             .collect();
@@ -78,7 +103,7 @@ pub(super) fn parse_modifiers(
     let mut affix_count = 0;
     let mut has_annotation = false;
     let mut counted_annotation = false;
-    let count_affixes = item.is_poe1_map();
+    let count_affixes = item.is_poe1_map() || item.is_poe2_waystone();
     let mut annotation = Annotation {
         kind: default_kind,
         ..Annotation::default()
@@ -92,25 +117,7 @@ pub(super) fn parse_modifiers(
             index += 1;
             continue;
         }
-        let mut kind = None;
-        let mut joined = String::new();
-        let mut candidates = Vec::new();
-        for line in lines[index..].iter().take(matcher.max_lines) {
-            if line.clean.starts_with('{') {
-                break;
-            }
-            let cleaned = without_display_placeholders(line.clean);
-            let (text, line_kind) = modifier_text(cleaned.trim_end(), annotation.kind);
-            if kind.is_some_and(|previous| previous != line_kind) {
-                break;
-            }
-            kind = Some(line_kind);
-            if !joined.is_empty() {
-                joined.push(' ');
-            }
-            joined.push_str(text);
-            candidates.push(normalize(&joined));
-        }
+        let (kind, candidates) = modifier_candidates(&lines[index..], &annotation, matcher);
         let Some(kind) = kind else {
             index += 1;
             continue;
@@ -128,12 +135,18 @@ pub(super) fn parse_modifiers(
             || extract_numbers(&candidates[0]),
             |result| std::mem::take(&mut result.numbers),
         );
+        let sources = &lines[index..index + consumed];
+        let effective_values = annotation
+            .increased_percent
+            .map_or_else(Vec::new, |percent| {
+                effective_values(&numbers, sources, annotation.kind, percent)
+            });
         let (roll_min, roll_max) = numbers
             .iter()
             .find_map(|number| number.roll)
             .map_or((None, None), |(min, max)| (Some(min), Some(max)));
         modifiers.push(ParsedModifier {
-            raw_text: lines[index..index + consumed]
+            raw_text: sources
                 .iter()
                 .map(|line| without_unscalable_suffix(line.original))
                 .collect::<Vec<_>>()
@@ -146,6 +159,7 @@ pub(super) fn parse_modifiers(
             affix_kind: annotation.affix_kind,
             rare_only: annotation.rare_only,
             quality_effect_percent: annotation.quality_effect_percent,
+            effective_values,
             roll_ranges: if roll_min.is_some() {
                 numbers.iter().map(|number| number.roll).collect()
             } else {
@@ -170,6 +184,62 @@ pub(super) fn parse_modifiers(
         index += consumed;
     }
     (modifiers, affix_count)
+}
+
+fn modifier_candidates(
+    lines: &[&ClipboardLine<'_>],
+    annotation: &Annotation,
+    matcher: &ModifierMatcher<'_>,
+) -> (Option<StatKind>, Vec<String>) {
+    let mut kind = None;
+    let mut joined = String::new();
+    let mut candidates = Vec::new();
+    for line in lines.iter().take(matcher.max_lines) {
+        if line.clean.starts_with('{') {
+            break;
+        }
+        let cleaned = without_display_placeholders(line.clean);
+        let (text, line_kind) = modifier_text(cleaned.trim_end(), annotation.kind);
+        if kind.is_some_and(|previous| previous != line_kind) {
+            break;
+        }
+        kind = Some(line_kind);
+        if !candidates.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(&normalize(text));
+        candidates.push(joined.clone());
+    }
+    (kind, candidates)
+}
+
+fn effective_values(
+    numbers: &[Number],
+    sources: &[&ClipboardLine<'_>],
+    kind: StatKind,
+    percent: u32,
+) -> Vec<f64> {
+    let unscalable = sources
+        .iter()
+        .map(|line| {
+            let cleaned = without_display_placeholders(line.clean);
+            modifier_parts(cleaned.trim_end(), kind).2
+        })
+        .collect::<Vec<_>>();
+    let mut changed = false;
+    let values = numbers
+        .iter()
+        .map(|number| {
+            let value = if unscalable.get(number.line_index) == Some(&false) {
+                number.scaled_value(percent).unwrap_or(number.value)
+            } else {
+                number.value
+            };
+            changed |= value.to_bits() != number.value.to_bits();
+            value
+        })
+        .collect();
+    if changed { values } else { Vec::new() }
 }
 
 fn resolve_group<'a>(
@@ -261,6 +331,12 @@ fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {
             .map_or(value, |(_, number)| number);
         take_decimal(number).map(|(value, _)| value)
     });
+    let increased_percent = lower.split('—').skip(1).find_map(|chunk| {
+        let (percent, suffix) = chunk.trim().split_once('%')?;
+        matches!(suffix.trim(), "increased" | "増加" | "上昇")
+            .then(|| percent.trim().parse::<u32>().ok())
+            .flatten()
+    });
     Annotation {
         kind: kind_marker(header).unwrap_or(if rare_only {
             StatKind::Explicit
@@ -272,6 +348,7 @@ fn parse_annotation(text: &str, default_kind: StatKind) -> Annotation {
         affix_kind,
         rare_only,
         quality_effect_percent,
+        increased_percent,
     }
 }
 
@@ -332,10 +409,18 @@ fn without_display_placeholders(text: &str) -> Cow<'_, str> {
     }
 }
 
-pub(super) fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKind) {
+pub(super) fn modifier_text(line: &str, default: StatKind) -> (&str, StatKind) {
+    let (text, kind, _) = modifier_parts(line, default);
+    (text, kind)
+}
+
+fn modifier_parts(mut line: &str, default: StatKind) -> (&str, StatKind, bool) {
     let mut kind = None;
+    let mut unscalable = false;
     loop {
-        line = without_unscalable_suffix(line);
+        let text = without_unscalable_suffix(line);
+        unscalable |= text.len() != line.len();
+        line = text;
         let Some((text, marker)) = trailing_tag(line) else {
             break;
         };
@@ -345,7 +430,7 @@ pub(super) fn modifier_text(mut line: &str, default: StatKind) -> (&str, StatKin
         }
         line = text;
     }
-    (line, kind.unwrap_or(default))
+    (line, kind.unwrap_or(default), unscalable)
 }
 
 fn without_unscalable_suffix(line: &str) -> &str {
@@ -370,11 +455,22 @@ pub(super) fn has_modifier_marker(line: &str) -> bool {
 }
 
 fn trailing_tag(line: &str) -> Option<(&str, StatKind)> {
-    let (text, marker) = [('(', ')'), ('（', '）')]
-        .into_iter()
-        .find_map(|(start, end)| line.strip_suffix(end)?.rsplit_once(start))?;
+    let (text, marker) = parenthesized_suffix(line)?;
     let marker = normalize(marker);
-    let kind = match marker.as_str() {
+    Some((text, tag_kind(&marker)?))
+}
+
+fn parenthesized_suffix(line: &str) -> Option<(&str, &str)> {
+    [('(', ')'), ('（', '）')]
+        .into_iter()
+        .find_map(|(start, end)| {
+            let (text, marker) = line.strip_suffix(end)?.rsplit_once(start)?;
+            Some((text.trim_end(), marker))
+        })
+}
+
+fn tag_kind(marker: &str) -> Option<StatKind> {
+    Some(match marker {
         "implicit" | "暗黙" | "暗黙モッド" | "インプリシット" => StatKind::Implicit,
         "crafted" | "クラフト" => StatKind::Crafted,
         "fractured" | "フラクチャー" => StatKind::Fractured,
@@ -382,8 +478,40 @@ fn trailing_tag(line: &str) -> Option<(&str, StatKind)> {
         "rune" | "augment" | "ルーン" => StatKind::Rune,
         "desecrated" | "scourge" | "mutated" | "冒涜" | "変異" => StatKind::Other,
         _ => return None,
-    };
-    Some((text.trim_end(), kind))
+    })
+}
+
+pub(super) fn is_mutated_modifier(line: &str) -> bool {
+    let mut line = line.trim();
+    if let Some(header) = annotation_text(line) {
+        let header = normalize(header);
+        return [
+            "vaal unique modifier",
+            "ヴァールユニークモディファイア",
+            "ヴァールユニークモッド",
+            "ヴァール ユニーク モディファイア",
+        ]
+        .iter()
+        .any(|prefix| header.starts_with(prefix));
+    }
+    // Price notes can end in arbitrary text, including a modifier tag.
+    if line.split_once([':', '：']).is_some_and(|(label, _)| {
+        let label = label.trim_end();
+        label.eq_ignore_ascii_case("Note") || label == "メモ"
+    }) {
+        return false;
+    }
+    while let Some((text, marker)) = parenthesized_suffix(without_unscalable_suffix(line)) {
+        let marker = normalize(marker);
+        if matches!(marker.as_str(), "mutated" | "変異") {
+            return true;
+        }
+        if tag_kind(&marker).is_none() {
+            break;
+        }
+        line = text;
+    }
+    false
 }
 
 pub(super) fn is_augment_marker(line: &str) -> bool {
@@ -423,9 +551,11 @@ fn resolve<'a>(
         return None;
     }
     let mut best: Option<Resolution<'_>> = None;
-    let mut best_score = (0, 0);
+    let mut best_score = (0, false, 0);
+    let form = ItemForm::from_category(item.category.as_deref());
     for stat in &matcher.stats {
         if stat.entry.kind != kind
+            || (stat.form.is_some() && stat.form != form)
             || stat.lines < best_score.0
             || stat.lines > candidates.len()
             || (mode != MatchMode::Direct && stat.placeholders != 1)
@@ -452,7 +582,7 @@ fn resolve<'a>(
             (false, _, _) => 1,
             (true, false, _) => 0,
         };
-        let score = (stat.lines, priority);
+        let score = (stat.lines, stat.form.is_some(), priority);
         if score < best_score {
             continue;
         }
@@ -494,7 +624,8 @@ fn match_guaranteed_chance(text: &str, template: &str, locale: Locale) -> Option
     matches.then(|| {
         vec![Number {
             value: 100.0,
-            roll: None,
+            line_index: usize::MAX,
+            ..Number::default()
         }]
     })
 }
@@ -550,6 +681,48 @@ fn locality_marker(text: &str) -> Option<(&str, bool)> {
 
 fn without_locality_marker(text: &str) -> &str {
     locality_marker(text).map_or(text, |(text, _)| text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemForm {
+    Charm,
+    Flask,
+    Jewel,
+}
+
+impl ItemForm {
+    fn from_category(category: Option<&str>) -> Option<Self> {
+        let category = category?;
+        match category.split('.').next()? {
+            "flask" if category == "flask.charm" => Some(Self::Charm),
+            "flask" => Some(Self::Flask),
+            "jewel" => Some(Self::Jewel),
+            _ => None,
+        }
+    }
+}
+
+fn item_form_marker(text: &str) -> Option<(&str, ItemForm)> {
+    let (text, marker) = parenthesized_suffix(text)?;
+    let form = match marker {
+        "charm" | "チャーム" => ItemForm::Charm,
+        "flask" | "フラスコ" => ItemForm::Flask,
+        "jewel" | "ジュエル" => ItemForm::Jewel,
+        _ => return None,
+    };
+    Some((text, form))
+}
+
+fn poe2_stat_form(entry: StatRef<'_>) -> Option<ItemForm> {
+    if entry.game != GameVersion::Poe2 {
+        return None;
+    }
+    match entry.stat_id.split_once(".stat_")?.1 {
+        "2541588185" => Some(ItemForm::Charm),
+        "1256719186" => Some(ItemForm::Flask),
+        "1604736568" => Some(ItemForm::Jewel),
+        _ => None,
+    }
 }
 
 fn stat_locality(entry: StatRef<'_>, item: &ParsedItem) -> Option<bool> {
@@ -612,15 +785,44 @@ fn stat_locality(entry: StatRef<'_>, item: &ParsedItem) -> Option<bool> {
 }
 
 fn match_template(mut text: &str, template: &str) -> Option<Vec<Number>> {
+    let source = text;
     let mut fragments = template.split('#');
-    text = text.strip_prefix(fragments.next()?)?;
+    text = match_literal(text, fragments.next()?)?;
     let mut values = Vec::new();
     for fragment in fragments {
-        let (number, remainder) = take_number(text)?;
-        text = remainder.strip_prefix(fragment)?;
+        let (mut number, remainder) = take_number(text)?;
+        number.line_index = source[..source.len() - text.len()].matches('\n').count();
+        text = match_literal(remainder, fragment)?;
         values.push(number);
     }
     text.is_empty().then_some(values)
+}
+
+fn match_literal<'a>(mut text: &'a str, mut literal: &str) -> Option<&'a str> {
+    if let Some(tail) = text.strip_prefix(literal) {
+        return Some(if literal.ends_with(|ch: char| ch.is_ascii_digit()) {
+            skip_literal_roll(tail)
+        } else {
+            tail
+        });
+    }
+    if !text.contains('(') {
+        return None;
+    }
+    while let Some(start) = literal.find(|ch: char| ch.is_ascii_digit()) {
+        text = text.strip_prefix(&literal[..start])?;
+        let (token, suffix) = decimal_token(&literal[start..])?;
+        text = skip_literal_roll(text.strip_prefix(token)?);
+        literal = suffix;
+    }
+    text.strip_prefix(literal)
+}
+
+fn skip_literal_roll(tail: &str) -> &str {
+    if tail.starts_with('(') {
+        return parse_range(tail, false).map_or(tail, |(_, _, _, rest)| rest);
+    }
+    tail
 }
 
 fn extract_numbers(mut text: &str) -> Vec<Number> {
@@ -637,12 +839,20 @@ fn extract_numbers(mut text: &str) -> Vec<Number> {
 }
 
 fn take_number(text: &str) -> Option<(Number, &str)> {
-    let (value, remainder) = take_decimal(text)?;
-    let range = parse_range(remainder);
-    let (roll, remainder) = range.map_or((None, remainder), |(min, max, tail)| {
-        (Some((min, max)), tail)
-    });
-    Some((Number { value, roll }, remainder))
+    let (value, token, remainder) = read_decimal(text)?;
+    let (roll, precision, remainder) = parse_range(remainder, true).map_or(
+        (None, fractional_digits(token), remainder),
+        |(min, max, precision, tail)| (Some((min, max)), precision, tail),
+    );
+    Some((
+        Number {
+            value,
+            roll,
+            precision,
+            line_index: 0,
+        },
+        remainder,
+    ))
 }
 
 pub(super) fn after_number(text: &str) -> Option<&str> {
@@ -654,21 +864,45 @@ pub(super) fn after_number(text: &str) -> Option<&str> {
 pub fn split_modifier_number(text: &str) -> Option<(&str, &str)> {
     let (_, remainder) = take_decimal(text)?;
     let number = &text[..text.len() - remainder.len()];
-    let tail = parse_range(remainder).map_or(remainder, |(_, _, tail)| tail);
+    let tail = parse_range(remainder, true).map_or(remainder, |(_, _, _, tail)| tail);
     Some((number, tail))
 }
 
-fn parse_range(text: &str) -> Option<(f64, f64, &str)> {
-    let (min, rest) = take_decimal(text.trim_start().strip_prefix('(')?.trim_start())?;
-    let rest = rest
-        .trim_start()
-        .strip_prefix(['-', '–', '−', '〜', '~', '～'])?;
-    let (max, rest) = take_decimal(rest.trim_start())?;
+fn parse_range(text: &str, allow_fixed: bool) -> Option<(f64, f64, usize, &str)> {
+    let (min, token, rest) = read_decimal(text.trim_start().strip_prefix('(')?.trim_start())?;
+    let precision = fractional_digits(token);
+    let rest = rest.trim_start();
+    if allow_fixed && let Some(tail) = rest.strip_prefix(')') {
+        return Some((min, min, precision, tail));
+    }
+    let rest = rest.strip_prefix(['-', '–', '−', '〜', '~', '～'])?;
+    let (max, token, rest) = read_decimal(rest.trim_start())?;
     let rest = rest.trim_start().strip_prefix(')')?;
-    Some((min.min(max), min.max(max), rest))
+    Some((
+        min.min(max),
+        min.max(max),
+        precision.max(fractional_digits(token)),
+        rest,
+    ))
+}
+
+fn fractional_digits(token: &str) -> usize {
+    token
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len())
 }
 
 pub(super) fn take_decimal(text: &str) -> Option<(f64, &str)> {
+    read_decimal(text).map(|(value, _, rest)| (value, rest))
+}
+
+fn read_decimal(text: &str) -> Option<(f64, &str, &str)> {
+    let (token, rest) = decimal_token(text)?;
+    let number = token.replace('−', "-").parse::<f64>().ok()?;
+    number.is_finite().then_some((number, token, rest))
+}
+
+fn decimal_token(text: &str) -> Option<(&str, &str)> {
     let digits = text.strip_prefix(['+', '-', '−']).unwrap_or(text);
     let integer = digits.bytes().take_while(u8::is_ascii_digit).count();
     let fraction = digits[integer..].strip_prefix('.').map_or(0, |tail| {
@@ -678,8 +912,7 @@ pub(super) fn take_decimal(text: &str) -> Option<(f64, &str)> {
         return None;
     }
     let length = text.len() - digits.len() + integer + if fraction > 0 { 1 + fraction } else { 0 };
-    let number = text[..length].replace('−', "-").parse::<f64>().ok()?;
-    number.is_finite().then_some((number, &text[length..]))
+    Some(text.split_at(length))
 }
 
 /// Multi-value mods (e.g. flat damage) use the mean for a scalar trade filter.
@@ -692,6 +925,70 @@ pub(super) fn stat_value(values: &[f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poe2_item_forms_resolve_one_stat_for_the_same_clipboard_text() {
+        use faustx_data::{Catalog, LocalizedText, StatEntry};
+
+        const DURATION: (&str, &str) = ("持続時間が#%増加する", "#% increased Duration");
+        const MANA: (&str, &str) = (
+            "敵を倒した時にマナの#%を回復する",
+            "Recover #% of maximum Mana on Kill",
+        );
+        for tagged in [true, false] {
+            let catalog = Catalog {
+                stats: [
+                    ("duration", DURATION, ("", "")),
+                    ("1256719186", DURATION, (" (フラスコ)", " (Flask)")),
+                    ("2541588185", DURATION, ("（チャーム）", " (Charm)")),
+                    ("1030153674", MANA, ("", "")),
+                    ("1604736568", MANA, (" (ジュエル)", " (Jewel)")),
+                ]
+                .map(|(id, (ja, en), (ja_suffix, en_suffix))| StatEntry {
+                    game: GameVersion::Poe2,
+                    stat_id: format!("explicit.stat_{id}"),
+                    kind: StatKind::Explicit,
+                    template: if tagged {
+                        LocalizedText::new(format!("{ja}{ja_suffix}"), format!("{en}{en_suffix}"))
+                    } else {
+                        LocalizedText::new(ja, en)
+                    },
+                    local_categories: Vec::new(),
+                })
+                .into(),
+                ..Catalog::default()
+            };
+            for (class_en, class_ja, (ja, en), id) in [
+                ("Charms", "チャーム", DURATION, "2541588185"),
+                ("Life Flasks", "ライフフラスコ", DURATION, "1256719186"),
+                ("Flasks", "フラスコ", DURATION, "1256719186"),
+                ("Jewels", "ジュエル", MANA, "1604736568"),
+                ("Abyss Jewels", "アビスジュエル", MANA, "1604736568"),
+                ("Rings", "指輪", MANA, "1030153674"),
+                ("Rings", "指輪", DURATION, "duration"),
+            ] {
+                let en = en.replace('#', "15");
+                let ja = ja.replace('#', "15");
+                for text in [
+                    format!("Item Class: {class_en}\nRarity: Rare\nName\nBase\n--------\n{en}"),
+                    format!(
+                        "アイテムクラス: {class_ja}\nレアリティ: レア\n名前\n基底\n--------\n{ja}"
+                    ),
+                ] {
+                    let item =
+                        crate::parse_item_text(&text, &catalog, Some(GameVersion::Poe2)).unwrap();
+                    assert_eq!(item.modifiers.len(), 1, "{text}");
+                    let modifier = &item.modifiers[0];
+                    assert_eq!(
+                        modifier.stat_id,
+                        Some(format!("explicit.stat_{id}")),
+                        "{text}"
+                    );
+                    assert!(modifier.ambiguous_stat_ids.is_empty(), "{text}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn shield_block_stats_are_local_only_on_shield_categories() {

@@ -12,7 +12,7 @@ impl ItemSelection {
         }
         let category = self.item.category.as_deref().unwrap_or_default();
         if matches!(category, "map" | "map.waystone") {
-            if self.item.is_poe1_map() {
+            if self.item.is_poe1_map() || self.item.is_poe2_waystone() {
                 self.select_map_key_mods();
             }
             return;
@@ -106,8 +106,10 @@ impl ItemSelection {
     }
 
     fn select_map_key_mods(&mut self) {
+        let poe1_map = self.item.is_poe1_map();
         for (index, modifier) in self.item.modifiers.iter().enumerate() {
-            if self.mod_hidden[index].is_none()
+            if poe1_map
+                && self.mod_hidden[index].is_none()
                 && modifier.is_matched()
                 && (modifier.rare_only || is_guardian_implicit(modifier))
             {
@@ -115,10 +117,9 @@ impl ItemSelection {
             }
         }
         for (selected, pseudo) in self.pseudos.iter_mut().zip(&self.item.pseudos) {
-            if matches!(
-                pseudo.stat_id.as_str(),
-                PseudoStat::MAP_AFFIX_COUNT | PseudoStat::MAP_MORE_SCARABS
-            ) {
+            if pseudo.stat_id == PseudoStat::MAP_AFFIX_COUNT
+                || (poe1_map && pseudo.stat_id == PseudoStat::MAP_MORE_SCARABS)
+            {
                 *selected = true;
             }
         }
@@ -401,7 +402,9 @@ mod tests {
             selection.hidden_reason(ModRow::Modifier(0)),
             Some(HiddenModReason::MapRoll)
         );
-        assert!(selection.query().stats.is_empty());
+        let query = selection.query();
+        assert_eq!(query.stats.len(), 1);
+        assert_eq!(query.stats[0].stat_id, PseudoStat::MAP_AFFIX_COUNT);
     }
 
     #[test]

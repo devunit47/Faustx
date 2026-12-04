@@ -425,14 +425,20 @@ impl Model {
             self.workflow.next_notice_id += 1;
         }
         self.workflow.notifications.truncate(NOTIFICATION_LIMIT);
-        if let Some(JobError::RateLimit(seconds)) = &error {
-            self.defer_trade_searches(*seconds);
+        if let Some(JobError::RateLimit(wait)) = &error {
+            self.defer_trade_searches(*wait);
         }
         self.workflow.live_status = Some(match error {
-            Some(JobError::RateLimit(_)) => Message::new(
-                "公式 Trade のレート制限でチェックを停止しました",
-                "Checks stopped due to the Official Trade rate limit",
-            ),
+            Some(JobError::RateLimit(wait)) => match wait.reason {
+                crate::worker::TradeWaitReason::Site => Message::new(
+                    "公式 Trade のレート制限でチェックを停止しました",
+                    "Checks stopped due to the Official Trade rate limit",
+                ),
+                crate::worker::TradeWaitReason::LocalPace => Message::new(
+                    "公式 Trade の制限を避けるため、チェックを停止しました",
+                    "Checks stopped by Trade pacing",
+                ),
+            },
             Some(JobError::Detail(error)) => Message::new(
                 format!("チェックできない検索があります · {error}"),
                 format!("Could not check a search · {error}"),

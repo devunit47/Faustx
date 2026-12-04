@@ -68,6 +68,7 @@ pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp
             })
         });
     let roll_ok = verify_roll_slider(desktop, cx).await;
+    let poe2_item_states_ok = verify_poe2_item_states(desktop, cx).await;
     let special_minimums_ok = verify_special_minimums(desktop, cx).await;
     let listing_hover_ok = verify_listing_hover_presets(desktop, cx).await;
     let pin_ok = verify_price_watch(desktop, native, cx).await;
@@ -87,9 +88,60 @@ pub(super) async fn verify_price_window(desktop: &mut Desktop, cx: &mut AsyncApp
         && inputs_ok
         && roll_ok
         && special_minimums_ok
+        && poe2_item_states_ok
         && listing_hover_ok
         && destroyed
         && main_preserved
+}
+
+async fn verify_poe2_item_states(desktop: &Desktop, cx: &mut AsyncApp) -> bool {
+    use faustx_core::{GameVersion, Locale, SanctifiedFilter};
+
+    const ITEM: &str = "Item Class: Rings\nRarity: Unique\nExample\nRuby Ring\n--------\nItem Level: 80\n--------\n{ Vaal Unique Modifier }\n+5 to maximum Life\n--------\nSanctified";
+    let Some(open) = desktop.open(Surface::Price) else {
+        return false;
+    };
+    let (game, locale, font_size) = cx.update(|cx| {
+        let model = desktop.model.read(cx);
+        (model.market.game, model.locale, model.settings.font_size)
+    });
+    let mut passed = true;
+    for locale in [Locale::Ja, Locale::En] {
+        open.view.update(cx, |view, cx| {
+            view.start_roll_layout_check(0, cx);
+            view.update_model(cx, |model| {
+                model.locale = locale;
+                model.select_font_size(Some(crate::theme::MAX_FONT_SIZE));
+                model.settings.price_window_size = Some(PriceWindowSizePreset::Compact);
+                model.settings.price_window_height = PriceWindowHeight::Standard;
+                model.switch_game(GameVersion::Poe2);
+                model.load_manual_clipboard(Ok(Some(ITEM.to_owned())));
+            });
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        let (fits, defaults) = cx.update(|cx| {
+            let fits = open.view.read(cx).poe2_item_state_controls_fit();
+            let defaults = desktop.model.read(cx).item.as_ref().is_some_and(|item| {
+                let query = item.query();
+                query.sanctified == SanctifiedFilter::Yes && query.mutated == Some(true)
+            });
+            (fits, defaults)
+        });
+        println!(
+            "price Compact PoE2 item states at 24px ({locale:?}): fit {fits}, defaults {defaults}"
+        );
+        passed &= fits && defaults;
+    }
+    open.view.update(cx, |view, cx| {
+        view.update_model(cx, |model| {
+            model.switch_game(game);
+            model.locale = locale;
+            model.select_font_size(font_size);
+        });
+    });
+    passed
 }
 
 async fn verify_special_minimums(desktop: &Desktop, cx: &mut AsyncApp) -> bool {

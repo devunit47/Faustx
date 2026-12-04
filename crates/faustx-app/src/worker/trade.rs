@@ -1,24 +1,32 @@
 use std::sync::{Weak, mpsc};
 
 use faustx_core::{
-    PriceCheckRequest,
-    trade_client::{LISTINGS_PER_FETCH, TradeClient},
+    CoreService, MarketScope, PriceCheckRequest,
+    trade_client::{LISTINGS_PER_FETCH, ListingPriceRates, TradeClient},
 };
 use futures::channel::mpsc::UnboundedSender;
 
-use super::{Event, Job, JobError, Output, PricesOutput};
+use super::{Event, Job, JobError, ListingMarket, Output, PricesOutput};
 
 pub(super) fn spawn_trade(
     job: Job,
-    trade: TradeClient,
+    service: &CoreService,
     replies: Weak<mpsc::Sender<Job>>,
     events: &UnboundedSender<Event>,
 ) -> bool {
     let id = job.trade_request_id();
+    let rates = match &job {
+        Job::Prices(search, ..) => service.listing_price_rates(&MarketScope {
+            game: search.query.game,
+            league: search.league.clone(),
+        }),
+        _ => ListingPriceRates::new(),
+    };
+    let trade = service.trade_client();
     let spawned = std::thread::Builder::new()
         .name("faustx-trade".into())
         .spawn(move || {
-            let result = request_trade(&trade, job);
+            let result = request_trade(&trade, job, rates);
             if let Some(replies) = replies.upgrade() {
                 drop(replies.send(Job::TradeResponse(id, result)));
             }
@@ -32,7 +40,11 @@ pub(super) fn spawn_trade(
             .is_ok()
 }
 
-fn request_trade(client: &TradeClient, job: Job) -> Result<Output, JobError> {
+fn request_trade(
+    client: &TradeClient,
+    job: Job,
+    rates: ListingPriceRates,
+) -> Result<Output, JobError> {
     match job {
         Job::Leagues(game) => Ok(Output::Leagues(
             game,
@@ -43,19 +55,23 @@ fn request_trade(client: &TradeClient, job: Job) -> Result<Output, JobError> {
                 .collect(),
         )),
         Job::Prices(search, locale, _) => {
-            let prices = client.search_request(
+            let (prices, extra_search) = client.search_with_major_currency(
                 &PriceCheckRequest {
                     query: search.query.clone(),
                     league: search.league.clone(),
                     result_locale: locale,
-                    max_fetch: 10,
+                    max_fetch: LISTINGS_PER_FETCH,
                     bypass_cache: false,
                 },
-                None,
+                &rates,
             )?;
             Ok(Output::Prices(Box::new(PricesOutput {
                 search,
                 prices,
+                listing_market: ListingMarket {
+                    rates,
+                    extra_search,
+                },
                 history: Vec::new(),
                 history_warning: None,
             })))

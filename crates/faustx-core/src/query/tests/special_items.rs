@@ -3,8 +3,96 @@ use serde_json::json;
 
 use crate::{
     GameVersion, QueryOptions, SavedAppraisal, SavedTradeStore, SearchHistoryStore,
-    TempleRoomPriority, build_trade_query, parse_item_text,
+    TempleRoomPriority, build_trade_query, detect_game_version, parse_item_text,
 };
+
+#[test]
+fn poe2_trials_and_logbooks_search_by_area_level_in_both_languages() {
+    let catalog = Catalog::default();
+    for (text, category) in [
+        (
+            "Item Class:  INSCRIBED ULTIMATUMS  \nRarity: Currency\nInscribed Ultimatum\n--------\nArea Level: 75\nNumber of Trials: 10\nItem Level: 80",
+            "map.ultimatum",
+        ),
+        (
+            "アイテムクラス: 銘刻されたアルティメイタム\nレアリティ: カレンシー\n銘刻されたアルティメイタム\n--------\nエリアレベル：７５\n試練の数：10\nアイテムレベル：80",
+            "map.ultimatum",
+        ),
+        (
+            "Item Class: Trial Coins\nRarity: Currency\nDjinn Barya\n--------\nArea Level: 75\nNumber of Trials: 3\nItem Level: 80",
+            "map.barya",
+        ),
+        (
+            "アイテムクラス: 試練のコイン\nレアリティ: カレンシー\nジンのバリャ\n--------\nエリアレベル：75\n試練の数：3\nアイテムレベル：80",
+            "map.barya",
+        ),
+        (
+            "Item Class: Expedition Logbooks\nRarity: Normal\nExpedition Logbook\n--------\nArea Level: 75\nItem Level: 80",
+            "map.logbook",
+        ),
+        (
+            "アイテムクラス: 探検日誌\nレアリティ: ノーマル\nエクスペディションログブック\n--------\nエリアレベル：75\nアイテムレベル：80",
+            "map.logbook",
+        ),
+    ] {
+        let logbook = category == "map.logbook";
+        let hint = logbook.then_some(GameVersion::Poe2);
+        if !logbook {
+            assert_eq!(detect_game_version(text), Some(GameVersion::Poe2));
+        }
+        let item = parse_item_text(text, &catalog, hint).unwrap();
+        assert_eq!(item.is_poe2_trial_item(), !logbook);
+        assert_eq!(item.is_poe2_logbook(), logbook);
+        assert_eq!(item.poe2_area_level_minimum(), Some(75));
+        assert_eq!(item.properties.contains_key("number_of_trials"), !logbook);
+        let query = build_trade_query(
+            &item,
+            &QueryOptions {
+                min_item_level: Some(80),
+                ..QueryOptions::default()
+            },
+        );
+        let payload = query.to_official_payload(&catalog);
+        let filters = &payload["query"]["filters"];
+        assert_eq!(
+            filters["type_filters"]["filters"]["category"]["option"],
+            category
+        );
+        assert_eq!(
+            filters["misc_filters"]["filters"]["area_level"],
+            json!({"min": 75})
+        );
+        assert!(filters["type_filters"]["filters"]["ilvl"].is_null());
+        assert!(filters["map_filters"].is_null());
+    }
+}
+
+#[test]
+fn poe2_trial_detection_falls_back_to_name_or_trial_properties() {
+    let catalog = Catalog::default();
+    for (text, category) in [
+        (
+            "Rarity: Currency\n djinn barya \n--------\nArea Level: 66",
+            Some("map.barya"),
+        ),
+        (
+            "レアリティ: カレンシー\nジンのバリャ\n--------\nエリアレベル: 66",
+            Some("map.barya"),
+        ),
+        (
+            "Rarity: Currency\nUnknown trial base\n--------\nArea Level: 66\nNumber of Trials: 2",
+            None,
+        ),
+    ] {
+        let item = parse_item_text(text, &catalog, Some(GameVersion::Poe2)).unwrap();
+        assert!(item.is_poe2_trial_item());
+        assert_eq!(item.category.as_deref(), category);
+        assert_eq!(item.poe2_area_level_minimum(), Some(66));
+        let legacy = parse_item_text(text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert!(!legacy.is_poe2_trial_item());
+        assert_eq!(legacy.poe2_area_level_minimum(), None);
+    }
+}
 
 fn room(suffix: &str, ja: &str, en: &str) -> StatEntry {
     StatEntry {

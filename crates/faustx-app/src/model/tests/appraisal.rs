@@ -1,13 +1,13 @@
 use faustx_core::{
-    CoreService, GameVersion, ItemRarity, Locale, ReferenceError, ReferencePriceResult, StatKind,
-    TradeRarity, VisceraGrade,
+    CoreService, GameVersion, ItemRarity, Locale, PseudoStat, RangeFilter, ReferenceError,
+    ReferencePriceResult, StatKind, TradeRarity, VisceraGrade,
 };
 use faustx_data::Catalog;
 
 use super::{ITEM, empty_result, ready_model};
 use crate::{
     model::{ClipboardLoad, ModBounds, ModRow},
-    worker::{Event, Job, JobError, Output, PricesOutput},
+    worker::{Event, Job, JobError, Output, PricesOutput, TradeWait},
 };
 
 #[test]
@@ -86,6 +86,7 @@ fn viscera_hotkey_uses_exact_implicit_bounds_and_keeps_grade_for_more_results() 
                 search,
                 prices,
                 history: vec![],
+                listing_market: crate::worker::ListingMarket::default(),
                 history_warning: None,
             }))),
         ));
@@ -135,7 +136,7 @@ fn hotkey_searches_confirmed_items_and_maps_once() {
             GameVersion::Poe1,
         ),
         (
-            "Item Class: Waystones\nRarity: Rare\nGrim Trail\nWaystone (Tier 12)\n--------\n+80 to maximum Life",
+            "Item Class: Waystones\nRarity: Rare\nGrim Trail\nWaystone (Tier 12)\n--------\nWaystone Tier: 12\n--------\n+80 to maximum Life",
             GameVersion::Poe2,
         ),
     ] {
@@ -148,10 +149,20 @@ fn hotkey_searches_confirmed_items_and_maps_once() {
             unreachable!("expected Trade before a reference lookup");
         };
         assert_eq!(search.query.game, game);
-        if copy.starts_with("Item Class: Waystones") {
+        let waystone = copy.starts_with("Item Class: Waystones");
+        if waystone {
             assert_eq!(search.query.category.as_deref(), Some("map.waystone"));
             assert!(search.query.item_identity.is_none());
             assert!(search.query.base_type.is_none());
+            assert_eq!(
+                search.query.map_filters.tier,
+                RangeFilter {
+                    min: Some(12.0),
+                    max: Some(12.0),
+                }
+            );
+            assert_eq!(search.query.stats.len(), 1);
+            assert_eq!(search.query.stats[0].stat_id, PseudoStat::MAP_AFFIX_COUNT);
         }
         let item = model.item.as_ref().unwrap();
         let expects_reference = item.item.rarity != ItemRarity::Rare;
@@ -163,7 +174,10 @@ fn hotkey_searches_confirmed_items_and_maps_once() {
                     .any(faustx_core::ParsedModifier::is_matched)
             );
         }
-        assert!(item.rows().all(|row| !item.row_selected(row)));
+        assert_eq!(
+            item.rows().filter(|&row| item.row_selected(row)).count(),
+            usize::from(waystone)
+        );
         assert_eq!(
             model.apply_hotkey_copy(Ok(Some(copy.replace('\n', "\r\n"))), Some(game)),
             ClipboardLoad::Same
@@ -175,6 +189,7 @@ fn hotkey_searches_confirmed_items_and_maps_once() {
                 search,
                 prices: empty_result(),
                 history: vec![],
+                listing_market: crate::worker::ListingMarket::default(),
                 history_warning: None,
             }))),
         ));
@@ -202,7 +217,7 @@ fn currency_reads_reference_price_and_allows_manual_trade_search() {
     for automatic in [true, false] {
         let (mut model, jobs) = ready_model();
         if automatic {
-            model.defer_trade_searches(60);
+            model.defer_trade_searches(TradeWait::site(60));
             assert_eq!(
                 model.apply_hotkey_copy(Ok(Some(copy.into())), None),
                 ClipboardLoad::New
@@ -220,7 +235,7 @@ fn currency_reads_reference_price_and_allows_manual_trade_search() {
             ReferenceError::Unavailable,
         )))));
         assert!(model.reference_price.is_none());
-        model.trade_retry_at = None;
+        model.trade_retry = None;
         model.search_prices();
         assert!(matches!(jobs.try_recv(), Ok(Job::Prices(search, _, _))
                 if search.title == "カオスオーブ / Chaos Orb"));
@@ -355,7 +370,7 @@ fn manual_copy_disabled_auto_search_and_rate_limit_skip_the_worker() {
     );
     model.settings.auto_search_on_hotkey = true;
     model.settings.auto_search_rare_on_hotkey = true;
-    model.defer_trade_searches(60);
+    model.defer_trade_searches(TradeWait::site(60));
     assert_eq!(
         model.apply_hotkey_copy(Ok(Some(ITEM.into())), None),
         ClipboardLoad::New
@@ -430,6 +445,7 @@ fn continuous_appraisal_keeps_only_the_latest_search_and_stops_on_rate_limit() {
             search,
             prices: empty_result(),
             history: vec![],
+            listing_market: crate::worker::ListingMarket::default(),
             history_warning: None,
         }))),
     ));
@@ -445,7 +461,10 @@ fn continuous_appraisal_keeps_only_the_latest_search_and_stops_on_rate_limit() {
         unreachable!("expected a new price search");
     };
     model.apply_hotkey_copy(Ok(Some(ITEM.replace("Storm Coil", "Storm Ring"))), None);
-    model.receive(Event::TradeComplete(id, Err(JobError::RateLimit(60))));
+    model.receive(Event::TradeComplete(
+        id,
+        Err(JobError::RateLimit(TradeWait::site(60))),
+    ));
     model.apply_hotkey_copy(Ok(Some(ITEM.into())), None);
     assert!(jobs.try_recv().is_err());
     assert!(!model.appraisal_requests.trade);

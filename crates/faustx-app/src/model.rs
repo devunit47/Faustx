@@ -33,9 +33,10 @@ use faustx_core::{
 };
 
 use crate::{
+    listing_sort::ListingSort,
     settings::Settings,
     theme::Themes,
-    worker::{Dictionary, Jobs, LocalData, Search},
+    worker::{Dictionary, Jobs, ListingMarket, LocalData, Search, TradeWaitReason},
 };
 
 use currency_rates::CurrencyRates;
@@ -97,6 +98,8 @@ pub struct Model {
     pub item: Option<ItemSelection>,
     pub item_revision: u64,
     pub prices: Option<PriceCheckResult>,
+    pub listing_market: ListingMarket,
+    pub listing_sort: ListingSort,
     price_filters_dirty: bool,
     pub price_results_revision: u64,
     pub reference_price: Option<Result<ReferencePriceResult, ReferenceError>>,
@@ -136,7 +139,7 @@ pub struct Model {
     appraisal_requests: AppraisalRequests,
     last_trade_request_id: u64,
     in_flight_trade: Option<InFlightTradeRequest>,
-    trade_retry_at: Option<Instant>,
+    trade_retry: Option<(Instant, TradeWaitReason)>,
     pending_result: Option<PendingResult>,
 }
 
@@ -185,6 +188,8 @@ impl Model {
             item: None,
             item_revision: 0,
             prices: None,
+            listing_market: ListingMarket::default(),
+            listing_sort: ListingSort::default(),
             price_filters_dirty: false,
             price_results_revision: 0,
             reference_price: None,
@@ -224,7 +229,7 @@ impl Model {
             appraisal_requests: AppraisalRequests::default(),
             last_trade_request_id: 0,
             in_flight_trade: None,
-            trade_retry_at: None,
+            trade_retry: None,
             pending_result: None,
         }
     }

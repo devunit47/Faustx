@@ -9,7 +9,10 @@ use faustx_win32::open_url_in_browser;
 use gpui_kit::{AsyncApp, BackgroundExecutor, Task, WeakEntity};
 
 use super::{Message, Model, PendingResult, display_item_name, selection::parse_bound};
-use crate::worker::{Job, PricesOutput, Search};
+use crate::{
+    listing_sort::ListingSort,
+    worker::{Job, ListingMarket, PricesOutput, Search, TradeWait, TradeWaitReason},
+};
 
 impl Model {
     pub fn clear_prices(&mut self) {
@@ -25,6 +28,8 @@ impl Model {
 
     pub fn replace_prices(&mut self, prices: Option<PriceCheckResult>) {
         self.prices = prices;
+        self.listing_market = ListingMarket::default();
+        self.listing_sort = ListingSort::default();
         self.price_results_revision = self.price_results_revision.wrapping_add(1);
     }
 
@@ -45,13 +50,27 @@ impl Model {
     }
 
     pub fn trade_retry_wait(&self) -> Option<Duration> {
-        self.trade_retry_at
+        self.trade_retry_deadline()
             .and_then(|until| until.checked_duration_since(Instant::now()))
             .filter(|wait| !wait.is_zero())
     }
 
     pub(crate) fn trade_retry_deadline(&self) -> Option<Instant> {
-        self.trade_retry_at
+        self.trade_retry.map(|(until, _)| until)
+    }
+
+    pub(crate) fn trade_retry_notice(&self) -> Option<Message> {
+        let (_, reason) = self.trade_retry?;
+        let wait = self.trade_retry_wait()?;
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+        let (ja, en) = match reason {
+            TradeWaitReason::Site => ("429", "429"),
+            TradeWaitReason::LocalPace => ("制限予防待機", "Pacing"),
+        };
+        Some(Message::new(
+            format!("{ja} · {seconds} 秒後に再試行"),
+            format!("{en} · retry in {seconds} s"),
+        ))
     }
 
     pub(super) fn trade_rate_limited(&self) -> bool {
@@ -77,10 +96,11 @@ impl Model {
                 .is_some_and(|item| item.can_auto_search(self.settings.auto_search_rare_on_hotkey))
     }
 
-    pub(super) fn defer_trade_searches(&mut self, seconds: u64) {
-        self.trade_retry_at = self
-            .trade_retry_at
-            .max(Instant::now().checked_add(Duration::from_secs(seconds)));
+    pub(super) fn defer_trade_searches(&mut self, wait: TradeWait) {
+        let retry = Instant::now()
+            .checked_add(Duration::from_secs(wait.seconds))
+            .map(|until| (until, wait.reason));
+        self.trade_retry = self.trade_retry.max(retry);
         self.appraisal_requests.trade = false;
     }
 
@@ -337,6 +357,7 @@ impl Model {
             self.external_search = Some(output.search);
         }
         self.replace_prices(Some(output.prices));
+        self.listing_market = output.listing_market;
         Message::new(
             format!("価格付き出品を {count} 件取得しました"),
             format!("Fetched {count} priced listings"),

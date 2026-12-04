@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -95,6 +95,66 @@ fn triplets(header: Option<&str>) -> Vec<(u64, u64, u64)> {
         .collect()
 }
 
+/// Local budget shared by official Trade searches and listing fetches.
+#[derive(Debug)]
+pub struct TradePace {
+    units: u128,
+    updated_at: Duration,
+}
+
+impl Default for TradePace {
+    fn default() -> Self {
+        Self {
+            units: Self::CAPACITY,
+            updated_at: Duration::ZERO,
+        }
+    }
+}
+
+impl TradePace {
+    // Fixed-point tokens. Three units per nanosecond is exactly 1.8 tokens per minute.
+    const TOKEN: u128 = 100_000_000_000;
+    const CAPACITY: u128 = 20 * Self::TOKEN;
+    const REFILL_PER_NS: u128 = 3;
+
+    #[must_use]
+    pub fn wait_for(&self, requests: u32, now: Duration) -> Duration {
+        self.wait_for_sparing(requests, 0, now)
+    }
+
+    /// Returns `Duration::MAX` when the requested budget exceeds the bucket capacity.
+    #[must_use]
+    pub fn wait_for_sparing(&self, requests: u32, spare: u32, now: Duration) -> Duration {
+        let required = (u128::from(requests) + u128::from(spare)) * Self::TOKEN;
+        if required > Self::CAPACITY {
+            return Duration::MAX;
+        }
+        let nanos = required
+            .saturating_sub(self.available_at(now))
+            .div_ceil(Self::REFILL_PER_NS);
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
+
+    pub fn take(&mut self, now: Duration) {
+        self.units = self.available_at(now).saturating_sub(Self::TOKEN);
+        self.updated_at = self.updated_at.max(now);
+    }
+
+    fn available_at(&self, now: Duration) -> u128 {
+        let elapsed = now.saturating_sub(self.updated_at).as_nanos();
+        (self.units + elapsed * Self::REFILL_PER_NS).min(Self::CAPACITY)
+    }
+
+    fn try_take(&mut self, required_requests: u32, now: Duration) -> Result<(), Duration> {
+        let wait = self.wait_for(required_requests, now);
+        if !wait.is_zero() {
+            return Err(wait);
+        }
+        self.take(now);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     endpoint_policies: HashMap<&'static str, String>,
@@ -169,6 +229,7 @@ struct HostLimits {
     trade_en: Mutex<RateLimiter>,
     trade_ja: Mutex<RateLimiter>,
     exchange: Mutex<RateLimiter>,
+    trade_pace: Mutex<TradePace>,
 }
 
 impl Default for HostLimits {
@@ -178,6 +239,7 @@ impl Default for HostLimits {
             trade_en: Mutex::default(),
             trade_ja: Mutex::default(),
             exchange: Mutex::default(),
+            trade_pace: Mutex::default(),
         }
     }
 }
@@ -200,10 +262,57 @@ impl GggRateLimits {
         self.0.started.elapsed()
     }
 
+    pub(crate) fn take_trade_request(
+        &self,
+        endpoint: &str,
+        optional: bool,
+    ) -> Result<(), Duration> {
+        self.take_trade_request_at(endpoint, optional, || self.elapsed())
+    }
+
+    fn take_trade_request_at(
+        &self,
+        endpoint: &str,
+        optional: bool,
+        now: impl FnOnce() -> Duration,
+    ) -> Result<(), Duration> {
+        let required_requests = match endpoint {
+            "poe1/search" | "poe2/search" => 2,
+            "poe1/fetch" | "poe2/fetch" => 1,
+            _ => return Ok(()),
+        };
+        self.0
+            .trade_pace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_take(required_requests + if optional { 2 } else { 0 }, now())
+    }
+
+    pub(crate) fn can_run_optional_trade_search(
+        &self,
+        search: (GggHost, &str),
+        fetch: (GggHost, &str),
+    ) -> bool {
+        let now = self.elapsed();
+        [search, fetch].into_iter().all(|(host, endpoint)| {
+            self.host(host)
+                .try_lock()
+                .is_ok_and(|limiter| limiter.wait_time(endpoint, now).is_zero())
+        }) && self
+            .0
+            .trade_pace
+            .try_lock()
+            .is_ok_and(|pace| pace.wait_for_sparing(2, 2, now).is_zero())
+    }
+
     // Keep the host locked through send and observation. Requests targeting
     // different endpoints may turn out to share a policy.
     pub(crate) fn lock(&self, host: GggHost) -> LockResult<MutexGuard<'_, RateLimiter>> {
         self.host(host).lock()
+    }
+
+    pub(crate) fn try_lock(&self, host: GggHost) -> TryLockResult<MutexGuard<'_, RateLimiter>> {
+        self.host(host).try_lock()
     }
 
     pub(crate) fn lock_cancellable(
@@ -234,6 +343,75 @@ impl GggRateLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_trade_bucket_allows_twenty_requests_then_refills_every_33_seconds() {
+        let mut pace = TradePace::default();
+        let mut now = Duration::ZERO;
+        for _ in 0..20 {
+            assert!(pace.wait_for(1, now).is_zero());
+            pace.take(now);
+        }
+        for _ in 0..3 {
+            let wait = pace.wait_for(1, now);
+            assert!((Duration::from_secs(33)..Duration::from_secs(34)).contains(&wait));
+            assert!(
+                !pace
+                    .wait_for(1, (now + wait).saturating_sub(Duration::from_nanos(1)))
+                    .is_zero()
+            );
+            now += wait;
+            assert!(pace.wait_for(1, now).is_zero());
+            pace.take(now);
+        }
+    }
+
+    #[test]
+    fn alternating_trade_requests_wait_before_a_33_request_burst_can_reach_the_server() {
+        let limits = GggRateLimits::default();
+        let mut now = Duration::ZERO;
+        for index in 0..33 {
+            let endpoint = ["poe1/search", "poe1/fetch", "poe2/search", "poe2/fetch"][index % 4];
+            let attempt = limits.take_trade_request_at(endpoint, false, || now);
+            if index < 20 || index % 2 == 1 {
+                assert_eq!(attempt, Ok(()));
+            } else {
+                let wait = attempt.unwrap_err();
+                assert!((Duration::from_secs(66)..Duration::from_secs(67)).contains(&wait));
+                for unpaced in ["poe1/leagues", "poe2/leagues", "poe1/items", "exchange"] {
+                    assert_eq!(limits.take_trade_request_at(unpaced, false, || now), Ok(()));
+                }
+                now += wait;
+                assert_eq!(
+                    limits.take_trade_request_at(endpoint, false, || now),
+                    Ok(())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn optional_trade_search_budget_leaves_two_tokens_for_the_following_search_and_fetch() {
+        let mut pace = TradePace::default();
+        let mut now = Duration::ZERO;
+        for _ in 0..17 {
+            pace.take(now);
+        }
+        assert!(pace.wait_for(2, now).is_zero());
+        let wait = pace.wait_for_sparing(2, 2, now);
+        assert!(!wait.is_zero());
+        now += wait;
+        assert!(pace.wait_for_sparing(2, 2, now).is_zero());
+        for _ in 0..2 {
+            assert_eq!(pace.try_take(2, now), Ok(()));
+            assert_eq!(pace.try_take(1, now), Ok(()));
+        }
+        assert!(!pace.wait_for(1, now).is_zero());
+        assert_eq!(
+            pace.wait_for_sparing(u32::MAX, u32::MAX, now),
+            Duration::MAX
+        );
+    }
 
     #[test]
     fn parses_ip_and_account_limits_and_uses_longest_wait() {

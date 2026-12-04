@@ -1,7 +1,8 @@
 use faustx_core::{
-    AffixKind, EquipmentMetrics, GameVersion, ItemRarity, ParsedItem, StatKind, parse_item_text,
+    AffixKind, EquipmentMetrics, GameVersion, ItemRarity, ParsedItem, QueryOptions, StatKind,
+    build_trade_query, parse_item_text,
 };
-use faustx_data::{Catalog, LocalizedText, StatEntry, TradeData};
+use faustx_data::{Catalog, LocalizedText, PseudoComponent, PseudoRule, StatEntry, TradeData};
 
 fn check_number(actual: Option<f64>, expected: f64) {
     assert!(
@@ -439,12 +440,165 @@ fn advanced_copies_keep_rolled_ranges_affix_headers_and_modifier_quality() {
         assert_eq!(row.affix_kind, Some(AffixKind::Prefix));
         assert_eq!(row.tier, Some(2));
         check_number(row.quality_effect_percent, 12.0);
+        check_number(row.trade_value(), 18.0);
+        assert!(row.effective_values.is_empty());
         assert_eq!(row.values, [12.0, 24.0]);
         assert_eq!(row.roll_ranges, [Some((10.0, 15.0)), Some((20.0, 28.0))]);
         assert_eq!(row.stat_id.as_deref(), Some("explicit.stat_1940865751"));
         assert!(row.is_local);
         assert_eq!(item.modifiers[1].affix_kind, Some(AffixKind::Suffix));
     }
+}
+
+#[test]
+fn detailed_copies_match_displaced_fixed_rolls_and_literal_rolls_in_both_languages() {
+    let catalog = Catalog {
+        stats: vec![
+            stat(
+                GameVersion::Poe2,
+                "levels",
+                "全てのスペルスキルのレベル +#",
+                "+# to Level of all Spell Skills",
+            ),
+            stat(
+                GameVersion::Poe2,
+                "strongbox",
+                "マップの探検に埋まったストロングボックスが1個出現する",
+                "Expeditions contain 1 buried Strongbox in Map",
+            ),
+        ],
+        ..Catalog::default()
+    };
+    for (unique, tablet) in [
+        (
+            "Item Class: Amulets\nRarity: Unique\nTest\nAmulet\n--------\n{ Unique Modifier }\n+2(3) to Level of all Spell Skills\n--------\nCorrupted",
+            "Item Class: Tablets\nRarity: Magic\nExpedition Tablet\n--------\n{ Prefix Modifier }\nExpeditions contain 1(1-2) buried Strongbox in Map",
+        ),
+        (
+            "アイテムクラス: アミュレット\nレアリティ: ユニーク\n試験\nアミュレット\n--------\n{ ユニークモッド }\n全てのスペルスキルのレベル ＋２（３）\n--------\nコラプト済み",
+            "アイテムクラス: タブレット\nレアリティ: マジック\n探検のタブレット\n--------\n{ 接頭辞モッド }\nマップの探検に埋まったストロングボックスが１（１－２）個出現する",
+        ),
+    ] {
+        let unique = parse_item_text(unique, &catalog, Some(GameVersion::Poe2)).unwrap();
+        let row = &unique.modifiers[0];
+        assert!(unique.flags.corrupted);
+        assert_eq!(row.stat_id.as_deref(), Some("explicit.stat_levels"));
+        assert_eq!(row.roll_ranges, [Some((3.0, 3.0))]);
+        check_number(row.trade_value(), 2.0);
+        let tablet = parse_item_text(tablet, &catalog, Some(GameVersion::Poe2)).unwrap();
+        let row = &tablet.modifiers[0];
+        assert_eq!(row.stat_id.as_deref(), Some("explicit.stat_strongbox"));
+        assert!(row.values.is_empty());
+        assert!(row.trade_value().is_none());
+        let query = build_trade_query(&tablet, &QueryOptions::default());
+        let filter = &query.to_official_payload(&catalog)["query"]["stats"][0]["filters"][0];
+        assert_eq!(
+            filter,
+            &serde_json::json!({"id": "explicit.stat_strongbox"})
+        );
+    }
+}
+
+#[test]
+fn increased_modifier_headers_apply_truncated_trade_rolls_and_pseudos() {
+    const CATALOG_STATS: [(&str, &str, &str, f64); 4] = [
+        ("life", "最大ライフ +#", "+# to Maximum Life", 81.0),
+        ("mana", "最大マナ +#", "+# to Maximum Mana", 3.5),
+        ("spirit", "スピリット +#", "+# to Spirit", 1.88),
+        ("resistance", "火耐性 +#%", "+#% to Fire Resistance", 53.0),
+    ];
+    let catalog = Catalog {
+        stats: CATALOG_STATS
+            .map(|(id, ja, en, _)| stat(GameVersion::Poe2, id, ja, en))
+            .to_vec(),
+        pseudo_rules: vec![PseudoRule {
+            game: GameVersion::Poe2,
+            pseudo_stat_id: "pseudo.test_life".into(),
+            label: LocalizedText::new("ライフ", "Life"),
+            components: vec![PseudoComponent {
+                stat_id: "explicit.stat_life".into(),
+                weight: 1.0,
+            }],
+        }],
+        ..Catalog::default()
+    };
+    for text in [
+        "Item Class: Rings\nRarity: Rare\nTest\nRing\n--------\n{ Prefix Modifier — 53% Increased }\n+53(40-60) to Maximum Life\n+2.3(1.0-5.0) to Maximum Mana\n+1.23(1.00-1.30) to Spirit\n+53(40-60)% to Fire Resistance — Unscalable Value",
+        "アイテムクラス: 指輪\nレアリティ: レア\n試験\n指輪\n--------\n{ 接頭辞モッド — ５３％増加 }\n最大ライフ +53(40-60)\n最大マナ +2.3(1.0-5.0)\n{ 接頭辞モッド — 53% 上昇 }\nスピリット +1.23(1.00-1.30)\n火耐性 +53(40-60)% — スケールできない値",
+    ] {
+        let item = parse_item_text(text, &catalog, Some(GameVersion::Poe2)).unwrap();
+        let parsed_json = serde_json::to_string(&item).unwrap();
+        let saved_item: ParsedItem = serde_json::from_str(&parsed_json).unwrap();
+        assert_eq!(item, saved_item);
+        let query = build_trade_query(
+            &item,
+            &QueryOptions {
+                min_margin: 0.0,
+                selected_stat_ids: Some(
+                    CATALOG_STATS
+                        .map(|(id, ..)| format!("explicit.stat_{id}"))
+                        .into_iter()
+                        .chain(["pseudo.test_life".into()])
+                        .collect(),
+                ),
+                ..QueryOptions::default()
+            },
+        );
+        for (id, _, _, expected) in CATALOG_STATS {
+            let id = format!("explicit.stat_{id}");
+            let modifier = item
+                .modifiers
+                .iter()
+                .find(|row| row.stat_id.as_deref() == Some(id.as_str()))
+                .unwrap();
+            check_number(modifier.trade_value(), expected);
+            let filter = query
+                .stats
+                .iter()
+                .find(|filter| filter.stat_id == id)
+                .unwrap();
+            check_number(filter.min, expected);
+        }
+        check_number(Some(item.pseudos[0].value), 81.0);
+        check_number(
+            query
+                .stats
+                .iter()
+                .find(|f| f.stat_id == "pseudo.test_life")
+                .unwrap()
+                .min,
+            81.0,
+        );
+    }
+}
+
+#[test]
+fn multiline_scaled_modifiers_keep_each_unscalable_roll() {
+    let catalog = Catalog {
+        stats: vec![StatEntry {
+            stat_id: "fractured.stat_hybrid".into(),
+            kind: StatKind::Fractured,
+            ..stat(
+                GameVersion::Poe2,
+                "hybrid",
+                "最大ライフ +#\n最大マナ +#",
+                "+# to Maximum Life\n+# to Maximum Mana",
+            )
+        }],
+        ..Catalog::default()
+    };
+    let item = parse_item_text(
+        "Item Class: Rings\nRarity: Rare\nTest\nRing\n--------\n{ Fractured Prefix Modifier — 53% Increased }\n+53(40-60) to Maximum Life — Unscalable Value (fractured)\n+53(40-60) to Maximum Mana",
+        &catalog,
+        Some(GameVersion::Poe2),
+    )
+    .unwrap();
+    assert_eq!(item.modifiers.len(), 1);
+    let modifier = &item.modifiers[0];
+    assert_eq!(modifier.stat_id.as_deref(), Some("fractured.stat_hybrid"));
+    assert_eq!(modifier.values, [53.0, 53.0]);
+    assert_eq!(modifier.effective_values, [53.0, 81.0]);
+    check_number(modifier.trade_value(), 67.0);
 }
 
 fn stat(game: GameVersion, id: &str, ja: &str, en: &str) -> StatEntry {

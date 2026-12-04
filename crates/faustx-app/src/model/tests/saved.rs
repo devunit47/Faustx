@@ -135,6 +135,7 @@ fn replay_restores_the_saved_market_and_keeps_the_query_available() {
             search,
             prices: empty_result(),
             history: Vec::new(),
+            listing_market: crate::worker::ListingMarket::default(),
             history_warning: Some("disk full".into()),
         }))),
     ));

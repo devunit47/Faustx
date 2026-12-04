@@ -60,7 +60,9 @@ impl Model {
         let client = self
             .update_check
             .client
-            .get_or_insert_with(Arc::default)
+            .get_or_insert_with(|| {
+                Arc::new(ReleaseClient::default().with_system_proxy(crate::system_proxy_provider()))
+            })
             .clone();
         let check = cx.background_spawn(async move { client.check(&repository, cache) });
         cx.spawn(async move |model, cx| {

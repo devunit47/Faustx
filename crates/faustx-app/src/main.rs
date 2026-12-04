@@ -15,6 +15,8 @@ mod desktop;
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
+mod listing_sort;
+#[cfg(windows)]
 mod model;
 #[cfg(windows)]
 mod overlay;
@@ -24,6 +26,19 @@ mod settings;
 mod theme;
 #[cfg(windows)]
 mod worker;
+
+#[cfg(windows)]
+fn system_proxy_provider() -> faustx_core::http::SystemProxyProvider {
+    use faustx_core::http::SystemProxySettings;
+
+    std::sync::Arc::new(|| {
+        faustx_win32::read_system_proxy().map(|settings| SystemProxySettings {
+            enabled: settings.enabled,
+            server: settings.server,
+            override_list: settings.override_list,
+        })
+    })
+}
 
 #[cfg(windows)]
 fn main() -> ExitCode {

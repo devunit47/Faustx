@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::model::{
     CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, MapBlight,
-    RangeFilter, TradeQuery, TradeRarity,
+    RangeFilter, SanctifiedFilter, TradeQuery, TradeRarity,
 };
 
 pub(crate) fn valid_raw_official_payload(payload: &Value) -> bool {
@@ -204,8 +204,11 @@ impl TradeQuery {
             }
             query["filters"]["trade_filters"]["filters"]["price"] = price;
         }
+        self.apply_map_filters(query);
         if self.game == GameVersion::Poe1 {
             self.apply_poe1_filters(query);
+        } else {
+            self.apply_poe2_item_states(query);
         }
         let corrupted = match self.corrupted {
             CorruptedFilter::Any => None,
@@ -243,8 +246,21 @@ impl TradeQuery {
         }
     }
 
+    fn apply_poe2_item_states(&self, query: &mut Value) {
+        let sanctified = match self.sanctified {
+            SanctifiedFilter::Any => None,
+            SanctifiedFilter::No => Some(false),
+            SanctifiedFilter::Yes => Some(true),
+        };
+        for (key, state) in [("sanctified", sanctified), ("mutated", self.mutated)] {
+            if let Some(state) = state {
+                query["filters"]["misc_filters"]["filters"][key] =
+                    json!({ "option": if state { "true" } else { "false" } });
+            }
+        }
+    }
+
     fn apply_poe1_filters(&self, query: &mut Value) {
-        self.apply_map_filters(query);
         if let Some(min) = self.min_stored_experience {
             query["filters"]["misc_filters"]["filters"]["stored_experience"] =
                 json!({ "min": min });
@@ -278,14 +294,20 @@ impl TradeQuery {
 
     fn apply_map_filters(&self, query: &mut Value) {
         if let Some(min) = self.map_filters.min_area_level {
-            query["filters"]["map_filters"]["filters"]["area_level"] = json!({ "min": min });
+            let group = match self.game {
+                GameVersion::Poe1 => "map_filters",
+                GameVersion::Poe2 => "misc_filters",
+            };
+            query["filters"][group]["filters"]["area_level"] = json!({ "min": min });
         }
         for (key, range) in self.map_filters.ranges() {
             if !range.is_empty() && range.is_valid() {
                 query["filters"]["map_filters"]["filters"][key] = json!(range);
             }
         }
-        if let Some(blight) = self.map_filters.blight {
+        if self.game == GameVersion::Poe1
+            && let Some(blight) = self.map_filters.blight
+        {
             let key = match blight {
                 MapBlight::Blighted => "map_blighted",
                 MapBlight::Uberblighted => "map_uberblighted",

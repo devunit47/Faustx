@@ -64,6 +64,32 @@ impl AppraisalRows {
     }
 }
 
+fn waystone_filters(item: &ParsedItem, base_only: bool) -> MapFilters {
+    let tier = property_value(item, "map_tier").filter(|&value| value > 0.0);
+    let minimum = |key, legacy_key: Option<&str>| RangeFilter {
+        min: (!base_only)
+            .then(|| {
+                property_value(item, key)
+                    .or_else(|| legacy_key.and_then(|key| property_value(item, key)))
+                    .filter(|&value| value > 0.0)
+            })
+            .flatten(),
+        max: None,
+    };
+    MapFilters {
+        tier: RangeFilter {
+            min: tier,
+            max: tier,
+        },
+        bonus: minimum("map_waystone_drop_chance", None),
+        rarity: minimum("map_rarity", None),
+        pack_size: minimum("map_pack_size", None),
+        magic_monsters: minimum("map_monster_effectiveness", Some("map_magic_monsters")),
+        rare_monsters: minimum("map_monster_rarity", Some("map_rare_monsters")),
+        ..MapFilters::default()
+    }
+}
+
 impl AppraisalConditions {
     /// Builds the structured query used to generate the official payload and browser URL.
     #[must_use]
@@ -76,7 +102,9 @@ impl AppraisalConditions {
         };
         let mut query = build_item_query(item, &self.options, stats);
         if !base_only && self.rows.is_none() && self.options.map_filters.is_none() {
-            query.map_filters.min_area_level = item.chronicle_area_level_minimum();
+            query.map_filters.min_area_level = item
+                .chronicle_area_level_minimum()
+                .or_else(|| item.poe2_area_level_minimum());
         }
         if item.is_poe1_map() && self.options.map_filters.is_none() {
             let minimum = |key| RangeFilter {
@@ -91,6 +119,8 @@ impl AppraisalConditions {
                 blight: item.map_blight,
                 ..MapFilters::default()
             };
+        } else if item.is_poe2_waystone() && self.options.map_filters.is_none() {
+            query.map_filters = waystone_filters(item, base_only);
         }
         if base_only {
             query.rarity = None;
@@ -459,6 +489,11 @@ impl AppraisalMinimum {
     #[must_use]
     pub fn initial_text(self, item: &ParsedItem) -> Option<String> {
         let count = match (self, item.game) {
+            (Self::ItemLevel, GameVersion::Poe2)
+                if item.is_poe2_trial_item() || item.is_poe2_logbook() =>
+            {
+                None
+            }
             (Self::ItemLevel, _) => {
                 return Some(item.item_level.map_or_else(String::new, |n| n.to_string()));
             }
@@ -475,6 +510,7 @@ impl AppraisalMinimum {
             (Self::RuneSockets, GameVersion::Poe2) => item.rune_socket_count().filter(|&n| n > 0),
             (Self::MemoryStrands, GameVersion::Poe1) => item.memory_strands,
             (Self::AreaLevel, GameVersion::Poe1) => item.chronicle_area_level_minimum(),
+            (Self::AreaLevel, GameVersion::Poe2) => item.poe2_area_level_minimum(),
             (Self::StoredExperience, GameVersion::Poe1) => {
                 return item
                     .stored_experience

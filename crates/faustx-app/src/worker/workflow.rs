@@ -19,7 +19,7 @@ use faustx_core::{
 
 use crate::settings::ActiveLeagues;
 
-use super::{Job, JobError, TREND_HOURS, now};
+use super::{Job, JobError, TREND_HOURS, TradeWait, now};
 
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -378,7 +378,7 @@ impl WorkflowWorker {
         }
     }
 
-    pub(super) fn stop_for_rate_limit(&mut self, seconds: u64) -> WorkflowUpdate {
+    pub(super) fn stop_for_rate_limit(&mut self, wait: TradeWait) -> WorkflowUpdate {
         self.cancel_flight();
         self.periodic = None;
         self.manual = None;
@@ -386,7 +386,7 @@ impl WorkflowWorker {
             notifications: Vec::new(),
             periodic: false,
             checking: false,
-            error: Some(JobError::RateLimit(seconds)),
+            error: Some(JobError::RateLimit(wait)),
         }
     }
 
@@ -438,9 +438,7 @@ impl WorkflowWorker {
             self.manual = None;
         }
         let update = match result {
-            Err(LiveCheckError::Job(JobError::RateLimit(seconds))) => {
-                self.stop_for_rate_limit(seconds)
-            }
+            Err(LiveCheckError::Job(JobError::RateLimit(wait))) => self.stop_for_rate_limit(wait),
             Err(LiveCheckError::Permanent(reason)) => {
                 self.watched.retain(|watched| watched != &id);
                 self.watch_runs.remove(&id);

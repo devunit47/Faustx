@@ -3,8 +3,66 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::statistics::median;
+use crate::{GameVersion, TradeQuery};
 
 use super::PriceListing;
+
+pub type ListingPriceRates = BTreeMap<String, f64>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExtraMajorSearchStatus {
+    #[default]
+    None,
+    Merged(usize),
+    SkippedForRateLimit,
+    Unavailable,
+}
+
+pub(crate) const fn base_trade_currency(game: GameVersion) -> &'static str {
+    match game {
+        GameVersion::Poe1 => "chaos",
+        GameVersion::Poe2 => "exalted",
+    }
+}
+
+impl PriceListing {
+    #[must_use]
+    pub fn market_price(&self, rates: &ListingPriceRates) -> Option<f64> {
+        let price = self.amount * rates.get(&self.currency)?;
+        price.is_finite().then_some(price)
+    }
+}
+
+pub(super) fn needs_major_search(
+    query: &TradeQuery,
+    listings: &[PriceListing],
+    rates: &ListingPriceRates,
+) -> bool {
+    if query.raw_official_payload.is_some() || query.price_currency.is_some() {
+        return false;
+    }
+    let mut highest_major: Option<f64> = None;
+    let mut highest_other: Option<f64> = None;
+    let mut has_other = false;
+    let base = base_trade_currency(query.game);
+    for listing in listings {
+        let price = listing.market_price(rates);
+        if listing.currency == base || listing.currency == "divine" {
+            // A major listing with an unknown rate may be the most expensive one.
+            let Some(price) = price else { return false };
+            highest_major = Some(highest_major.map_or(price, |highest| highest.max(price)));
+        } else {
+            has_other = true;
+            if let Some(price) = price {
+                highest_other = Some(highest_other.map_or(price, |highest| highest.max(price)));
+            }
+        }
+    }
+    match highest_major {
+        None => has_other,
+        Some(highest) => highest_other.is_some_and(|price| price > highest),
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CurrencyPrices {
@@ -48,10 +106,12 @@ impl PriceCheckResult {
     }
 }
 
-/// Keeps the first result per named seller, preserving the Trade search's price order.
-pub fn unique_seller_listings(listings: &[PriceListing]) -> impl Iterator<Item = &PriceListing> {
+/// Keeps the first result per named seller in the supplied order.
+pub fn unique_seller_listings<'a>(
+    listings: impl IntoIterator<Item = &'a PriceListing>,
+) -> impl Iterator<Item = &'a PriceListing> {
     let mut seen = HashSet::new();
-    listings.iter().filter(move |listing| {
+    listings.into_iter().filter(move |listing| {
         listing
             .account_name
             .as_deref()

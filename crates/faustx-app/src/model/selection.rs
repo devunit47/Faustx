@@ -2,7 +2,8 @@ mod rolls;
 
 use faustx_core::{
     AutoBoundMode, CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, ParsedItem,
-    QueryOptions, RangeFilter, SavedAppraisalQueryShape, StatKind, TempleRoomPriority, TradeQuery,
+    QueryOptions, RangeFilter, SanctifiedFilter, SavedAppraisalQueryShape, StatKind,
+    TempleRoomPriority, TradeQuery,
 };
 use faustx_data::CatalogView;
 
@@ -186,7 +187,7 @@ fn default_scope_base(item: &ParsedItem) -> bool {
     let Some(category) = item.category.as_deref() else {
         return true;
     };
-    if item.game == GameVersion::Poe2 && category == "map.waystone" {
+    if item.is_poe2_waystone() {
         return item.rarity == ItemRarity::Unique;
     }
     let family = category.split('.').next().unwrap_or_default();
@@ -195,6 +196,27 @@ fn default_scope_base(item: &ParsedItem) -> bool {
     !(equipment
         && matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare)
         && !item.flags.unidentified)
+}
+
+fn default_fractured_filter(item: &ParsedItem) -> FracturedFilter {
+    if item.flags.fractured {
+        FracturedFilter::Yes
+    } else if item.game == GameVersion::Poe2
+        && matches!(
+            item.rarity,
+            ItemRarity::Normal | ItemRarity::Magic | ItemRarity::Rare
+        )
+        && item.category.as_deref().is_some_and(|category| {
+            matches!(
+                category.split('.').next(),
+                Some("weapon" | "armour" | "accessory" | "flask" | "jewel")
+            )
+        })
+    {
+        FracturedFilter::No
+    } else {
+        FracturedFilter::Any
+    }
 }
 
 impl ItemSelection {
@@ -208,11 +230,17 @@ impl ItemSelection {
             equipment,
             margin: if item.is_viscera() { 0 } else { 10 },
             options: QueryOptions {
-                fractured: if item.flags.fractured {
-                    FracturedFilter::Yes
+                fractured: default_fractured_filter(&item),
+                sanctified: if item.game == GameVersion::Poe2 && item.flags.sanctified {
+                    SanctifiedFilter::Yes
                 } else {
-                    FracturedFilter::Any
+                    SanctifiedFilter::Any
                 },
+                mutated: item.flags.mutated.filter(|_| {
+                    item.game == GameVersion::Poe2
+                        && item.rarity == ItemRarity::Unique
+                        && !item.flags.unidentified
+                }),
                 min_gem_level: item.gem_level(),
                 unidentified_tier: item
                     .unidentified_tier
@@ -257,6 +285,8 @@ impl ItemSelection {
     pub(crate) fn uses_currency_panel(&self) -> bool {
         self.item.rarity == ItemRarity::Currency
             && !self.item.is_atzoatl_chronicle()
+            && !self.item.is_poe2_trial_item()
+            && !self.item.is_poe2_logbook()
             && self.item.stored_experience.is_none()
     }
 

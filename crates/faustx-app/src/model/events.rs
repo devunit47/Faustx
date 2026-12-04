@@ -118,11 +118,12 @@ impl Model {
                 self.catalog_syncing.remove(&game);
                 if self.market.game == game && !self.busy {
                     self.status = match error {
-                        JobError::RateLimit(seconds) => Message::new(
+                        JobError::RateLimit(wait) => Message::new(
                             format!(
-                                "辞書の同期はレート制限中です · {seconds} 秒後に再試行してください"
+                                "辞書の同期はレート制限中です · {} 秒後に再試行してください",
+                                wait.seconds
                             ),
-                            format!("Dictionary sync rate limited · retry in {seconds} s"),
+                            format!("Dictionary sync rate limited · retry in {} s", wait.seconds),
                         ),
                         JobError::Detail(detail) => Message::new(
                             format!("辞書の同期に失敗しました · {detail}"),
@@ -153,14 +154,23 @@ impl Model {
         }
         self.status = match result {
             Ok(output) => self.apply(output),
-            Err(JobError::RateLimit(seconds)) => {
-                self.defer_trade_searches(seconds);
-                Message::new(
-                    format!(
-                        "公式 Trade のレート制限（429） · {seconds} 秒待って再試行してください"
+            Err(JobError::RateLimit(wait)) => {
+                self.defer_trade_searches(wait);
+                let seconds = wait.seconds;
+                match wait.reason {
+                    super::TradeWaitReason::Site => Message::new(
+                        format!(
+                            "公式 Trade のレート制限（429） · {seconds} 秒待って再試行してください"
+                        ),
+                        format!("Official Trade rate limit (429) · retry in {seconds} s"),
                     ),
-                    format!("Official Trade rate limit (429) · retry in {seconds} s"),
-                )
+                    super::TradeWaitReason::LocalPace => Message::new(
+                        format!(
+                            "公式 Trade の制限を避けるため、{seconds} 秒後に再試行してください"
+                        ),
+                        format!("Trade pacing active · retry in {seconds} s"),
+                    ),
+                }
             }
             Err(JobError::Detail(detail)) => Message::new(
                 format!("処理に失敗しました · {detail}"),
@@ -184,8 +194,8 @@ impl Model {
             Ok(Output::Prices(output)) => {
                 self.apply_price_history(output.history, output.history_warning);
             }
-            // The server limit applies to subsequent requests even if the view changed.
-            Err(JobError::RateLimit(seconds)) => self.defer_trade_searches(seconds),
+            // The cooldown applies to subsequent requests even if the view changed.
+            Err(JobError::RateLimit(wait)) => self.defer_trade_searches(wait),
             _ => {}
         }
         self.run_pending_appraisal();

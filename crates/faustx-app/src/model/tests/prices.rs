@@ -1,12 +1,90 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use faustx_core::trade_client::TradeClientError;
 use faustx_core::{GameVersion, Locale, MarketScope, SearchHistoryEntry};
 
 use super::{ITEM, empty_result, ready_model};
 use crate::{
+    listing_sort::{ListingSort, ListingSortColumn, SortDirection},
     model::{ClipboardLoad, MinimumFilter, ModRow, Model},
-    worker::{Event, Job, JobError, Output, PricesOutput},
+    worker::{
+        Event, Job, JobError, ListingMarket, Output, PricesOutput, TradeWait, TradeWaitReason,
+    },
 };
+
+#[test]
+fn listing_sort_toggles_resets_for_a_new_search_and_persists_on_append() {
+    use ListingSortColumn::{Level, Listed, Price};
+    use SortDirection::{Ascending, Descending};
+
+    let (mut model, jobs) = ready_model();
+    model.parse_clipboard(ITEM.into(), None, false);
+    let mut prices = empty_result();
+    prices.remaining_ids = vec!["next".into()];
+    model.replace_prices(Some(prices));
+    for (column, direction) in [
+        (Level, Descending),
+        (Level, Ascending),
+        (Listed, Descending),
+        (Listed, Ascending),
+        (Price, Ascending),
+        (Price, Descending),
+    ] {
+        model.listing_sort.select(column);
+        assert_eq!(model.listing_sort, ListingSort { column, direction });
+    }
+
+    model.fetch_more_prices();
+    let Job::FetchMorePrices {
+        request_id,
+        search_id,
+        ..
+    } = jobs.try_recv().unwrap()
+    else {
+        unreachable!("expected load more");
+    };
+    model.listing_sort.select(Listed);
+    model.receive(Event::TradeComplete(
+        request_id,
+        Ok(Output::MorePrices {
+            search_id,
+            listings: Vec::new(),
+            consumed: 1,
+        }),
+    ));
+    assert!(model.prices.as_ref().unwrap().remaining_ids.is_empty());
+    assert_eq!(
+        model.listing_sort,
+        ListingSort {
+            column: Listed,
+            direction: Descending
+        }
+    );
+
+    model.search_prices();
+    let Job::Prices(search, _, request_id) = jobs.try_recv().unwrap() else {
+        unreachable!("expected a new price search");
+    };
+    model.listing_sort.select(Level);
+    model.receive(Event::TradeComplete(
+        request_id,
+        Ok(Output::Prices(Box::new(PricesOutput {
+            search,
+            prices: empty_result(),
+            listing_market: ListingMarket::default(),
+            history: Vec::new(),
+            history_warning: None,
+        }))),
+    ));
+    assert!(model.prices.is_some());
+    assert_eq!(
+        model.listing_sort,
+        ListingSort {
+            column: Price,
+            direction: Ascending
+        }
+    );
+}
 
 #[test]
 fn hover_search_is_armed_by_filter_edits_and_reset_when_search_starts() {
@@ -85,10 +163,49 @@ fn hover_search_waits_for_valid_inputs_and_trade_availability() {
     model.search_prices();
     assert!(model.price_filters_dirty);
     assert!(jobs.try_recv().is_err());
-    model.receive(Event::Complete(Err(JobError::RateLimit(60))));
+    model.receive(Event::Complete(Err(JobError::RateLimit(TradeWait::site(
+        60,
+    )))));
     assert!(!model.busy);
     assert!(!model.can_hover_search(false, false));
     assert!(model.price_filters_dirty);
+}
+
+#[test]
+fn trade_retry_notice_distinguishes_site_limits_and_local_pacing_in_both_languages() {
+    let retry_after = Duration::from_millis(59_500);
+    for (error, japanese_label, english_label, status_ja, status_en) in [
+        (
+            TradeClientError::RateLimited { retry_after },
+            "429",
+            "429",
+            "429",
+            "429",
+        ),
+        (
+            TradeClientError::LocalPace { retry_after },
+            "制限予防待機",
+            "Pacing",
+            "制限を避けるため",
+            "Trade pacing",
+        ),
+    ] {
+        let (mut model, _) = ready_model();
+        model.receive(Event::Complete(Err(error.into())));
+        let notice = model.trade_retry_notice().unwrap();
+        assert!(
+            notice
+                .text(Locale::Ja)
+                .starts_with(&format!("{japanese_label} · "))
+        );
+        assert!(
+            notice
+                .text(Locale::En)
+                .starts_with(&format!("{english_label} · retry in "))
+        );
+        assert!(model.status.text(Locale::Ja).contains(status_ja));
+        assert!(model.status.text(Locale::En).contains(status_en));
+    }
 }
 
 #[test]
@@ -168,6 +285,7 @@ fn switching_games_discards_an_in_flight_price_result() {
             search,
             prices: empty_result(),
             history: vec![entry],
+            listing_market: ListingMarket::default(),
             history_warning: None,
         }))),
     ));
@@ -243,13 +361,13 @@ fn more_prices_keeps_candidates_on_retry_and_ignores_a_replaced_search() {
 
     model.receive(Event::TradeComplete(
         request_id,
-        Err(JobError::RateLimit(30)),
+        Err(JobError::RateLimit(TradeWait::site(30))),
     ));
     assert_eq!(model.prices.as_ref(), Some(&first));
     model.fetch_more_prices();
     assert!(jobs.try_recv().is_err());
 
-    model.trade_retry_at = Some(Instant::now());
+    model.trade_retry = Some((Instant::now(), TradeWaitReason::Site));
     model.locale = Locale::En;
     model.fetch_more_prices();
     let Job::FetchMorePrices {

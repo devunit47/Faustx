@@ -18,15 +18,19 @@ mod prices;
 #[cfg(test)]
 mod tests;
 
-pub use crate::rate_limit::{GggRateLimits, RateLimitHeaders, RateLimitWindow, RateLimiter};
+pub use crate::rate_limit::{
+    GggRateLimits, RateLimitHeaders, RateLimitWindow, RateLimiter, TradePace,
+};
 pub use catalog::OfficialTradeData;
 pub(crate) use catalog::compile_catalog;
 pub use listing::{
     ListingExtended, ListingItemDetails, ListingMod, ListingModStyle, ListingProperty,
     PriceListing, SellerStatus,
 };
+pub(crate) use prices::base_trade_currency;
 pub use prices::{
-    CurrencyPrices, PriceCheckResult, PriceSummary, summarize_listings, unique_seller_listings,
+    CurrencyPrices, ExtraMajorSearchStatus, ListingPriceRates, PriceCheckResult, PriceSummary,
+    summarize_listings, unique_seller_listings,
 };
 
 use cache::{CACHE_CAPACITY, CacheKey, ClientState};
@@ -95,6 +99,9 @@ pub enum TradeClientError {
     RateLimited {
         retry_after: Duration,
     },
+    LocalPace {
+        retry_after: Duration,
+    },
     StateUnavailable,
 }
 
@@ -124,6 +131,13 @@ impl fmt::Display for TradeClientError {
                 out,
                 "Trade rate limited; retry in {} seconds",
                 retry_after.as_secs()
+            ),
+            Self::LocalPace { retry_after } => write!(
+                out,
+                "Trade pacing active; retry in {} seconds",
+                retry_after
+                    .as_secs()
+                    .saturating_add(u64::from(retry_after.subsec_nanos() != 0))
             ),
             Self::StateUnavailable => out.write_str("Trade client state is unavailable"),
         }
@@ -155,6 +169,7 @@ pub struct TradeClient {
 struct RequestOptions<'a> {
     bypass_cache: bool,
     cancelled: Option<&'a dyn Fn() -> bool>,
+    optional: bool,
 }
 
 impl RequestOptions<'_> {
@@ -215,6 +230,19 @@ impl TradeClient {
             state: Arc::default(),
             ..self.clone()
         }
+    }
+
+    /// Checks both public endpoint windows and leaves two local tokens for a later check.
+    /// This is a nonblocking snapshot. The normal request path checks the limits again.
+    #[must_use]
+    pub fn can_run_optional_trade_search(&self, query: &TradeQuery, result_locale: Locale) -> bool {
+        self.rate_limits.can_run_optional_trade_search(
+            (
+                trade_host(query.official_payload_locale()),
+                search_route(query.game).1,
+            ),
+            (trade_host(result_locale), fetch_route(query.game).0),
+        )
     }
 
     /// # Errors
@@ -300,8 +328,66 @@ impl TradeClient {
             RequestOptions {
                 bypass_cache: request.bypass_cache,
                 cancelled,
+                ..RequestOptions::default()
             },
         )
+    }
+
+    /// Checks the first page and optionally supplements it with a major-currency search.
+    ///
+    /// # Errors
+    /// Returns an error if the original price check fails.
+    pub fn search_with_major_currency(
+        &self,
+        request: &crate::PriceCheckRequest,
+        rates: &ListingPriceRates,
+    ) -> Result<(PriceCheckResult, ExtraMajorSearchStatus), TradeClientError> {
+        let mut result = self.search_request(request, None)?;
+        let status = self.add_major_currency_listings(request, rates, &mut result);
+        Ok((result, status))
+    }
+
+    fn add_major_currency_listings(
+        &self,
+        request: &crate::PriceCheckRequest,
+        rates: &ListingPriceRates,
+        result: &mut PriceCheckResult,
+    ) -> ExtraMajorSearchStatus {
+        use ExtraMajorSearchStatus::{Merged, None, SkippedForRateLimit, Unavailable};
+
+        if !prices::needs_major_search(&request.query, &result.listings, rates) {
+            return None;
+        }
+        let mut query = request.query.clone();
+        query.price_currency = Some(match query.game {
+            GameVersion::Poe1 => "chaos_divine".into(),
+            GameVersion::Poe2 => "exalted_divine".into(),
+        });
+        if !self.can_run_optional_trade_search(&query, request.result_locale) {
+            return SkippedForRateLimit;
+        }
+        let extra = self.search(
+            &query,
+            &request.league,
+            request.result_locale,
+            LISTINGS_PER_FETCH,
+            RequestOptions {
+                bypass_cache: request.bypass_cache,
+                optional: true,
+                ..RequestOptions::default()
+            },
+        );
+        match extra {
+            Ok(extra) => {
+                let before = result.listings.len();
+                result.append_listings(extra.listings, 0);
+                Merged(result.listings.len() - before)
+            }
+            Err(TradeClientError::RateLimited { .. } | TradeClientError::LocalPace { .. }) => {
+                SkippedForRateLimit
+            }
+            Err(_) => Unavailable,
+        }
     }
 
     fn search(
@@ -317,10 +403,7 @@ impl TradeClient {
             return Err(TradeClientError::InvalidQuery);
         }
         let league_segment = encode_segment(league);
-        let (search, search_policy) = match query.game {
-            GameVersion::Poe1 => ("trade/search", "poe1/search"),
-            GameVersion::Poe2 => ("trade2/search/poe2", "poe2/search"),
-        };
+        let (search, search_policy) = search_route(query.game);
         let search_host = locale_host(query.official_payload_locale());
         let fetch_host = locale_host(result_locale);
         let url = format!("{search_host}/api/{search}/{league_segment}");
@@ -329,7 +412,7 @@ impl TradeClient {
             self.request(search_policy, url, Some(&payload), options, decode_json)?;
         let fetched_id_count = result.result.len().min(max_fetch).min(LISTINGS_PER_FETCH);
         let ids = &result.result[..fetched_id_count];
-        let listings = self.fetch_listings_with_fallback(
+        let mut listings = self.fetch_listings_with_fallback(
             query.game,
             (fetch_host, search_host),
             &result.id,
@@ -337,7 +420,10 @@ impl TradeClient {
             options,
             query.viscera_grade,
         )?;
-        if result.result.len() > fetched_id_count {
+        if options.optional {
+            listings.retain(|listing| ids.contains(&listing.id));
+        }
+        if !options.optional && result.result.len() > fetched_id_count {
             // Keep the search host as the fallback for later pages.
             let mut state = self
                 .state
@@ -431,7 +517,7 @@ impl TradeClient {
         match self.fetch_listings(game, fetch_host, search_id, ids, options, grade) {
             Err(TradeClientError::Api {
                 status: 400 | 404, ..
-            }) if fetch_host != search_host => {
+            }) if !options.optional && fetch_host != search_host => {
                 self.fetch_listings(game, search_host, search_id, ids, options, grade)
             }
             result => result,
@@ -450,10 +536,7 @@ impl TradeClient {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let (policy, realm) = match game {
-            GameVersion::Poe1 => ("poe1/fetch", ""),
-            GameVersion::Poe2 => ("poe2/fetch", "&realm=poe2"),
-        };
+        let (policy, realm) = fetch_route(game);
         let api = trade_path(game);
         let query_id = encode_segment(search_id);
         let segments: Vec<_> = ids.iter().map(|id| encode_segment(id)).collect();
@@ -500,10 +583,12 @@ impl TradeClient {
             payload: payload.map(Value::to_string),
         };
         // Keep the per-client cache locked to deduplicate in-flight requests.
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| TradeClientError::StateUnavailable)?;
+        let mut state = if options.optional {
+            self.state.try_lock().map_err(|_| ())
+        } else {
+            self.state.lock().map_err(|_| ())
+        }
+        .map_err(|()| TradeClientError::StateUnavailable)?;
         let now = self.started.elapsed();
         if !options.bypass_cache
             && let Some(body) = state.cache.get(&key, now)
@@ -517,6 +602,7 @@ impl TradeClient {
         };
         let mut limiter = match options.cancelled {
             Some(cancelled) => self.rate_limits.lock_cancellable(host, cancelled),
+            None if options.optional => self.rate_limits.try_lock(host).map(Some).map_err(|_| ()),
             None => self.rate_limits.lock(host).map(Some).map_err(|_| ()),
         }
         .map_err(|()| TradeClientError::StateUnavailable)?
@@ -531,6 +617,9 @@ impl TradeClient {
             return Err(TradeClientError::RateLimited { retry_after });
         }
         options.check_cancelled()?;
+        self.rate_limits
+            .take_trade_request(endpoint, options.optional)
+            .map_err(|retry_after| TradeClientError::LocalPace { retry_after })?;
         let response = match payload {
             Some(body) => self.transport.post_json(&key.url, body),
             None => self.transport.get(&key.url),
@@ -562,6 +651,27 @@ impl TradeClient {
         let result = decode(&body)?;
         state.cache.insert(key, body, self.started.elapsed());
         Ok(result)
+    }
+}
+
+fn search_route(game: GameVersion) -> (&'static str, &'static str) {
+    match game {
+        GameVersion::Poe1 => ("trade/search", "poe1/search"),
+        GameVersion::Poe2 => ("trade2/search/poe2", "poe2/search"),
+    }
+}
+
+fn fetch_route(game: GameVersion) -> (&'static str, &'static str) {
+    match game {
+        GameVersion::Poe1 => ("poe1/fetch", ""),
+        GameVersion::Poe2 => ("poe2/fetch", "&realm=poe2"),
+    }
+}
+
+fn trade_host(locale: Locale) -> GggHost {
+    match locale {
+        Locale::En => GggHost::TradeEn,
+        Locale::Ja => GggHost::TradeJa,
     }
 }
 

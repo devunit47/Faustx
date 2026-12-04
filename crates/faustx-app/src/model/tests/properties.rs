@@ -10,6 +10,7 @@ fn reply(search: &Search, success: bool) -> Result<Output, JobError> {
             search: search.clone(),
             prices: empty_result(),
             history: vec![],
+            listing_market: crate::worker::ListingMarket::default(),
             history_warning: None,
         })))
     } else {

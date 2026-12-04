@@ -1,10 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use faustx_core::{
     GameVersion, Locale,
     trade_client::{
-        LISTINGS_PER_FETCH, PriceCheckResult, PriceSummary, summarize_listings,
-        unique_seller_listings,
+        ExtraMajorSearchStatus, LISTINGS_PER_FETCH, PriceCheckResult, PriceSummary,
+        summarize_listings,
     },
 };
 use faustx_data::CatalogView;
@@ -27,16 +25,18 @@ use gpui_kit::{
 
 use super::{
     currency_rates::display_listing_currency,
-    listings::{ListingRow, listing_rows},
+    listings::{ListingRow, listing_rows, sort_listing_rows, visible_listings},
     table_row,
 };
 use crate::{
+    listing_sort::{ListingSort, ListingSortColumn},
     model::{Message, Model},
     overlay::{
         Overlay, SelectionButton, badge, heading, hint, pill_badge, section_body, section_card,
         section_header, segment, tr,
     },
     theme::{Palette, category_text, readable_text},
+    worker::now,
 };
 
 impl Overlay {
@@ -64,18 +64,15 @@ impl Overlay {
             .as_ref()
             .map(|catalog| catalog.as_ref() as &dyn CatalogView);
         let currency_name = |id| display_listing_currency(catalog, game, id, locale);
-        let listings: Vec<_> = if model.settings.unique_seller_listings {
-            unique_seller_listings(&prices.listings).collect()
-        } else {
-            prices.listings.iter().collect()
-        };
+        let rates = &model.listing_market.rates;
+        let listings = visible_listings(
+            &prices.listings,
+            model.settings.unique_seller_listings,
+            rates,
+        );
         let excluded = prices.listings.len() - listings.len();
         let summary = summarize_listings(listings.iter().copied());
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|time| i64::try_from(time.as_secs()).ok())
-            .unwrap_or_default();
+        let now = now().map_or(0, |secs| i64::try_from(secs).unwrap_or_default());
         let mut section =
             section_card(palette).child(Self::results_heading(prices, model, palette, cx));
         if listings.is_empty() {
@@ -92,9 +89,15 @@ impl Overlay {
                     .children(load_more_listings(prices, model, cx)),
             );
         }
-        let rows = listing_rows(listings, grouped, model.price_search_status);
+        let mut rows = listing_rows(listings, grouped, model.price_search_status);
         let show_experience = rows.iter().any(ListingRow::has_experience);
-        section = section.child(result_columns(locale, show_experience, cx));
+        sort_listing_rows(&mut rows, model.listing_sort, rates, show_experience);
+        section = section.child(result_columns(
+            locale,
+            show_experience,
+            model.listing_sort,
+            cx,
+        ));
         let amount_width = listing_amount_width(rows.iter().map(|row| row.amount));
         for (index, listing) in rows.into_iter().enumerate() {
             let has_card = listing.first_detailed_item().is_some();
@@ -131,18 +134,15 @@ impl Overlay {
                 .bg(rgb(palette.surface))
                 .gap_1()
                 .child(listing_summary(&summary, currency_name, locale, cx))
-                .when(excluded > 0, |body| {
-                    body.child(
-                        hint(
-                            cx,
-                            match locale {
-                                Locale::Ja => format!("重複 {excluded} 件を除外"),
-                                Locale::En => format!("{excluded} duplicates hidden"),
-                            },
-                        )
-                        .text_xs(),
-                    )
-                })
+                .children(
+                    [
+                        excluded_listings_note(excluded, locale),
+                        extra_major_search_note(model.listing_market.extra_search, game, locale),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(|text| hint(cx, text).text_xs()),
+                )
                 .children(load_more_listings(prices, model, cx)),
         )
     }
@@ -200,8 +200,8 @@ impl Overlay {
                         .label(tr(locale, "1人1件", "Unique"))
                         .tooltip(tr(
                             locale,
-                            "同じ出品者は先頭の1件のみ表示",
-                            "Show only the first listing per seller",
+                            "出品者ごとに換算価格が最安の1件を表示",
+                            "Show the cheapest listing per seller by market price",
                         ))
                         .checked(model.settings.unique_seller_listings)
                         .on_click(cx.listener(|overlay, checked, _, cx| {
@@ -327,7 +327,7 @@ fn load_more_listings(
         Locale::Ja => format!("さらに {count} 件取得（残り {remaining} 件）"),
         Locale::En => format!("Load {count} more ({remaining} left)"),
     };
-    let wait = model.trade_retry_wait();
+    let retry = model.trade_retry_notice();
     Some(
         div()
             .flex()
@@ -337,19 +337,9 @@ fn load_more_listings(
             .pt_1()
             .child(
                 Overlay::model_button(cx, "load-more-listings", label, Model::fetch_more_prices)
-                    .disabled(!model.can_submit() || wait.is_some()),
+                    .disabled(!model.can_submit() || retry.is_some()),
             )
-            .children(wait.map(|wait| {
-                let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
-                hint(
-                    cx,
-                    match model.locale {
-                        Locale::Ja => format!("429 · {seconds} 秒後に再試行"),
-                        Locale::En => format!("429 · retry in {seconds} s"),
-                    },
-                )
-                .text_xs()
-            })),
+            .children(retry.map(|notice| hint(cx, notice.text(model.locale).to_owned()).text_xs())),
     )
 }
 
@@ -460,19 +450,101 @@ fn listing_price_cell(
         })
 }
 
-fn result_columns(locale: Locale, show_experience: bool, cx: &Context<Overlay>) -> Div {
+fn excluded_listings_note(excluded: usize, locale: Locale) -> Option<String> {
+    (excluded > 0).then(|| match locale {
+        Locale::Ja => format!("重複 {excluded} 件を除外"),
+        Locale::En => format!("{excluded} duplicates hidden"),
+    })
+}
+
+fn extra_major_search_note(
+    status: ExtraMajorSearchStatus,
+    game: GameVersion,
+    locale: Locale,
+) -> Option<String> {
+    use ExtraMajorSearchStatus::{Merged, SkippedForRateLimit, Unavailable};
+
+    let currencies = match game {
+        GameVersion::Poe1 => "Chaos/Divine",
+        GameVersion::Poe2 => "Exalted/Divine",
+    };
+    match (status, locale) {
+        (Merged(0) | ExtraMajorSearchStatus::None, _) => None,
+        (Merged(count), Locale::Ja) => {
+            Some(format!("主力通貨（{currencies}）の追加検索で +{count} 件"))
+        }
+        (Merged(count), Locale::En) => Some(format!("+{count} listings from {currencies} search")),
+        (SkippedForRateLimit, Locale::Ja) => {
+            Some("レート制限のため主力通貨の追加検索を省略".into())
+        }
+        (SkippedForRateLimit, Locale::En) => {
+            Some("Major-currency search skipped due to rate limits".into())
+        }
+        (Unavailable, Locale::Ja) => Some("主力通貨の追加検索結果を取得できませんでした".into()),
+        (Unavailable, Locale::En) => Some("Major-currency search results unavailable".into()),
+    }
+}
+
+fn result_columns(
+    locale: Locale,
+    show_experience: bool,
+    sort: ListingSort,
+    cx: &Context<Overlay>,
+) -> Div {
+    use ListingSortColumn::{Level, Listed, Price};
+
+    let foreground = cx.theme().foreground;
+    let header = |column, id, label, tooltip| {
+        let text = if sort.column == column {
+            format!("{label} {}", sort.direction.arrow())
+        } else {
+            String::from(label)
+        };
+        div().child(
+            hint(cx, text)
+                .id(id)
+                .cursor_pointer()
+                .hover(move |style| style.text_color(foreground))
+                .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+                .on_click(cx.listener(move |overlay, _, _, cx| {
+                    overlay.clear_listing_hover();
+                    overlay.model.update(cx, |model, cx| {
+                        model.listing_sort.select(column);
+                        cx.notify();
+                    });
+                })),
+        )
+    };
+    let (level, level_tooltip) = if show_experience {
+        (
+            tr(locale, "経験値 (百万)", "XP (M)"),
+            tr(locale, "蓄積経験値で並べ替え", "Sort by stored experience"),
+        )
+    } else {
+        (
+            "ilvl",
+            tr(locale, "アイテムレベルで並べ替え", "Sort by item level"),
+        )
+    };
     result_cells(
         cx,
-        hint(cx, tr(locale, "価格", "Price")),
-        hint(
-            cx,
-            if show_experience {
-                tr(locale, "経験値 (百万)", "XP (M)")
-            } else {
-                "ilvl"
-            },
+        header(
+            Price,
+            "sort-listing-price",
+            tr(locale, "価格", "Price"),
+            tr(
+                locale,
+                "実勢レートで換算した価格で並べ替え",
+                "Sort by market-adjusted price",
+            ),
         ),
-        hint(cx, tr(locale, "出品日時", "Listed")),
+        header(Level, "sort-listing-level", level, level_tooltip),
+        header(
+            Listed,
+            "sort-listing-date",
+            tr(locale, "出品日時", "Listed"),
+            tr(locale, "出品日時で並べ替え", "Sort by listing time"),
+        ),
         show_experience,
     )
     .bg(cx.theme().secondary)
@@ -500,6 +572,28 @@ fn result_cells(
 
 #[cfg(test)]
 mod tests {
+    use super::{ExtraMajorSearchStatus, GameVersion, Locale, extra_major_search_note};
+
+    #[test]
+    fn extra_search_notes_show_the_game_pair_and_hide_empty_merges() {
+        use ExtraMajorSearchStatus::{Merged, SkippedForRateLimit};
+
+        assert_eq!(
+            extra_major_search_note(Merged(2), GameVersion::Poe1, Locale::Ja).as_deref(),
+            Some("主力通貨（Chaos/Divine）の追加検索で +2 件"),
+        );
+        assert_eq!(
+            extra_major_search_note(Merged(3), GameVersion::Poe2, Locale::En).as_deref(),
+            Some("+3 listings from Exalted/Divine search"),
+        );
+        assert!(extra_major_search_note(Merged(0), GameVersion::Poe1, Locale::En).is_none());
+        for locale in [Locale::Ja, Locale::En] {
+            assert!(
+                extra_major_search_note(SkippedForRateLimit, GameVersion::Poe2, locale).is_some()
+            );
+        }
+    }
+
     #[test]
     fn amount_width_fits_displayed_values() {
         use super::listing_amount_width;

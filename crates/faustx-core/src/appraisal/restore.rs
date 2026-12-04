@@ -4,9 +4,10 @@ use faustx_data::{CatalogView, ItemKind, ItemRef, LocalizedText, normalize};
 
 use crate::{
     CorruptedFilter, EquipmentFilters, GameVersion, ItemFlags, ItemRarity, ParsedItem,
-    ParsedModifier, PseudoStat, QueryOptions, RangeFilter, SavedAppraisal, SavedAppraisalPreset,
-    SavedAppraisalQueryShape, SavedAppraisalStatRow, SavedEquipmentFilter, SavedEquipmentMetric,
-    StatFilter, StatKind, TradeQuery, TradeRarity, VisceraGrade, trade_category_names,
+    ParsedModifier, PseudoStat, QueryOptions, RangeFilter, SanctifiedFilter, SavedAppraisal,
+    SavedAppraisalPreset, SavedAppraisalQueryShape, SavedAppraisalStatRow, SavedEquipmentFilter,
+    SavedEquipmentMetric, StatFilter, StatKind, TradeQuery, TradeRarity, VisceraGrade,
+    trade_category_names,
 };
 
 use super::AppraisalMinimum;
@@ -127,6 +128,8 @@ fn query_options(
         twice_corrupted: query.twice_corrupted,
         unidentified_tier: query.unidentified_tier,
         fractured: query.fractured,
+        sanctified: query.sanctified,
+        mutated: query.mutated,
         min_item_level: query.min_item_level,
         min_gem_level: query.min_gem_level,
         min_quality: query.min_quality,
@@ -269,6 +272,9 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
             corrupted,
             twice_corrupted: corrupted && query.twice_corrupted == Some(true),
             unidentified: unidentified_tier.is_some(),
+            sanctified: query.game == GameVersion::Poe2
+                && query.sanctified == SanctifiedFilter::Yes,
+            mutated: query.mutated.filter(|_| query.game == GameVersion::Poe2),
             influences: query.influences.clone(),
             ..ItemFlags::default()
         },
@@ -347,6 +353,7 @@ fn add_stat_row(
         affix_kind: None,
         rare_only: false,
         quality_effect_percent: None,
+        effective_values: Vec::new(),
         roll_ranges: Vec::new(),
         roll_min: None,
         roll_max: None,

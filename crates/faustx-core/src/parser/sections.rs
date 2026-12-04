@@ -283,6 +283,7 @@ fn property_key(label: &str) -> Option<&'static str> {
         "Stack Size" | "スタック数" | "スタックサイズ" => "stack_size",
         "Map Area" | "マップエリア" => "map_area",
         "Area Level" | "エリアレベル" => "area_level",
+        "Number of Trials" | "試練の数" => "number_of_trials",
         "Stored Experience" | "蓄積経験値" | "貯蔵経験値" | "保存経験値" => {
             "stored_experience"
         }
@@ -290,6 +291,18 @@ fn property_key(label: &str) -> Option<&'static str> {
         "Atlas Drops" | "アトラスドロップ" => "map_atlas_drops",
         "Item Rarity" | "アイテムレアリティ" => "map_rarity",
         "Monster Pack Size" | "モンスターパックサイズ" => "map_pack_size",
+        "Waystone Drop Chance"
+        | "ウェイストーンドロップ確率"
+        | "ウェイストーンのドロップ確率"
+        | "ウェイストーン獲得率" => "map_waystone_drop_chance",
+        "Monster Effectiveness" | "モンスターの効力" | "モンスター効力" | "モンスター効果" => {
+            "map_monster_effectiveness"
+        }
+        "Magic Monsters" | "マジックモンスター" => "map_magic_monsters",
+        "Monster Rarity" | "モンスターレアリティ" | "モンスターのレアリティ" => {
+            "map_monster_rarity"
+        }
+        "Rare Monsters" | "レアモンスター" => "map_rare_monsters",
         "Monster Level" | "モンスターレベル" => "monster_level",
         "More Maps" | "追加マップ" | "マップ量が上昇" => "map_more_maps",
         "More Scarabs" | "追加スカラベ" | "スカラベ量が上昇" => "map_more_scarabs",
@@ -335,6 +348,10 @@ fn record_property(key: &str, value: &str, item: &mut ParsedItem) {
 fn record_flag(line: &str, item: &mut ParsedItem) -> bool {
     let flags = &mut item.flags;
     let normalized = normalize(line);
+    if is_sanctified_flag(&normalized) {
+        flags.sanctified = true;
+        return true;
+    }
     if let Some((state, tier)) = normalized.split_once('(')
         && matches!(state.trim_end(), "unidentified" | "未鑑定")
         && let Some(tier) = tier.strip_suffix(')')
@@ -401,6 +418,13 @@ fn record_flag(line: &str, item: &mut ParsedItem) -> bool {
         }
     }
     true
+}
+
+pub(super) fn is_sanctified_flag(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "sanctified" | "聖別済み" | "聖別済" | "聖別状態" | "聖別"
+    )
 }
 
 pub(super) fn influence(line: &str) -> Option<Influence> {

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::appraisal::AppraisalConditions;
 use crate::model::{
     CorruptedFilter, EquipmentFilters, FracturedFilter, GameVersion, Influence, ItemRarity, Locale,
-    MapFilters, ParsedItem, RangeFilter, StatFilter, TradeQuery, TradeRarity, TradeStatus,
-    VisceraGrade,
+    MapFilters, ParsedItem, RangeFilter, SanctifiedFilter, StatFilter, TradeQuery, TradeRarity,
+    TradeStatus, VisceraGrade,
 };
 
 mod browser;
@@ -32,6 +32,10 @@ pub struct QueryOptions {
     pub unidentified_tier: Option<u32>,
     #[serde(default)]
     pub fractured: FracturedFilter,
+    #[serde(default, skip_serializing_if = "SanctifiedFilter::is_any")]
+    pub sanctified: SanctifiedFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutated: Option<bool>,
     pub min_item_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_gem_level: Option<u32>,
@@ -71,6 +75,8 @@ impl Default for QueryOptions {
             twice_corrupted: None,
             unidentified_tier: None,
             fractured: FracturedFilter::Any,
+            sanctified: SanctifiedFilter::Any,
+            mutated: None,
             min_item_level: None,
             min_gem_level: None,
             min_quality: None,
@@ -151,7 +157,11 @@ pub(crate) fn build_item_query(
         twice_corrupted: options.twice_corrupted,
         unidentified_tier: options.unidentified_tier,
         fractured: options.fractured,
-        min_item_level: options.min_item_level,
+        sanctified: options.sanctified,
+        mutated: options.mutated,
+        min_item_level: options
+            .min_item_level
+            .filter(|_| !item.is_poe2_trial_item() && !item.is_poe2_logbook()),
         min_gem_level: options.min_gem_level,
         min_quality: options.min_quality,
         not_catalysed: options.not_catalysed && item.can_filter_not_catalysed(),

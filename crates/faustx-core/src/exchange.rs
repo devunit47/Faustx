@@ -603,7 +603,7 @@ impl ConversionRates<'_> {
             .ok_or_else(|| ExchangeError::MissingQuote(entry.id.to_owned()))
     }
 
-    fn metadata_for<'a>(
+    pub(crate) fn metadata_for<'a>(
         &'a self,
         catalog: &dyn CatalogView,
         entry: CurrencyRef<'a>,

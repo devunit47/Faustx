@@ -2,8 +2,8 @@ use faustx_data::{Catalog, ItemEntry, ItemKind, LocalizedText, StatEntry};
 use serde_json::json;
 
 use crate::{
-    AffixKind, GameVersion, MapBlight, ParsedItem, PseudoStat, QueryOptions, SavedAppraisal,
-    StatKind, TradeQuery, build_trade_query, parse_item_text,
+    AffixKind, AppraisalConditions, GameVersion, MapBlight, ParsedItem, PseudoStat, QueryOptions,
+    SavedAppraisal, SavedAppraisalPreset, StatKind, TradeQuery, build_trade_query, parse_item_text,
 };
 
 const MAP_EN: &str = "Item Class: Maps\nRarity: Rare\nTest\nStrand Map\n--------\n";
@@ -85,7 +85,7 @@ fn map_properties_generate_filters_and_pseudos_in_both_languages() {
 }
 
 #[test]
-fn legacy_scarab_property_keeps_its_label_and_poe2_omits_poe1_map_filters() {
+fn legacy_scarab_property_keeps_its_label() {
     let catalog = Catalog::default();
     for (header, label) in [(MAP_EN, "More Scarabs"), (MAP_JA, "スカラベ量が上昇")] {
         let text = format!("{header}{label}: +95%");
@@ -95,19 +95,84 @@ fn legacy_scarab_property_keeps_its_label_and_poe2_omits_poe1_map_filters() {
             item.pseudos[0].label,
             LocalizedText::new("スカラベ量", "More Scarabs")
         );
-        let waystone = parse_item_text(
-            &text
-                .replace("Maps", "Waystones")
-                .replace("クラス: マップ", "クラス: ウェイストーン"),
-            &catalog,
-            Some(GameVersion::Poe2),
-        )
-        .unwrap();
-        assert_eq!(waystone.category.as_deref(), Some("map.waystone"));
-        assert!(waystone.pseudos.is_empty());
-        let payload =
-            build_trade_query(&waystone, &QueryOptions::default()).to_official_payload(&catalog);
-        assert!(payload["query"]["filters"].get("map_filters").is_none());
+    }
+}
+
+#[test]
+fn poe2_waystones_search_exact_tier_and_positive_properties_in_both_languages() {
+    let catalog = Catalog::default();
+    for text in [
+        "Item Class: Waystones\nRarity: Rare\nTest\nWaystone (Tier 15)\n--------\nWaystone Tier: 15\nItem Rarity: +20%\nMonster Pack Size: +33%\nWaystone Drop Chance: +50%\nMonster Effectiveness: +80%\nMonster Rarity: +60%\nMagic Monsters: +10%\nRare Monsters: +12%",
+        "アイテムクラス: ウェイストーン\nレアリティ: レア\n試験\nウェイストーン (ティア 15)\n--------\nウェイストーンのティア：１５\nアイテムレアリティ：＋２０％\nモンスターパックサイズ：+33%\nウェイストーンのドロップ確率：+50%\nモンスターの効力：+80%\nモンスターのレアリティ：+60%\nマジックモンスター：+10%\nレアモンスター：+12%",
+    ] {
+        let mut item = parse_item_text(text, &catalog, None).unwrap();
+        assert!(item.is_poe2_waystone());
+        assert!(item.modifiers.is_empty());
+        assert_eq!(item.properties["map_waystone_drop_chance"], "+50%");
+        assert_eq!(item.properties["map_monster_effectiveness"], "+80%");
+        assert_eq!(item.properties["map_monster_rarity"], "+60%");
+        let query = build_trade_query(&item, &QueryOptions::default());
+        let payload = query.to_official_payload(&catalog);
+        assert_eq!(
+            payload["query"]["filters"]["map_filters"]["filters"],
+            json!({
+                "map_tier": {"min": 15.0, "max": 15.0},
+                "map_bonus": {"min": 50.0},
+                "map_iir": {"min": 20.0},
+                "map_packsize": {"min": 33.0},
+                "map_magic_monsters": {"min": 80.0},
+                "map_rare_monsters": {"min": 60.0}
+            })
+        );
+        let saved = SavedAppraisal::restore(&query, "Waystone", None, Some(&catalog)).unwrap();
+        assert_eq!(saved.build_query(), query);
+        let base_only = AppraisalConditions {
+            preset: SavedAppraisalPreset::BaseItem,
+            ..AppraisalConditions::from(QueryOptions::default())
+        };
+        assert_eq!(
+            base_only.build_query(&item).to_official_payload(&catalog)["query"]["filters"]["map_filters"]
+                ["filters"],
+            json!({"map_tier": {"min": 15.0, "max": 15.0}})
+        );
+        item.properties.remove("map_monster_effectiveness");
+        item.properties.remove("map_monster_rarity");
+        item.properties.insert("map_rarity".into(), "0%".into());
+        item.properties.insert("map_pack_size".into(), "-5%".into());
+        let query = build_trade_query(&item, &QueryOptions::default());
+        assert_eq!(
+            query.to_official_payload(&catalog)["query"]["filters"]["map_filters"]["filters"],
+            json!({
+                "map_tier": {"min": 15.0, "max": 15.0},
+                "map_bonus": {"min": 50.0},
+                "map_magic_monsters": {"min": 10.0},
+                "map_rare_monsters": {"min": 12.0}
+            })
+        );
+    }
+}
+
+#[test]
+fn poe2_waystones_count_explicit_and_fractured_affixes_below_eight() {
+    let catalog = Catalog::default();
+    let drops = "{ Prefix Modifier \"Test\" }\nMore Drops\nMore Pack Size\n\
+                 { Fractured Modifier \"Test\" }\nEnemies are Deadly\n\
+                 { Implicit Modifier }\nArea has a Shrine";
+    let text = format!("Item Class: Waystones\nRarity: Rare\nWaystone\n--------\n{drops}");
+    for (text, expected) in [
+        (text.clone(), Some(2.0_f64)),
+        (text.replace("Rarity: Rare", "Rarity: Unique"), None),
+        (text.replace("Waystones", "Maps"), None),
+    ] {
+        let item = parse_item_text(&text, &catalog, None).unwrap();
+        let affix_count = item
+            .pseudos
+            .iter()
+            .find(|p| p.stat_id == PseudoStat::MAP_AFFIX_COUNT);
+        assert_eq!(
+            affix_count.map(|p| p.value.to_bits()),
+            expected.map(f64::to_bits)
+        );
     }
 }
 

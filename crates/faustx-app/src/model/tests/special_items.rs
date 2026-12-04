@@ -1,4 +1,4 @@
-use faustx_core::{GameVersion, SavedAppraisal, StatKind};
+use faustx_core::{GameVersion, PseudoStat, SavedAppraisal, StatKind};
 use faustx_data::{Catalog, LocalizedText, StatEntry};
 use serde_json::json;
 
@@ -8,6 +8,68 @@ use crate::{
 };
 
 use super::ready_model;
+
+#[test]
+fn poe2_trials_and_logbooks_use_appraisal_with_an_editable_area_level() {
+    let catalog = Catalog::default();
+    for text in [
+        "Item Class: Inscribed Ultimatums\nRarity: Currency\nInscribed Ultimatum\n--------\nArea Level: 78\nNumber of Trials: 10\nItem Level: 82",
+        "アイテムクラス: 銘刻されたアルティメイタム\nレアリティ: カレンシー\n銘刻されたアルティメイタム\n--------\nエリアレベル: 78\n試練の数: 10\nアイテムレベル: 82",
+        "Item Class: Trial Coins\nRarity: Currency\nDjinn Barya\n--------\nArea Level: 78\nNumber of Trials: 3\nItem Level: 82",
+        "アイテムクラス: 試練のコイン\nレアリティ: カレンシー\nジンのバリャ\n--------\nエリアレベル: 78\n試練の数: 3\nアイテムレベル: 82",
+        "Item Class: Expedition Logbooks\nRarity: Currency\nExpedition Logbook\n--------\nArea Level: 78\nItem Level: 82",
+    ] {
+        let (mut model, _) = ready_model();
+        assert_eq!(
+            model.parse_clipboard(text.into(), Some(GameVersion::Poe2), false),
+            ClipboardLoad::New
+        );
+        let selection = model.item.as_mut().unwrap();
+        assert!(!selection.uses_currency_panel());
+        assert_eq!(selection.minimum_text(MinimumFilter::ItemLevel), None);
+        let area = MinimumFilter::AreaLevel;
+        assert_eq!(selection.minimum_text(area), Some("78"));
+        let query = selection.query();
+        assert_eq!(
+            query.to_official_payload(&catalog)["query"]["filters"]["misc_filters"]["filters"]["area_level"],
+            json!({"min": 78})
+        );
+        assert!(query.min_item_level.is_none());
+        selection.set_minimum_enabled(area, false);
+        assert!(selection.query().map_filters.is_empty());
+        assert!(selection.edit_minimum(area, "79"));
+        let saved = serde_json::to_string(&selection.snapshot()).unwrap();
+        let restored = ItemSelection::from_snapshot(serde_json::from_str(&saved).unwrap(), None);
+        assert_eq!(restored.minimum_text(area), Some("79"));
+        assert_eq!(restored.query().map_filters.min_area_level, Some(79));
+    }
+}
+
+#[test]
+fn poe2_waystone_affix_count_is_initially_selected_for_appraisal() {
+    for text in [
+        "Item Class: Waystones\nRarity: Magic\nTest\nWaystone (Tier 5)\n--------\nWaystone Tier: 5\n--------\n{ Prefix Modifier }\nMonsters are Deadly",
+        "アイテムクラス: ウェイストーン\nレアリティ: マジック\n試験\nウェイストーン (ティア 5)\n--------\nウェイストーンティア: 5\n--------\n{ 接頭辞モッド }\nモンスターが強化される",
+    ] {
+        let (mut model, _) = ready_model();
+        model.settings.auto_select_key_mods = true;
+        assert_eq!(
+            model.parse_clipboard(text.into(), Some(GameVersion::Poe2), false),
+            ClipboardLoad::New
+        );
+        let selection = model.item.as_ref().unwrap();
+        assert!(selection.row_selected(ModRow::Pseudo(0)));
+        let payload = selection.query().to_official_payload(&Catalog::default());
+        assert_eq!(
+            payload["query"]["stats"][0]["filters"],
+            json!([{"id": PseudoStat::MAP_AFFIX_COUNT, "value": {"min": 1.0}}])
+        );
+        assert_eq!(
+            payload["query"]["filters"]["map_filters"]["filters"]["map_tier"],
+            json!({"min": 5.0, "max": 5.0})
+        );
+    }
+}
 
 fn room_catalog() -> Catalog {
     Catalog {

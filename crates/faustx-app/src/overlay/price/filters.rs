@@ -1,6 +1,9 @@
 use std::rc::Rc;
 
-use faustx_core::{CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, TradeStatus};
+use faustx_core::{
+    CorruptedFilter, FracturedFilter, GameVersion, ItemRarity, Locale, SanctifiedFilter,
+    TradeStatus,
+};
 use gpui_kit::{
     Anchor, AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
@@ -207,10 +210,6 @@ pub(super) fn property_controls(
     if selection.item.is_viscera() {
         return controls;
     }
-    let twice = selection.options.twice_corrupted.filter(|_| {
-        selection.item.game == GameVersion::Poe1
-            && selection.options.corrupted == CorruptedFilter::Yes
-    });
     controls
         .children(not_catalysed_control(selection, locale, check, cx))
         .when(selection.item.game == GameVersion::Poe1, |row| {
@@ -233,61 +232,150 @@ pub(super) fn property_controls(
                 },
             ))
         })
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .child(trade_choice(
-                    cx,
-                    (
-                        "corruption",
-                        tr(
-                            locale,
-                            "コラプトの検索条件を選択",
-                            "Choose a corruption filter",
-                        ),
-                    ),
-                    (selection.options.corrupted, twice),
-                    corruption_choices(selection.item.game, locale),
-                    false,
-                    Anchor::TopRight,
-                    ItemSelection::set_corruption_filter,
-                ))
-                .when(
-                    !matches!(
-                        selection.item.rarity,
-                        ItemRarity::Currency
-                            | ItemRarity::Gem
-                            | ItemRarity::DivinationCard
-                            | ItemRarity::Quest
-                    ),
-                    |row| {
-                        row.child(trade_choice(
-                            cx,
-                            (
-                                "fractured",
-                                tr(
-                                    locale,
-                                    "フラクチャーの検索条件を選択",
-                                    "Choose a fractured state filter",
-                                ),
-                            ),
-                            selection.options.fractured,
-                            [
-                                FracturedFilter::Any,
-                                FracturedFilter::No,
-                                FracturedFilter::Yes,
-                            ]
-                            .map(|value| (value, fractured_label(value, locale))),
-                            false,
-                            Anchor::TopRight,
-                            |item, value| item.options.fractured = value,
-                        ))
-                    },
+        .child(item_state_controls(selection, locale, check, cx))
+}
+
+fn item_state_controls(
+    selection: &ItemSelection,
+    locale: Locale,
+    check: Option<&Rc<LayoutCheck>>,
+    cx: &Context<Overlay>,
+) -> Div {
+    let game = selection.item.game;
+    let twice = selection.options.twice_corrupted.filter(|_| {
+        game == GameVersion::Poe1 && selection.options.corrupted == CorruptedFilter::Yes
+    });
+    let has_item_states = !matches!(
+        selection.item.rarity,
+        ItemRarity::Currency | ItemRarity::Gem | ItemRarity::DivinationCard | ItemRarity::Quest
+    );
+    div()
+        .flex()
+        .flex_wrap()
+        .max_w_full()
+        .items_center()
+        .gap_1p5()
+        .child(trade_choice(
+            cx,
+            (
+                "corruption",
+                tr(
+                    locale,
+                    "コラプトの検索条件を選択",
+                    "Choose a corruption filter",
                 ),
+            ),
+            (selection.options.corrupted, twice),
+            corruption_choices(game, locale),
+            false,
+            Anchor::TopRight,
+            ItemSelection::set_corruption_filter,
+        ))
+        .when(has_item_states, |row| {
+            row.child(trade_choice(
+                cx,
+                (
+                    "fractured",
+                    tr(
+                        locale,
+                        "フラクチャーの検索条件を選択",
+                        "Choose a fractured state filter",
+                    ),
+                ),
+                selection.options.fractured,
+                [
+                    FracturedFilter::Any,
+                    FracturedFilter::No,
+                    FracturedFilter::Yes,
+                ]
+                .map(|value| (value, fractured_label(value, locale))),
+                false,
+                Anchor::TopRight,
+                |item, value| item.options.fractured = value,
+            ))
+        })
+        .when(
+            game == GameVersion::Poe2 && (has_item_states || selection.item.flags.sanctified),
+            |row| row.child(sanctified_control(selection, locale, check, cx)),
         )
+        .when(
+            game == GameVersion::Poe2
+                && (selection.options.mutated.is_some()
+                    || selection.item.rarity == ItemRarity::Unique),
+            |row| row.child(mutated_control(selection, locale, check, cx)),
+        )
+}
+
+fn sanctified_control(
+    selection: &ItemSelection,
+    locale: Locale,
+    check: Option<&Rc<LayoutCheck>>,
+    cx: &Context<Overlay>,
+) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .max_w_full()
+        .child(trade_choice(
+            cx,
+            (
+                "sanctified",
+                tr(
+                    locale,
+                    "聖別の検索条件を選択",
+                    "Choose a sanctified state filter",
+                ),
+            ),
+            selection.options.sanctified,
+            [
+                (
+                    SanctifiedFilter::Any,
+                    tr(locale, "聖別: 指定なし", "Sanctified: Any"),
+                ),
+                (SanctifiedFilter::No, tr(locale, "非聖別", "Not sanctified")),
+                (
+                    SanctifiedFilter::Yes,
+                    tr(locale, "聖別のみ", "Sanctified only"),
+                ),
+            ],
+            false,
+            Anchor::TopRight,
+            |item, value| item.options.sanctified = value,
+        ))
+        .children(check.map(|check| check.probe(|check| &check.sanctified)))
+}
+
+fn mutated_control(
+    selection: &ItemSelection,
+    locale: Locale,
+    check: Option<&Rc<LayoutCheck>>,
+    cx: &Context<Overlay>,
+) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .max_w_full()
+        .child(trade_choice(
+            cx,
+            (
+                "mutated",
+                tr(
+                    locale,
+                    "ヴァール変異の検索条件を選択",
+                    "Choose a mutation filter",
+                ),
+            ),
+            selection.options.mutated,
+            [
+                (None, tr(locale, "変異: 指定なし", "Mutation: Any")),
+                (Some(false), tr(locale, "通常ユニーク", "Non-mutated")),
+                (Some(true), tr(locale, "ヴァール変異のみ", "Mutated only")),
+            ],
+            false,
+            Anchor::TopRight,
+            |item, value| item.options.mutated = value,
+        ))
+        .children(check.map(|check| check.probe(|check| &check.mutated)))
 }
 
 fn not_catalysed_control(

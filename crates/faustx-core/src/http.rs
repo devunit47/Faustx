@@ -1,11 +1,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::rate_limit::RateLimitHeaders;
+
+mod system_proxy;
+use system_proxy::SystemProxy;
+pub use system_proxy::{SystemProxyProvider, SystemProxySettings};
 
 #[cfg(test)]
 mod properties;
@@ -60,8 +65,21 @@ pub trait HttpTransport: Send + Sync {
     fn post_json(&self, url: &str, body: &Value) -> Result<HttpResponse, HttpError>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct UreqTransport {
+    options: Arc<AgentOptions>,
+    agents: Agents,
+    system_proxy: Option<Arc<SystemProxy>>,
+}
+
+struct AgentOptions {
+    timeout: Duration,
+    user_agent: String,
+    ggg_user_agent: Option<String>,
+}
+
+#[derive(Clone)]
+struct Agents {
     agent: ureq::Agent,
     ggg_agent: Option<ureq::Agent>,
 }
@@ -71,43 +89,86 @@ const FAUSTX_USER_AGENT: &str = concat!("Faustx/", env!("CARGO_PKG_VERSION"));
 impl UreqTransport {
     #[must_use]
     pub fn new(timeout: Duration) -> Self {
-        let mut transport = Self::with_user_agent(timeout, FAUSTX_USER_AGENT);
-        transport.ggg_agent = std::env::var("FAUSTX_GGG_CONTACT")
-            .ok()
-            .and_then(|contact| ggg_user_agent(&contact))
-            .map(|user_agent| Self::build_agent(timeout, &user_agent));
-        transport
+        Self::from_options(AgentOptions {
+            timeout,
+            user_agent: FAUSTX_USER_AGENT.into(),
+            ggg_user_agent: std::env::var("FAUSTX_GGG_CONTACT")
+                .ok()
+                .and_then(|contact| ggg_user_agent(&contact)),
+        })
     }
 
     #[must_use]
     pub fn with_user_agent(timeout: Duration, user_agent: &str) -> Self {
+        Self::from_options(AgentOptions {
+            timeout,
+            user_agent: user_agent.into(),
+            ggg_user_agent: None,
+        })
+    }
+
+    /// Refreshes platform proxy settings before each request. Explicit environment proxies
+    /// keep precedence for the proxy server and retain ureq's handling of `NO_PROXY`.
+    #[must_use]
+    pub fn with_system_proxy(mut self, provider: SystemProxyProvider) -> Self {
+        self.system_proxy = Some(Arc::new(SystemProxy::new(
+            provider,
+            self.agents.agent.config().proxy().cloned(),
+        )));
+        self
+    }
+
+    fn from_options(options: AgentOptions) -> Self {
         Self {
-            agent: Self::build_agent(timeout, user_agent),
-            ggg_agent: None,
+            agents: Agents::new(&options, ureq::Proxy::try_from_env().as_ref()),
+            options: Arc::new(options),
+            system_proxy: None,
         }
     }
 
-    fn build_agent(timeout: Duration, user_agent: &str) -> ureq::Agent {
+    fn agent_for(&self, url: &str) -> ureq::Agent {
+        self.system_proxy.as_ref().map_or_else(
+            || self.agents.for_url(url),
+            |proxy| proxy.agent_for(&self.options, url),
+        )
+    }
+}
+
+impl fmt::Debug for UreqTransport {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("UreqTransport").finish_non_exhaustive()
+    }
+}
+
+impl Agents {
+    fn new(options: &AgentOptions, proxy: Option<&ureq::Proxy>) -> Self {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
             .build();
-        let config = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .user_agent(user_agent)
-            .build();
-        config.into()
+        let build = |user_agent: &str| {
+            ureq::Agent::config_builder()
+                .tls_config(tls.clone())
+                .timeout_global(Some(options.timeout))
+                .http_status_as_error(false)
+                .user_agent(user_agent)
+                .proxy(proxy.cloned())
+                .build()
+                .into()
+        };
+        Self {
+            agent: build(&options.user_agent),
+            ggg_agent: options.ggg_user_agent.as_deref().map(build),
+        }
     }
 
-    fn agent_for(&self, url: &str) -> &ureq::Agent {
+    fn for_url(&self, url: &str) -> ureq::Agent {
         if let Some(agent) = &self.ggg_agent
             && is_ggg_url(url)
         {
-            return agent;
+            return agent.clone();
         }
-        &self.agent
+        self.agent.clone()
     }
 }
 

@@ -149,27 +149,46 @@ impl PoeNinjaClient {
 
     pub(crate) fn cached_currency_rate(&self, market: &MarketScope, name: &str) -> Option<f64> {
         let name = normalize(name);
+        self.visit_cached_currency_overviews(market, |overview| {
+            overview.lines.iter().find_map(|row| {
+                (normalize(&row.name) == name && positive(row.base_value)).then_some(row.base_value)
+            })
+        })
+    }
+
+    pub(crate) fn cached_currency_rates(&self, market: &MarketScope) -> HashMap<String, f64> {
+        let mut rates = HashMap::new();
+        self.visit_cached_currency_overviews::<()>(market, |overview| {
+            for row in &overview.lines {
+                if positive(row.base_value) {
+                    rates.entry(normalize(&row.name)).or_insert(row.base_value);
+                }
+            }
+            None
+        });
+        rates
+    }
+
+    fn visit_cached_currency_overviews<T>(
+        &self,
+        market: &MarketScope,
+        mut visit: impl FnMut(&Overview) -> Option<T>,
+    ) -> Option<T> {
         let now = Instant::now();
         let categories = match market.game {
             GameVersion::Poe1 => &["Currency", "Fragment", "ExchangeFragment"][..],
             GameVersion::Poe2 => &["Currency", "Fragments"][..],
         };
         categories.iter().find_map(|category| {
-            let rate = |overview: &Overview| {
-                overview.lines.iter().find_map(|row| {
-                    (normalize(&row.name) == name && positive(row.base_value))
-                        .then_some(row.base_value)
-                })
-            };
             let (url, exchange) = overview_url(market, category);
             if let Some(entry) = self.fresh_overview(&url, now) {
-                return rate(entry);
+                return visit(entry);
             }
             let (entry, age) = self.disk.as_ref()?.load(&url)?;
             if age >= TTL {
                 return None;
             }
-            rate(&decode_overview(&entry.body, market.game, category, exchange).ok()?)
+            visit(&decode_overview(&entry.body, market.game, category, exchange).ok()?)
         })
     }
 

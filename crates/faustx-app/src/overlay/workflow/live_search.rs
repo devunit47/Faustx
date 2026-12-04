@@ -182,23 +182,12 @@ impl Overlay {
             )
             .children(
                 model
-                    .trade_retry_wait()
-                    .map(|wait| {
-                        let seconds = wait
-                            .as_secs()
-                            .saturating_add(u64::from(wait.subsec_nanos() != 0));
-                        let text = match locale {
-                            Locale::Ja => format!(
-                                "公式 Trade のレート制限中 · {seconds} 秒後に再試行できます"
-                            ),
-                            Locale::En => {
-                                format!("Official Trade rate limit · retry in {seconds} s")
-                            }
-                        };
+                    .trade_retry_notice()
+                    .map(|notice| {
                         section_body()
                             .text_xs()
                             .text_color(rgb(category_text(palette.warning, palette.panel)))
-                            .child(text)
+                            .child(notice.text(locale).to_owned())
                     })
                     .or_else(|| {
                         state.live_status.as_ref().map(|message| {

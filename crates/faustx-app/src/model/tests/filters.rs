@@ -1,7 +1,8 @@
 use std::sync::mpsc;
 
 use faustx_core::{
-    FracturedFilter, GameVersion, ItemRarity, RangeFilter, TradeRarity, parse_item_text,
+    FracturedFilter, GameVersion, ItemRarity, RangeFilter, SanctifiedFilter, TradeRarity,
+    parse_item_text,
 };
 use faustx_data::Catalog;
 
@@ -793,6 +794,53 @@ fn fractured_state_defaults_to_the_item_and_can_be_changed() {
     ] {
         selection.options.fractured = value;
         assert_eq!(selection.query().fractured, value);
+    }
+}
+
+#[test]
+fn poe2_unfractured_equipment_defaults_to_no_and_can_be_changed() {
+    let catalog = Catalog::builtin_seed();
+    let item = parse_item_text(ITEM, &catalog, Some(GameVersion::Poe2)).unwrap();
+    for (rarity, expected) in [
+        (ItemRarity::Normal, FracturedFilter::No),
+        (ItemRarity::Magic, FracturedFilter::No),
+        (ItemRarity::Rare, FracturedFilter::No),
+        (ItemRarity::Unique, FracturedFilter::Any),
+    ] {
+        let mut item = item.clone();
+        item.rarity = rarity;
+        let mut selection = ItemSelection::new(item, None);
+        assert_eq!(selection.query().fractured, expected);
+        selection.options.fractured = FracturedFilter::Any;
+        assert_eq!(selection.query().fractured, FracturedFilter::Any);
+        selection.options.fractured = FracturedFilter::Yes;
+        assert_eq!(selection.query().fractured, FracturedFilter::Yes);
+    }
+}
+
+#[test]
+fn poe2_unique_defaults_follow_sanctified_and_mutation_clipboard_states() {
+    let catalog = Catalog::default();
+    for (mods, sanctified, mutated) in [
+        (
+            "{ Vaal Unique Modifier }\n+5 to maximum Life\n--------\nSanctified",
+            SanctifiedFilter::Yes,
+            Some(true),
+        ),
+        (
+            "{ Unique Modifier }\n+5 to maximum Life",
+            SanctifiedFilter::Any,
+            Some(false),
+        ),
+        ("+5 to maximum Life", SanctifiedFilter::Any, None),
+    ] {
+        let text =
+            format!("Item Class: Rings\nRarity: Unique\nExample\nRuby Ring\n--------\n{mods}");
+        let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe2)).unwrap();
+        let selection = ItemSelection::new(item, None);
+        let query = selection.query();
+        assert_eq!(query.sanctified, sanctified);
+        assert_eq!(query.mutated, mutated);
     }
 }
 

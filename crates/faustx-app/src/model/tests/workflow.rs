@@ -9,7 +9,7 @@ use super::{ITEM, empty_result, ready_model, receive_poe1_saved};
 use crate::{
     model::{Model, price::searching},
     worker::{
-        Event, Job, JobError, Output,
+        Event, Job, JobError, Output, TradeWait, TradeWaitReason,
         workflow::{LiveRun, WorkflowJob, WorkflowUpdate},
     },
 };
@@ -239,7 +239,7 @@ fn prop_stopped_manual_check_ignores_a_queued_result_after_restart(retry_after i
             }],
             periodic: false,
             checking: false,
-            error: Some(JobError::RateLimit(retry_after)),
+            error: Some(JobError::RateLimit(TradeWait::site(retry_after))),
         },
     }));
     assert!(model.workflow.checking_live);
@@ -296,7 +296,7 @@ fn rate_limit_stops_periodic_checks_and_keeps_delivered_notifications() {
         }],
         periodic: false,
         checking: false,
-        error: Some(JobError::RateLimit(19)),
+        error: Some(JobError::RateLimit(TradeWait::site(19))),
     }));
     assert!(!model.workflow.periodic);
     assert!(
@@ -338,7 +338,7 @@ fn rate_limit_stops_periodic_checks_and_keeps_delivered_notifications() {
     model.busy = false;
     model.workflow.periodic = false;
     model.workflow.checking_live = false;
-    model.trade_retry_at = Some(Instant::now());
+    model.trade_retry = Some((Instant::now(), TradeWaitReason::Site));
     assert!(model.can_start_live());
     model.receive(Event::Complete(Ok(Output::Saved {
         saved: GameSavedTrades::default(),

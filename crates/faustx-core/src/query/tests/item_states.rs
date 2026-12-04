@@ -2,9 +2,121 @@ use faustx_data::Catalog;
 use serde_json::{Value, json};
 
 use crate::{
-    CorruptedFilter, GameVersion, QueryOptions, SavedAppraisal, TradeQuery, build_trade_query,
-    parse_item_text,
+    CorruptedFilter, GameVersion, QueryOptions, SanctifiedFilter, SavedAppraisal, TradeQuery,
+    TradeRarity, build_trade_query, detect_game_version, parse_item_text,
 };
+
+#[test]
+fn sanctified_clipboard_flags_are_poe2_signals_and_not_modifiers() {
+    let catalog = Catalog::default();
+    for flag in ["Sanctified", "聖別済み", "聖別済", "聖別状態", "聖別"] {
+        let text = format!("Rarity: Rare\nRuby Ring\n--------\n{flag}");
+        assert_eq!(detect_game_version(&text), Some(GameVersion::Poe2));
+        let item = parse_item_text(&text, &catalog, None).unwrap();
+        assert!(item.flags.sanctified);
+        assert!(item.modifiers.is_empty());
+    }
+}
+
+#[test]
+fn mutated_unique_state_depends_on_clipboard_evidence_and_identification() {
+    let catalog = Catalog::default();
+    for (header, modifier, expected, signals_poe2) in [
+        (
+            "Rarity: Unique",
+            "{ Vaal Unique Modifier }\n+5 to maximum Life",
+            Some(true),
+            true,
+        ),
+        (
+            "レアリティ: ユニーク",
+            "{ ヴァールユニークモディファイア }\n最大ライフ +5",
+            Some(true),
+            true,
+        ),
+        (
+            "Rarity: Unique",
+            "+5 to maximum Life (mutated)",
+            Some(true),
+            true,
+        ),
+        (
+            "レアリティ: ユニーク",
+            "最大ライフ +5（変異） (implicit)",
+            Some(true),
+            true,
+        ),
+        (
+            "Rarity: Unique",
+            "{ Unique Modifier }\n+5 to maximum Life",
+            Some(false),
+            false,
+        ),
+        ("Rarity: Unique", "+5 to maximum Life", None, false),
+        (
+            "Rarity: Unique",
+            "+5 to maximum Life\n--------\nNote: example (mutated)",
+            None,
+            false,
+        ),
+        (
+            "Rarity: Unique",
+            "+5 to maximum Life (mutated)\n--------\nUnidentified",
+            None,
+            true,
+        ),
+        ("Rarity: Rare", "+5 to maximum Life (mutated)", None, true),
+    ] {
+        let text = format!("{header}\nRuby Ring\n--------\n{modifier}");
+        let item = parse_item_text(&text, &catalog, Some(GameVersion::Poe2)).unwrap();
+        assert_eq!(item.flags.mutated, expected, "{text}");
+        assert_eq!(
+            detect_game_version(&text),
+            signals_poe2.then_some(GameVersion::Poe2)
+        );
+        let poe1 = parse_item_text(&text, &catalog, Some(GameVersion::Poe1)).unwrap();
+        assert_eq!(poe1.flags.mutated, None, "{text}");
+    }
+}
+
+#[test]
+fn poe2_item_state_filters_round_trip_and_emit_only_explicit_options() -> serde_json::Result<()> {
+    let catalog = Catalog::default();
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        for (sanctified, mutated, expected) in [
+            (SanctifiedFilter::Any, None, [Value::Null, Value::Null]),
+            (
+                SanctifiedFilter::No,
+                Some(true),
+                [json!("false"), json!("true")],
+            ),
+            (
+                SanctifiedFilter::Yes,
+                Some(false),
+                [json!("true"), json!("false")],
+            ),
+        ] {
+            let mut query = TradeQuery::empty(game);
+            query.rarity = Some(TradeRarity::Unique);
+            query.sanctified = sanctified;
+            query.mutated = mutated;
+            let restored =
+                SavedAppraisal::restore(&query, "Ruby Ring", None, Some(&catalog)).unwrap();
+            let saved: SavedAppraisal = serde_json::from_value(serde_json::to_value(restored)?)?;
+            assert_eq!(saved.build_query(), query);
+            let payload = query.to_official_payload(&catalog);
+            let misc = &payload["query"]["filters"]["misc_filters"]["filters"];
+            for (field, value) in ["sanctified", "mutated"].into_iter().zip(expected) {
+                if game == GameVersion::Poe2 && !value.is_null() {
+                    assert_eq!(misc[field], json!({"option": value}));
+                } else {
+                    assert!(misc.get(field).is_none());
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn unidentified_tier_is_parsed_and_searched_as_an_exact_range() {
@@ -238,11 +350,19 @@ fn old_appraisal_and_query_json_default_new_item_state_fields() -> serde_json::R
     assert!(saved.item.flags.unidentified);
     assert!(!saved.item.flags.twice_corrupted);
     assert!(!saved.item.flags.unmodifiable);
+    assert!(!saved.item.flags.sanctified);
+    assert_eq!(saved.item.flags.mutated, None);
+    assert_eq!(saved.options.sanctified, SanctifiedFilter::Any);
+    assert_eq!(saved.options.mutated, None);
     assert_eq!(saved.item.unidentified_tier, None);
     assert_eq!(saved.options.twice_corrupted, None);
     let value = serde_json::to_value(&saved)?;
     assert!(value["item"]["flags"].get("twice_corrupted").is_none());
     assert!(value["item"]["flags"].get("unmodifiable").is_none());
+    for field in ["sanctified", "mutated"] {
+        assert!(value["item"]["flags"].get(field).is_none());
+        assert!(value["options"].get(field).is_none());
+    }
     for part in ["item", "options"] {
         assert!(value[part].get("unidentified_tier").is_none());
     }
@@ -256,6 +376,8 @@ fn old_appraisal_and_query_json_default_new_item_state_fields() -> serde_json::R
         let value = serde_json::to_value(&query)?;
         assert!(value.get("twice_corrupted").is_none());
         assert!(value.get("unidentified_tier").is_none());
+        assert!(value.get("sanctified").is_none());
+        assert!(value.get("mutated").is_none());
         let payload = query.to_official_payload(&Catalog::default());
         let misc = &payload["query"]["filters"]["misc_filters"]["filters"];
         assert_eq!(misc, &json!({"corrupted":{"option":"true"}}));

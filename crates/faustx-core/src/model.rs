@@ -44,6 +44,10 @@ pub struct ItemFlags {
     pub mirrored: bool,
     pub unidentified: bool,
     pub fractured: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sanctified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutated: Option<bool>,
     pub synthesised: bool,
     pub split: bool,
     #[serde(default)]
@@ -82,6 +86,9 @@ pub struct ParsedModifier {
     pub rare_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_effect_percent: Option<f64>,
+    /// Effective rolls when the modifier header scales the displayed base rolls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_values: Vec<f64>,
     /// Each entry corresponds to the value at the same index.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roll_ranges: Vec<Option<(f64, f64)>>,
@@ -186,10 +193,14 @@ impl ParsedModifier {
         ids
     }
 
-    /// Scalar displayed roll, including for multi-value modifiers.
+    /// Scalar effective roll for trade filters, including multi-value modifiers.
     #[must_use]
     pub fn trade_value(&self) -> Option<f64> {
-        crate::modifier::stat_value(&self.values)
+        crate::modifier::stat_value(if self.effective_values.is_empty() {
+            &self.values
+        } else {
+            &self.effective_values
+        })
     }
 
     /// Ambiguous IDs contribute only when every candidate has the same weight.
@@ -213,9 +224,10 @@ impl ParsedModifier {
         if let Some(id) = self.stat_id.as_deref() {
             return Some(weight_for(id)? * self.trade_value()?);
         }
-        let [value] = self.values.as_slice() else {
+        if self.values.len() != 1 {
             return None;
-        };
+        }
+        let value = self.trade_value()?;
         let (first, rest) = self.ambiguous_stat_ids.split_first()?;
         let weight = weight_for(first)?;
         rest.iter()
@@ -397,6 +409,29 @@ pub(crate) fn parse_stored_experience(text: &str) -> Option<u64> {
         .and_then(|(value, has_digits)| has_digits.then_some(value))
 }
 
+pub(crate) fn poe2_trial_class(class: &str) -> Option<&'static str> {
+    match class {
+        "inscribed ultimatums" | "銘刻されたアルティメイタム" => Some("map.ultimatum"),
+        "trial coins" | "試練のコイン" => Some("map.barya"),
+        _ => None,
+    }
+}
+
+pub(crate) fn poe2_trial_name_category(name: &str) -> Option<&'static str> {
+    match faustx_data::normalize(name).as_str() {
+        "inscribed ultimatum" | "銘刻されたアルティメイタム" => Some("map.ultimatum"),
+        "djinn barya" | "ジンのバリャ" => Some("map.barya"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_logbook_class(class: &str) -> bool {
+    matches!(
+        class,
+        "expedition logbooks" | "エクスペディションログブック" | "探検日誌"
+    )
+}
+
 impl ParsedItem {
     #[must_use]
     pub fn is_viscera(&self) -> bool {
@@ -427,6 +462,42 @@ impl ParsedItem {
         self.game == GameVersion::Poe1
             && self.category.as_deref() == Some("map")
             && !self.is_atzoatl_chronicle()
+    }
+
+    #[must_use]
+    pub fn is_poe2_waystone(&self) -> bool {
+        self.game == GameVersion::Poe2 && self.category.as_deref() == Some("map.waystone")
+    }
+
+    #[must_use]
+    pub fn is_poe2_trial_item(&self) -> bool {
+        self.game == GameVersion::Poe2
+            && (matches!(
+                self.category.as_deref(),
+                Some("map.barya" | "map.ultimatum")
+            ) || poe2_trial_class(&faustx_data::normalize(&self.item_class)).is_some()
+                || [&self.name, &self.base_type]
+                    .into_iter()
+                    .any(|name| poe2_trial_name_category(name).is_some())
+                || (self.properties.contains_key("number_of_trials")
+                    && self.properties.contains_key("area_level")))
+    }
+
+    #[must_use]
+    pub fn is_poe2_logbook(&self) -> bool {
+        self.game == GameVersion::Poe2
+            && (self.category.as_deref() == Some("map.logbook")
+                || is_logbook_class(&faustx_data::normalize(&self.item_class)))
+    }
+
+    #[must_use]
+    pub fn poe2_area_level_minimum(&self) -> Option<u32> {
+        let level = self.properties.get("area_level")?;
+        if !self.is_poe2_trial_item() && !self.is_poe2_logbook() {
+            return None;
+        }
+        let level = faustx_data::normalize(level).parse::<u32>().ok()?;
+        (level > 0).then_some(level)
     }
 
     #[must_use]
@@ -547,6 +618,25 @@ pub enum FracturedFilter {
     Yes,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SanctifiedFilter {
+    #[default]
+    Any,
+    No,
+    Yes,
+}
+
+impl SanctifiedFilter {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes the field to skip_serializing_if by reference."
+    )]
+    pub(crate) fn is_any(&self) -> bool {
+        *self == Self::Any
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StatFilter {
     pub stat_id: String,
@@ -634,6 +724,8 @@ pub struct MapFilters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_area_level: Option<u32>,
     #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub tier: RangeFilter,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
     pub bonus: RangeFilter,
     #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
     pub quantity: RangeFilter,
@@ -641,6 +733,10 @@ pub struct MapFilters {
     pub rarity: RangeFilter,
     #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
     pub pack_size: RangeFilter,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub magic_monsters: RangeFilter,
+    #[serde(default, skip_serializing_if = "RangeFilter::is_empty")]
+    pub rare_monsters: RangeFilter,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blight: Option<MapBlight>,
 }
@@ -653,12 +749,15 @@ impl MapFilters {
             && self.ranges().into_iter().all(|(_, range)| range.is_empty())
     }
 
-    pub(crate) fn ranges(self) -> [(&'static str, RangeFilter); 4] {
+    pub(crate) fn ranges(self) -> [(&'static str, RangeFilter); 7] {
         [
+            ("map_tier", self.tier),
             ("map_bonus", self.bonus),
             ("map_iiq", self.quantity),
             ("map_iir", self.rarity),
             ("map_packsize", self.pack_size),
+            ("map_magic_monsters", self.magic_monsters),
+            ("map_rare_monsters", self.rare_monsters),
         ]
     }
 }
@@ -680,6 +779,10 @@ pub struct TradeQuery {
     pub unidentified_tier: Option<u32>,
     #[serde(default)]
     pub fractured: FracturedFilter,
+    #[serde(default, skip_serializing_if = "SanctifiedFilter::is_any")]
+    pub sanctified: SanctifiedFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutated: Option<bool>,
     #[serde(default)]
     pub min_item_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -733,6 +836,8 @@ impl TradeQuery {
             twice_corrupted: None,
             unidentified_tier: None,
             fractured: FracturedFilter::default(),
+            sanctified: SanctifiedFilter::default(),
+            mutated: None,
             min_item_level: None,
             min_gem_level: None,
             min_quality: None,

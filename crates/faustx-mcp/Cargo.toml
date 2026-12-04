@@ -11,6 +11,9 @@ faustx-data.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+faustx-win32 = { path = "../faustx-win32" }
+
 [lints]
 workspace = true
 

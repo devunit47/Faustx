@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    http::{HttpTransport, UreqTransport},
+    http::{HttpTransport, SystemProxyProvider, UreqTransport},
     rate_limit::{RateLimitHeaders, RateLimiter},
 };
 
@@ -63,6 +63,12 @@ impl Default for ReleaseClient {
 }
 
 impl ReleaseClient {
+    #[must_use]
+    pub fn with_system_proxy(mut self, provider: SystemProxyProvider) -> Self {
+        self.transport = self.transport.with_system_proxy(provider);
+        self
+    }
+
     /// # Errors
     /// Returns rate limits, HTTP failures and malformed responses.
     pub fn check(&self, repository: &str, cached: ReleaseCache) -> Result<ReleaseCache, String> {

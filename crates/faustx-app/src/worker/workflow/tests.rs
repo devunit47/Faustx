@@ -285,10 +285,10 @@ fn automatic_checks_wait_only_while_enabled_and_stop_on_rate_limit() {
     ));
     assert!(worker.next_timeout().is_some());
     assert!(matches!(
-        worker.stop_for_rate_limit(17),
+        worker.stop_for_rate_limit(TradeWait::site(17)),
         WorkflowUpdate::LiveChecked {
             periodic: false,
-            error: Some(JobError::RateLimit(17)),
+            error: Some(JobError::RateLimit(TradeWait { seconds: 17, .. })),
             ..
         }
     ));

@@ -10,6 +10,7 @@ use crate::exchange::{
     base_metadata, latest_completed_hour,
 };
 use crate::model::GameVersion;
+use crate::trade_client::{ListingPriceRates, base_trade_currency};
 
 use super::{CoreService, MarketScope};
 
@@ -248,15 +249,7 @@ impl CoreService {
             let id = entry.map_or(text, |entry| entry.id);
             if let Ok((metadata, _, rate)) =
                 rates.valuation_quote(self.catalog.as_ref(), self.catalog.as_ref(), id)
-                && (metadata == base_metadata(market.game)
-                    || rates
-                        .snapshot
-                        .and_then(|snapshot| snapshot.hourly_prices.get(metadata))
-                        .is_some_and(|points| {
-                            points.iter().any(|point| {
-                                point.hour_unix_secs == latest_completed_hour(now_unix_secs)
-                            })
-                        }))
+                && has_current_official_quote(&rates, metadata, now_unix_secs)
             {
                 return Some(rate);
             }
@@ -265,4 +258,70 @@ impl CoreService {
         };
         Some(amount * (quote(from, from_entry)? / quote(to, to_entry)?))
     }
+
+    /// Rates in Chaos or Exalted per Trade currency ID.
+    /// Reads only local market data and omits currencies without a usable quote.
+    #[must_use]
+    pub fn listing_price_rates(&self, market: &MarketScope) -> ListingPriceRates {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        self.listing_price_rates_at(market, now)
+    }
+
+    /// Builds the local listing price rates at the given Unix time.
+    #[must_use]
+    pub fn listing_price_rates_at(&self, market: &MarketScope, now: u64) -> ListingPriceRates {
+        let snapshot = self
+            .exchange_snapshot(market)
+            .filter(|snapshot| snapshot.latest_hour == latest_completed_hour(now));
+        let cached = if snapshot.is_none() {
+            self.exchange
+                .sync_cached(market.game, &market.league, now, 1)
+                .ok()
+        } else {
+            None
+        };
+        let official = ConversionRates {
+            game: market.game,
+            snapshot: snapshot.or(cached.as_ref()),
+        };
+        let base = base_trade_currency(market.game);
+        let mut rates = ListingPriceRates::from([(base.to_owned(), 1.0)]);
+        let mut ninja = None;
+        for entry in self
+            .catalog
+            .currencies()
+            .filter(|entry| entry.game == market.game && entry.id != base)
+        {
+            let rate = official
+                .metadata_for(self.catalog.as_ref(), entry)
+                .filter(|id| has_current_official_quote(&official, id, now))
+                .and_then(|id| official.rate(id).ok())
+                .filter(|rate| rate.is_finite() && *rate > 0.0)
+                .or_else(|| {
+                    ninja
+                        .get_or_insert_with(|| self.poe_ninja.cached_currency_rates(market))
+                        .get(&normalize(entry.name.en))
+                        .copied()
+                });
+            if let Some(rate) = rate {
+                rates.insert(entry.id.to_owned(), rate);
+            }
+        }
+        rates
+    }
+}
+
+fn has_current_official_quote(rates: &ConversionRates<'_>, metadata: &str, now: u64) -> bool {
+    let current_hour = latest_completed_hour(now);
+    metadata == base_metadata(rates.game)
+        || rates
+            .snapshot
+            .and_then(|snapshot| snapshot.hourly_prices.get(metadata))
+            .is_some_and(|points| {
+                points
+                    .iter()
+                    .any(|point| point.hour_unix_secs == current_hour)
+            })
 }

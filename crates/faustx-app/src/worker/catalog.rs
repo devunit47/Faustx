@@ -35,7 +35,8 @@ pub(super) fn create_service(directory: Option<&Path>, warnings: &mut Vec<String
     } else {
         diagnostics::catalog_loaded("bundled", None);
     }
-    let transport = Arc::new(UreqTransport::default());
+    let transport =
+        Arc::new(UreqTransport::default().with_system_proxy(crate::system_proxy_provider()));
     let exchange_cache = directory.map(|path| path.join("exchange-cache"));
     let mut service = match catalog {
         Some((catalog, _)) => {
@@ -165,7 +166,7 @@ fn discovery_client() -> TradeClient {
     // Discovery calls never consult the dictionary. Avoid keeping a stale
     // mapping alive through the fetch worker's lifetime.
     TradeClient::new(
-        Arc::new(UreqTransport::default()),
+        Arc::new(UreqTransport::default().with_system_proxy(crate::system_proxy_provider())),
         Arc::new(faustx_data::Catalog::default()),
     )
     .with_rate_limits(GggRateLimits::process())
@@ -207,9 +208,9 @@ pub(super) fn start_league_fetcher(
                             }
                         }
                         Err(error) => {
-                            if let JobError::RateLimit(seconds) = error.into() {
+                            if let JobError::RateLimit(wait) = error.into() {
                                 if let Some(sender) = replies.upgrade() {
-                                    drop(sender.send(Job::TradeRateLimited(seconds)));
+                                    drop(sender.send(Job::TradeRateLimited(wait)));
                                 }
                                 break;
                             }

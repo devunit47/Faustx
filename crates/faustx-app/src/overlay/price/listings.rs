@@ -2,11 +2,19 @@ use std::collections::HashMap;
 
 use faustx_core::{
     Locale, TradeStatus,
-    trade_client::{ListingItemDetails, PriceListing, SellerStatus},
+    trade_client::{
+        ListingItemDetails, ListingPriceRates, PriceListing, SellerStatus, unique_seller_listings,
+    },
 };
 use faustx_win32::is_single_chat_command;
 
-use crate::{overlay::tr, settings::ChatMode};
+use crate::{
+    listing_sort::{ListingSort, ListingSortColumn, SortDirection},
+    overlay::tr,
+    settings::ChatMode,
+};
+
+type ListingTimestamp = (i64, i64);
 
 #[derive(Debug, PartialEq)]
 pub(super) struct ListingRow<'a> {
@@ -18,8 +26,8 @@ pub(super) struct ListingRow<'a> {
     pub has_afk: bool,
     pub has_offline: bool,
     pub tab_wide_price: bool,
-    pub oldest: Option<i64>,
-    pub newest: Option<i64>,
+    oldest: Option<ListingTimestamp>,
+    newest: Option<ListingTimestamp>,
     levels: Option<(u32, u32)>,
     experiences: Option<(u64, u64)>,
 }
@@ -85,15 +93,73 @@ impl ListingRow<'_> {
     }
 
     pub fn indexed_label(&self, now: i64, locale: Locale) -> String {
-        let Some(oldest) = self.oldest else {
+        let Some((oldest, _)) = self.oldest else {
             return "—".into();
         };
         let older = relative_time(oldest, now, locale);
-        match self.newest.map(|time| relative_time(time, now, locale)) {
+        match self
+            .newest
+            .map(|(time, _)| relative_time(time, now, locale))
+        {
             Some(newer) if newer != older => format!("{older} – {newer}"),
             _ => older,
         }
     }
+}
+
+pub(super) fn visible_listings<'a>(
+    listings: &'a [PriceListing],
+    unique: bool,
+    rates: &ListingPriceRates,
+) -> Vec<&'a PriceListing> {
+    let mut listings: Vec<_> = listings.iter().collect();
+    if unique {
+        listings.sort_by(|left, right| {
+            SortDirection::Ascending.compare(
+                left.market_price(rates),
+                right.market_price(rates),
+                f64::total_cmp,
+            )
+        });
+        return unique_seller_listings(listings).collect();
+    }
+    listings
+}
+
+pub(super) fn sort_listing_rows(
+    rows: &mut [ListingRow<'_>],
+    sort: ListingSort,
+    rates: &ListingPriceRates,
+    show_experience: bool,
+) {
+    use ListingSortColumn::{Level, Listed, Price};
+
+    let direction = sort.direction;
+    rows.sort_by(|left, right| match sort.column {
+        Price => direction.compare(
+            left.first_listing.market_price(rates),
+            right.first_listing.market_price(rates),
+            f64::total_cmp,
+        ),
+        Level => {
+            let level = |row: &ListingRow<'_>| {
+                if show_experience {
+                    row.experiences.map(|range| direction.range_end(range))
+                } else {
+                    row.levels
+                        .map(|range| u64::from(direction.range_end(range)))
+                }
+            };
+            direction.compare(level(left), level(right), Ord::cmp)
+        }
+        Listed => {
+            let time = |row: &ListingRow<'_>| match direction {
+                SortDirection::Ascending => row.oldest,
+                SortDirection::Descending => row.newest,
+            };
+            direction.compare(time(left), time(right), Ord::cmp)
+        }
+    });
 }
 
 pub(super) fn listing_rows<'a>(
@@ -108,6 +174,7 @@ pub(super) fn listing_rows<'a>(
         let has_afk = show_seller_status && listing.seller_status == SellerStatus::Afk;
         let has_offline = show_seller_status && listing.seller_status == SellerStatus::Offline;
         let indexed_at = listing.indexed_at.as_deref().and_then(parse_timestamp);
+        let level = listing.item_level.filter(|level| *level != 0);
         let experience = listing
             .item_details
             .as_ref()
@@ -120,7 +187,7 @@ pub(super) fn listing_rows<'a>(
             row.has_afk |= has_afk;
             row.has_offline |= has_offline;
             row.tab_wide_price |= listing.tab_wide_price;
-            if let Some(level) = listing.item_level {
+            if let Some(level) = level {
                 row.levels = Some(row.levels.map_or((level, level), |(min, max)| {
                     (min.min(level), max.max(level))
                 }));
@@ -150,7 +217,7 @@ pub(super) fn listing_rows<'a>(
                 tab_wide_price: listing.tab_wide_price,
                 oldest: indexed_at,
                 newest: indexed_at,
-                levels: listing.item_level.map(|level| (level, level)),
+                levels: level.map(|level| (level, level)),
                 experiences: experience.map(|xp| (xp, xp)),
             });
         }
@@ -180,7 +247,7 @@ fn days_before_year(year: i64) -> i64 {
     previous * 365 + previous / 4 - previous / 100 + previous / 400
 }
 
-fn parse_timestamp(value: &str) -> Option<i64> {
+fn parse_timestamp(value: &str) -> Option<ListingTimestamp> {
     let bytes = value.as_bytes();
     let [
         y1,
@@ -237,7 +304,7 @@ fn parse_timestamp(value: &str) -> Option<i64> {
     {
         return None;
     }
-    let zone = if let [b'.' | b',', fraction @ ..] = zone {
+    let (zone, nanos) = if let [b'.' | b',', fraction @ ..] = zone {
         let len = fraction
             .iter()
             .take_while(|byte| byte.is_ascii_digit())
@@ -245,9 +312,11 @@ fn parse_timestamp(value: &str) -> Option<i64> {
         if len == 0 {
             return None;
         }
-        &fraction[len..]
+        let digits = len.min(9);
+        let nanos = decimal(&fraction[..digits])? * 10_i64.pow(u32::try_from(9 - digits).ok()?);
+        (&fraction[len..], nanos)
     } else {
-        zone
+        (zone, 0)
     };
     let offset = match zone {
         [b'Z' | b'z'] => 0,
@@ -266,12 +335,16 @@ fn parse_timestamp(value: &str) -> Option<i64> {
         + months[..month_index].iter().sum::<i64>()
         + day
         - 1;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second - offset)
+    Some((
+        days * 86400 + hour * 3600 + minute * 60 + second - offset,
+        nanos,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod sorting;
 
     #[test]
     fn sends_only_an_eligible_first_listing_and_preserves_the_recipient() {
@@ -358,10 +431,16 @@ mod tests {
 
     #[test]
     fn parses_utc_offsets_fractions_and_leap_days() {
-        assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_timestamp("1970-01-01T09:00:00.123+09:00"), Some(0));
-        assert_eq!(parse_timestamp("1969-12-31T20:30:00-0330"), Some(0));
-        assert_eq!(parse_timestamp("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(parse_timestamp("1970-01-01T00:00:00Z"), Some((0, 0)));
+        assert_eq!(
+            parse_timestamp("1970-01-01T09:00:00.123+09:00"),
+            Some((0, 123_000_000))
+        );
+        assert_eq!(parse_timestamp("1969-12-31T20:30:00-0330"), Some((0, 0)));
+        assert_eq!(
+            parse_timestamp("2024-02-29T00:00:00Z"),
+            Some((1_709_164_800, 0))
+        );
         for invalid in [
             "1900-02-29T00:00:00Z",
             "2024-02-30T00:00:00Z",
@@ -442,8 +521,8 @@ mod tests {
                 has_afk: true,
                 has_offline: true,
                 tab_wide_price: true,
-                oldest: Some(1),
-                newest: Some(5),
+                oldest: Some((1, 0)),
+                newest: Some((5, 0)),
                 levels: Some((83, 85)),
                 experiences: None,
             }

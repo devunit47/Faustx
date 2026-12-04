@@ -154,9 +154,22 @@ pub(crate) fn property_value(item: &ParsedItem, key: &str) -> Option<f64> {
 }
 
 pub(super) fn add_map_pseudos(item: &mut ParsedItem, affix_count: u32) {
-    if !item.is_poe1_map() {
-        return;
+    if item.is_poe1_map() {
+        add_poe1_map_drop_pseudos(item);
     }
+    if item.rarity != ItemRarity::Unique
+        && ((item.is_poe1_map() && affix_count >= 8)
+            || (item.is_poe2_waystone() && affix_count > 0))
+    {
+        item.pseudos.push(PseudoStat {
+            stat_id: PseudoStat::MAP_AFFIX_COUNT.into(),
+            label: LocalizedText::new("Mod 数", "Affix Mods"),
+            value: f64::from(affix_count),
+        });
+    }
+}
+
+fn add_poe1_map_drop_pseudos(item: &mut ParsedItem) {
     let use_threads = item.properties.contains_key("map_more_threads");
     let (scarab_key, scarab_ja, scarab_en) = if use_threads {
         ("map_more_threads", "スレッド量", "More Threads")
@@ -196,12 +209,5 @@ pub(super) fn add_map_pseudos(item: &mut ParsedItem, affix_count: u32) {
                 value,
             });
         }
-    }
-    if item.rarity != ItemRarity::Unique && affix_count >= 8 {
-        item.pseudos.push(PseudoStat {
-            stat_id: PseudoStat::MAP_AFFIX_COUNT.into(),
-            label: LocalizedText::new("Mod 数", "Affix Mods"),
-            value: f64::from(affix_count),
-        });
     }
 }

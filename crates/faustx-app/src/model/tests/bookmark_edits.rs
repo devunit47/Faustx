@@ -152,6 +152,7 @@ fn external_research_uses_edited_payload_for_search_link_and_save_as() {
             search: request.clone(),
             prices: empty_result(),
             history: Vec::new(),
+            listing_market: crate::worker::ListingMarket::default(),
             history_warning: None,
         }))),
     ));

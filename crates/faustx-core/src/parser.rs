@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::equipment::EquipmentMetrics;
 use crate::model::{GameVersion, ItemFlags, ItemRarity, ParsedItem, PseudoStat};
-use crate::modifier::annotation_text;
+use crate::modifier::{annotation_text, is_mutated_modifier};
 
 pub(crate) mod atzoatl;
 mod header;
@@ -20,8 +20,8 @@ mod tests;
 pub use header::{detect_game_version, detect_locale};
 
 use header::{
-    ItemHeader, category_for_class, detect_game_version_clean, find_item, infer_game,
-    is_viscera_class, locale_from_lines, parse_header,
+    ItemHeader, category_for_class, category_for_item, detect_game_version_clean, find_item,
+    infer_game, is_viscera_class, locale_from_lines, parse_header,
 };
 use sections::parse_section;
 
@@ -108,7 +108,7 @@ pub fn parse_item_text(
         .or_else(|| poe1_map_class.then_some(GameVersion::Poe1))
         .or_else(|| infer_game(catalog, locale, rarity, name, base_type))
         .ok_or(ParseError::AmbiguousGame)?;
-    let class_category = category_for_class(game, item_class);
+    let class_category = category_for_item(game, item_class, base_type, name);
     let map_blight = (game == GameVersion::Poe1 && poe1_map_class && special_name.is_none())
         .then(|| maps::blight_state(name, base_type, sections.clone().flatten()))
         .flatten();
@@ -168,20 +168,43 @@ pub fn parse_item_text(
     {
         entry.name.get(locale).clone_into(&mut item.base_type);
     }
-    let detailed = sections
-        .clone()
-        .flatten()
-        .any(|line| annotation_text(line.clean).is_some());
-    let matcher = OnceCell::new();
-    let affix_count = sections
-        .map(|section| parse_section(section, &mut item, catalog, &matcher, detailed))
-        .sum();
+    let affix_count = parse_item_sections(sections, &mut item, catalog);
     if let Some(area) = area {
         item.properties.insert("map_area".into(), area);
     }
     finish_item(&mut item, catalog, affix_count);
     log_parsed_item(&item, class_category, &clean);
     Ok(item)
+}
+
+fn parse_item_sections<'a>(
+    sections: impl Iterator<Item = &'a [ClipboardLine<'a>]> + Clone,
+    item: &mut ParsedItem,
+    catalog: &dyn CatalogView,
+) -> u32 {
+    let mut headers = sections
+        .clone()
+        .flatten()
+        .map(|line| line.clean)
+        .filter(|line| annotation_text(line).is_some());
+    let detailed = headers.clone().next().is_some();
+    let matcher = OnceCell::new();
+    let affix_count = sections
+        .map(|section| parse_section(section, item, catalog, &matcher, detailed))
+        .sum();
+    if item.game == GameVersion::Poe2
+        && item.rarity == ItemRarity::Unique
+        && !item.flags.unidentified
+    {
+        let mutated = headers.any(is_mutated_modifier)
+            || item
+                .modifiers
+                .iter()
+                .flat_map(|modifier| modifier.raw_text.lines())
+                .any(is_mutated_modifier);
+        item.flags.mutated = (mutated || detailed).then_some(mutated);
+    }
+    affix_count
 }
 
 pub(crate) fn poe1_special_name(name: &str) -> Option<(&'static str, &'static str)> {

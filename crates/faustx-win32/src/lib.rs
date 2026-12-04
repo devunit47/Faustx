@@ -26,6 +26,9 @@ pub mod single_instance;
 mod sound;
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod system_proxy;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod window;
 
 #[cfg(windows)]
@@ -49,6 +52,8 @@ pub use resident::{
 };
 #[cfg(windows)]
 pub use sound::{AlertSound, AlertSoundError, mute_alert_sound, validate_alert_sound};
+#[cfg(windows)]
+pub use system_proxy::{SystemProxyConfig, read_system_proxy};
 #[cfg(windows)]
 pub use window::{
     ForegroundWindow, OverlayWindow, cursor_monitor, process_cpu_time, process_memory,

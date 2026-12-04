@@ -8,7 +8,7 @@ use super::{ITEM, ready_model};
 use crate::{
     model::{ClipboardLoad, Message, ModBounds, ModRow, Model, unknown_base_type},
     settings::game_key,
-    worker::{Event, Job, JobError, Output},
+    worker::{Event, Job, JobError, Output, TradeWaitReason},
 };
 
 #[test]
@@ -84,11 +84,14 @@ fn clipboard_catalog_miss_limits_automatic_sync_to_one_attempt_per_game() -> std
     );
     assert!(!jobs.try_iter().any(|job| matches!(job, Job::Catalog(_))));
     model.data_dir = Some(directory.0.clone());
-    model.trade_retry_at = Some(Instant::now() + Duration::from_secs(600));
+    model.trade_retry = Some((
+        Instant::now() + Duration::from_secs(600),
+        TradeWaitReason::Site,
+    ));
     model.parse_clipboard(unknown.into(), Some(first), false);
     assert!(!jobs.try_iter().any(|job| matches!(job, Job::Catalog(_))));
 
-    model.trade_retry_at = None;
+    model.trade_retry = None;
     for text in [
         ITEM,
         "アイテムクラス: 指輪\nレアリティ: ノーマル\n二つ石の指輪",

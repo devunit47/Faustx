@@ -24,7 +24,8 @@ use faustx_core::{
     live_search::BookmarkKey,
     service::LookupHit,
     trade_client::{
-        OfficialTradeData, PriceCheckResult, PriceListing, TradeClient, TradeClientError,
+        ExtraMajorSearchStatus, ListingPriceRates, OfficialTradeData, PriceCheckResult,
+        PriceListing, TradeClient, TradeClientError,
     },
 };
 use faustx_data::{CompiledCatalog, ImportReport, Locale};
@@ -72,7 +73,7 @@ pub enum Job {
     },
     Catalog(GameVersion),
     CatalogFetched(GameVersion, Result<OfficialTradeData, TradeClientError>),
-    TradeRateLimited(u64),
+    TradeRateLimited(TradeWait),
     TradeResponse(Option<u64>, Result<Output, JobError>),
     LiveResponse(LiveResponse),
     MajorRate(MarketScope, u64),
@@ -162,8 +163,15 @@ impl Event {
 pub struct PricesOutput {
     pub search: Search,
     pub prices: PriceCheckResult,
+    pub listing_market: ListingMarket,
     pub history: Vec<SearchHistoryEntry>,
     pub history_warning: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ListingMarket {
+    pub rates: ListingPriceRates,
+    pub extra_search: ExtraMajorSearchStatus,
 }
 
 pub enum Output {
@@ -198,20 +206,45 @@ pub struct WatchedRatesOutput {
 
 #[derive(Debug)]
 pub enum JobError {
-    RateLimit(u64),
+    RateLimit(TradeWait),
     Detail(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TradeWaitReason {
+    LocalPace,
+    Site,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TradeWait {
+    pub seconds: u64,
+    pub reason: TradeWaitReason,
+}
+
+#[cfg(test)]
+impl TradeWait {
+    pub(crate) const fn site(seconds: u64) -> Self {
+        Self {
+            seconds,
+            reason: TradeWaitReason::Site,
+        }
+    }
 }
 
 impl From<TradeClientError> for JobError {
     fn from(error: TradeClientError) -> Self {
-        match error {
-            TradeClientError::RateLimited { retry_after } => Self::RateLimit(
-                retry_after
-                    .as_secs()
-                    .saturating_add(u64::from(retry_after.subsec_nanos() != 0)),
-            ),
-            error => detail(&error),
-        }
+        let (retry_after, reason) = match error {
+            TradeClientError::RateLimited { retry_after } => (retry_after, TradeWaitReason::Site),
+            TradeClientError::LocalPace { retry_after } => {
+                (retry_after, TradeWaitReason::LocalPace)
+            }
+            error => return detail(&error),
+        };
+        let seconds = retry_after
+            .as_secs()
+            .saturating_add(u64::from(retry_after.subsec_nanos() != 0));
+        Self::RateLimit(TradeWait { seconds, reason })
     }
 }
 
@@ -354,8 +387,8 @@ fn run_jobs(
                 }
                 events.unbounded_send(event).is_ok()
             }
-            Ok(Job::TradeRateLimited(seconds)) => events
-                .unbounded_send(Event::Workflow(workflow.stop_for_rate_limit(seconds)))
+            Ok(Job::TradeRateLimited(wait)) => events
+                .unbounded_send(Event::Workflow(workflow.stop_for_rate_limit(wait)))
                 .is_ok(),
             Ok(Job::ActiveLeagues(leagues)) => {
                 set_selected_exchange_leagues(&mut service, &leagues);
@@ -372,7 +405,7 @@ fn run_jobs(
                 .finish_live(&mut service, response)
                 .is_none_or(|update| events.unbounded_send(Event::LiveWorkflow(update)).is_ok()),
             Ok(job @ (Job::Prices(..) | Job::FetchMorePrices { .. } | Job::Leagues(_))) => {
-                spawn_trade(job, service.trade_client(), replies.clone(), events)
+                spawn_trade(job, &service, replies.clone(), events)
             }
             Ok(Job::TradeResponse(id, mut result)) => {
                 if let Ok(Output::Prices(output)) = &mut result {
@@ -437,8 +470,8 @@ fn forward_trade_rate_limit(
     error: &JobError,
 ) -> bool {
     match error {
-        JobError::RateLimit(seconds) => events
-            .unbounded_send(Event::Workflow(workflow.stop_for_rate_limit(*seconds)))
+        JobError::RateLimit(wait) => events
+            .unbounded_send(Event::Workflow(workflow.stop_for_rate_limit(*wait)))
             .is_ok(),
         JobError::Detail(_) => true,
     }
