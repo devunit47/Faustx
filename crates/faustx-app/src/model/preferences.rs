@@ -1,5 +1,6 @@
 use std::{fs, io};
 
+use faustx_data::Locale;
 use gpui_kit::{AppContext, Context};
 
 use super::{Message, Model};
@@ -191,14 +192,15 @@ impl Model {
     }
 
     pub fn resolved_font_family(&self) -> &str {
-        let family = self
-            .configured_font_family()
-            .unwrap_or(theme::DEFAULT_FONT_FAMILY);
+        let configured = self.configured_font_family();
         if self.available_fonts().is_empty() {
-            return family;
+            return configured.unwrap_or(theme::DEFAULT_FONT_FAMILY);
         }
-        self.installed_font_family(family)
-            .or_else(|| self.installed_font_family(theme::DEFAULT_FONT_FAMILY))
+        let japanese = (self.locale == Locale::Ja).then_some(theme::JAPANESE_FONT_FAMILY);
+        [configured, japanese, Some(theme::DEFAULT_FONT_FAMILY)]
+            .into_iter()
+            .flatten()
+            .find_map(|family| self.installed_font_family(family))
             .unwrap_or(".SystemUIFont")
     }
 

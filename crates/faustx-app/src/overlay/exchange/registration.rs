@@ -1,19 +1,22 @@
 use faustx_data::{CurrencyRef, GameVersion, Locale, LookupKind, LookupRequest};
 use gpui_kit::{
     Context, Div, ParentElement, SharedString, Styled, Window,
-    base::Disableable,
+    assets::IconName,
+    base::{Disableable, StyledExt},
     component::{
-        Sizable,
+        Icon, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
     },
-    div, px, rgb,
+    div,
+    prelude::FluentBuilder,
+    rgb,
 };
 
 use crate::{
     model::{Model, WatchPairError},
     overlay::{
-        Field, Overlay, SelectionButton, active_palette, hint, pill_badge,
+        Field, Overlay, SelectionButton, active_palette, hint,
         price::{currency_icon_sized, major_currency_names},
         section_body, segment, tr,
     },
@@ -64,7 +67,12 @@ impl Overlay {
         });
     }
 
-    pub(super) fn currency_registration_form(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn currency_registration_form(
+        &self,
+        model: &Model,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = model.locale;
         let game = model.market.game;
         let palette = active_palette(model);
@@ -77,42 +85,62 @@ impl Overlay {
         let error = pair
             .as_ref()
             .and_then(|pair| model.validate_watch_pair(pair).err());
+        let query = self.value(Field::WatchCurrency).trim();
         let search = Input::new(self.input(Field::WatchCurrency))
-            .small()
+            .when(compact, Sizable::small)
+            .prefix(Icon::new(IconName::Search).small())
+            .cleanable(!composing)
             .bg(rgb(palette.surface))
             .aria_label(tr(
                 locale,
-                "対象通貨を日英で検索",
+                "通貨名を日本語または英語で検索",
                 "Search for a currency in English or Japanese",
             ));
-        let query = self.value(Field::WatchCurrency).trim();
-        let candidates =
-            (!composing && !query.is_empty()).then(|| currency_candidates(model, query));
+
         section_body()
+            .gap_3()
+            .p_4()
+            .when(compact, |body| body.gap_2().p_2())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(!compact, |form| {
+                        form.child(div().font_semibold().child(tr(
+                            locale,
+                            "相場を調べたい通貨",
+                            "Currency to track",
+                        )))
+                    })
+                    .child(search)
+                    .when(!composing, |list| {
+                        list.child(self.currency_matches(model, query, compact, cx))
+                    }),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w(px(154.)).child(search))
-                    .children(
-                        selected
-                            .and_then(|id| model.watch_currency_entry(id))
-                            .map(|entry| {
-                                pill_badge(
-                                    currency_name(entry, locale).to_owned(),
-                                    palette.categories().currency,
-                                    palette,
-                                )
-                            }),
+                    .border_t_1()
+                    .border_color(rgb(palette.border))
+                    .pt_3()
+                    .when(compact, |actions| actions.pt_2().gap_1())
+                    .child(
+                        div()
+                            .font_semibold()
+                            .child(tr(locale, "換算先", "Quote in")),
                     )
                     .child(self.currency_destinations(game, locale, cx))
                     .child(
                         Button::new("register-watched-currency")
-                            .small()
+                            .when(compact, Sizable::small)
                             .primary()
-                            .label(tr(locale, "登録", "Add"))
+                            .ml_auto()
+                            .icon(IconName::Plus)
+                            .label(tr(locale, "登録する", "Add pair"))
                             .disabled(pair.is_none() || error.is_some() || composing)
                             .on_click(cx.listener(move |overlay, _, window, cx| {
                                 if !overlay.is_composing(Field::WatchCurrency)
@@ -123,42 +151,95 @@ impl Overlay {
                             })),
                     ),
             )
-            .children(error.map(|error| hint(cx, watch_pair_error(error, locale)).text_xs()))
-            .children(candidates.map(|(entries, count)| {
-                let remaining = count.saturating_sub(entries.len());
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(entries.is_empty().then(|| {
-                        hint(
-                            cx,
-                            tr(
-                                locale,
-                                "一致する通貨がありません。",
-                                "No matching currencies.",
-                            ),
-                        )
-                        .text_xs()
-                    }))
-                    .child(
-                        div().flex().flex_wrap().items_center().gap_1().children(
-                            entries
-                                .into_iter()
-                                .map(|entry| self.currency_candidate(model, entry, cx)),
-                        ),
-                    )
-                    .children((remaining > 0).then(|| {
-                        let message = match locale {
-                            Locale::Ja => format!(
-                                "ほか {remaining} 件あります。さらに詳しく入力して絞り込んでください。"
-                            ),
-                            Locale::En => format!(
-                                "{remaining} more matches. Type more to narrow results."
-                            ),
-                        };
-                        hint(cx, message).text_xs()
-                    }))
+            .children(error.map(|error| {
+                hint(cx, watch_pair_error(error, locale)).text_color(rgb(
+                    crate::theme::category_text(palette.warning, palette.panel),
+                ))
+            }))
+    }
+
+    fn currency_matches(
+        &self,
+        model: &Model,
+        query: &str,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = model.locale;
+        let suggestions = query.is_empty();
+        if !suggestions
+            && let Some(entry) = self
+                .currency_registration
+                .selected
+                .as_deref()
+                .and_then(|id| model.watch_currency_entry(id))
+        {
+            return div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .child(self.currency_candidate(model, entry, false, cx))
+                .child(
+                    Button::new("reselect-currency")
+                        .small()
+                        .ghost()
+                        .label(tr(locale, "選び直す", "Change"))
+                        .on_click(cx.listener(|overlay, _, _, cx| {
+                            overlay.currency_registration.selected = None;
+                            cx.notify();
+                        })),
+                );
+        }
+        let (entries, count) = if suggestions {
+            let entries = suggested_currencies(model);
+            let count = entries.len();
+            (entries, count)
+        } else {
+            currency_candidates(model, query)
+        };
+        if entries.is_empty() {
+            let message = if model.dictionary.is_none() {
+                tr(locale, "通貨辞書を読み込んでいます…", "Loading currencies…")
+            } else if suggestions {
+                tr(
+                    locale,
+                    "日本語または英語の通貨名で検索できます。",
+                    "Search by name in English or Japanese.",
+                )
+            } else {
+                tr(
+                    locale,
+                    "該当する通貨がありません。名前の一部で検索してみてください。",
+                    "No matches. Try a shorter name.",
+                )
+            };
+            return hint(cx, message);
+        }
+        let remaining = count.saturating_sub(entries.len());
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap_2()
+            .when(suggestions && !compact, |list| {
+                list.child(hint(cx, tr(locale, "よく使う通貨", "Common currencies")).text_xs())
+            })
+            .child(
+                div().flex().flex_wrap().gap_1p5().children(
+                    entries
+                        .into_iter()
+                        .map(|entry| self.currency_candidate(model, entry, suggestions, cx)),
+                ),
+            )
+            .children((remaining > 0).then(|| {
+                let message = match locale {
+                    Locale::Ja => {
+                        format!("ほか {remaining} 件あります。通貨名をさらに入力して絞り込めます。")
+                    }
+                    Locale::En => format!("{remaining} more matches. Type more to narrow results."),
+                };
+                hint(cx, message).text_xs()
             }))
     }
 
@@ -185,6 +266,7 @@ impl Overlay {
         &self,
         model: &Model,
         entry: CurrencyRef<'_>,
+        short: bool,
         cx: &Context<Self>,
     ) -> Button {
         let id: SharedString = entry.id.to_owned().into();
@@ -195,16 +277,23 @@ impl Overlay {
             format!("{} / {}", entry.name.ja, entry.name.en)
         };
         Button::new(SharedString::from(format!("watch-currency-candidate-{id}")))
-            .small()
+            .when(!short || model.resolved_font_size() > 18, Sizable::small)
+            .max_w_full()
             .accessibility_label(names.clone())
+            .tooltip(names.clone())
             .highlight_selected(self.currency_registration.selected.as_deref() == Some(id.as_ref()))
             .child(currency_icon_sized(model, game, entry.name.en, None, 18.))
-            .child(div().min_w_0().truncate().child(names))
+            .child(div().min_w_0().truncate().child(if short {
+                currency_name(entry, model.locale).to_owned()
+            } else {
+                names
+            }))
             .on_click(cx.listener(move |overlay, _, _, cx| {
                 if !overlay.is_composing(Field::WatchCurrency)
                     && overlay.model.read(cx).market.game == game
                 {
                     overlay.currency_registration.selected = Some(id.to_string());
+                    overlay.scroll_to_top();
                     cx.notify();
                 }
             }))
@@ -224,6 +313,7 @@ impl Overlay {
             added
         });
         if added {
+            self.focus_overlay(window, cx);
             self.currency_registration.open = false;
             self.currency_registration.selected = None;
             self.clear_currency_input(window, cx);
@@ -250,6 +340,18 @@ fn watch_pair_error(error: WatchPairError, locale: Locale) -> &'static str {
             "This currency pair is already registered.",
         ),
     }
+}
+
+pub(super) fn suggested_currencies(model: &Model) -> Vec<CurrencyRef<'_>> {
+    let other = match model.market.game {
+        GameVersion::Poe1 => "exalted",
+        GameVersion::Poe2 => "chaos",
+    };
+    ["divine", other, "annul", "alch", "regal"]
+        .into_iter()
+        .filter_map(|id| model.watch_currency_entry(id))
+        .take(4)
+        .collect()
 }
 
 pub(super) fn currency_candidates<'a>(

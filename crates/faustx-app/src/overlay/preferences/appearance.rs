@@ -1,15 +1,16 @@
 use gpui_kit::{
     Anchor, Context, Div, ParentElement, SharedString, Styled,
-    base::{Disableable, StyledExt},
+    assets::IconName,
+    base::{Disableable, Selectable, StyledExt},
     component::{
-        Sizable,
+        Icon, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
         theme::ActiveTheme,
     },
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px, rems, rgb,
 };
 
 use super::{
@@ -23,14 +24,13 @@ use crate::{
 };
 
 impl Overlay {
-    pub(super) fn theme_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn custom_theme_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let data_dir = model.data_dir.as_deref();
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(Self::theme_cards(model, cx))
             .children(data_dir.map(|directory| {
                 let path = theme::themes_directory(directory);
                 setting_path(
@@ -47,7 +47,7 @@ impl Overlay {
                     .gap_2()
                     .child(
                         Button::new("reload-themes")
-                            .label(tr(locale, "テーマ再読込", "Reload themes"))
+                            .label(tr(locale, "テーマを再読み込み", "Reload themes"))
                             .small()
                             .disabled(data_dir.is_none())
                             .on_click(cx.listener(|overlay, _, _, cx| {
@@ -72,11 +72,7 @@ impl Overlay {
                     )
                     .child(
                         Button::new("write-theme")
-                            .label(tr(
-                                locale,
-                                "カスタムテーマのひな形を作成",
-                                "Create custom theme template",
-                            ))
+                            .label(tr(locale, "ひな形を作成", "Create custom theme template"))
                             .small()
                             .disabled(
                                 data_dir.is_none() || self.confirming_theme_template.is_some(),
@@ -245,12 +241,12 @@ impl Overlay {
 
     pub(super) fn font_family_controls(&self, model: &Model, cx: &Context<Self>) -> Div {
         const QUICK_FONTS: [&str; 7] = [
+            theme::JAPANESE_FONT_FAMILY,
             theme::DEFAULT_FONT_FAMILY,
             "Meiryo UI",
             "Meiryo",
             "BIZ UDPGothic",
             "MS UI Gothic",
-            "Noto Sans JP",
             "Segoe UI",
         ];
         let locale = model.locale;
@@ -266,7 +262,7 @@ impl Overlay {
             })
             .highlight_selected(resolved == family)
         };
-        let mut choices = vec![(None, tr(locale, "既定", "Default").to_owned())];
+        let mut choices = vec![(None, tr(locale, "自動", "Automatic").to_owned())];
         choices.extend(QUICK_FONTS.into_iter().filter_map(|family| {
             let family = model.installed_font_family(family)?;
             Some((Some(family.to_owned()), family.to_owned()))
@@ -306,6 +302,8 @@ impl Overlay {
                         div().flex_1().min_w_32().child(
                             Input::new(self.input(Field::FontFamily))
                                 .small()
+                                .cleanable(!composing)
+                                .prefix(Icon::new(IconName::Search).small())
                                 .aria_label(tr(
                                     locale,
                                     "フォント名で検索",
@@ -344,10 +342,10 @@ impl Overlay {
             })
     }
 
-    fn theme_cards(model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn theme_cards(model: &Model, cx: &Context<Self>) -> Div {
         let selected = model.selected_theme_id();
-        let palette = cx.theme();
-
+        let current = cx.theme();
+        let width = px((f32::from(model.resolved_font_size()) * 8.9).max(160.));
         div()
             .flex()
             .flex_wrap()
@@ -355,46 +353,61 @@ impl Overlay {
             .children(model.themes.choices.iter().map(|choice| {
                 let active = selected == choice.id;
                 let id = choice.id.clone();
+                let palette = choice.palette;
+                let title =
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_semibold()
+                                .child(choice.name.clone()),
+                        )
+                        .when(active, |row| {
+                            row.child(Icon::new(IconName::Check).small().text_color(rgb(
+                                theme::category_text(palette.accent, palette.panel),
+                            )))
+                        });
+                let samples = [
+                    palette.accent,
+                    palette.highlight,
+                    palette.success,
+                    palette.warning,
+                    palette.danger,
+                ];
                 Button::new(SharedString::from(format!("theme-{id}")))
                     .ghost()
-                    .highlight_selected(active)
+                    .selected(active)
                     .accessibility_label(choice.name.clone())
+                    .tooltip(choice.name.clone())
                     .h_auto()
-                    .min_w(px(160.))
+                    .w(width)
+                    .px_2()
+                    .py_1p5()
+                    .bg(rgb(palette.panel))
+                    .text_color(rgb(theme::readable_text(palette.text, palette.panel)))
                     .border_1()
                     .border_color(if active {
-                        palette.button_primary
+                        current.button_primary
                     } else {
-                        palette.border
+                        current.input
                     })
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .items_start()
-                            .gap_1()
-                            .py_1()
-                            .child(div().font_semibold().child(choice.name.clone()))
-                            .child(
-                                div().flex().gap_1().children(
-                                    [
-                                        choice.palette.canvas,
-                                        choice.palette.panel,
-                                        choice.palette.surface,
-                                        choice.palette.text,
-                                        choice.palette.accent,
-                                        choice.palette.success,
-                                    ]
-                                    .map(|color| {
-                                        div()
-                                            .size(px(12.))
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(palette.input)
-                                            .bg(rgb(color))
-                                    }),
-                                ),
-                            ),
+                            .min_w_0()
+                            .w_full()
+                            .gap_1p5()
+                            .child(title)
+                            .child(div().flex().gap_1().w_full().children(samples.map(|color| {
+                                div().flex_1().h(rems(0.375)).rounded_sm().bg(rgb(color))
+                            }))),
                     )
                     .on_click(cx.listener(move |overlay, _, _, cx| {
                         overlay.update_model(cx, |model| model.select_theme(&id));

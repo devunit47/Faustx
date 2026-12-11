@@ -123,7 +123,7 @@ impl Overlay {
             .flex_shrink_0()
             .gap_1p5()
             .ml_auto()
-            .child(Self::reload_item_button(locale, cx))
+            .child(Self::reload_item_button(locale, false, cx))
             .children(bookmark_title.map(|title| {
                 let label = match locale {
                     Locale::Ja => format!("「{title}」に上書き保存"),
@@ -202,13 +202,23 @@ impl Overlay {
         fits
     }
 
-    fn reload_item_button(locale: Locale, cx: &Context<Self>) -> Button {
+    pub(super) fn reload_item_button(
+        locale: Locale,
+        show_label: bool,
+        cx: &Context<Self>,
+    ) -> Button {
         let label = tr(
             locale,
-            "クリップボードから再読込",
+            "クリップボードから読み込む",
             "Read item from clipboard",
         );
-        utility_button(Button::new("clipboard"), IconName::ClipboardPaste)
+        let button = Button::new("clipboard");
+        let button = if show_label {
+            button.primary().icon(IconName::ClipboardPaste).label(label)
+        } else {
+            utility_button(button, IconName::ClipboardPaste)
+        };
+        button
             .tooltip(label)
             .accessibility_label(label)
             .on_click(cx.listener(|_, _, window, cx| {
@@ -241,16 +251,6 @@ pub(super) fn item_heading(
 ) -> Div {
     let item = &selection.item;
     let locale = model.locale;
-    let categories = palette.categories();
-    let rarity_color = match item.rarity {
-        ItemRarity::Rare => categories.rare,
-        ItemRarity::Unique => categories.unique,
-        ItemRarity::Magic => categories.magic,
-        ItemRarity::Currency => categories.currency,
-        ItemRarity::Gem => categories.gem,
-        ItemRarity::DivinationCard => categories.divination,
-        _ => categories.equipment,
-    };
     let exact_label = if item.rarity == ItemRarity::Unique || item.is_viscera() {
         display_item_name(item, locale)
     } else {
@@ -258,6 +258,21 @@ pub(super) fn item_heading(
     };
     let name = if let Some(category) = item.category.as_deref() {
         let category = category_label(item.game, category, locale);
+        let large = model.resolved_font_size() > 18;
+        let base_text = if large && !item.is_viscera() {
+            exact_label
+                .split_once(" / ")
+                .map_or(exact_label.as_str(), |(first, _)| first)
+        } else {
+            exact_label.as_str()
+        };
+        let category_text = if large && locale == Locale::Ja {
+            category
+                .strip_prefix("すべての")
+                .map(|name| format!("{name}全般"))
+        } else {
+            None
+        };
         let exact_hint = tr(
             locale,
             "同じベースタイプまたは固有名で検索",
@@ -273,7 +288,7 @@ pub(super) fn item_heading(
                 segment_button(
                     cx,
                     "scope-base",
-                    exact_label.clone(),
+                    base_text.to_owned(),
                     selection.scope_base(),
                     |model| {
                         model.update_trade_filters(|item| item.set_scope_base(true));
@@ -282,13 +297,15 @@ pub(super) fn item_heading(
                 .min_w_0()
                 .flex_shrink_1()
                 .max_w(px(272.))
+                .when(large, Styled::px_1)
+                .accessibility_label(exact_label.clone())
                 .tooltip(format!("{exact_label}\n{exact_hint}")),
             )
             .child(
                 segment_button(
                     cx,
                     "scope-category",
-                    category.clone(),
+                    category_text.unwrap_or_else(|| category.clone()),
                     !selection.scope_base(),
                     |model| {
                         model.update_trade_filters(|item| item.set_scope_base(false));
@@ -296,6 +313,8 @@ pub(super) fn item_heading(
                 )
                 .min_w_0()
                 .flex_shrink_1()
+                .when(large, Styled::px_1)
+                .accessibility_label(category.clone())
                 .tooltip(format!("{category}\n{category_hint}")),
             )
     } else {
@@ -313,15 +332,29 @@ pub(super) fn item_heading(
         .items_center()
         .gap_1()
         .child(name)
-        .child(pill_badge(
-            if item.is_viscera() {
-                tr(locale, "臓器", "Viscera")
-            } else {
-                rarity_name(item.rarity, locale)
-            },
-            rarity_color,
-            palette,
-        ))
+        .child(rarity_badge(item, locale, palette))
+}
+
+fn rarity_badge(item: &ParsedItem, locale: Locale, palette: Palette) -> Div {
+    let categories = palette.categories();
+    let rarity_color = match item.rarity {
+        ItemRarity::Rare => categories.rare,
+        ItemRarity::Unique => categories.unique,
+        ItemRarity::Magic => categories.magic,
+        ItemRarity::Currency => categories.currency,
+        ItemRarity::Gem => categories.gem,
+        ItemRarity::DivinationCard => categories.divination,
+        _ => categories.equipment,
+    };
+    pill_badge(
+        if item.is_viscera() {
+            tr(locale, "臓器", "Viscera")
+        } else {
+            rarity_name(item.rarity, locale)
+        },
+        rarity_color,
+        palette,
+    )
 }
 
 pub(super) fn item_metadata(

@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px, rems, rgb,
 };
 
 use super::{
@@ -31,9 +31,9 @@ use crate::{
     theme::{Palette, category_text, readable_text, tint},
 };
 
-const BOUND_WIDTH: f32 = 56.;
-const KIND_WIDTH: f32 = 60.;
-const TIER_WIDTH: f32 = 32.;
+const BOUND_WIDTH: f32 = 3.5;
+const KIND_WIDTH: f32 = 56.;
+const TIER_WIDTH: f32 = 40.;
 
 impl Overlay {
     pub(super) fn modifiers(
@@ -186,6 +186,7 @@ impl Overlay {
         };
         let check = condition_checkbox(row, &text.label, selected, matched, locale, cx);
         table_row(cx)
+            .gap(px(6.))
             .when(selected, |row| row.bg(rgb(row_bg)))
             .child(div().w(px(20.)).flex_shrink_0().child(check))
             .child(div().flex().w(px(KIND_WIDTH)).flex_shrink_0().child(kind))
@@ -210,7 +211,7 @@ impl Overlay {
             .flex_shrink_0()
             .children([Bound::Min, Bound::Max].map(|bound| {
                 div()
-                    .w(px(BOUND_WIDTH))
+                    .w(rems(BOUND_WIDTH))
                     .children(self.bound_inputs.state(row, bound).map(|input| {
                         Input::new(input)
                             .small()
@@ -355,7 +356,7 @@ fn tier_cell(tier: Option<u32>, palette: Palette, row_bg: u32, cx: &Context<Over
         .flex_shrink_0()
         .children(tier.map(|tier| {
             let badge = div()
-                .w(px(29.))
+                .min_w(px(29.))
                 .text_center()
                 .rounded_sm()
                 .border_1()
@@ -413,7 +414,7 @@ fn condition_toolbar(
         .py_0p5()
         .min_w_0()
         .child(
-            heading(tr(locale, "検索条件一覧", "Search conditions"))
+            heading(tr(locale, "検索条件一覧", "Filters"))
                 .flex_shrink_0()
                 .relative()
                 .children(layout_check.map(|check| check.probe(|check| &check.heading))),
@@ -514,6 +515,7 @@ fn condition_header(
             });
         }));
     table_row(cx)
+        .gap(px(6.))
         .bg(cx.theme().secondary)
         .text_xs()
         .child(
@@ -537,7 +539,7 @@ fn condition_header(
                 .gap_1()
                 .children([Bound::Min, Bound::Max].map(|bound| {
                     hint(cx, bound.caption(locale))
-                        .w(px(BOUND_WIDTH))
+                        .w(rems(BOUND_WIDTH))
                         .text_center()
                         .flex_shrink_0()
                 })),

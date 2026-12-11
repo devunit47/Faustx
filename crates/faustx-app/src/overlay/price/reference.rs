@@ -71,9 +71,10 @@ fn reference_chip(
     let divine = price.divine_amount.map_or_else(String::new, |value| {
         format!(" ({} div)", compact_number(value))
     });
-    let trend = price
-        .change_7d_percent
-        .map_or_else(String::new, |change| format!(" · 7d {change:+.1}%"));
+    let trend = price.change_7d_percent.map_or_else(String::new, |change| {
+        let period = tr(locale, "7日", "7d");
+        format!(" · {period} {change:+.1}%")
+    });
     let color = rgb(readable_text(palette.highlight, palette.surface));
     let label = format!(
         "{source} · {} {unit}{divine}{trend}",
@@ -179,6 +180,9 @@ pub(super) fn reference_refresh(
     cx: &Context<Overlay>,
 ) -> Div {
     let freshness = price.and_then(|price| Freshness::for_price(price, model.locale));
+    if let Some(age) = freshness.as_ref().filter(|age| age.stage == Stage::Fresh) {
+        return age.confirmed_label("reference-price-age", palette, cx);
+    }
     let (disabled, label) = refresh_state(freshness.as_ref(), model.can_submit(), model.locale);
     let button = Overlay::model_button(
         cx,
@@ -188,7 +192,6 @@ pub(super) fn reference_refresh(
     )
     .disabled(disabled);
     let button = match freshness.as_ref().map(|age| age.stage) {
-        Some(Stage::Fresh) => button.ghost(),
         Some(Stage::Stale) => button.primary(),
         _ => button.outline(),
     };

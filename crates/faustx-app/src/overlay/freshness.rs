@@ -4,7 +4,9 @@ use faustx_core::{ReferencePrice, ReferenceSource};
 use faustx_data::Locale;
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    component::tooltip::Tooltip, div, rgb,
+    assets::IconName,
+    component::{Icon, Sizable, tooltip::Tooltip},
+    div, rgb,
 };
 use gpui_kit::{Div, base::Disableable, component::button::ButtonVariants};
 
@@ -12,7 +14,7 @@ use super::{Overlay, Tab, hint, tr};
 use crate::{
     model::Model,
     settings::{CATALOG_STALE_SECS, SECONDS_PER_DAY},
-    theme::{Palette, readable_text},
+    theme::{Palette, category_text, readable_text},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -54,6 +56,21 @@ impl Freshness {
     ) -> Option<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         most_urgent_at(prices, now, locale)
+    }
+
+    pub fn confirmed_label(
+        &self,
+        id: &'static str,
+        palette: Palette,
+        cx: &Context<Overlay>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_color(rgb(category_text(palette.success, palette.surface)))
+            .child(Icon::new(IconName::Check).small())
+            .child(self.label(id, palette, cx))
     }
 
     pub fn label(

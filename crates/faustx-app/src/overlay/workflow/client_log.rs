@@ -7,6 +7,7 @@ use faustx_core::{GameVersion, Locale};
 use futures::channel::oneshot::Canceled;
 use gpui_kit::{
     Context, Div, ParentElement, PathPromptOptions, SharedString, Styled,
+    assets::IconName,
     base::Disableable,
     component::{
         Sizable,
@@ -25,7 +26,7 @@ use crate::{
         Field, Overlay, SelectionButton, active_palette, command_card, game_label, heading, hint,
         pill_badge, preview, section_body, section_header, tr,
     },
-    theme::{Palette, readable_text, tint},
+    theme::{Palette, readable_text},
 };
 
 pub(in crate::overlay) struct ClientLogCandidate {
@@ -73,7 +74,11 @@ impl Overlay {
         let path_locked = model.workflow.log_path_locked();
         let palette = active_palette(model);
         let path = Field::ClientLogPath;
-        let label = tr(locale, "Client.txt ファイルパス", "Client.txt file path");
+        let label = tr(
+            locale,
+            "ログファイルの場所（Client.txt）",
+            "Client.txt file path",
+        );
         let unset = client_log_unset(active, self.value(path));
         let (status, color) = client_log_status(active, unset, locale, palette);
         let status_badge = pill_badge(status, color, palette);
@@ -103,10 +108,7 @@ impl Overlay {
                             .min_w(px(90.))
                             .text_xs()
                             .truncate()
-                            .text_color(rgb(readable_text(
-                                palette.secondary,
-                                tint(palette.panel, palette.accent, 6),
-                            )))
+                            .text_color(rgb(readable_text(palette.secondary, palette.panel)))
                             .child(self.client_log_summary(&model.workflow.log_path, locale)),
                     )
                     .child(toggle)
@@ -118,8 +120,8 @@ impl Overlay {
                 section_header(palette)
                     .child(heading(tr(
                         locale,
-                        "Client.txt 監視",
-                        "Client.txt monitoring",
+                        "ゲームログの監視",
+                        "Game log monitoring",
                     )))
                     .child(status_badge)
                     .children(active.then(|| div().ml_auto().child(toggle))),
@@ -136,7 +138,10 @@ impl Overlay {
                                     .disabled(path_locked),
                             ),
                         )
-                        .child(self.browse_client_log_button(model, cx))
+                        .child(
+                            self.browse_client_log_button(model, cx)
+                                .when(unset, ButtonVariants::primary),
+                        )
                         .child(actions),
                 )
                 .children(unset.then(|| hint(cx, client_log_setup_hint(locale, chips.is_some()))))
@@ -156,6 +161,7 @@ impl Overlay {
     fn browse_client_log_button(&self, model: &Model, cx: &Context<Self>) -> Button {
         Button::new("browse-client-log")
             .small()
+            .icon(IconName::FolderOpen)
             .label(tr(model.locale, "参照", "Browse"))
             .disabled(model.workflow.log_path_locked() || self.browsing_client_log)
             .on_click(cx.listener(|overlay, _, window, cx| {
@@ -211,7 +217,7 @@ impl Overlay {
                 } else {
                     tr(locale, "監視開始", "Start monitoring")
                 })
-                .highlight_selected(active)
+                .when(!unset && !active, ButtonVariants::primary)
                 .disabled(!model.can_submit() || unset || (!active && self.is_composing(path)))
                 .when(unset, |button| {
                     button.tooltip(tr(
@@ -320,14 +326,14 @@ pub(super) fn client_log_setup_hint(locale: Locale, has_candidates: bool) -> &'s
     if has_candidates {
         tr(
             locale,
-            "未設定です。「参照」または下の候補から Client.txt を選択してください。",
-            "Client.txt is not set. Choose it using Browse or select a suggestion below.",
+            "「参照」または下の候補から Client.txt を選び、「監視開始」を押してください。",
+            "Use Browse or select a suggestion below, then choose Start monitoring.",
         )
     } else {
         tr(
             locale,
-            r"未設定です。「参照」から Path of Exile の logs\Client.txt を選択するか、パスを入力してください。",
-            r"Client.txt is not set. Use Browse to select Path of Exile's logs\Client.txt or enter its path.",
+            r"「参照」でゲームの logs\Client.txt を選ぶか、パスを入力してください。",
+            r"Use Browse to select the game’s logs\Client.txt or enter its path.",
         )
     }
 }

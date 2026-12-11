@@ -21,14 +21,17 @@ pub(super) use editor::BookmarkEdit;
 impl Overlay {
     pub(super) fn saved_and_history(&self, model: &Model, cx: &Context<Self>) -> Div {
         let locale = model.locale;
+        let show_live = self.saved_view == SavedView::Bookmarks
+            || model.workflow.periodic
+            || model.workflow.checking_live;
         let saved = format!(
             "{} ({})",
-            tr(locale, "保存", "Saved"),
+            tr(locale, "保存済み", "Saved"),
             Self::bookmark_count(model),
         );
         let history = format!(
             "{} ({})",
-            tr(locale, "履歴", "History"),
+            tr(locale, "検索履歴", "History"),
             model.local.history.len()
         );
         div()
@@ -65,9 +68,9 @@ impl Overlay {
                             }),
                         ),
                     )
-                    .child(self.live_controls(model, cx).ml_auto()),
+                    .children(show_live.then(|| self.live_controls(model, cx).ml_auto())),
             )
-            .children(self.collapsible.live_help_open.then(|| {
+            .children((show_live && self.collapsible.live_help_open).then(|| {
                 Self::live_help(model).relative().children(
                     self.main_fixture
                         .as_ref()
@@ -82,11 +85,7 @@ impl Overlay {
     }
 
     pub(super) fn bookmark_filter_label(locale: faustx_core::Locale) -> &'static str {
-        tr(
-            locale,
-            "全フォルダ横断で検索…",
-            "Search across all folders…",
-        )
+        tr(locale, "すべてのフォルダを検索", "Search all folders")
     }
 
     fn bookmark_count(model: &Model) -> usize {

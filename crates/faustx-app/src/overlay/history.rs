@@ -3,15 +3,16 @@ use faustx_core::{Locale, SearchHistoryEntry, official_trade_url};
 use faustx_data::Catalog;
 use faustx_data::CatalogView;
 use gpui_kit::{
-    Context, Div, ParentElement, Styled,
+    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    assets::IconName,
     base::{Disableable, StyledExt},
-    component::button::ButtonVariants,
-    div, px, rgb,
+    component::{button::ButtonVariants, tooltip::Tooltip},
+    div, px, rems, rgb,
 };
 
 use super::{
-    Overlay, SelectionButton, active_palette, game_tag, heading, hint, section_body, section_card,
-    section_header, segment, striped_row, table_header_row, tr,
+    Overlay, SelectionButton, active_palette, game_tag, guide, heading, hint, section_body,
+    section_card, section_header, segment, striped_row, table_header_row, tr,
 };
 use crate::{
     model::{Message, Model},
@@ -28,12 +29,21 @@ impl Overlay {
             .iter()
             .filter(|entry| !model.pinned_only || entry.pinned);
         let palette = active_palette(model);
+        if model.local.history.is_empty() {
+            return section_body()
+                .gap_3()
+                .child(guide(
+                    palette,
+                    IconName::Clock,
+                    tr(locale, "検索履歴はまだありません", "No searches yet"),
+                    tr(locale, "検索条件と結果がここに残ります。星印でお気に入りに追加できます。", "Run a price search to see it here. Select the star to keep a search in your favorites."),
+                ))
+                .child(div().flex().ml_12().child(
+                    Self::price_check_button("history-open-price", locale, cx).icon(IconName::Scale),
+                ));
+        }
         let header = section_header(palette)
-            .child(heading(tr(
-                locale,
-                "検索履歴・お気に入り",
-                "Search history & favorites",
-            )))
+            .child(heading(tr(locale, "検索履歴", "Search history")))
             .child(
                 segment(cx).ml_auto().children(
                     [
@@ -52,30 +62,35 @@ impl Overlay {
                     }),
                 ),
             )
-            .child(
-                Self::model_button(
-                    cx,
-                    "clear-unpinned",
-                    tr(locale, "非ピン留めをクリア", "Clear unpinned"),
-                    |model| submit(model, HistoryAction::ClearUnpinned),
-                )
-                .tooltip(tr(
-                    locale,
-                    "お気に入り以外の履歴を削除",
-                    "Remove history entries outside favorites",
-                ))
-                .disabled(
-                    !model.can_submit() || !model.local.history.iter().any(|entry| !entry.pinned),
+            .children(
+                (!model.pinned_only && model.local.history.iter().any(|entry| !entry.pinned)).then(
+                    || {
+                        Self::model_button(
+                            cx,
+                            "clear-unpinned",
+                            tr(locale, "お気に入り以外を削除", "Clear non-favorites"),
+                            |model| submit(model, HistoryAction::ClearUnpinned),
+                        )
+                        .tooltip(tr(
+                            locale,
+                            "お気に入り以外の履歴を削除",
+                            "Remove history entries outside favorites",
+                        ))
+                        .ghost()
+                        .disabled(!model.can_submit())
+                    },
                 ),
             );
         let panel = section_card(palette).child(header);
         if entries.clone().next().is_none() {
-            return panel.child(section_body().child(hint(
-                cx,
+            return panel.child(section_body().child(guide(
+                palette,
+                IconName::Bookmark,
+                tr(locale, "お気に入りはまだありません", "No favorites yet"),
                 tr(
                     locale,
-                    "表示する履歴がありません。",
-                    "No history to display.",
+                    "「すべて」に戻り、残したい検索の星印を選んでください。",
+                    "Select All and choose the star next to a search to keep it here.",
                 ),
             )));
         }
@@ -99,10 +114,10 @@ fn history_columns(row: Div, pin: Div, item: Div, price: Div, actions: Div) -> D
     row.flex()
         .items_center()
         .gap_2()
-        .child(pin.w(px(28.)).flex_shrink_0())
+        .child(pin.w(rems(2.)).flex_shrink_0())
         .child(item.flex_1().min_w_0())
         .child(price.flex_1().min_w_0())
-        .child(actions.w(px(170.)).flex_shrink_0())
+        .child(actions.w(rems(7.75)).min_w(px(112.)).flex_shrink_0())
 }
 
 fn history_row(
@@ -134,7 +149,7 @@ fn history_row(
         .disabled(!model.can_submit()),
     );
     let item = div()
-        .child(div().font_semibold().truncate().child(title.clone()))
+        .child(div().font_semibold().child(title.clone()))
         .child(
             div()
                 .flex()
@@ -158,15 +173,19 @@ fn history_row(
             .truncate(),
         )
         .children(entry.summary_label.as_ref().map(|summary| {
+            let details = format!("{} {summary}", tr(locale, "価格付き", "Priced"));
+            let tooltip = details.clone();
             div()
+                .id(("history-summary", index))
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .font_semibold()
                 .text_xs()
-                .truncate()
+                .line_clamp(2)
                 .text_color(rgb(category_text(
                     palette.categories().currency,
                     palette.panel,
                 )))
-                .child(format!("{} {summary}", tr(locale, "価格付き", "Priced")))
+                .child(details)
         }));
     history_columns(
         striped_row(palette, entry.pinned.then_some(palette.highlight)),
@@ -199,6 +218,7 @@ fn history_actions(
     div()
         .flex()
         .justify_end()
+        .flex_wrap()
         .items_center()
         .gap_1()
         .child(
@@ -207,26 +227,22 @@ fn history_actions(
                 .outline(),
         )
         .children(trade_url(entry, catalog, locale).map(|url| {
-            Overlay::trade_button(
-                cx,
-                ("history-browser", index),
-                tr(locale, "公式", "Official"),
-                move |_| url.clone(),
-            )
-            .tooltip(tr(
-                locale,
-                "公式トレードをブラウザで開く",
-                "Open Official Trade in the browser",
-            ))
+            Overlay::trade_button(cx, ("history-browser", index), "", move |_| url.clone())
+                .icon(IconName::ExternalLink)
+                .accessibility_label(tr(locale, "公式トレードで開く", "Open Official Trade"))
+                .tooltip(tr(
+                    locale,
+                    "公式トレードをブラウザで開く",
+                    "Open Official Trade in the browser",
+                ))
         }))
         .child(
-            Overlay::model_button(
-                cx,
-                ("history-delete", index),
-                tr(locale, "削除", "Delete"),
-                move |model| submit(model, HistoryAction::Delete(delete_id.clone())),
-            )
+            Overlay::model_button(cx, ("history-delete", index), "", move |model| {
+                submit(model, HistoryAction::Delete(delete_id.clone()));
+            })
             .ghost()
+            .icon(IconName::Trash)
+            .accessibility_label(tr(locale, "この検索履歴を削除", "Delete search"))
             .tooltip(tr(
                 locale,
                 "この検索履歴を削除",

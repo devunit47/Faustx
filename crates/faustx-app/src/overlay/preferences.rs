@@ -3,7 +3,8 @@ use faustx_win32::Command;
 use gpui_kit::{
     Context, Div, InteractiveElement, IntoElement, ParentElement, Rems, SharedString,
     StatefulInteractiveElement, Styled,
-    base::StyledExt,
+    assets::IconName,
+    base::{Selectable, StyledExt},
     component::{
         Sizable,
         button::{Button, ButtonVariants},
@@ -16,8 +17,8 @@ use gpui_kit::{
 };
 
 use super::{
-    Overlay, SelectionButton, active_palette, game_label, hint, localized_memory, pill_badge,
-    sub_card, titled_card, tr,
+    Overlay, active_palette, game_label, hint, localized_memory, pill_badge, sub_card, titled_card,
+    tr,
 };
 use crate::{model::Model, theme};
 
@@ -65,6 +66,17 @@ impl SettingsSection {
             Self::System => ("システム", "System"),
         };
         tr(locale, ja, en)
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Monitor,
+            Self::Appraisal => IconName::SlidersHorizontal,
+            Self::Controls => IconName::Keyboard,
+            Self::Notifications => IconName::Bell,
+            Self::Appearance => IconName::Palette,
+            Self::System => IconName::Cpu,
+        }
     }
 }
 
@@ -149,16 +161,18 @@ impl Overlay {
         &self,
         model: &Model,
         palette: theme::Palette,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Div {
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(168.))
+            .w(px(166.))
             .gap_1()
             .px_2()
-            .py_2()
+            .py_3()
+            .when(compact, Styled::p_1)
             .bg(rgb(palette.panel))
             .border_r_1()
             .border_color(rgb(palette.border))
@@ -168,12 +182,15 @@ impl Overlay {
                     .enumerate()
                     .map(|(index, section)| {
                         let label = section.label(model.locale);
+                        let selected = self.settings_section == section;
                         Button::new(("settings-category", index))
                             .ghost()
+                            .when(!compact, |button| button.icon(section.icon()))
                             .w_full()
                             .justify_start()
                             .h_auto()
-                            .min_h_8()
+                            .min_h_9()
+                            .when(compact, Styled::min_h_7)
                             .px_1p5()
                             .py_1()
                             .child(
@@ -185,7 +202,16 @@ impl Overlay {
                                     .child(label),
                             )
                             .accessibility_label(label)
-                            .highlight_selected(self.settings_section == section)
+                            .selected(selected)
+                            .when(selected, |button| {
+                                button
+                                    .font_semibold()
+                                    .bg(rgb(palette.selected))
+                                    .text_color(rgb(theme::category_text(
+                                        palette.accent,
+                                        palette.selected,
+                                    )))
+                            })
                             .on_click(cx.listener(move |overlay, _, window, cx| {
                                 if overlay.settings_section != section {
                                     overlay.focus_overlay(window, cx);
@@ -210,7 +236,8 @@ impl Overlay {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .gap_2()
+                    .when(model.resolved_font_size() > 18, Styled::gap_0p5)
                     .child(Self::language_controls(model, cx))
                     .child(self.window_size_controls(model, cx))
                     .child(self.startup_behavior_controls(model, cx))
@@ -257,7 +284,7 @@ impl Overlay {
                 .child(card(
                     "配色テーマ",
                     "Color theme",
-                    self.theme_controls(model, cx),
+                    Self::theme_cards(model, cx),
                 ))
                 .child(card(
                     "文字",
@@ -268,11 +295,30 @@ impl Overlay {
                         .gap_3()
                         .child(Self::font_size_controls(model, cx))
                         .child(self.font_family_controls(model, cx))
-                        .child(sub_card(palette).child(setting_row(
-                            tr(locale, "文字プレビュー", "Text preview"),
-                            None,
-                            div().text_base().child("日本語 English 123,456"),
-                        ))),
+                        .child(
+                            sub_card(palette)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(setting_hint(
+                                    cx,
+                                    format!(
+                                        "{} · {} px",
+                                        model.resolved_font_family(),
+                                        model.resolved_font_size()
+                                    ),
+                                ))
+                                .child(div().text_base().child(tr(
+                                    locale,
+                                    "神のオーブを検索　Divine Orb　1,234.5",
+                                    "Search Divine Orb　神のオーブ　1,234.5",
+                                ))),
+                        ),
+                ))
+                .child(card(
+                    "カスタムテーマ",
+                    "Custom themes",
+                    self.custom_theme_controls(model, cx),
                 )),
             SettingsSection::System => self.system_settings(model, palette, cx),
         }

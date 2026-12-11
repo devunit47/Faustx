@@ -9,7 +9,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::Input,
     },
-    div, px, rgb,
+    div, px, rems, rgb,
 };
 
 use crate::{
@@ -105,8 +105,8 @@ impl Overlay {
             .small()
             .ghost()
             .flex_1()
-            .min_w(px(150.))
-            .tooltip(toggle_label)
+            .min_w(rems(12.))
+            .tooltip(format!("{toggle_label} · {}", folder.title))
             .accessibility_label(format!("{toggle_label} · {}", folder.title))
             .child(
                 div()

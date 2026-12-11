@@ -10,14 +10,14 @@ use gpui_kit::{
     base::{Disableable, Selectable, StyledExt},
     canvas,
     component::{
-        Sizable,
+        Icon, Sizable,
         button::{Button, ButtonVariants},
         theme::ActiveTheme,
         tooltip::Tooltip,
     },
     deferred, div, img,
     prelude::FluentBuilder,
-    px, rgb,
+    px, rems, rgb,
 };
 
 use crate::{
@@ -41,6 +41,7 @@ impl Overlay {
         &self,
         model: &Model,
         palette: theme::Palette,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Div {
         let locale = model.locale;
@@ -64,29 +65,36 @@ impl Overlay {
             .flatten();
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap_1p5()
             .px_3()
             .py_1()
+            .when(compact, |bar| bar.gap_1().px_2())
+            .when(is_main && !compact, Styled::py_1p5)
             .border_b_1()
-            .border_color(rgb(palette.border_strong))
-            .bg(rgb(palette.surface))
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.panel))
             .child(
                 drag()
                     .flex_shrink_0()
                     .font_semibold()
                     .px_1()
-                    .gap_1()
+                    .gap_2()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|overlay, _, window, cx| overlay.focus.focus(window, cx)),
                     )
                     .child(img(HEADER_ICON).size(px(16.)).flex_shrink_0())
-                    .when(is_main, |title| title.child("Faustx"))
+                    .when(is_main && !compact, |title| {
+                        title.text_base().child("Faustx")
+                    })
                     .id("toolbar-drag-title")
                     .tooltip(|window, cx| Tooltip::new("Faustx").build(window, cx)),
             )
-            .when(is_main, |bar| bar.child(vertical_divider(palette)))
+            .when(is_main && !compact, |bar| {
+                bar.child(vertical_divider(palette))
+            })
             .child(if is_main {
                 Self::game_switch(model, palette, cx)
             } else {
@@ -104,7 +112,7 @@ impl Overlay {
                     .accessibility_label(close_label)
                     .small()
                     .ghost()
-                    .label("×")
+                    .icon(IconName::Close)
                     .tooltip(close_label)
                     .on_click(cx.listener(|overlay, _, _, _| overlay.close())),
             )
@@ -233,7 +241,7 @@ impl Overlay {
         div()
             .relative()
             .min_w_0()
-            .max_w(px(184.))
+            .max_w(rems(13.5))
             .flex_shrink(1.)
             .child(
                 Button::new("league-picker")
@@ -263,7 +271,14 @@ impl Overlay {
                             .truncate()
                             .child(model.market.league.clone()),
                     )
-                    .child(div().flex_shrink_0().child(if open { "▴" } else { "▾" }))
+                    .child(
+                        Icon::new(if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .small(),
+                    )
                     .aria_expanded(open)
                     .on_click(cx.listener(|overlay, _, window, cx| {
                         overlay.focus_overlay(window, cx);
@@ -299,6 +314,7 @@ impl Overlay {
             .left_0()
             .mt(px(7.))
             .w(px(236.))
+            .min_w(rems(13.5))
             .flex()
             .flex_col()
             .bg(rgb(palette.surface))
@@ -358,7 +374,7 @@ impl Overlay {
                             "取引可能なリーグ一覧を更新",
                             "Refresh trade leagues",
                         ))
-                        .child("↻")
+                        .icon(IconName::RefreshCw)
                         .text_color(rgb(theme::readable_text(palette.highlight, palette.panel)))
                         .disabled(!model.can_submit()),
                     ),
@@ -374,7 +390,9 @@ impl Overlay {
             .accessibility_label(league.clone())
             .tooltip(league.clone())
             .child(div().flex_1().min_w_0().truncate().child(league.clone()))
-            .when(selected, |button| button.child("✓"))
+            .when(selected, |button| {
+                button.child(Icon::new(IconName::Check).small())
+            })
             .highlight_selected(selected)
             .on_click(cx.listener(move |overlay, _, window, cx| {
                 overlay.league_picker_open = false;
@@ -422,22 +440,38 @@ impl Overlay {
         }
     }
 
-    pub(super) fn tabs(&self, locale: Locale, palette: theme::Palette, cx: &Context<Self>) -> Div {
-        let mut tabs = div().flex().flex_wrap().min_w_0().items_center().gap_0p5();
+    fn main_tab_buttons(
+        &self,
+        locale: Locale,
+        palette: theme::Palette,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut tabs = div().flex().flex_wrap().min_w_0().items_center().gap_1();
         for MainTab {
             tab,
             id,
+            icon,
             ja,
             en,
             tooltip_ja,
             tooltip_en,
         } in MAIN_TABS
         {
-            let label = tr(locale, ja, en);
+            let full_label = tr(locale, ja, en);
+            let label = match (compact, locale, tab) {
+                (true, Locale::Ja, Tab::Lookup) => "辞書",
+                (true, Locale::En, Tab::Exchange) => "Rates",
+                (true, Locale::En, Tab::Saved) => "Saved",
+                _ => full_label,
+            };
             let button = Button::new(id)
                 .small()
-                .px_1()
+                .h_8()
+                .when(!compact, |button| button.px_2p5().icon(icon))
+                .when(compact, |button| button.px_1().h_7())
                 .label(label)
+                .accessibility_label(full_label)
                 .tooltip(tr(locale, tooltip_ja, tooltip_en))
                 .on_click(cx.listener(move |overlay, _, window, cx| {
                     overlay.change_tab(tab, window, cx);
@@ -446,6 +480,7 @@ impl Overlay {
             tabs = tabs.child(
                 div()
                     .relative()
+                    .py_1()
                     .children(
                         self.main_fixture
                             .as_ref()
@@ -461,14 +496,13 @@ impl Overlay {
                     .child(
                         button
                             .ghost()
-                            .rounded_none()
                             .selected(selected)
                             .when(selected, |button| {
                                 button
-                                    .bg(rgb(palette.selected))
-                                    .text_color(rgb(theme::readable_text(
-                                        palette.text,
-                                        palette.selected,
+                                    .bg(rgb(palette.panel))
+                                    .text_color(rgb(theme::category_text(
+                                        palette.accent,
+                                        palette.panel,
                                     )))
                                     .font_semibold()
                             })
@@ -481,14 +515,25 @@ impl Overlay {
                     ),
             );
         }
+        tabs
+    }
+
+    pub(super) fn tabs(
+        &self,
+        locale: Locale,
+        palette: theme::Palette,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         div()
             .flex()
+            .flex_shrink_0()
             .items_center()
             .gap_1()
-            .px_2()
-            .py_1()
+            .px_3()
+            .when(compact, Styled::px_2)
             .border_b_1()
-            .border_color(rgb(palette.border_strong))
+            .border_color(rgb(palette.border))
             .bg(rgb(palette.panel))
             .on_scroll(
                 cx.listener(|overlay, event: &gpui_kit::ScrollEvent, window, cx| {
@@ -502,7 +547,7 @@ impl Overlay {
                     }
                 }),
             )
-            .child(tabs)
+            .child(self.main_tab_buttons(locale, palette, compact, cx))
             .child(
                 div()
                     .flex_1()
@@ -517,23 +562,73 @@ impl Overlay {
                     .children(
                         self.main_fixture
                             .as_ref()
+                            .map(main_fixture::MainLayout::price_button_probe),
+                    )
+                    .child(
+                        Self::price_check_button("open-price-check", locale, cx)
+                            .when(!compact, |button| button.icon(IconName::Scale).h_7())
+                            .when(compact, Styled::px_1p5),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .children(
+                        self.main_fixture
+                            .as_ref()
                             .map(main_fixture::MainLayout::settings_probe),
                     )
-                    .child(self.settings_button(locale, cx)),
+                    .child(self.settings_button(locale, compact, cx)),
             )
     }
 
-    fn settings_button(&self, locale: Locale, cx: &Context<Self>) -> Button {
+    pub(super) fn price_check_button(
+        id: &'static str,
+        locale: Locale,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .small()
+            .primary()
+            .font_semibold()
+            .label(tr(locale, "価格チェック", "Price Check"))
+            .tooltip(tr(
+                locale,
+                "価格チェックを別ウィンドウで開く",
+                "Open Price Check in a separate window",
+            ))
+            .on_click(cx.listener(|overlay, _, window, cx| overlay.show_appraisal(window, cx)))
+    }
+
+    fn settings_button(&self, locale: Locale, compact: bool, cx: &Context<Self>) -> Button {
+        let open = self.tab == Tab::Settings;
+        let label = if open {
+            tr(locale, "戻る", "Back")
+        } else {
+            tr(locale, "設定", "Settings")
+        };
         Button::new("settings")
             .small()
-            .px_1()
             .ghost()
-            .icon(IconName::Settings)
-            .label(tr(locale, "設定", "Settings"))
+            .icon(if open {
+                IconName::ArrowLeft
+            } else {
+                IconName::Settings
+            })
+            .when(!compact, |button| button.label(label).h_7())
             .flex_shrink_0()
-            .tooltip(tr(locale, "設定", "Settings"))
-            .highlight_selected(self.tab == Tab::Settings)
-            .aria_expanded(self.tab == Tab::Settings)
+            .accessibility_label(label)
+            .tooltip(if open {
+                tr(
+                    locale,
+                    "設定を閉じて元の画面に戻る",
+                    "Close settings and go back",
+                )
+            } else {
+                label
+            })
+            .aria_expanded(open)
             .on_click(cx.listener(|overlay, _, window, cx| {
                 let tab = if overlay.tab == Tab::Settings {
                     overlay.return_tab
@@ -577,12 +672,22 @@ impl Overlay {
             .items_center()
             .gap_2()
             .px_3()
-            .min_h(gpui_kit::rems(25. / 16.))
+            .min_h(rems(1.75))
             .flex_shrink_0()
             .border_t_1()
             .border_color(cx.theme().border)
             .text_xs()
             .text_color(cx.theme().muted_foreground)
+            .child(
+                Icon::new(if rate_limited {
+                    IconName::TriangleAlert
+                } else if model.busy {
+                    IconName::Clock
+                } else {
+                    IconName::Info
+                })
+                .small(),
+            )
             .child(
                 div()
                     .flex_1()

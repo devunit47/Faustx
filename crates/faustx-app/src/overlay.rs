@@ -23,13 +23,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use faustx_data::{GameVersion, LookupKind};
+use faustx_data::{GameVersion, Locale, LookupKind};
 use faustx_win32::{Command, MemoryUsage, OverlayWindow};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{
     Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Window,
+    assets::IconName,
     base::InteractiveElementExt,
     component::{input::InputState, scroll::ScrollableElement, theme::ActiveTheme},
     deferred, div, point,
@@ -46,9 +47,10 @@ use crate::{
 pub(crate) use components::game_label;
 
 use components::{
-    SelectionButton, active_palette, badge, command_card, game_color, game_tag, heading, hint,
-    kind_tag, localized_memory, pill_badge, preview, section_body, section_card, section_header,
-    segment, striped_row, sub_card, table_header_row, titled_card, tr, vertical_divider,
+    SelectionButton, active_palette, badge, command_card, game_color, game_tag, guide, heading,
+    hint, kind_tag, localized_memory, pill_badge, preview, section_body, section_card,
+    section_header, segment, striped_row, sub_card, table_header_row, titled_card, tr,
+    vertical_divider,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +67,7 @@ enum Tab {
 struct MainTab {
     tab: Tab,
     id: &'static str,
+    icon: IconName,
     ja: &'static str,
     en: &'static str,
     tooltip_ja: &'static str,
@@ -75,6 +78,7 @@ const MAIN_TABS: [MainTab; 4] = [
     MainTab {
         tab: Tab::Exchange,
         id: "exchange-tab",
+        icon: IconName::ChartLine,
         ja: "通貨相場",
         en: "Currency rates",
         tooltip_ja: "登録した通貨のレートと推移を確認",
@@ -83,14 +87,16 @@ const MAIN_TABS: [MainTab; 4] = [
     MainTab {
         tab: Tab::Saved,
         id: "saved-tab",
-        ja: "保存トレード",
-        en: "Saved trades",
-        tooltip_ja: "保存した検索条件と価格チェック履歴を管理し、定期巡回（疑似ライブ）で新着を確認",
+        icon: IconName::Bookmark,
+        ja: "保存・履歴",
+        en: "Saved & history",
+        tooltip_ja: "保存した検索条件や価格チェックの履歴を管理し、定期巡回で新着を確認",
         tooltip_en: "Manage saved searches and price check history. Check new listings with periodic polling.",
     },
     MainTab {
         tab: Tab::Lookup,
         id: "lookup-tab",
+        icon: IconName::BookOpen,
         ja: "辞書検索",
         en: "Dictionary",
         tooltip_ja: "アイテム・Mod・通貨を日英で検索",
@@ -99,6 +105,7 @@ const MAIN_TABS: [MainTab; 4] = [
     MainTab {
         tab: Tab::Whispers,
         id: "whispers-tab",
+        icon: IconName::MessageCircle,
         ja: "ウィスパー",
         en: "Whispers",
         tooltip_ja: "Client.txt の取引ウィスパーを監視・返信",
@@ -224,6 +231,7 @@ pub struct Overlay {
     settings_section: preferences::SettingsSection,
     sound_controls: Option<preferences::SoundControls>,
     lookup_kind: Option<LookupKind>,
+    lookup_examples: Option<lookup::Examples>,
     return_tab: Tab,
     visible_memory: Option<MemoryUsage>,
     _subscriptions: Vec<Subscription>,
@@ -324,6 +332,7 @@ impl Overlay {
             settings_section: preferences::SettingsSection::default(),
             sound_controls,
             lookup_kind: None,
+            lookup_examples: None,
             return_tab: initial_tab,
             visible_memory: None,
             _subscriptions: subscriptions,
@@ -406,6 +415,12 @@ impl Overlay {
         }
         let was_exchange = self.tab == Tab::Exchange;
         self.tab = tab;
+        if tab == Tab::Lookup {
+            self.input(Field::Lookup)
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
         if was_exchange != (tab == Tab::Exchange) {
             self.update_model(cx, |model| {
                 model.set_currency_rates_visible(tab == Tab::Exchange);
@@ -479,16 +494,17 @@ impl Overlay {
         }
     }
     fn scrollable_content(
-        &self,
+        &mut self,
         model: &Model,
         palette: theme::Palette,
+        compact: bool,
         cx: &Context<Self>,
     ) -> gpui_kit::Div {
         let (scroll_id, content) = match self.tab {
             Tab::Price => ("price-content", self.price_panel(model, palette, cx)),
-            Tab::Lookup => ("lookup-content", self.lookup_panel(model, cx)),
+            Tab::Lookup => ("lookup-content", self.lookup_panel(model, compact, cx)),
             Tab::Saved => ("saved-content", self.saved_and_history(model, cx)),
-            Tab::Exchange => ("exchange-content", self.exchange_panel(model, cx)),
+            Tab::Exchange => ("exchange-content", self.exchange_panel(model, compact, cx)),
             Tab::Whispers => ("whispers-content", self.whisper_panel(model, cx)),
             Tab::Settings => ("settings-content", self.settings_panel(model, cx)),
         };
@@ -502,7 +518,7 @@ impl Overlay {
             .flex_1()
             .bg(rgb(palette.canvas))
             .when(settings, |row| {
-                row.child(self.settings_sidebar(model, palette, cx))
+                row.child(self.settings_sidebar(model, palette, compact, cx))
             })
             .child(
                 div()
@@ -521,10 +537,14 @@ impl Overlay {
                             .child(
                                 div()
                                     .w_full()
-                                    .px_3()
-                                    .pr_4()
-                                    .when(price, |content| content.min_w_0().pl_4())
+                                    .px_4()
                                     .py_2()
+                                    .when(!price && !compact, Styled::py_3)
+                                    .when(
+                                        compact || (price && model.resolved_font_size() > 18),
+                                        |content| content.px_2().pr_3(),
+                                    )
+                                    .when(price, Styled::min_w_0)
                                     .child(content),
                             ),
                     )
@@ -534,10 +554,16 @@ impl Overlay {
 }
 
 impl Render for Overlay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         self.schedule_purchase_expiry(model, cx);
         let palette = active_palette(model);
+        let nav_width = match model.locale {
+            Locale::Ja => 42.,
+            Locale::En => 46.,
+        };
+        let compact = self.info.surface == Surface::Main
+            && window.viewport_size().width < window.rem_size() * nav_width;
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|overlay, event: &KeyDownEvent, window, cx| {
@@ -575,11 +601,11 @@ impl Render for Overlay {
             .bg(cx.theme().title_bar)
             .text_color(cx.theme().foreground)
             .text_sm()
-            .child(self.toolbar(model, palette, cx))
+            .child(self.toolbar(model, palette, compact, cx))
             .when(self.info.surface == Surface::Main, |root| {
-                root.child(self.tabs(model.locale, palette, cx))
+                root.child(self.tabs(model.locale, palette, compact, cx))
             })
-            .child(self.scrollable_content(model, palette, cx))
+            .child(self.scrollable_content(model, palette, compact, cx))
             .child(Self::footer(model, cx))
             .children(self.listing_card(model))
             .when(self.league_picker_open, |root| {

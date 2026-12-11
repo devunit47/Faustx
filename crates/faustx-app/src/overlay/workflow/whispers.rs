@@ -4,6 +4,7 @@ use faustx_core::{GameVersion, Locale, whisper::WhisperAction};
 use faustx_win32::Command;
 use gpui_kit::{
     Context, Div, ParentElement, Styled,
+    assets::IconName,
     base::{Disableable, StyledExt},
     component::{
         Sizable,
@@ -18,8 +19,9 @@ use super::{action_row, row_id, stash_view, whisper_price};
 use crate::{
     model::{Model, PurchaseRow, WhisperRow},
     overlay::{
-        Overlay, SelectionButton, Tab, active_palette, game_label, heading, hint, pill_badge,
-        section_body, section_card, section_header, segment, striped_row, tr, vertical_divider,
+        Overlay, SelectionButton, Tab, active_palette, game_label, guide, heading, hint,
+        pill_badge, section_body, section_card, section_header, segment, striped_row, tr,
+        vertical_divider,
     },
     settings::ChatMode,
     theme::{Palette, category_text, readable_text, tint},
@@ -70,7 +72,9 @@ impl Overlay {
         let list = section_card(palette)
             .child(
                 section_header(palette)
-                    .child(heading(tr(locale, "トレードウィスパー", "Trade whispers")))
+                    .gap_1()
+                    .py_1p5()
+                    .child(heading(tr(locale, "取引ウィスパー", "Trade whispers")))
                     .child(pill_badge(
                         count.to_string(),
                         palette.categories().whisper,
@@ -98,21 +102,39 @@ impl Overlay {
                     .child(Self::whisper_header_actions(model, sent, count, cx)),
             )
             .when(count == 0, |list| {
-                list.child(section_body().child(hint(
-                    cx,
-                    if sent {
-                        tr(
-                            locale,
-                            "送信した取引依頼はここに表示されます。",
-                            "Sent trade requests will appear here.",
-                        )
-                    } else {
-                        tr(
-                            locale,
-                            "検出したトレードウィスパーはここに表示されます。",
-                            "Detected trade whispers will appear here.",
-                        )
-                    },
+                let title = if sent {
+                    tr(locale, "送信した取引依頼はありません", "No sent requests")
+                } else {
+                    tr(
+                        locale,
+                        "受信した取引依頼はありません",
+                        "No incoming requests",
+                    )
+                };
+                let description = if !state.monitoring_log {
+                    tr(
+                        locale,
+                        "監視を開始すると、その後の取引依頼がここに表示されます。",
+                        "Start monitoring to see new trade requests here.",
+                    )
+                } else if sent {
+                    tr(
+                        locale,
+                        "ゲーム内で取引を依頼すると、相手の返信をここで確認できます。",
+                        "Send a trade request in game to track the seller’s reply here.",
+                    )
+                } else {
+                    tr(
+                        locale,
+                        "取引依頼が届くと、アイテムや価格を確認して返信できます。",
+                        "When a request arrives you can check the item and price, then reply.",
+                    )
+                };
+                list.child(section_body().child(guide(
+                    palette,
+                    IconName::MessageCircle,
+                    title,
+                    description,
                 )))
             })
             .when(sent, |list| {
@@ -142,7 +164,7 @@ impl Overlay {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .text_xs()
@@ -155,12 +177,12 @@ impl Overlay {
                         ),
                         ChatMode::CopyOnly => tr(
                             locale,
-                            "コピー後にゲーム内チャットへ貼り付け",
+                            "コピーしてゲーム内に貼り付け",
                             "Paste copied commands into game chat",
                         ),
                     }),
             )
-            .child(
+            .children((count > 0).then(|| {
                 Self::model_button(
                     cx,
                     "clear-whispers",
@@ -179,8 +201,7 @@ impl Overlay {
                 } else {
                     tr(locale, "受信一覧をクリア", "Clear received whispers")
                 })
-                .disabled(count == 0),
-            )
+            }))
     }
 
     fn whisper_row(row: &WhisperRow, model: &Model, cx: &Context<Self>) -> Div {
@@ -248,8 +269,7 @@ impl Overlay {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .truncate()
+                            .min_w(rems(13.))
                             .child(trade.item_name.clone()),
                     )
                     .child(Self::whisper_actions(id, locale, palette, cx)),

@@ -6,7 +6,7 @@ use faustx_data::{GameVersion, Locale};
 
 use super::{
     rates::watched_rates_cooldown,
-    registration::currency_candidates,
+    registration::{currency_candidates, suggested_currencies},
     trend::{ninja_trend, official_trend},
 };
 use crate::{
@@ -52,6 +52,28 @@ fn trend(samples: &[(u64, f64)]) -> PriceTrend {
         max_price: 0.0,
         latest_price: 0.0,
         change_percent: None,
+    }
+}
+
+#[test]
+fn currency_suggestions_follow_the_game_without_registering_any_pairs() {
+    let mut model = Model::new(None, None);
+    assert!(suggested_currencies(&model).is_empty());
+    model.receive(Event::Ready {
+        dictionary: CoreService::default().dictionary(),
+        catalog_file_modified_at: None,
+        catalog_syncing: Vec::new(),
+        local: LocalData::default(),
+        warnings: Vec::new(),
+    });
+    for (game, other) in [(GameVersion::Poe1, "exalted"), (GameVersion::Poe2, "chaos")] {
+        model.switch_game(game);
+        let suggestions = suggested_currencies(&model);
+        assert_eq!(
+            suggestions.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["divine", other, "alch", "regal"]
+        );
+        assert_eq!(model.watched_rates(), []);
     }
 }
 

@@ -1,14 +1,19 @@
 use faustx_data::Locale;
 use gpui_kit::{
-    Context, Div, ParentElement, Styled,
-    base::Disableable,
-    component::{Sizable, button::Button},
+    Context, Div, Focusable, ParentElement, Styled,
+    assets::IconName,
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+    },
     div,
+    prelude::FluentBuilder,
+    rgb,
 };
 
 use super::{
-    Overlay, active_palette, command_card, hint, pill_badge, section_body, section_card,
-    section_header, table_header_row, tr,
+    Field, Overlay, active_palette, game_tag, heading, pill_badge, preferences::SettingsSection,
+    section_body, section_card, section_header, table_header_row, tr,
 };
 use crate::model::Model;
 
@@ -22,70 +27,106 @@ use rates::{rate_columns, rate_row};
 pub(super) use registration::CurrencyRegistration;
 
 impl Overlay {
-    pub(super) fn exchange_panel(&self, model: &Model, cx: &Context<Self>) -> Div {
+    pub(super) fn exchange_panel(&self, model: &Model, compact: bool, cx: &Context<Self>) -> Div {
         let locale = model.locale;
         let palette = active_palette(model);
         let pairs = model.watched_rates();
-        let empty = pairs.is_empty();
-        let open = empty || self.currency_registration.open;
-        let label = tr(locale, "+ 通貨を登録", "+ Add currency");
-        let controls = command_card(palette)
-            .child(
-                section_header(palette)
-                    .child(
-                        Button::new("toggle-currency-registration")
-                            .small()
-                            .label(label)
-                            .aria_expanded(open)
-                            .disabled(empty)
-                            .on_click(cx.listener(|overlay, _, _, cx| {
-                                overlay.currency_registration.open =
-                                    !overlay.currency_registration.open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(pill_badge(
-                        match locale {
-                            Locale::Ja => format!("登録 {} 件", pairs.len()),
-                            Locale::En => format!("{} registered", pairs.len()),
-                        },
-                        palette.categories().currency,
-                        palette,
-                    ))
-                    .child(Self::watched_rates_refresh(model, palette, cx)),
-            )
-            .children(open.then(|| self.currency_registration_form(model, cx)));
+        let stack = div().flex().flex_col().min_w_0().gap_3();
+        if pairs.is_empty() {
+            return stack
+                .child(
+                    section_card(palette)
+                        .child(
+                            section_header(palette)
+                                .child(IconName::Coins)
+                                .child(heading(tr(locale, "通貨ペアを登録", "Add a currency pair")))
+                                .child(game_tag(model.market.game, palette).ml_auto()),
+                        )
+                        .child(self.currency_registration_form(model, compact, cx)),
+                )
+                .child(
+                    section_body()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(Self::price_guide(model, palette).flex_1().min_w_56())
+                        .child(
+                            Button::new("price-hotkey-settings")
+                                .small()
+                                .ghost()
+                                .label(tr(locale, "キー設定", "Hotkey settings"))
+                                .child(IconName::ChevronRight)
+                                .on_click(cx.listener(|overlay, _, window, cx| {
+                                    overlay.settings_section = SettingsSection::Controls;
+                                    overlay.open_settings(window, cx);
+                                })),
+                        ),
+                );
+        }
 
-        let list = section_card(palette);
-        let list = if empty {
-            list.child(section_body().child(hint(
-                cx,
-                tr(
-                    locale,
-                    "登録済みの通貨はありません。対象通貨と換算先を選んで登録してください。",
-                    "Choose a currency and a destination above to show its rate here.",
-                ),
-            )))
-        } else {
-            list.child(rate_columns(
+        let open = self.currency_registration.open;
+        let header = section_header(palette)
+            .child(heading(tr(locale, "登録通貨", "Watchlist")))
+            .child(pill_badge(
+                match locale {
+                    Locale::Ja => format!("{} 件", pairs.len()),
+                    Locale::En => pairs.len().to_string(),
+                },
+                palette.categories().currency,
+                palette,
+            ))
+            .child(
+                Button::new("toggle-currency-registration")
+                    .small()
+                    .icon(if open {
+                        IconName::Close
+                    } else {
+                        IconName::Plus
+                    })
+                    .label(if open {
+                        tr(locale, "閉じる", "Close")
+                    } else {
+                        tr(locale, "通貨を追加", "Add currency")
+                    })
+                    .aria_expanded(open)
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.focus_overlay(window, cx);
+                        overlay.currency_registration.open = !overlay.currency_registration.open;
+                        if overlay.currency_registration.open {
+                            overlay
+                                .input(Field::WatchCurrency)
+                                .read(cx)
+                                .focus_handle(cx)
+                                .focus(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(Self::watched_rates_refresh(model, palette, cx));
+        let list = section_card(palette)
+            .child(header)
+            .when(open, |list| {
+                list.child(
+                    self.currency_registration_form(model, compact, cx)
+                        .border_b_1()
+                        .border_color(rgb(palette.border)),
+                )
+            })
+            .child(rate_columns(
                 table_header_row(palette),
+                compact,
                 div().child(tr(locale, "通貨", "Currency")),
-                div().child(tr(locale, "レート", "Rate")),
+                div().child(tr(locale, "1 個あたり", "Per unit")),
                 div().child(tr(locale, "出典・推移", "Source & trend")),
-                div().child(tr(locale, "操作", "Actions")),
+                div(),
             ))
             .children(
                 pairs
                     .iter()
                     .enumerate()
-                    .map(|(index, pair)| rate_row(model, pair, index, cx)),
-            )
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(controls)
-            .child(list)
+                    .map(|(index, pair)| rate_row(model, pair, index, compact, cx)),
+            );
+        stack.child(list)
     }
 }

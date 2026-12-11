@@ -501,7 +501,7 @@ fn not_catalysed_control(
     if !selection.item.can_filter_not_catalysed() {
         return None;
     }
-    let label = tr(locale, "未 Catalyst", "Not Catalysed");
+    let label = tr(locale, "触媒なし", "Not Catalysed");
     Some(
         div()
             .relative()
@@ -593,7 +593,17 @@ pub(super) fn trade_filters(
             tr(locale, "取引ステータスを選択", "Choose a trade status"),
         ),
         selection.options.status,
-        TradeStatus::ALL.map(|value| (value, trade_status_label(value, locale))),
+        TradeStatus::ALL.map(|value| {
+            let label = if locale == Locale::Ja
+                && value == TradeStatus::Available
+                && cx.theme().font_size > px(18.)
+            {
+                "インスタントバイアウト・対面"
+            } else {
+                trade_status_label(value, locale)
+            };
+            (value, label)
+        }),
         false,
         Anchor::TopLeft,
         |item, value| item.options.status = value,

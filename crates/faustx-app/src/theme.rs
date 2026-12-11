@@ -12,7 +12,8 @@ use gpui_kit::{
 };
 use serde::Deserialize;
 
-pub const DEFAULT_ID: &str = "vs-dark-plus-2026";
+pub const DEFAULT_ID: &str = "aizumi";
+const VS_DARK_ID: &str = "vs-dark-plus-2026";
 const TOKYO_ID: &str = "tokyo-night";
 const PURPLE_GUY_ID: &str = "purple-guy";
 const TANGERINE_TIDE_ID: &str = "tangerine-tide";
@@ -159,6 +160,27 @@ fn contrast(first: u32, second: u32) -> f64 {
     first.max(second) / first.min(second)
 }
 
+const AIZUMI: Palette = Palette {
+    canvas: 0x0d_14_1e,
+    panel: 0x15_1f_2c,
+    surface: 0x1c_2a_3a,
+    selected: 0x24_3d_4c,
+    border: 0x28_38_4a,
+    border_strong: 0x3c_50_64_u32,
+    window_border: 0x4b_61_78,
+    text: 0xf0_f5_fb,
+    text_soft: 0xd1_de_ec,
+    secondary: 0xa9_bd_d1,
+    muted: 0x67_80_99,
+    accent: 0x76_df_cc,
+    accent_hover: 0x98_eb_dc,
+    accent_text: 0x08_26_26,
+    highlight: 0x8e_ce_ff,
+    success: 0x77_d9_a0,
+    warning: 0xff_c7_76,
+    danger: 0xff_91_95,
+};
+
 const VS_DARK: Palette = Palette {
     canvas: 0x18_18_18,
     panel: 0x1f_1f_1f,
@@ -245,7 +267,16 @@ const TANGERINE_TIDE: Palette = Palette {
     danger: 0xff_6b_7a,
 };
 
+const BUILT_INS: [(&str, &str, Palette); 5] = [
+    (DEFAULT_ID, "藍墨 · Aizumi", AIZUMI),
+    (VS_DARK_ID, "VS Dark+ 2026", VS_DARK),
+    (TOKYO_ID, "Tokyo Night", TOKYO),
+    (PURPLE_GUY_ID, "Purple Guy", PURPLE_GUY),
+    (TANGERINE_TIDE_ID, "Tangerine Tide", TANGERINE_TIDE),
+];
+
 pub const DEFAULT_FONT_FAMILY: &str = "Yu Gothic UI";
+pub const JAPANESE_FONT_FAMILY: &str = "Noto Sans JP";
 pub const DEFAULT_FONT_SIZE: u8 = 16;
 pub const MIN_FONT_SIZE: u8 = 12;
 pub const MAX_FONT_SIZE: u8 = 24;
@@ -285,20 +316,15 @@ pub struct Themes {
 impl Themes {
     pub fn load(data_dir: Option<&Path>) -> Self {
         let mut themes = Self {
-            choices: [
-                (DEFAULT_ID, "VS Dark+ 2026", VS_DARK),
-                (TOKYO_ID, "Tokyo Night", TOKYO),
-                (PURPLE_GUY_ID, "Purple Guy", PURPLE_GUY),
-                (TANGERINE_TIDE_ID, "Tangerine Tide", TANGERINE_TIDE),
-            ]
-            .map(|(id, name, palette)| ThemeChoice {
-                id: id.into(),
-                name: name.into(),
-                palette,
-                font_family: None,
-                font_size: None,
-            })
-            .into(),
+            choices: BUILT_INS
+                .map(|(id, name, palette)| ThemeChoice {
+                    id: id.into(),
+                    name: name.into(),
+                    palette,
+                    font_family: None,
+                    font_size: None,
+                })
+                .into(),
             warnings: Vec::new(),
         };
         if let Some(data_dir) = data_dir {
@@ -356,7 +382,7 @@ impl Themes {
     }
 
     pub fn palette(&self, id: &str) -> Palette {
-        self.find(id).map_or(VS_DARK, |choice| choice.palette)
+        self.find(id).map_or(AIZUMI, |choice| choice.palette)
     }
 }
 
@@ -385,13 +411,12 @@ fn parse(json: &str) -> Result<ThemeChoice, String> {
             "font_size must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}"
         ));
     }
-    let mut palette = match file.base.as_deref().unwrap_or(DEFAULT_ID) {
-        DEFAULT_ID => VS_DARK,
-        TOKYO_ID => TOKYO,
-        PURPLE_GUY_ID => PURPLE_GUY,
-        TANGERINE_TIDE_ID => TANGERINE_TIDE,
-        other => return Err(format!("unknown base theme · {other}")),
-    };
+    // Files written before Aizumi could omit the base to inherit VS Dark.
+    let base = file.base.as_deref().unwrap_or(VS_DARK_ID);
+    let mut palette = BUILT_INS
+        .iter()
+        .find_map(|(id, _, palette)| (*id == base).then_some(*palette))
+        .ok_or_else(|| format!("unknown base theme · {base}"))?;
     let mut window_border = None;
     let mut border_strong = None;
     for (key, value) in file.colors {
@@ -526,8 +551,8 @@ pub fn apply(appearance: &Appearance, cx: &mut App) {
         theme.font_family = appearance.font_family.clone().into();
         theme.font_size = px(f32::from(appearance.font_size));
         theme.mono_font_size = px(f32::from(appearance.font_size) * (13. / 16.));
-        theme.radius = px(4.);
-        theme.radius_lg = px(6.);
+        theme.radius = px(6.);
+        theme.radius_lg = px(8.);
         theme.shadow = false;
 
         let canvas = rgb(palette.canvas).into();
@@ -537,7 +562,7 @@ pub fn apply(appearance: &Appearance, cx: &mut App) {
         let strong = rgb(palette.border_strong).into();
         let text = rgb(palette.text).into();
         let soft = rgb(palette.text_soft).into();
-        let secondary = rgb(palette.secondary).into();
+        let secondary = rgb(category_text(palette.secondary, palette.surface)).into();
         let highlight = rgb(palette.highlight).into();
         let accent = rgb(palette.accent).into();
         let hover = rgb(palette.accent_hover).into();
@@ -585,7 +610,9 @@ pub fn apply(appearance: &Appearance, cx: &mut App) {
         let button_accent = palette.selection_accent();
         let button_foreground = readable_text(palette.accent_text, button_accent);
         colors.button_primary = rgb(button_accent).into();
-        colors.button_primary_hover = if button_accent == palette.accent {
+        colors.button_primary_hover = if button_accent == palette.accent
+            && contrast(button_foreground, palette.accent_hover) >= 4.5
+        {
             hover
         } else {
             colors.button_primary
@@ -616,6 +643,36 @@ pub fn apply(appearance: &Appearance, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aizumi_is_available_without_recoloring_legacy_custom_themes() -> Result<(), String> {
+        let themes = Themes::load(None);
+        assert_eq!(
+            themes.find(DEFAULT_ID).map(|theme| theme.palette),
+            Some(AIZUMI)
+        );
+        assert_eq!(themes.palette("vs-dark-plus-2026"), VS_DARK);
+        let legacy = parse(r#"{"id":"legacy","name":"Legacy","colors":{}}"#)?;
+        assert_eq!(legacy.palette, VS_DARK);
+        let custom = parse(r#"{"id":"custom","name":"Custom","base":"aizumi","colors":{}}"#)?;
+        assert_eq!(custom.palette, AIZUMI);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_and_guide_text_are_readable_in_every_builtin_theme() {
+        for (_, name, palette) in BUILT_INS {
+            let secondary = category_text(palette.secondary, palette.surface);
+            let active = category_text(palette.accent, palette.panel);
+            let icon_background = tint(palette.panel, palette.accent, 12);
+            let icon = category_text(palette.accent, icon_background);
+            for background in [palette.canvas, palette.panel, palette.surface] {
+                assert!(contrast(secondary, background) >= 4.5, "{name}");
+            }
+            assert!(contrast(active, palette.panel) >= 4.5, "{name}");
+            assert!(contrast(icon, icon_background) >= 4.5, "{name}");
+        }
+    }
 
     #[test]
     fn tangerine_tide_replaces_poe_style() -> Result<(), String> {
@@ -656,7 +713,7 @@ mod tests {
 
     #[test]
     fn danger_button_is_readable_and_distinct_in_all_builtin_themes() {
-        for palette in [VS_DARK, TOKYO, PURPLE_GUY, TANGERINE_TIDE] {
+        for (_, _, palette) in BUILT_INS {
             let foreground = readable_text(palette.canvas, palette.danger);
             for fill in [palette.danger, tint(palette.danger, 0xff_ff_ff, 10)] {
                 assert!(contrast(foreground, fill) >= 4.5);
@@ -668,7 +725,7 @@ mod tests {
 
     #[test]
     fn category_colors_remain_distinct_and_readable_in_all_builtin_themes() {
-        for palette in [VS_DARK, TOKYO, PURPLE_GUY, TANGERINE_TIDE] {
+        for (_, _, palette) in BUILT_INS {
             let c = palette.categories();
             for group in [
                 &[c.rare, c.unique, c.magic, c.currency, c.gem, c.divination][..],
@@ -721,7 +778,7 @@ mod tests {
 
     #[test]
     fn selection_colors_keep_builtin_accents_and_correct_low_contrast_custom_colors() {
-        for palette in [VS_DARK, TOKYO, PURPLE_GUY, TANGERINE_TIDE] {
+        for (_, _, palette) in BUILT_INS {
             assert_eq!(palette.selection_accent(), palette.accent);
             assert_eq!(
                 readable_text(palette.accent_text, palette.accent),
@@ -786,7 +843,7 @@ mod tests {
             TEMPLATE.replace("custom-example", DEFAULT_ID),
         )?;
         let themes = Themes::load(Some(&directory.0));
-        assert_eq!(themes.choices.len(), 5);
+        assert_eq!(themes.choices.len(), Themes::load(None).choices.len() + 1);
         assert_eq!(themes.warnings.len(), 2);
         assert_eq!(
             themes
@@ -794,7 +851,7 @@ mod tests {
                 .map(|choice| choice.name.as_str()),
             Some("Custom Example")
         );
-        assert_eq!(themes.palette("not-installed"), VS_DARK);
+        assert_eq!(themes.palette("not-installed"), AIZUMI);
         Ok(())
     }
 

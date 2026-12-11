@@ -1,9 +1,15 @@
-use faustx_core::ReferenceSource;
+use faustx_core::{ReferencePrice, ReferenceSource};
 use faustx_data::{GameVersion, Locale};
 use gpui_kit::{
-    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    Context, Div, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled,
+    assets::IconName,
     base::{Disableable, StyledExt},
-    component::{button::ButtonVariants, tooltip::Tooltip},
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+        tooltip::Tooltip,
+    },
     div,
     prelude::FluentBuilder,
     px, rgb,
@@ -11,7 +17,7 @@ use gpui_kit::{
 
 use super::{
     registration::currency_name,
-    trend::{ninja_trend, official_trend},
+    trend::{RateTrend, ninja_trend, official_trend},
 };
 use crate::{
     model::Model,
@@ -23,7 +29,7 @@ use crate::{
             currency_icon_sized, currency_number, currency_trend_label, major_currency_names,
             reference_source_label,
         },
-        section_body, striped_row, tr,
+        striped_row, tr,
     },
     settings::{MajorCurrency, WatchedCurrencyRate},
     theme::{Palette, category_text, readable_text},
@@ -56,24 +62,27 @@ impl Overlay {
             .iter()
             .any(|pair| model.watched_rate_price(&pair.from_id).is_none());
         let cooldown = watched_rates_cooldown(empty, missing, oldest.as_ref());
-        let label = cooldown.map_or_else(
-            || tr(locale, "相場を更新", "Refresh rates"),
-            |age| age.refresh_label(locale),
-        );
+        if let Some(age) = cooldown {
+            return age
+                .confirmed_label("watched-rates-age", palette, cx)
+                .ml_auto();
+        }
+        let label = tr(locale, "相場を更新", "Refresh rates");
         let update = Self::model_button(
             cx,
             "refresh-watched-rates",
             label,
             Model::refresh_watched_rates,
         )
-        .disabled(empty || !model.can_submit() || cooldown.is_some());
+        .icon(IconName::RefreshCw)
+        .disabled(!model.can_submit());
         let update = if oldest.as_ref().is_none_or(|age| age.stage == Stage::Stale) {
             update.primary()
         } else {
             update
         };
         let mut button = div().id("refresh-watched-rates-tooltip");
-        if let Some(age) = cooldown.or(oldest.as_ref().filter(|age| age.can_refresh())) {
+        if let Some(age) = oldest.as_ref() {
             let tooltip = age.tooltip.clone();
             button =
                 button.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
@@ -99,36 +108,48 @@ impl Overlay {
             )
             .when(missing, |card| {
                 card.child(
-                    section_body().child(
-                        hint(
-                            cx,
-                            tr(
-                                locale,
-                                "未取得のレートは「相場を更新」で確認できます",
-                                "Select Refresh rates to load missing prices.",
-                            ),
-                        )
-                        .text_xs(),
-                    ),
+                    hint(
+                        cx,
+                        tr(locale, "未取得のレートがあります", "Some rates are missing"),
+                    )
+                    .text_xs(),
                 )
             })
     }
 }
 
-pub(super) fn rate_columns(row: Div, currency: Div, rate: Div, source: Div, action: Div) -> Div {
+pub(super) fn rate_columns(
+    row: Div,
+    compact: bool,
+    currency: impl IntoElement + Styled,
+    rate: Div,
+    source: Div,
+    action: Div,
+) -> Div {
     row.flex()
         .items_center()
         .gap_2()
         .child(currency.flex_1().min_w_0())
         .child(rate.flex_1().min_w_0())
-        .child(source.w(px(218.)).flex_shrink_0())
-        .child(action.w(px(54.)).flex_shrink_0().flex().justify_end())
+        .child(
+            source
+                .w(px(if compact { 178. } else { 222. }))
+                .flex_shrink_0(),
+        )
+        .child(
+            action
+                .w(px(if compact { 38. } else { 30. }))
+                .flex_shrink_0()
+                .flex()
+                .justify_end(),
+        )
 }
 
 pub(super) fn rate_row(
     model: &Model,
     pair: &WatchedCurrencyRate,
     index: usize,
+    compact: bool,
     cx: &Context<Overlay>,
 ) -> Div {
     let palette = active_palette(model);
@@ -140,12 +161,22 @@ pub(super) fn rate_row(
     let name = entry.map_or(en, |entry| currency_name(entry, locale));
     let label = tr(locale, "登録を削除", "Remove currency pair");
     let delete = pair.clone();
+    let title = if name == en {
+        name.to_owned()
+    } else {
+        format!("{name} / {en}")
+    };
     rate_columns(
-        striped_row(palette, Some(palette.categories().currency)),
+        striped_row(palette, None)
+            .py_2()
+            .hover(move |row| row.bg(rgb(palette.surface))),
+        compact,
         div()
             .flex()
             .items_center()
             .gap_2()
+            .id(("watched-currency-name", index))
+            .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
             .child(currency_icon_sized(
                 model,
                 game,
@@ -157,7 +188,7 @@ pub(super) fn rate_row(
                 div()
                     .min_w_0()
                     .flex_1()
-                    .child(div().font_semibold().truncate().child(name.to_owned()))
+                    .child(div().font_semibold().line_clamp(2).child(name.to_owned()))
                     .children((locale == Locale::Ja && en != name).then(|| {
                         hint(cx, en.to_owned())
                             .text_xs()
@@ -165,22 +196,32 @@ pub(super) fn rate_row(
                             .text_color(rgb(readable_text(palette.secondary, palette.panel)))
                     })),
             ),
-        rate_cell(model, pair, cx),
-        source_cell(model, pair, index),
+        rate_cell(model, pair, compact, cx),
+        source_cell(model, pair, index, compact),
         div().child(
-            Overlay::model_button(cx, ("remove-watched-rate", index), "×", move |model| {
-                if model.market.game == game {
-                    model.remove_watched_rate(&delete);
-                }
-            })
-            .ghost()
-            .accessibility_label(label)
-            .tooltip(label),
+            Button::new(("remove-watched-rate", index))
+                .small()
+                .ghost()
+                .icon(IconName::Close)
+                .accessibility_label(format!("{label} · {name}"))
+                .tooltip(label)
+                .on_click(cx.listener(move |overlay, _, _, cx| {
+                    overlay.update_model(cx, |model| {
+                        if model.market.game == game {
+                            model.remove_watched_rate(&delete);
+                        }
+                    });
+                })),
         ),
     )
 }
 
-fn rate_cell(model: &Model, pair: &WatchedCurrencyRate, cx: &Context<Overlay>) -> Div {
+fn rate_cell(
+    model: &Model,
+    pair: &WatchedCurrencyRate,
+    compact: bool,
+    cx: &Context<Overlay>,
+) -> Div {
     let locale = model.locale;
     let palette = active_palette(model);
     let game = model.market.game;
@@ -205,22 +246,33 @@ fn rate_cell(model: &Model, pair: &WatchedCurrencyRate, cx: &Context<Overlay>) -
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap_1()
-                .children(amount.map(|_| div().flex_shrink_0().child("1 →")))
+                .gap_x_1p5()
+                .when(compact, |cell| cell.flex_col().items_start())
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .font_semibold()
-                        .text_color(rgb(category_text(
-                            palette.categories().currency,
-                            palette.panel,
-                        )))
-                        .child(amount.map_or_else(|| "—".to_owned(), currency_number)),
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(currency_icon_sized(model, game, en, None, 21.))
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_base()
+                                .text_color(rgb(category_text(
+                                    palette.categories().currency,
+                                    palette.panel,
+                                )))
+                                .child(amount.map_or_else(|| "—".to_owned(), currency_number)),
+                        ),
                 )
-                .child(currency_icon_sized(model, game, en, None, 22.))
-                .child(div().min_w_0().truncate().child(target)),
+                .child(
+                    div()
+                        .text_color(rgb(readable_text(palette.text_soft, palette.panel)))
+                        .when(compact, Styled::text_xs)
+                        .child(target),
+                ),
         )
         .children(inverse.map(|text| {
             hint(cx, text)
@@ -230,7 +282,7 @@ fn rate_cell(model: &Model, pair: &WatchedCurrencyRate, cx: &Context<Overlay>) -
         }))
 }
 
-fn source_cell(model: &Model, pair: &WatchedCurrencyRate, index: usize) -> Div {
+fn source_cell(model: &Model, pair: &WatchedCurrencyRate, index: usize, compact: bool) -> Div {
     let Some(price) = model.watched_rate_price(&pair.from_id) else {
         return div().child("—");
     };
@@ -241,7 +293,99 @@ fn source_cell(model: &Model, pair: &WatchedCurrencyRate, index: usize) -> Div {
         .min_w_0()
         .flex_1()
         .child(div().truncate().child(source));
-    let chart = match price.source {
+    let mut cell = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .text_color(rgb(readable_text(palette.secondary, palette.panel)));
+    if let Some((chart, period, change)) = rate_trend(model, pair, price) {
+        let details = match change {
+            Some(percent) => format!("{source} · {period} {percent:+.1}%"),
+            None => format!("{source} · {period}"),
+        };
+        let details = if price.source == ReferenceSource::OfficialExchange {
+            let low = currency_number(chart.min);
+            let high = currency_number(chart.max);
+            let last = currency_number(chart.last);
+            match locale {
+                Locale::Ja => format!("{details} · 最安 {low} / 最高 {high} / 最新 {last}"),
+                Locale::En => format!("{details} · Low {low} / High {high} / Latest {last}"),
+            }
+        } else {
+            details
+        };
+        let period = if price.source == ReferenceSource::OfficialExchange {
+            if compact {
+                "24h"
+            } else {
+                tr(locale, "24時間", "24h")
+            }
+        } else {
+            tr(locale, "7日間", "7d")
+        };
+        let change = change.map(|change| {
+            let color = if change < 0.0 {
+                palette.danger
+            } else if change > 0.0 {
+                palette.success
+            } else {
+                palette.secondary
+            };
+            div()
+                .flex_shrink_0()
+                .font_semibold()
+                .text_color(rgb(category_text(color, palette.panel)))
+                .child(format!("{change:+.1}%"))
+        });
+        let trend = chart
+            .render(palette)
+            .id(("watched-rate-trend", index))
+            .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx));
+        if compact {
+            return cell
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(labels)
+                        .child(period),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(trend)
+                        .children(change),
+                );
+        }
+        labels = labels.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(period)
+                .children(change),
+        );
+        cell = cell.child(labels).child(trend);
+    } else {
+        cell = cell.child(labels);
+    }
+    cell
+}
+
+fn rate_trend(
+    model: &Model,
+    pair: &WatchedCurrencyRate,
+    price: &ReferencePrice,
+) -> Option<(RateTrend, String, Option<f64>)> {
+    let locale = model.locale;
+    match price.source {
         ReferenceSource::OfficialExchange => model.watched_rates_latest_hour().and_then(|hour| {
             official_trend(
                 pair,
@@ -272,46 +416,5 @@ fn source_cell(model: &Model, pair: &WatchedCurrencyRate, index: usize) -> Div {
                 price.change_7d_percent.filter(|value| value.is_finite()),
             )
         }),
-    };
-    let mut cell = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_xs()
-        .text_color(rgb(readable_text(palette.secondary, palette.panel)));
-    if let Some((chart, period, change)) = chart {
-        let change = change.map(|change| format!("{change:+.1}%"));
-        let mut details = format!("{source} · {period}");
-        if let Some(change) = &change {
-            details.push(' ');
-            details.push_str(change);
-        }
-        let details = if price.source == ReferenceSource::OfficialExchange {
-            let low = currency_number(chart.min);
-            let high = currency_number(chart.max);
-            let last = currency_number(chart.last);
-            match locale {
-                Locale::Ja => format!("{details} · 最安 {low} / 最高 {high} / 最新 {last}"),
-                Locale::En => format!("{details} · Low {low} / High {high} / Latest {last}"),
-            }
-        } else {
-            details
-        };
-        labels = labels.child(
-            div()
-                .flex()
-                .gap_1()
-                .child(div().min_w_0().truncate().child(period))
-                .children(change.map(|change| div().flex_shrink_0().child(change))),
-        );
-        cell = cell.child(labels).child(
-            chart
-                .render(palette)
-                .id(("watched-rate-trend", index))
-                .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx)),
-        );
-    } else {
-        cell = cell.child(labels);
     }
-    cell
 }

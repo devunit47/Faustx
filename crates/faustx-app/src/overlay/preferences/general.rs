@@ -87,8 +87,8 @@ impl Overlay {
                 cx,
                 tr(
                     locale,
-                    "初回起動時はメイン画面を表示します",
-                    "The main window opens automatically on first launch",
+                    "初回はメイン画面が開きます",
+                    "The main window opens on first launch",
                 ),
             )),
             segment(cx).gap_0p5().children(
@@ -188,7 +188,7 @@ impl Overlay {
         let locale = model.locale;
         let settings = &model.settings;
         window_setting_row(
-            tr(locale, "メイン画面のサイズ", "Main window size"),
+            tr(locale, "画面サイズ", "Window size"),
             segment(cx).children(
                 [
                     (

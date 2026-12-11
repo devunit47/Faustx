@@ -14,6 +14,7 @@ pub(super) struct MainLayout {
     first_tab: Cell<Option<Point<Pixels>>>,
     lookup_fits: Cell<bool>,
     settings_fits: Cell<bool>,
+    price_button_fits: Cell<bool>,
     live_help_fits: Cell<bool>,
     startup_fits: Cell<bool>,
     close_tray_fits: Cell<bool>,
@@ -76,6 +77,28 @@ impl MainLayout {
         let fixture = self.clone();
         canvas(
             move |bounds, _, _| fixture.first_tab.set(Some(bounds.center())),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub(super) fn price_button_probe(self: &Rc<Self>) -> impl IntoElement {
+        let fixture = self.clone();
+        canvas(
+            move |bounds, window, _| {
+                let clip = window.content_mask().bounds;
+                let on_nav_row = fixture.first_tab.get().is_some_and(|tab| {
+                    tab.y >= bounds.top() && tab.y <= bounds.bottom() && tab.x < bounds.left()
+                });
+                fixture.price_button_fits.set(
+                    window.rem_size() == px(f32::from(theme::MAX_FONT_SIZE))
+                        && on_nav_row
+                        && bounds.size.width > px(0.)
+                        && clip.contains(&bounds.origin)
+                        && clip.contains(&bounds.bottom_right()),
+                );
+            },
             |_, (), _, _| {},
         )
         .absolute()
@@ -173,16 +196,18 @@ impl Overlay {
         for locale in [Locale::Ja, Locale::En] {
             layout.lookup_fits.set(false);
             layout.settings_fits.set(false);
+            layout.price_button_fits.set(false);
             view.update(cx, |view, cx| {
                 view.update_model(cx, |model| model.select_locale(locale));
             });
             wait_for_frame(cx).await;
             let lookup_fits = layout.lookup_fits.get();
             let settings_fits = layout.settings_fits.get();
+            let price_fits = layout.price_button_fits.get();
             println!(
-                "compact main at 24px ({locale:?}): dictionary {lookup_fits}, settings button {settings_fits}"
+                "compact main at 24px ({locale:?}): dictionary {lookup_fits}, settings button {settings_fits}, price button {price_fits}"
             );
-            fits &= lookup_fits && settings_fits;
+            fits &= lookup_fits && settings_fits && price_fits;
         }
         let saved_help_fits = Self::verify_saved_live_help(view, window, &layout, cx).await;
         let settings_opened = window

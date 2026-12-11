@@ -5,9 +5,13 @@ use gpui_kit::{
     component::input::{InputEvent, InputState},
 };
 
-use crate::{desktop::Surface, model::Model, theme};
+use crate::{desktop::Surface, model::Model};
 
-use super::{FIELDS, Field, Overlay, conditions};
+use super::{FIELDS, Field, Overlay, conditions, tr};
+
+fn font_placeholder(locale: Locale) -> &'static str {
+    tr(locale, "フォント名で検索", "Search installed fonts")
+}
 
 impl Overlay {
     pub(super) fn create_fields(
@@ -17,7 +21,7 @@ impl Overlay {
         cx: &mut Context<Self>,
     ) -> [Entity<InputState>; FIELDS] {
         let inputs = [
-            "Headhunter, maximum Life, カオスオーブ…",
+            Self::lookup_placeholder(locale),
             Self::watch_currency_placeholder(locale),
             "",
             "",
@@ -32,7 +36,7 @@ impl Overlay {
             faustx_win32::DEFAULT_PINNED_HOTKEY,
             faustx_win32::DEFAULT_UNPINNED_HOTKEY,
             "",
-            theme::DEFAULT_FONT_FAMILY,
+            font_placeholder(locale),
             "",
             "",
             "F5 / Ctrl+F5",
@@ -105,6 +109,8 @@ impl Overlay {
             self.sync_client_log_input(model, window, cx);
             let locale = model.read(cx).locale;
             for (field, label) in [
+                (Field::Lookup, Self::lookup_placeholder(locale)),
+                (Field::FontFamily, font_placeholder(locale)),
                 (Field::BookmarkFilter, Self::bookmark_filter_label(locale)),
                 (
                     Field::WatchCurrency,

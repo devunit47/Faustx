@@ -2,12 +2,14 @@ use faustx_data::{GameVersion, Locale};
 use faustx_win32::MemoryUsage;
 use gpui_kit::{
     App, Div, Hsla, ParentElement, SharedString, Styled,
+    assets::IconName,
     base::{Selectable, StyledExt},
     component::{
+        Icon,
         button::{Button, ButtonVariants},
         theme::ActiveTheme,
     },
-    div, px, rgb,
+    div, px, relative, rems, rgb,
 };
 
 use crate::{desktop::memory_label, model::Model, theme};
@@ -28,6 +30,47 @@ impl SelectionButton for Button {
 
 pub(super) fn heading(text: impl Into<SharedString>) -> Div {
     div().text_base().font_semibold().child(text.into())
+}
+
+pub(super) fn guide(
+    palette: theme::Palette,
+    icon: IconName,
+    title: &'static str,
+    description: impl Into<SharedString>,
+) -> Div {
+    let icon_bg = theme::tint(palette.panel, palette.accent, 12);
+    div()
+        .flex()
+        .items_start()
+        .min_w_0()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(rems(2.25))
+                .flex_shrink_0()
+                .rounded_lg()
+                .bg(rgb(icon_bg))
+                .text_color(rgb(theme::category_text(palette.accent, icon_bg)))
+                .child(Icon::new(icon).size(rems(1.25))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(heading(title))
+                .child(
+                    div()
+                        .line_height(relative(1.6))
+                        .text_color(rgb(theme::category_text(palette.secondary, palette.panel)))
+                        .child(description.into()),
+                ),
+        )
 }
 
 pub(super) fn hint(cx: &App, text: impl Into<SharedString>) -> Div {
@@ -59,8 +102,8 @@ pub(super) fn section_card(palette: theme::Palette) -> Div {
         .bg(rgb(palette.panel))
         .text_color(rgb(theme::readable_text(palette.text, palette.panel)))
         .border_1()
-        .border_color(rgb(palette.border_strong))
-        .rounded_md()
+        .border_color(rgb(palette.border))
+        .rounded_lg()
         .overflow_hidden()
 }
 
@@ -71,7 +114,7 @@ pub(super) fn section_header(palette: theme::Palette) -> Div {
         .items_center()
         .gap_2()
         .px_3()
-        .py_1p5()
+        .py_2()
         .bg(rgb(palette.surface))
         .text_color(rgb(theme::readable_text(palette.text, palette.surface)))
         .border_b_1()
@@ -90,7 +133,7 @@ pub(super) fn table_header_row(palette: theme::Palette) -> Div {
         )))
         .px_2()
         .pl(px(11.))
-        .py_0p5()
+        .py_1()
 }
 
 pub(super) fn striped_row(palette: theme::Palette, stripe_color: Option<u32>) -> Div {
@@ -147,18 +190,14 @@ pub(super) fn titled_card(
 }
 
 pub(super) fn command_card(palette: theme::Palette) -> Div {
-    let background = theme::tint(palette.panel, palette.accent, 6);
-    section_card(palette)
-        .bg(rgb(background))
-        .text_color(rgb(theme::readable_text(palette.text, background)))
-        .border_color(rgb(theme::tint(palette.border_strong, palette.accent, 42)))
+    section_card(palette).border_color(rgb(palette.border_strong))
 }
 
 pub(super) fn segment(cx: &App) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .flex_wrap()
         .p_0p5()
         .border_1()

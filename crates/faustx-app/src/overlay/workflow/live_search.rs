@@ -25,13 +25,30 @@ impl Overlay {
         let locale = model.locale;
         let state = &model.workflow;
         let count = state.watched.len();
+        let has_watch = count > 0 || state.periodic || state.checking_live;
+        let help = Button::new("live-help")
+            .small()
+            .ghost()
+            .label(if has_watch {
+                tr(locale, "仕組み", "How it works")
+            } else {
+                tr(locale, "定期巡回について", "About polling")
+            })
+            .highlight_selected(self.collapsible.live_help_open)
+            .on_click(cx.listener(|overlay, _, _, cx| {
+                overlay.collapsible.live_help_open = !overlay.collapsible.live_help_open;
+                cx.notify();
+            }));
+        if !has_watch {
+            return action_row().child(help);
+        }
         let can_start = model.can_start_live();
         let can_stop = model.can_stop_live();
         let palette = active_palette(model);
         action_row()
             .child(pill_badge(
                 match locale {
-                    Locale::Ja => format!("監視中 {count} 件"),
+                    Locale::Ja => format!("監視対象 {count} 件"),
                     Locale::En => format!("{count} watched"),
                 },
                 if count == 0 {
@@ -97,17 +114,7 @@ impl Overlay {
                 ))
                 .disabled(!(if state.periodic { can_stop } else { can_start })),
             )
-            .child(
-                Button::new("live-help")
-                    .small()
-                    .ghost()
-                    .label(tr(locale, "仕組み", "How it works"))
-                    .highlight_selected(self.collapsible.live_help_open)
-                    .on_click(cx.listener(|overlay, _, _, cx| {
-                        overlay.collapsible.live_help_open = !overlay.collapsible.live_help_open;
-                        cx.notify();
-                    })),
-            )
+            .child(help)
     }
 
     pub(in crate::overlay) fn live_help(model: &Model) -> Div {
@@ -121,12 +128,12 @@ impl Overlay {
                 [
                     tr(
                         locale,
-                        "疑似ライブサーチ（定期巡回）は公式 Trade を約60秒ごとに1件ずつ検索します。非リアルタイムで、WebSocket は使いません。",
+                        "「定期巡回」をオンにすると、約60秒ごとに公式トレードで1件ずつ検索します。リアルタイムの通知ではありません。",
                         "Periodic Search (Polling) checks one watched trade about every 60 seconds via Official Trade. No real-time WebSocket connection.",
                     ),
                     tr(
                         locale,
-                        "保存行の「監視」で登録し、各ゲームの選択中リーグを検索します。「今すぐ確認」は全件を順に1回確認します。429 で停止します。",
+                        "保存した条件の「監視」で対象を選びます。「今すぐ確認」は各ゲームの選択中リーグで全件を順に確認します。アクセス制限（429）で停止します。",
                         "Watch adds a trade for its game's selected league. Check now checks each trade once in order. HTTP 429 stops checks.",
                     ),
                     tr(

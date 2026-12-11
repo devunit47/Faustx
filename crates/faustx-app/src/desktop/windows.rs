@@ -74,7 +74,8 @@ impl Desktop {
 
     fn validate_configured_fonts(&self, cx: &mut AsyncApp) {
         cx.update(|cx| {
-            if self.model.read(cx).configured_font_family().is_some() {
+            let model = self.model.read(cx);
+            if model.locale == faustx_data::Locale::Ja || model.configured_font_family().is_some() {
                 ensure_font_names(&self.model, cx);
             }
         });

@@ -38,6 +38,27 @@ fn reloading_a_deleted_theme_removes_it_and_restores_the_default_appearance() ->
 }
 
 #[test]
+fn japanese_font_choice_respects_locale_theme_and_user_overrides() {
+    let mut model = Model::new(None, None);
+    model.load_available_fonts(|| {
+        ["Noto Sans JP", "Yu Gothic UI", "Meiryo", "Segoe UI"]
+            .map(str::to_owned)
+            .into()
+    });
+    model.select_locale(Locale::Ja);
+    assert_eq!(model.resolved_font_family(), "Noto Sans JP");
+    model.select_locale(Locale::En);
+    assert_eq!(model.resolved_font_family(), "Yu Gothic UI");
+    model.select_locale(Locale::Ja);
+    model.themes.choices[0].font_family = Some("Meiryo".into());
+    assert_eq!(model.resolved_font_family(), "Meiryo");
+    model.select_font_family(Some("Segoe UI".into()));
+    assert_eq!(model.resolved_font_family(), "Segoe UI");
+    model.select_font_family(None);
+    assert_eq!(model.resolved_font_family(), "Meiryo");
+}
+
+#[test]
 fn caches_installed_fonts_on_first_use_even_if_empty() {
     let mut model = Model::new(None, None);
     let calls = std::cell::Cell::new(0);

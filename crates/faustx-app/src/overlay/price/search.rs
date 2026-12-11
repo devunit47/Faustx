@@ -131,7 +131,8 @@ impl Overlay {
                     .border_1()
                     .border_color(rgb(tint(palette.accent, palette.accent_text, 55)))
             })
-            .label(tr(locale, "検索", "Search"))
+            .icon(IconName::Search)
+            .label(tr(locale, "価格を検索", "Search prices"))
             .tooltip(if pending_price {
                 price_range_hint(locale)
             } else if pending_minimum {
@@ -199,7 +200,8 @@ impl Overlay {
                     .primary()
                     .min_w(px(110.))
                     .font_semibold()
-                    .label(tr(locale, "検索", "Search"))
+                    .icon(IconName::Search)
+                    .label(tr(locale, "価格を検索", "Search prices"))
                     .disabled(!model.can_submit())
                     .on_click(cx.listener(|overlay, _, window, cx| {
                         overlay.submit_external_conditions(
@@ -262,7 +264,7 @@ impl Overlay {
     }
 }
 
-fn official_trade_button(locale: Locale, cx: &Context<Overlay>) -> Button {
+pub(super) fn official_trade_button(locale: Locale, cx: &Context<Overlay>) -> Button {
     Overlay::trade_button(
         cx,
         "official-trade",

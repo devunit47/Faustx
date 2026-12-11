@@ -2,24 +2,25 @@ use faustx_core::{SavedTradeBookmark, SavedTradeFolder};
 use faustx_data::normalize;
 use gpui_kit::{
     Anchor, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
+    assets::IconName,
     base::{Disableable, StyledExt},
     component::{
-        Sizable,
+        Icon, Sizable,
         button::{Button, ButtonVariants},
         input::Input,
         menu::{DropdownMenu, PopupMenuItem},
     },
     div,
     prelude::FluentBuilder,
-    px, rgb,
+    px, rems, rgb,
 };
 
 use super::folders::folder_bookmarks;
 use crate::{
     model::Model,
     overlay::{
-        Field, Overlay, SelectionButton, active_palette, command_card, game_color, game_tag, hint,
-        kind_tag, pill_badge, section_body, section_card, striped_row, sub_card, tr,
+        Field, Overlay, SelectionButton, Tab, active_palette, command_card, game_color, game_tag,
+        guide, kind_tag, pill_badge, section_body, section_card, striped_row, sub_card, tr,
     },
     theme::{category_text, readable_text, tint},
     worker::{SavedAction, Search},
@@ -33,6 +34,7 @@ impl Overlay {
         let game = model.market.game;
         let folders = &model.local.saved.get(game).folders;
         let palette = active_palette(model);
+        let has_trades = folders.iter().any(|folder| !folder.bookmarks.is_empty());
         let controls = section_body()
             .gap_1()
             .child(
@@ -41,19 +43,26 @@ impl Overlay {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .child(game_tag(game, palette).flex_shrink_0())
                     .child(
+                        game_tag(game, palette)
+                            .flex_shrink_0()
+                            .when(!has_trades && !searching, Styled::mr_auto),
+                    )
+                    .children((has_trades || searching).then(|| {
                         div().flex_1().min_w(px(180.)).child(
                             Input::new(self.input(Field::BookmarkFilter))
                                 .small()
+                                .cleanable(!self.is_composing(Field::BookmarkFilter))
+                                .prefix(Icon::new(IconName::Search).small())
                                 .aria_label(Self::bookmark_filter_label(locale)),
-                        ),
-                    )
+                        )
+                    }))
                     .child(
                         Button::new("manage-folders")
                             .small()
                             .ghost()
-                            .label(tr(locale, "+ フォルダ", "+ Folder"))
+                            .icon(IconName::Plus)
+                            .label(tr(locale, "フォルダ", "Folder"))
                             .highlight_selected(self.collapsible.folder_manager_open)
                             .on_click(cx.listener(|overlay, _, window, cx| {
                                 overlay.focus_overlay(window, cx);
@@ -81,6 +90,12 @@ impl Overlay {
         {
             panel = panel.child(Self::live_notifications(model, cx));
         }
+        if !has_trades && !searching {
+            panel = panel.child(Self::saved_guide(model, cx));
+        }
+        if folders.is_empty() && !searching {
+            return panel;
+        }
         let normalized_query = normalize(query);
         let mut rows = folders
             .iter()
@@ -89,21 +104,43 @@ impl Overlay {
                 Some(self.folder_row(model, folder, &bookmarks, searching, cx))
             })
             .peekable();
-        let empty = rows.peek().is_none().then(|| {
-            section_body().child(hint(
-                cx,
-                if searching {
-                    tr(
-                        locale,
-                        "条件に一致する保存トレードがありません。",
-                        "No matching saved trades.",
-                    )
-                } else {
-                    tr(locale, "フォルダがありません。", "No folders yet.")
-                },
+        if rows.peek().is_none() {
+            return panel.child(section_body().child(guide(
+                palette,
+                IconName::SearchX,
+                tr(
+                    locale,
+                    "該当する保存トレードはありません",
+                    "No matching saved trades",
+                ),
+                tr(
+                    locale,
+                    "検索欄をクリアすると、すべてのフォルダを表示できます。",
+                    "Clear the search to see all folders.",
+                ),
+            )));
+        }
+        panel.child(section_card(palette).children(rows))
+    }
+
+    fn saved_guide(model: &Model, cx: &Context<Self>) -> Div {
+        let locale = model.locale;
+        section_body().gap_3()
+            .child(guide(
+                active_palette(model),
+                IconName::Bookmark,
+                tr(locale, "よく使う検索条件を保存", "Save a search for later"),
+                tr(locale, "辞書の「保存」や価格チェックのしおりから追加すると、再検索や新着の監視ができます。", "Save from the dictionary or bookmark a price check to rerun it or watch for new listings."),
             ))
-        });
-        panel.child(section_card(palette).children(empty).children(rows))
+            .child(div().flex().ml_12().child(
+                Button::new("saved-open-dictionary")
+                    .small()
+                    .icon(IconName::BookOpen)
+                    .label(tr(locale, "辞書から探す", "Browse dictionary"))
+                    .on_click(cx.listener(|overlay, _, window, cx| {
+                        overlay.change_tab(Tab::Lookup, window, cx);
+                    })),
+            ))
     }
 
     fn official_import_button(model: &Model, cx: &Context<Self>) -> Button {
@@ -111,9 +148,10 @@ impl Overlay {
         Self::clipboard_button(
             cx,
             "import-official-trade",
-            tr(locale, "公式トレードを追加", "Add Official Trade"),
+            tr(locale, "公式トレードを追加", "Add trade"),
             Model::import_official_clipboard,
         )
+        .icon(IconName::ClipboardPaste)
         .tooltip(tr(
             locale,
             "クリップボードの公式 Trade の検索 URL（検索条件付き）または検索 JSON を、\n保存トレードとして 1 件追加します。\n保存先は選択中のフォルダ（未選択なら「取込」フォルダ）です。\n検索 ID だけの URL は条件を復元できません。",
@@ -201,44 +239,49 @@ impl Overlay {
             .editing_bookmark
             .as_ref()
             .is_some_and(|(game, id)| *game == bookmark.game && *id == bookmark.id);
-        let title = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .size(px(6.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(rgb(if watched {
-                        colors.live_search
-                    } else {
-                        palette.muted
-                    })),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .font_semibold()
-                    .truncate()
-                    .child(model.saved_bookmark_title(bookmark)),
-            )
-            .children(target_hit.then(|| {
-                pill_badge(
-                    tr(locale, "目標以下", "Target hit"),
-                    colors.live_search,
-                    palette,
+        let title =
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap_1()
+                        .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(
+                            if watched {
+                                colors.live_search
+                            } else {
+                                palette.muted
+                            },
+                        )))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .font_semibold()
+                                .child(model.saved_bookmark_title(bookmark)),
+                        ),
                 )
-            }))
-            .children(bookmark.target_price.as_ref().map(|price| {
-                pill_badge(
-                    format!("≤ {} {}", price.max_amount, price.currency),
-                    colors.currency,
-                    palette,
-                )
-            }))
-            .children((!bookmark.tags.is_empty()).then(|| Self::bookmark_tags(model, bookmark)));
+                .children(target_hit.then(|| {
+                    pill_badge(
+                        tr(locale, "目標以下", "Target hit"),
+                        colors.live_search,
+                        palette,
+                    )
+                }))
+                .children(bookmark.target_price.as_ref().map(|price| {
+                    pill_badge(
+                        format!("≤ {} {}", price.max_amount, price.currency),
+                        colors.currency,
+                        palette,
+                    )
+                }))
+                .children(
+                    (!bookmark.tags.is_empty()).then(|| Self::bookmark_tags(model, bookmark)),
+                );
         striped_row(palette, Some(game_color(bookmark.game, palette)))
             .id(SharedString::from(bookmark.id.clone()))
             .bg(rgb(background))
@@ -253,7 +296,7 @@ impl Overlay {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
-                    .child(title.flex_1().min_w(px(180.)))
+                    .child(title.flex_1().min_w(rems(14.)))
                     .children(
                         (!editing)
                             .then(|| Self::bookmark_actions(model, folder, bookmark, watched, cx)),
@@ -286,7 +329,7 @@ impl Overlay {
             cx,
             "watch-bookmark",
             if watched {
-                tr(locale, "監視中", "Watching")
+                tr(locale, "監視対象", "Watched")
             } else {
                 tr(locale, "監視", "Watch")
             },
@@ -353,24 +396,21 @@ impl Overlay {
                 .outline(),
             )
             .children(model.dictionary.is_some().then(|| {
-                Self::trade_button(
-                    cx,
-                    "open-bookmark-trade",
-                    tr(locale, "公式", "Official"),
-                    move |model| {
-                        model
-                            .dictionary
-                            .as_ref()
-                            .map_or_else(String::new, |catalog| {
-                                trade_query.official_browser_url(
-                                    catalog,
-                                    model.locale,
-                                    model.active_league(game),
-                                    None,
-                                )
-                            })
-                    },
-                )
+                Self::trade_button(cx, "open-bookmark-trade", "", move |model| {
+                    model
+                        .dictionary
+                        .as_ref()
+                        .map_or_else(String::new, |catalog| {
+                            trade_query.official_browser_url(
+                                catalog,
+                                model.locale,
+                                model.active_league(game),
+                                None,
+                            )
+                        })
+                })
+                .icon(IconName::ExternalLink)
+                .accessibility_label(tr(locale, "公式トレードで開く", "Open Official Trade"))
                 .tooltip(tr(
                     locale,
                     "選択中のリーグで公式トレードをブラウザで開く",
@@ -387,12 +427,12 @@ impl Overlay {
                     })),
             )
             .child(
-                Self::model_button(
-                    cx,
-                    "delete-bookmark",
-                    tr(locale, "削除", "Delete"),
-                    move |model| model.save_action(SavedAction::Delete(game, delete_id.clone())),
-                )
+                Self::model_button(cx, "delete-bookmark", "", move |model| {
+                    model.save_action(SavedAction::Delete(game, delete_id.clone()));
+                })
+                .icon(IconName::Trash)
+                .accessibility_label(tr(locale, "保存トレードを削除", "Delete saved trade"))
+                .tooltip(tr(locale, "保存トレードを削除", "Delete saved trade"))
                 .ghost()
                 .disabled(!model.can_submit()),
             )
