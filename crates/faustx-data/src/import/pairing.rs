@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use super::{GameVersion, Response, StaticEntry, TradeItem, static_currency_ja};
+use super::{GameVersion, Response, StaticEntry, TradeItem, poe2, static_currency_ja};
 
 pub(super) fn unique_values<K: Eq + Hash, V>(
     rows: impl Iterator<Item = (K, V)>,
@@ -45,7 +45,7 @@ pub(super) fn static_translations<'a>(
 }
 
 // Identical evidence can occur on several variants. Conflicting evidence is unusable.
-fn bijective_names<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> NameMap<'a> {
+pub(super) fn bijective_names<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> NameMap<'a> {
     let pairs: HashSet<_> = pairs.collect();
     let reverse = unique_values(pairs.iter().map(|&(en, ja)| (ja, en)));
     let mut forward = unique_values(pairs.into_iter());
@@ -58,6 +58,8 @@ fn bijective_names<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> NameM
 }
 
 pub(super) fn pair_group<'a>(
+    game: GameVersion,
+    group: &str,
     en: &[TradeItem],
     ja: &'a [TradeItem],
     static_names: &NameMap<'_>,
@@ -85,20 +87,26 @@ pub(super) fn pair_group<'a>(
     let en_base = indices(en, false);
     let ja_base = indices(ja, false);
     pair_uniques(en, ja, &en_unique, &ja_unique, static_names, &mut pairs);
-    let known_bases = bijective_names(en.iter().zip(&pairs).filter_map(|(en, ja_index)| {
+    let confirmed = en.iter().zip(&pairs).filter_map(|(en, ja_index)| {
         let translated = &ja[(*ja_index)?];
         en.is_unique()
             .then_some((en.base.as_str(), translated.base.as_str()))
-    }));
+    });
+    let anchors = poe2::base_anchors(game, group);
+    let known_bases = bijective_names(confirmed.chain(anchors.iter().copied()));
+    let gear = game == GameVersion::Poe2 && matches!(group, "weapon" | "armour" | "accessory");
     pair_bases(
         en,
         ja,
-        &en_base,
-        &ja_base,
+        (&en_base, &ja_base),
         static_names,
         &known_bases,
+        gear,
         &mut pairs,
     );
+    if gear {
+        poe2::pair_gear_uniques(group, en, ja, static_names, &mut pairs);
+    }
     pairs
         .into_iter()
         .map(|index| index.map(|i| &ja[i]))
@@ -174,6 +182,7 @@ fn align_run(
     ja: &[TradeItem],
     left: &[usize],
     right: &[usize],
+    gear: bool,
     pairs: &mut [Option<usize>],
 ) {
     // Shared literals inside a run are additional anchors. A reorder invalidates the run.
@@ -183,6 +192,7 @@ fn align_run(
         && left.iter().zip(right).all(|(&i, &j)| {
             let (en, ja) = (&en[i], &ja[j]);
             en.same_shape(ja)
+                && (!gear || poe2::same_variant(&en.base, &ja.base))
                 && (en.name() == ja.name()
                     || (!right_names.contains(en.name()) && !left_names.contains(ja.name())))
         })
@@ -196,10 +206,10 @@ fn align_run(
 fn pair_bases(
     en: &[TradeItem],
     ja: &[TradeItem],
-    left: &[usize],
-    right: &[usize],
+    (left, right): (&[usize], &[usize]),
     static_names: &NameMap<'_>,
     known_bases: &NameMap<'_>,
+    gear: bool,
     pairs: &mut [Option<usize>],
 ) {
     let en_positions = unique_values(base_keys(en, left));
@@ -278,7 +288,7 @@ fn pair_bases(
         if left.iter().all(|i| !blocked.contains(i))
             && rejected_target.is_none_or(|j| !(start.1..end.1).contains(&j))
         {
-            align_run(en, ja, left, &right[start.1..end.1], pairs);
+            align_run(en, ja, left, &right[start.1..end.1], gear, pairs);
         }
         start = (end.0 + 1, end.1 + 1);
     }

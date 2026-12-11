@@ -8,6 +8,7 @@ use crate::{
 
 mod merge;
 mod pairing;
+mod poe2;
 
 use merge::{merge_currency, merge_entries, merge_item, merge_stat};
 use pairing::{pair_group, static_translations, unique_values};
@@ -122,6 +123,8 @@ impl Catalog {
     /// English entries define the canonical IDs. Stats and static entries join by ID.
     /// Unique items use shared IDs, names, static translations and unambiguous
     /// discriminator groups. Base items also use structurally aligned runs.
+    /// Path of Exile 2 uses known base names to split runs around gaps, then resolves
+    /// additional uniques by their matched base, variant and name.
     /// Unpaired entries retain English names and any existing translations.
     ///
     /// # Errors
@@ -192,7 +195,7 @@ fn import_items(game: GameVersion, en: &Snapshot, ja: &Snapshot) -> (Vec<ItemEnt
             .copied()
             .flatten()
             .map_or(&[][..], |group| &group.entries);
-        let pairs = pair_group(&group.entries, translated, &static_names);
+        let pairs = pair_group(game, &group.id, &group.entries, translated, &static_names);
         for (entry, ja) in group.entries.iter().zip(pairs) {
             unpaired += usize::from(ja.is_none());
             let base = entry.is_unique().then_some(entry.base.as_str());

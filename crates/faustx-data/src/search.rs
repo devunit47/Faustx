@@ -238,9 +238,13 @@ where
             });
             if !name.is_empty() {
                 let root_category = item.category.split('.').next().unwrap_or(item.category);
+                // A PoE2 sync can retain an untranslated row after a unique
+                // becomes legacy. Prefer the bilingual hit in either language.
+                let translated = !item.name.ja.is_empty();
                 priority = Some((
+                    item.game == GameVersion::Poe2 && item.kind == ItemKind::Unique && translated,
                     !item.has_discriminator,
-                    !item.name.ja.is_empty(),
+                    translated,
                     item.category.contains('.'),
                     entry_score,
                 ));
@@ -434,6 +438,34 @@ mod tests {
         let (hits, count) = lookup_both(&catalog, &request);
         assert_eq!(count, 1);
         assert_eq!(hits[0].id, "legacy");
+    }
+
+    #[test]
+    fn poe2_translated_unique_survives_an_untranslated_pre_legacy_row() {
+        let mut old = unique("old", "Irongrasp", "Vagabond Armour");
+        old.game = GameVersion::Poe2;
+        old.category = "armour".into();
+        let mut legacy = old.clone();
+        legacy.id = "legacy".into();
+        legacy.discriminator = Some("legacy".into());
+        legacy.name.ja = "アイアングラスプ".into();
+        let mut catalog = Catalog {
+            items: vec![old, legacy],
+            ..Catalog::default()
+        };
+        let request = LookupRequest {
+            query: "Irongrasp".into(),
+            ..LookupRequest::default()
+        };
+        for _ in 0..2 {
+            let (hits, count) = lookup_both(&catalog, &request);
+            assert_eq!(count, 1);
+            assert_eq!(hits[0].id, "legacy");
+            assert_eq!(hits[0].text.ja, "アイアングラスプ");
+            catalog.items.reverse();
+        }
+        catalog.items[0].name.ja = "アイアングラスプ".into();
+        assert_eq!(lookup_both(&catalog, &request).0[0].id, "old");
     }
 
     #[test]

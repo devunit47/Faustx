@@ -204,10 +204,20 @@ fn joins_both_games_uses_ids_and_preserves_seed_metadata() {
 }
 
 fn join_items(en: &str, ja: &str, en_static: &str, ja_static: &str) -> (Catalog, usize) {
+    join_for_game(GameVersion::Poe1, en, ja, en_static, ja_static)
+}
+
+fn join_for_game(
+    game: GameVersion,
+    en: &str,
+    ja: &str,
+    en_static: &str,
+    ja_static: &str,
+) -> (Catalog, usize) {
     let mut catalog = Catalog::default();
     let report = catalog
         .merge_trade_data(
-            GameVersion::Poe1,
+            game,
             TradeData {
                 items: en,
                 static_data: en_static,
@@ -401,6 +411,180 @@ fn shifted_unique_name_pattern_does_not_pair_despite_matching_counts_and_discs()
     let (catalog, missed) = join_items(en, ja, EMPTY, EMPTY);
     assert_eq!(missed, 3);
     assert!(catalog.items.iter().all(|row| row.name.ja.is_empty()));
+}
+
+#[test]
+fn poe2_localizes_a_missing_base_even_when_group_totals_match() {
+    let en = r#"{"result":[{"id":"weapon","entries":[
+        {"type":"Basket Trap"},{"type":"Clay Trap"},{"type":"Urn Trap"},
+        {"type":"Arced Blade"},{"type":"Flourished Longsword"},{"type":"Saw Blade"},
+        {"type":"Arming Longsword"}]}]}"#;
+    let ja = r#"{"result":[{"id":"weapon","entries":[
+        {"type":"籠のトラップ"},{"type":"粘土のトラップ"},{"type":"壺のトラップ"},
+        {"type":"アークドブレード"},{"type":"ソーブレード"},{"type":"アーミングロングソード"},
+        {"type":"ソーブレード","name":"別のユニーク"}]}]}"#;
+    let (catalog, missed) = join_for_game(GameVersion::Poe2, en, ja, EMPTY, EMPTY);
+    assert_eq!(missed, 1);
+    assert_eq!(
+        catalog
+            .items
+            .iter()
+            .map(|item| item.name.ja.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "籠のトラップ",
+            "粘土のトラップ",
+            "壺のトラップ",
+            "アークドブレード",
+            "",
+            "ソーブレード",
+            "アーミングロングソード"
+        ],
+    );
+    assert_eq!(join_items(en, ja, EMPTY, EMPTY).1, 7);
+}
+
+#[test]
+fn poe2_skips_shifted_variants_and_preserves_an_unresolved_gem() {
+    let en = r#"{"result":[{"id":"armour","entries":[
+        {"type":"Boots"},{"type":"Runeforged Boots"},{"type":"Hunter Hood"}]},
+        {"id":"gem","entries":[{"type":"Heavy Projectiles I"},
+        {"type":"Heavy Projectiles II"},{"type":"Deep Cuts I"},{"type":"Deep Cuts II"}]}]}"#;
+    let ja = r#"{"result":[{"id":"armour","entries":[
+        {"type":"ルーンフォージのブーツ"},{"type":"ブーツ"},{"type":"狩人のフード"}]},
+        {"id":"gem","entries":[{"type":"重量投射物 I"},{"type":"重出血 I"},{"type":"重出血 II"}]}]}"#;
+    let (catalog, missed) = join_for_game(GameVersion::Poe2, en, ja, EMPTY, EMPTY);
+    assert_eq!(missed, 3);
+    assert_eq!(
+        catalog
+            .items
+            .iter()
+            .map(|item| item.name.ja.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "",
+            "",
+            "狩人のフード",
+            "重量投射物 I",
+            "",
+            "重出血 I",
+            "重出血 II"
+        ]
+    );
+}
+
+#[test]
+fn poe2_uses_confirmed_variant_names_on_shared_bases_in_any_order() {
+    let en = r#"{"result":[{"id":"accessory","entries":[
+        {"type":"Utility Belt"},{"type":"Linen Belt"},{"type":"Plate Belt"},
+        {"type":"Linen Belt","name":"Midnight Braid"},{"type":"Linen Belt","name":"Other"},
+        {"type":"Utility Belt","name":"Midnight Braid","disc":"legacy"},
+        {"type":"Plate Belt","name":"A"},{"type":"Plate Belt","name":"B"}]}]}"#;
+    let ja = r#"{"result":[{"id":"accessory","entries":[
+        {"type":"実用的なベルト"},{"type":"リネンのベルト"},{"type":"プレートベルト"},
+        {"type":"プレートベルト","name":"乙"},{"type":"プレートベルト","name":"甲"},
+        {"type":"実用的なベルト","name":"真夜中の組紐","disc":"legacy"},
+        {"type":"リネンのベルト","name":"その他"},{"type":"リネンのベルト","name":"真夜中の組紐"}]}]}"#;
+    let (catalog, missed) = join_for_game(GameVersion::Poe2, en, ja, EMPTY, EMPTY);
+    assert_eq!(missed, 2);
+    assert_eq!(catalog.items[3].name.ja, "真夜中の組紐");
+    assert_eq!(
+        catalog.items[3].base_type.as_ref().unwrap().ja,
+        "リネンのベルト"
+    );
+    assert_eq!(catalog.items[4].name.ja, "その他");
+    assert_eq!(catalog.items[5].name.ja, "真夜中の組紐");
+    assert!(
+        catalog.items[6..]
+            .iter()
+            .all(|item| item.name.ja.is_empty())
+    );
+}
+
+#[test]
+fn poe2_rejects_conflicting_unique_names_and_unmatched_ids() {
+    let en = r#"{"result":[{"id":"weapon","entries":[
+        {"type":"Glass Shank"},{"type":"Bow"},{"type":"Staff"},
+        {"type":"Glass Shank","name":"Same"},{"type":"Bow","name":"Same"},
+        {"type":"Staff","name":"Special","id":"one"}]}]}"#;
+    let ja = r#"{"result":[{"id":"weapon","entries":[
+        {"type":"ガラスの短剣"},{"type":"弓"},{"type":"杖"},
+        {"type":"弓","name":"乙"},{"type":"ガラスの短剣","name":"甲"},
+        {"type":"杖","name":"特別","id":"two"}]}]}"#;
+    let (catalog, missed) = join_for_game(GameVersion::Poe2, en, ja, EMPTY, EMPTY);
+    assert_eq!(missed, 3);
+    assert!(
+        catalog.items[3..]
+            .iter()
+            .all(|item| item.name.ja.is_empty())
+    );
+}
+
+#[test]
+fn poe2_pairs_verified_uniques_without_guessing_ambiguous_bases() {
+    let en = r#"{"result":[{"id":"accessory","entries":[
+        {"type":"Plate Belt","name":"Goregirdle"},{"type":"Plate Belt","name":"Molten Tenet"}]},
+        {"id":"armour","entries":[
+        {"type":"Vagabond Armour"},{"type":"Wanderer Armour"},{"type":"Studded Boots"},
+        {"type":"Rusted Greathelm","name":"Horns of Brynden"},
+        {"type":"Runemastered Rusted Greathelm","name":"Horns of Brynden"},
+        {"type":"Rusted Greathelm","name":"Wings of Caelyn"},
+        {"type":"Runemastered Rusted Greathelm","name":"Wings of Caelyn"},
+        {"type":"Vagabond Armour","name":"Irongrasp","disc":"legacy"},
+        {"type":"Runemastered Vagabond Armour","name":"Irongrasp","disc":"legacy"},
+        {"type":"Studded Boots","name":"Thunderstep"}]}]}"#;
+    let ja = r#"{"result":[{"id":"accessory","entries":[
+        {"type":"プレートベルト","name":"モルテンテネット"},{"type":"プレートベルト","name":"ゴアガードル"}]},
+        {"id":"armour","entries":[
+        {"type":"放浪者の鎧"},{"type":"スタッドブーツ"},{"type":"鋲付きのブーツ"},
+        {"type":"スタッドブーツ","name":"サンダーステップ"},
+        {"type":"ルーンマスターの放浪者の鎧","name":"アイアングラスプ","disc":"legacy"},
+        {"type":"放浪者の鎧","name":"アイアングラスプ","disc":"legacy"},
+        {"type":"錆びたグレートヘルム","name":"ケイリンの翼"},
+        {"type":"ルーンマスターの錆びたグレートヘルム","name":"ケイリンの翼"},
+        {"type":"ルーンマスターの錆びたグレートヘルム","name":"ブリンデンの角笛"},
+        {"type":"錆びたグレートヘルム","name":"ブリンデンの角笛"}]}]}"#;
+    let (catalog, missed) = join_for_game(GameVersion::Poe2, en, ja, EMPTY, EMPTY);
+    assert_eq!(missed, 7);
+    for (index, name, base) in [
+        (1, "モルテンテネット", "プレートベルト"),
+        (5, "ブリンデンの角笛", "錆びたグレートヘルム"),
+        (
+            6,
+            "ブリンデンの角笛",
+            "ルーンマスターの錆びたグレートヘルム",
+        ),
+        (9, "アイアングラスプ", "放浪者の鎧"),
+        (11, "サンダーステップ", "スタッドブーツ"),
+    ] {
+        let item = &catalog.items[index];
+        assert_eq!(item.name.ja, name);
+        assert_eq!(item.base_type.as_ref().unwrap().ja, base);
+    }
+    assert!(
+        catalog.items[2..5]
+            .iter()
+            .all(|item| item.name.ja.is_empty())
+    );
+    assert_eq!(join_items(en, ja, EMPTY, EMPTY).1, 12);
+}
+
+#[test]
+fn poe2_verified_uniques_require_exact_unambiguous_trade_rows() {
+    let en = r#"{"result":[{"id":"armour","entries":[
+        {"type":"Studded Boots","name":"Thunderstep"},
+        {"type":"Vagabond Armour","name":"Irongrasp","disc":"legacy"},
+        {"type":"Rusted Greathelm","name":"Horns of Brynden"},
+        {"type":"Runemastered Rusted Greathelm","name":"Horns of Brynden"}]}]}"#;
+    let ja = r#"{"result":[{"id":"armour","entries":[
+        {"type":"鋲付きのブーツ","name":"サンダーステップ"},
+        {"type":"放浪者の鎧","name":"アイアングラスプ"},
+        {"type":"錆びたグレートヘルム","name":"ブリンデンの角笛"},
+        {"type":"錆びたグレートヘルム","name":"ブリンデンの角笛"},
+        {"id":"different","type":"ルーンマスターの錆びたグレートヘルム","name":"ブリンデンの角笛"}]}]}"#;
+    let (catalog, missed) = join_for_game(GameVersion::Poe2, en, ja, EMPTY, EMPTY);
+    assert_eq!(missed, 4);
+    assert!(catalog.items.iter().all(|item| item.name.ja.is_empty()));
 }
 
 #[test]
