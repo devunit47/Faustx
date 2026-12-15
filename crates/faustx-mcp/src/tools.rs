@@ -213,7 +213,12 @@ impl McpServer {
                     .core
                     .parse_clipboard_item(&request)
                     .map_err(ToolError::execution)?;
-                AppraisalConditions::from(args.options).build_query(&item)
+                let mut options = args.options;
+                if item.game == GameVersion::Poe2 && options.identified != Some(true) {
+                    options.unidentified_tier =
+                        options.unidentified_tier.or(item.unidentified_tier);
+                }
+                AppraisalConditions::from(options).build_query(&item)
             }
             (None, Some(hit)) => {
                 let mut query = self
@@ -554,6 +559,7 @@ pub(super) fn definitions() -> Vec<Value> {
                     "min_margin":{"type":"number","minimum":0,"maximum":1},
                     "selected_stat_ids":{"type":"array","items":string},
                     "identified":boolean,
+                    "unidentified_tier":{"type":"integer","minimum":1},
                     "selected_unique_identity":string,
                     "excluded_stats":{"type":"array","items":string}
                 }}}),

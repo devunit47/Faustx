@@ -238,9 +238,7 @@ fn item_from_query(query: &TradeQuery, title: &str, catalog: &dyn CatalogView) -
             .map(|entry| entry.category.to_owned())
             .filter(|category| !category.is_empty())
     });
-    let unidentified_tier = query
-        .unidentified_tier
-        .filter(|&tier| query.game == GameVersion::Poe1 && tier > 0);
+    let unidentified_tier = query.unidentified_tier.filter(|&tier| tier > 0);
     let corrupted = query.game == GameVersion::Poe1
         && query.corrupted == CorruptedFilter::Yes
         && query.twice_corrupted.is_some();

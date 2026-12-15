@@ -298,9 +298,7 @@ impl ItemSelection {
                         && !item.flags.unidentified
                 }),
                 min_gem_level: item.gem_level(),
-                unidentified_tier: item
-                    .unidentified_tier
-                    .filter(|&tier| item.game == GameVersion::Poe1 && tier > 0),
+                unidentified_tier: item.unidentified_tier.filter(|&tier| tier > 0),
                 min_quality: item
                     .quality
                     .filter(|&quality| item.rarity == ItemRarity::Gem && quality > 0),

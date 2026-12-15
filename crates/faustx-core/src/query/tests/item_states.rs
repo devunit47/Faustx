@@ -182,7 +182,7 @@ fn invalid_unidentified_tiers_keep_the_state_without_creating_a_filter() {
         assert_eq!(item.unidentified_tier, None);
         assert_eq!(item.modifiers, [] as [crate::model::ParsedModifier; 0]);
     }
-    for (game, tier) in [(GameVersion::Poe1, 0), (GameVersion::Poe2, 3)] {
+    for (game, tier) in [(GameVersion::Poe1, 0), (GameVersion::Poe2, 0)] {
         let mut query = TradeQuery::empty(game);
         query.unidentified_tier = Some(tier);
         let payload = query.to_official_payload(&catalog);

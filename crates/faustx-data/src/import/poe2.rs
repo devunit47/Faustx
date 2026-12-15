@@ -22,6 +22,14 @@ pub(super) fn base_anchors(
             ("Saw Blade", "ソーブレード"),
         ],
         "armour" => &[
+            ("Splintered Tower Shield", "割れたタワーシールド"),
+            ("Hardwood Targe", "堅木のタージ"),
+            ("Blazon Crest Shield", "家紋のクレストシールド"),
+            ("Deified Crest Shield", "神聖なクレストシールド"),
+            (
+                "Runeforged Stoic Crest Shield",
+                "ルーンフォージの不動のクレストシールド",
+            ),
             ("Runemastered Rogue Armour", "ルーンマスターの盗賊の鎧"),
             ("Runeforged Vagabond Armour", "ルーンフォージの放浪者の鎧"),
             (

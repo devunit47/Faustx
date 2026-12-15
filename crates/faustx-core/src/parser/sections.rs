@@ -359,7 +359,9 @@ fn record_flag(line: &str, item: &mut ParsedItem) -> bool {
             .trim_start()
             .strip_prefix("tier")
             .or_else(|| tier.trim_start().strip_prefix("ティア"))
-        && (digits.starts_with(':') || digits.starts_with(' '))
+        && (digits.starts_with(':')
+            || digits.starts_with(' ')
+            || digits.starts_with(|c: char| c.is_ascii_digit()))
     {
         flags.unidentified = true;
         let digits = digits.trim_start().trim_start_matches(':').trim();

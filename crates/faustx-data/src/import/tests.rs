@@ -445,6 +445,31 @@ fn poe2_localizes_a_missing_base_even_when_group_totals_match() {
 }
 
 #[test]
+fn poe2_pairs_shields_after_a_gap_and_resolves_aegis_by_base() {
+    let en = r#"{"result":[{"id":"armour","entries":[
+        {"type":"Missing Buckler"},{"type":"Splintered Tower Shield"},
+        {"type":"Ancestor Tower Shield"},{"type":"Hardwood Targe"},
+        {"type":"Blazon Crest Shield"},{"type":"Deified Crest Shield"},
+        {"type":"Deified Crest Shield","name":"Aegis Aurora"},
+        {"type":"Hardwood Targe","name":"Test Unique"}]}]}"#;
+    let ja = r#"{"result":[{"id":"armour","entries":[
+        {"type":"割れたタワーシールド"},{"type":"祖先のタワーシールド"},
+        {"type":"堅木のタージ"},{"type":"家紋のクレストシールド"},
+        {"type":"神聖なクレストシールド"},{"type":"堅木のタージ","name":"テスト"},
+        {"type":"神聖なクレストシールド","name":"イージス・オーロラ"}]}]}"#;
+    let (catalog, missed) = join_for_game(GameVersion::Poe2, en, ja, EMPTY, EMPTY);
+    assert_eq!(missed, 1);
+    assert_eq!(catalog.items[0].name.ja, "");
+    assert_eq!(catalog.items[2].name.ja, "祖先のタワーシールド");
+    assert_eq!(catalog.items[3].name.ja, "堅木のタージ");
+    assert_eq!(catalog.items[6].name.ja, "イージス・オーロラ");
+    assert_eq!(
+        catalog.items[6].base_type.as_ref().unwrap().ja,
+        "神聖なクレストシールド"
+    );
+}
+
+#[test]
 fn poe2_skips_shifted_variants_and_preserves_an_unresolved_gem() {
     let en = r#"{"result":[{"id":"armour","entries":[
         {"type":"Boots"},{"type":"Runeforged Boots"},{"type":"Hunter Hood"}]},

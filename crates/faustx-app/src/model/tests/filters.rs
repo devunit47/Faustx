@@ -245,11 +245,30 @@ fn unidentified_tier_is_enabled_and_editable_for_poe1_items() {
     assert!(misc.get("unidentified_tier").is_none());
     restored.set_minimum_enabled(filter, true);
     assert_eq!(restored.query().unidentified_tier, Some(4));
+}
 
-    let poe2 = parse_item_text(text, &catalog, Some(GameVersion::Poe2)).unwrap();
-    let selection = ItemSelection::new(poe2, Some(&catalog));
-    assert_eq!(selection.minimum_text(filter), None);
-    assert_eq!(selection.query().unidentified_tier, None);
+#[test]
+fn poe2_unidentified_tier_can_be_edited_restored_and_disabled() {
+    let catalog = Catalog::default();
+    let filter = MinimumFilter::UnidentifiedTier;
+    let text = "アイテムクラス: 弓\nレアリティ: マジック\nウォーボウ\n--------\n未鑑定 (ティア2)";
+    let item = parse_item_text(text, &catalog, Some(GameVersion::Poe2)).unwrap();
+    assert!(item.flags.unidentified);
+    assert_eq!(item.modifiers.len(), 0);
+    let mut selection = ItemSelection::new(item, Some(&catalog));
+    assert_eq!(selection.minimum_text(filter), Some("2"));
+    assert_eq!(selection.query().unidentified_tier, Some(2));
+    assert!(selection.edit_minimum(filter, "3"));
+    let mut restored = ItemSelection::from_snapshot(selection.snapshot(), Some(&catalog));
+    let payload = restored.query().to_official_payload(&catalog);
+    let misc = &payload["query"]["filters"]["misc_filters"]["filters"];
+    assert_eq!(misc["identified"]["option"], "false");
+    assert_eq!(
+        misc["unidentified_tier"],
+        serde_json::json!({"min":3,"max":3})
+    );
+    restored.set_minimum_enabled(filter, false);
+    assert_eq!(restored.query().unidentified_tier, None);
 }
 
 #[test]

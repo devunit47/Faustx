@@ -517,9 +517,7 @@ impl AppraisalMinimum {
                     .stored_experience
                     .map(|xp| (xp / EXPERIENCE_PER_MILLION).to_string());
             }
-            (Self::UnidentifiedTier, GameVersion::Poe1) => {
-                item.unidentified_tier.filter(|&tier| tier > 0)
-            }
+            (Self::UnidentifiedTier, _) => item.unidentified_tier.filter(|&tier| tier > 0),
             (Self::EmptyPrefixes | Self::EmptySuffixes, _)
                 if matches!(item.rarity, ItemRarity::Magic | ItemRarity::Rare) =>
             {

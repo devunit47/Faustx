@@ -234,6 +234,20 @@ fn supports_weapon_and_offhand_clipboard_classes() {
             GameVersion::Poe2,
         ),
         ("Spears", "槍", "weapon.spear", GameVersion::Poe2),
+        ("Traps", "トラップ", "weapon.trap", GameVersion::Poe2),
+        (
+            "Crest Shields",
+            "クレストシールド",
+            "armour.shield",
+            GameVersion::Poe2,
+        ),
+        (
+            "Tower Shields",
+            "タワーシールド",
+            "armour.shield",
+            GameVersion::Poe2,
+        ),
+        ("Targes", "タージ", "armour.shield", GameVersion::Poe2),
         ("Flails", "フレイル", "weapon", GameVersion::Poe2),
         ("Shields", "盾", "armour.shield", GameVersion::Poe1),
         (

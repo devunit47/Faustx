@@ -211,6 +211,14 @@ impl TradeQuery {
         } else {
             self.apply_poe2_item_states(query);
         }
+        if let Some(tier) = self
+            .unidentified_tier
+            .filter(|&tier| tier > 0 && self.identified != Some(true))
+        {
+            let misc = &mut query["filters"]["misc_filters"]["filters"];
+            misc["identified"] = json!({ "option": "false" });
+            misc["unidentified_tier"] = json!({ "min": tier, "max": tier });
+        }
         if let Some(identified) = self.identified {
             query["filters"]["misc_filters"]["filters"]["identified"] =
                 json!({ "option": if identified { "true" } else { "false" } });
@@ -269,14 +277,6 @@ impl TradeQuery {
         if let Some(min) = self.min_stored_experience {
             query["filters"]["misc_filters"]["filters"]["stored_experience"] =
                 json!({ "min": min });
-        }
-        if let Some(tier) = self
-            .unidentified_tier
-            .filter(|&tier| tier > 0 && self.identified != Some(true))
-        {
-            let misc = &mut query["filters"]["misc_filters"]["filters"];
-            misc["identified"] = json!({ "option": "false" });
-            misc["unidentified_tier"] = json!({ "min": tier, "max": tier });
         }
         if self.corrupted == CorruptedFilter::Yes
             && let Some(twice) = self.twice_corrupted

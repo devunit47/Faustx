@@ -442,6 +442,46 @@ fn looks_up_both_languages_and_parses_both_games() {
 }
 
 #[test]
+fn poe2_clipboard_queries_keep_tier_and_equipment_scope() {
+    let dir = TestDirectory::new().unwrap();
+    let mut server = McpServer::with_transport(&dir.0, Arc::new(Official::default())).unwrap();
+    for text in [
+        "アイテムクラス: 弓\nレアリティ: マジック\nウォーボウ\n--------\n未鑑定 (ティア2)",
+        "Item Class: Bows\nRarity: Magic\nWarbow\n--------\nUnidentified (Tier: 2)",
+    ] {
+        let built = call(
+            &mut server,
+            "build_trade_query",
+            json!({"text":text,"game_hint":"poe2","league":"Standard"}),
+        );
+        let misc = &built["payload"]["query"]["filters"]["misc_filters"]["filters"];
+        assert_eq!(misc["identified"]["option"], "false");
+        assert_eq!(misc["unidentified_tier"], json!({"min":2,"max":2}));
+    }
+    for (class, base, category) in [
+        ("トラップ", "籠のトラップ", "weapon.trap"),
+        (
+            "クレストシールド",
+            "神聖なクレストシールド",
+            "armour.shield",
+        ),
+    ] {
+        let text = format!("アイテムクラス: {class}\nレアリティ: レア\n試験\n{base}");
+        let built = call(
+            &mut server,
+            "build_trade_query",
+            json!({"text":text,"league":"Standard","options":{"match_base_type":false}}),
+        );
+        let query = &built["payload"]["query"];
+        assert!(query.get("type").is_none());
+        assert_eq!(
+            query["filters"]["type_filters"]["filters"]["category"]["option"],
+            category
+        );
+    }
+}
+
+#[test]
 fn builds_official_queries_from_text_and_dictionary_hit() {
     let dir = TestDirectory::new().unwrap();
     let transport = Arc::new(Official::default());

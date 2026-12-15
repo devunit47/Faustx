@@ -135,6 +135,7 @@ const TRADE_CATEGORIES: &[(&str, &str, &str)] = &[
     ("weapon.spear", "槍", "spears"),
     ("weapon.staff", "スタッフ", "staves"),
     ("weapon.talisman", "タリスマン", "talismans"),
+    ("weapon.trap", "トラップ", "traps"),
     ("weapon.twoaxe", "両手斧", "two-handed axes"),
     ("weapon.twomace", "両手メイス", "two-handed maces"),
     (

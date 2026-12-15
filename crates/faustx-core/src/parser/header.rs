@@ -229,6 +229,9 @@ fn contains_base(text: &str, base: &str, locale: Locale) -> bool {
 pub(super) fn category_for_class(game: GameVersion, class: &str) -> Option<&'static str> {
     let class = normalize(class);
     if game == GameVersion::Poe2 {
+        if let Some(category) = poe2_equipment_class(&class) {
+            return Some(category);
+        }
         if let Some(category) = poe2_trial_class(&class) {
             return Some(category);
         }
@@ -338,6 +341,22 @@ pub(super) fn category_for_item(
     category
 }
 
+fn poe2_equipment_class(class: &str) -> Option<&'static str> {
+    match class {
+        "traps" | "trap" | "トラップ" => Some("weapon.trap"),
+        "tower shields"
+        | "tower shield"
+        | "タワーシールド"
+        | "targes"
+        | "targe"
+        | "タージ"
+        | "crest shields"
+        | "crest shield"
+        | "クレストシールド" => Some("armour.shield"),
+        _ => None,
+    }
+}
+
 fn poe2_class(class: &str) -> bool {
     let class = normalize(class);
     matches!(
@@ -373,5 +392,6 @@ fn poe2_class(class: &str) -> bool {
             | "スピリットジェム"
             | "uncut spirit gems"
             | "未加工のスピリットジェム"
-    ) || poe2_trial_class(&class).is_some()
+    ) || poe2_equipment_class(&class).is_some()
+        || poe2_trial_class(&class).is_some()
 }
