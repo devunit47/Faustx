@@ -166,7 +166,7 @@ pub(crate) fn collect_stats(
             && has_overrides
             && let Some(bounds) = bounds
         {
-            let bounds = if modifier.mage_legacy_id().is_some() {
+            let bounds = if modifier.mage_legacy_id().is_some() || modifier.presence_only() {
                 RangeFilter::default()
             } else {
                 bounds

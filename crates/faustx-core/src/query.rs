@@ -118,8 +118,10 @@ pub(crate) fn build_item_query(
     stats: Vec<StatFilter>,
 ) -> TradeQuery {
     let exact = options.match_base_type || item.category.is_none();
-    let english = exact
-        && item.source_locale == Locale::En
+    // Unpaired Japanese uniques can be searched on the Japanese Trade host.
+    // Keep both selectors in the same language rather than guessing a translation.
+    let raw_selectors = exact
+        && (item.source_locale == Locale::En || item.rarity == ItemRarity::Unique)
         && item.item_identity.is_none()
         && item.map_blight.is_none();
     let viscera = item.is_viscera();
@@ -143,7 +145,19 @@ pub(crate) fn build_item_query(
         .filter(|base| !base.is_empty())
         .or(special_base)
         .or_else(|| {
-            ((english || (exact && viscera && item.item_identity.is_none()))
+            // A disambiguated base may be known before the first dictionary sync.
+            item.localized_name
+                .as_ref()
+                .filter(|name| {
+                    exact
+                        && item.item_identity.is_none()
+                        && item.rarity != ItemRarity::Unique
+                        && !name.en.is_empty()
+                })
+                .map(|name| name.en.as_str())
+        })
+        .or_else(|| {
+            ((raw_selectors || (exact && viscera && item.item_identity.is_none()))
                 && !item.base_type.is_empty()
                 && item.rarity != ItemRarity::Magic)
                 .then_some(item.base_type.as_str())
@@ -193,7 +207,7 @@ pub(crate) fn build_item_query(
         stats,
         excluded_stats: options.excluded_stats.clone(),
         base_type,
-        name: (english && item.rarity == ItemRarity::Unique && !unidentified_base)
+        name: (raw_selectors && item.rarity == ItemRarity::Unique && !unidentified_base)
             .then(|| item.name.clone()),
     }
 }

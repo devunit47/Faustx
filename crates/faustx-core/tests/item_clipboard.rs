@@ -981,3 +981,123 @@ You cannot use this item. Its requirements are not met.
         );
     }
 }
+
+#[test]
+fn poe2_dps_includes_labelled_ranges_and_separate_element_lines_once() {
+    for damage in [
+        "Elemental Damage: 46-74 (cold), 6-190 (lightning)",
+        "元素ダメージ: 46-74 (cold)、6-190 (lightning) (augmented)",
+        "冷気ダメージ: 46-74 (cold)\n雷ダメージ: 6-190 (lightning)",
+        "Cold Damage: 46-74 (cold)\nFire Damage: 6-190 (fire)",
+        "Elemental Damage: 46-74, 6-190\nCold Damage: 46-74 (cold)",
+    ] {
+        let text = format!(
+            "Item Class: One Hand Maces\nRarity: Rare\nBeast Smasher\nFortified Hammer\n--------\nPhysical Damage: 86-119 (augmented)\n{damage}\nAttacks per Second: 1.30"
+        );
+        let metrics = parse_item_text(&text, &Catalog::default(), Some(GameVersion::Poe2))
+            .unwrap()
+            .metrics
+            .unwrap();
+        check_number(metrics.elemental_dps, 205.4);
+        check_number(metrics.total_dps, 338.65);
+        check_number(metrics.total_dps_at_q20, 365.3);
+    }
+    let text = "アイテムクラス: 短剣\nレアリティ: レア\n狂喜の切断\n呪詛の刃\n--------\n物理ダメージ: 140-257 (augmented)\n冷気ダメージ: 6-14 (cold)\n混沌ダメージ: 1-3 (chaos)\n秒間アタック回数: 1.80";
+    let metrics = parse_item_text(text, &Catalog::default(), Some(GameVersion::Poe2))
+        .unwrap()
+        .metrics
+        .unwrap();
+    check_number(metrics.total_dps, 378.9);
+}
+
+#[test]
+fn exceptional_prefix_is_removed_only_from_poe2_equipment_bases() {
+    let catalog = Catalog::default();
+    for (game, class, rarity, name, expected) in [
+        (
+            GameVersion::Poe2,
+            "Crest Shields",
+            "Normal",
+            "Exceptional Sekheman Crest Shield",
+            "Sekheman Crest Shield",
+        ),
+        (
+            GameVersion::Poe2,
+            "Bows",
+            "Rare",
+            "Storm\nExceptional War Bow",
+            "War Bow",
+        ),
+        (
+            GameVersion::Poe1,
+            "Bows",
+            "Normal",
+            "Exceptional War Bow",
+            "Exceptional War Bow",
+        ),
+        (
+            GameVersion::Poe2,
+            "Stackable Currency",
+            "Currency",
+            "Exceptional Eldritch Ember",
+            "Exceptional Eldritch Ember",
+        ),
+    ] {
+        let text = format!(
+            "Item Class: {class}\nRarity: {rarity}\n{name}\n--------\nQuality: +21% (augmented)"
+        );
+        let item = parse_item_text(&text, &catalog, Some(game)).unwrap();
+        assert_eq!(item.base_type, expected);
+        assert_eq!(item.quality, Some(21));
+        assert_eq!(
+            build_trade_query(&item, &QueryOptions::default())
+                .base_type
+                .as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn japanese_longsword_needs_one_unambiguous_base_trait() {
+    use faustx_data::{ItemEntry, ItemKind};
+    let game = GameVersion::Poe2;
+    let mut catalog = Catalog::default();
+    for (ja, en) in [
+        ("", "Flourished Longsword"),
+        ("装飾のロングソード", "Ornate Longsword"),
+    ] {
+        catalog.items.push(ItemEntry {
+            game,
+            id: en.into(),
+            kind: ItemKind::BaseType,
+            category: "weapon".into(),
+            name: LocalizedText::new(ja, en),
+            base_type: None,
+            aliases: vec![],
+            discriminator: None,
+            trade_type: None,
+        });
+    }
+    for (line, expected) in [
+        ("スキルを付与: パリィ", Some("Flourished Longsword")),
+        (
+            "{ 暗黙モッド }\nジュエルで着飾った",
+            Some("Ornate Longsword"),
+        ),
+        ("スキルを付与: パリィ\nジュエルで着飾った", None),
+        ("", None),
+    ] {
+        let text = format!(
+            "アイテムクラス: 両手剣\nレアリティ: ノーマル\n装飾のロングソード\n--------\n{line}"
+        );
+        for data in [&catalog, &Catalog::default()] {
+            let item = parse_item_text(&text, data, Some(game)).unwrap();
+            let query = build_trade_query(&item, &QueryOptions::default());
+            assert_eq!(
+                query.to_official_payload(data)["query"]["type"].as_str(),
+                expected
+            );
+        }
+    }
+}

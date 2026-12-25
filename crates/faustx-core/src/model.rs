@@ -176,6 +176,15 @@ impl ParsedModifier {
         if self.mage_legacy_id().is_some() {
             return AutoBoundMode::ExactMin;
         }
+        // Losing less life is preferable. API bounds are reversed after applying the margin.
+        if self.negated
+            && self
+                .stat_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with(".stat_3695891184"))
+        {
+            return AutoBoundMode::MaxWithMargin;
+        }
         if !self.negated
             && let Some((first, rest)) = self.matched_stat_ids().split_first()
         {
@@ -205,9 +214,34 @@ impl ParsedModifier {
         ids
     }
 
+    // Some detailed clipboard rolls have no numeric field in either Trade template.
+    pub(crate) fn presence_only(&self) -> bool {
+        self.stat_id
+            .as_deref()
+            .and_then(|id| id.split_once(".stat_"))
+            .is_some_and(|(_, hash)| {
+                matches!(
+                    hash,
+                    "435806025"
+                        | "2530234429"
+                        | "120737942"
+                        | "2734787892"
+                        | "4104094246"
+                        | "3762913035"
+                )
+            })
+            && self
+                .matched_template
+                .as_ref()
+                .is_some_and(|t| !t.ja.contains('#') && !t.en.contains('#'))
+    }
+
     /// Scalar effective roll for trade filters, including multi-value modifiers.
     #[must_use]
     pub fn trade_value(&self) -> Option<f64> {
+        if self.presence_only() {
+            return None;
+        }
         if self.mage_legacy_id().is_some() {
             return Some(1.);
         }

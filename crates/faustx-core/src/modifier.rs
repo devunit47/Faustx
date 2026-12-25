@@ -5,6 +5,8 @@ use faustx_data::{CatalogView, StatRef, normalize};
 use crate::model::{AffixKind, GameVersion, Locale, ParsedItem, ParsedModifier, StatKind};
 use crate::parser::ClipboardLine;
 
+mod poe2;
+
 #[derive(Clone, Debug, Default)]
 struct Annotation {
     kind: StatKind,
@@ -50,7 +52,8 @@ struct PreparedStat<'a> {
 
 impl<'a> ModifierMatcher<'a> {
     pub(super) fn new(item: &ParsedItem, catalog: &'a dyn CatalogView) -> Self {
-        let mut max_lines = 1;
+        // A PoE 2 dagger implicit spans two lines even when Trade abbreviates it.
+        let mut max_lines = if item.game == GameVersion::Poe2 { 2 } else { 1 };
         let stats = catalog
             .stats()
             .filter(|entry| entry.game == item.game && entry.kind != StatKind::Pseudo)
@@ -253,7 +256,20 @@ fn resolve_group<'a>(
         .iter()
         .map(|text| vec![without_locality_marker(text)])
         .collect::<Vec<_>>();
-    resolve(&direct, item, matcher, kind, marked, MatchMode::Direct)
+    // A roll of 1(1-3) also matches Trade's literal 1. Keep the roll metadata
+    // without changing the ID chosen by the dictionary.
+    if let Some(mut result) = resolve(&direct, item, matcher, kind, marked, MatchMode::Direct) {
+        if result.numbers.is_empty()
+            && candidates[0].contains('(')
+            && let Some(copy) = poe2::resolve_copy(candidates, item, matcher, kind)
+            && result.ids == copy.ids
+            && result.lines == copy.lines
+        {
+            result.numbers = copy.numbers;
+        }
+        return Some(result);
+    }
+    poe2::resolve_copy(candidates, item, matcher, kind)
         .or_else(|| {
             let flipped: Vec<_> = candidates
                 .iter()

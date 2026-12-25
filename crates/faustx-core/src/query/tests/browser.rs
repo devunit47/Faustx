@@ -242,3 +242,38 @@ fn uncatalogued_english_unique_keeps_both_selectors_and_localizes_them_together(
         ),
     );
 }
+
+#[test]
+fn uncatalogued_japanese_unique_uses_the_japanese_trade_host_for_both_selectors() {
+    let catalog = Catalog::default();
+    for game in [GameVersion::Poe1, GameVersion::Poe2] {
+        let text = "アイテムクラス: 指輪\nレアリティ: ユニーク\nアンドヴァリアス\n金の指輪";
+        let item = crate::parse_item_text(text, &catalog, Some(game)).unwrap();
+        let query = build_trade_query(&item, &QueryOptions::default());
+        let payload = query.to_official_payload(&catalog);
+        assert_eq!(payload["query"]["name"], "アンドヴァリアス");
+        assert_eq!(payload["query"]["type"], "金の指輪");
+        assert_eq!(query.official_payload_locale(), Locale::Ja);
+        assert_eq!(
+            query.official_browser_url(&catalog, Locale::En, "Standard", None),
+            official_trade_query_url(game, Locale::Ja, "Standard", &payload),
+        );
+        let broad = build_trade_query(
+            &item,
+            &QueryOptions {
+                match_base_type: false,
+                ..QueryOptions::default()
+            },
+        );
+        assert!(broad.name.is_none() && broad.base_type.is_none());
+        let unknown = crate::parse_item_text(
+            "アイテムクラス: 指輪\nレアリティ: ユニーク\n金の指輪\n--------\n未鑑定",
+            &catalog,
+            Some(game),
+        )
+        .unwrap();
+        let query = build_trade_query(&unknown, &QueryOptions::default());
+        assert!(query.name.is_none());
+        assert_eq!(query.base_type.as_deref(), Some("金の指輪"));
+    }
+}

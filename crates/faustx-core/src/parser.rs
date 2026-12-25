@@ -109,6 +109,7 @@ pub fn parse_item_text(
         .or_else(|| infer_game(catalog, locale, rarity, name, base_type))
         .ok_or(ParseError::AmbiguousGame)?;
     let class_category = category_for_item(game, item_class, base_type, name);
+    let base_type = header::equipment_base(game, rarity, class_category, base_type);
     let map_blight = (game == GameVersion::Poe1 && poe1_map_class && special_name.is_none())
         .then(|| maps::blight_state(name, base_type, sections.clone().flatten()))
         .flatten();
@@ -163,11 +164,11 @@ pub fn parse_item_text(
         viscera_grade,
         raw_text: text.to_owned(),
     };
-    if rarity == ItemRarity::Magic
-        && let Some(entry) = entry
-    {
-        entry.name.get(locale).clone_into(&mut item.base_type);
-    }
+    header::resolve_base_name(
+        &mut item,
+        catalog,
+        sections.clone().flatten().map(|line| line.clean),
+    );
     let affix_count = parse_item_sections(sections, &mut item, catalog);
     if let Some(area) = area {
         item.properties.insert("map_area".into(), area);

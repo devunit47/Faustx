@@ -212,6 +212,77 @@ pub(super) fn find_item<'a>(
         .map(|(_, entry)| entry)
 }
 
+pub(super) fn equipment_base<'a>(
+    game: GameVersion,
+    rarity: ItemRarity,
+    category: Option<&str>,
+    base: &'a str,
+) -> &'a str {
+    if game == GameVersion::Poe2
+        && matches!(
+            rarity,
+            ItemRarity::Normal | ItemRarity::Rare | ItemRarity::Magic
+        )
+        && matches!(
+            category.and_then(|c| c.split('.').next()),
+            Some("weapon" | "armour")
+        )
+    {
+        base.strip_prefix("Exceptional ").unwrap_or(base)
+    } else {
+        base
+    }
+}
+
+const SHARED_LONGSWORD: &str = "装飾のロングソード";
+
+pub(super) fn resolve_base_name<'a>(
+    item: &mut crate::model::ParsedItem,
+    catalog: &dyn CatalogView,
+    lines: impl Iterator<Item = &'a str>,
+) {
+    if item.game == GameVersion::Poe2
+        && item.rarity != ItemRarity::Unique
+        && (item.base_type == SHARED_LONGSWORD
+            || (item.rarity == ItemRarity::Magic && item.base_type.contains(SHARED_LONGSWORD)))
+    {
+        let base = longsword_base(lines);
+        item.item_identity = base.and_then(|en| {
+            catalog
+                .items()
+                .find(|entry| {
+                    entry.game == item.game
+                        && entry.kind == ItemKind::BaseType
+                        && entry.name.en == en
+                })
+                .map(|entry| entry.id.to_owned())
+        });
+        item.localized_name = base.map(|en| faustx_data::LocalizedText::new(SHARED_LONGSWORD, en));
+        SHARED_LONGSWORD.clone_into(&mut item.base_type);
+    } else if item.rarity == ItemRarity::Magic
+        && let Some(name) = &item.localized_name
+    {
+        name.get(item.source_locale).clone_into(&mut item.base_type);
+    }
+}
+
+// Both bases have one Japanese Trade label. Never use dictionary order to
+// decide between them, even when only one has a translated entry.
+fn longsword_base<'a>(lines: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    let mut parry = false;
+    let mut bejewelled = false;
+    for line in lines {
+        let line = line.strip_suffix(" (implicit)").unwrap_or(line);
+        parry |= field(line) == Some(("スキルを付与", "パリィ"));
+        bejewelled |= line == "ジュエルで着飾った";
+    }
+    match (parry, bejewelled) {
+        (true, false) => Some("Flourished Longsword"),
+        (false, true) => Some("Ornate Longsword"),
+        _ => None,
+    }
+}
+
 fn contains_base(text: &str, base: &str, locale: Locale) -> bool {
     text.match_indices(base).any(|(start, matched)| {
         locale == Locale::Ja

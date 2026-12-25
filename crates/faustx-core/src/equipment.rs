@@ -54,7 +54,13 @@ impl EquipmentMetrics {
             finite(average_damage(strip_annotation(&value))? * aps?)
         };
         let physical_dps = dps("physical_damage");
-        let elemental_dps = dps("elemental_damage");
+        let elemental_dps = dps("elemental_damage").or_else(|| {
+            sum_dps([
+                dps("fire_damage"),
+                dps("cold_damage"),
+                dps("lightning_damage"),
+            ])
+        });
         let chaos_dps = dps("chaos_damage");
         let total_dps = sum_dps([physical_dps, elemental_dps, chaos_dps]);
         let physical_dps_at_q20 = physical_dps.zip(q20).and_then(|(dps, q20)| {
@@ -127,7 +133,14 @@ fn average_damage(value: &str) -> Option<f64> {
                 .strip_prefix(['-', '–', '−', '〜', '～', '~'])?
                 .trim_start(),
         )?;
-        if min < 0.0 || max < min || !rest.trim().is_empty() {
+        let suffix = strip_annotation(rest.trim());
+        if min < 0.0
+            || max < min
+            || !matches!(
+                suffix,
+                "" | "(fire)" | "(cold)" | "(lightning)" | "(chaos)" | "(physical)"
+            )
+        {
             return None;
         }
         total += min * 0.5 + max * 0.5;
