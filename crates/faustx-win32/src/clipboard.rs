@@ -247,13 +247,13 @@ impl TemporaryClipboard {
     ) -> Result<Self, E> {
         let units: Vec<_> = text.encode_utf16().chain([0]).collect();
         let convert = |error: windows::core::Error| clipboard_error(error.to_string());
-        let memory = ClipboardMemory::from_units(&units).map_err(&convert)?;
-        let owner = ClipboardOwner::new().map_err(&convert)?;
-        let clipboard = Clipboard::open(Some(&owner)).map_err(&convert)?;
+        let memory = ClipboardMemory::from_units(&units).map_err(convert)?;
+        let owner = ClipboardOwner::new().map_err(convert)?;
+        let clipboard = Clipboard::open(Some(&owner)).map_err(convert)?;
         let saved = clipboard.snapshot().map_err(&clipboard_error)?;
         before_replace()?;
         // SAFETY: The clipboard is open on this thread with a live owner.
-        unsafe { EmptyClipboard() }.map_err(&convert)?;
+        unsafe { EmptyClipboard() }.map_err(convert)?;
         let mut temporary = Self { owner, saved };
         if let Err(error) = memory.publish_text(&clipboard) {
             let restored = temporary.restore_formats(&clipboard).err().unwrap_or(error);
